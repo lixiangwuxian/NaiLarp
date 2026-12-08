@@ -205,12 +205,13 @@ pub fn set_keyboard_driving(on: bool) {
 /// `base` is the mapped title image and no title thread runs yet.
 pub unsafe fn install(blake3_hex: &str, base: usize) {
     let driving = mouse::keyboard_driving_wanted();
+    let mouse_only = mouse::mouse_only_mode();
     let ac_mode = mouse::vehicle_auto_center_mode();
     let hook_auto_center = ac_mode != AutoCenterMode::On || crate::mousehook::active();
     let weapon_read = mouse::weapon_read_wanted();
     let flight_keys = mouse::flight_keys_wanted();
     if !blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
-        if driving || hook_auto_center || weapon_read || flight_keys {
+        if driving || mouse_only || hook_auto_center || weapon_read || flight_keys {
             tracing::warn!(
                 "vehicle controls: not for this build, keyboard driving and the auto-center switch stay off"
             );

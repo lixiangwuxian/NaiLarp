@@ -51,10 +51,25 @@ pub fn controls_mode() -> ControlsMode {
             .trim()
             .to_ascii_lowercase();
         match v.as_str() {
-            "mnk" | "kbm" | "kb" | "mouse" | "keyboard" => ControlsMode::Mnk,
+            "mnk" | "kbm" | "kb" | "mouse" | "mouse-only" | "keyboard" => ControlsMode::Mnk,
             "pad" | "controller" | "gamepad" => ControlsMode::Pad,
             _ => ControlsMode::Auto,
         }
+    })
+}
+
+/// True when `LARP_CONTROLS=mouse` (or `mouse-only`): mouse look, mouse buttons
+/// and map mouse stay active for the game while the keyboard is kept completely
+/// out of game input (for trainers / overlays) and driving LMB/RMB map to RB/LB.
+pub fn mouse_only_mode() -> bool {
+    static MOUSE_ONLY: OnceLock<bool> = OnceLock::new();
+    *MOUSE_ONLY.get_or_init(|| {
+        let v = std::env::var("LARP_CONTROLS")
+            .or_else(|_| std::env::var("DARNER_CONTROLS"))
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        matches!(v.as_str(), "mouse" | "mouse-only")
     })
 }
 
@@ -3070,7 +3085,7 @@ pub fn handle_window_message(
                 && !menu_open
                 && !REBIND_CAPTURING.load(Ordering::Relaxed)
             {
-                if wparam == 0x74 /* VK_F5 */ {
+                if wparam == 0x74 /* VK_F5 */ && !mouse_only_mode() {
                     let next = !FORCE_ON_FOOT_MODE.fetch_xor(true, Ordering::SeqCst);
                     tracing::info!(active = next, "mouse: force on-foot mode toggled (F5)");
                     return true;
@@ -3408,6 +3423,27 @@ fn apply_driving_overrides(
     }
 }
 
+/// Mouse-only + gamepad driving overrides: suppress LT/RT from mouse buttons so
+/// RMB/LMB never brake or accelerate, and map RMB -> LB (draw/aim/weapon wheel,
+/// never gated on `radial_wheel_active` so holding it does not strobe) and
+/// LMB -> RB (vehicle fire, suppressed while the radial wheel is open).
+fn apply_mouse_only_driving(
+    mb: u32,
+    radial_wheel_active: bool,
+    buttons: &mut u32,
+    left_trigger: &mut f32,
+    right_trigger: &mut f32,
+) {
+    *left_trigger = 0.0;
+    *right_trigger = 0.0;
+    if (mb & MB_RIGHT) != 0 {
+        *buttons |= LEFT_SHOULDER;
+    }
+    if !radial_wheel_active && (mb & MB_LEFT) != 0 {
+        *buttons |= RIGHT_SHOULDER;
+    }
+}
+
 /// The game's stick dead zone, cleared radially for the puzzle drag (as the
 /// mouse-look curve does) so a small drag already registers its direction.
 const DRAG_DEAD_ZONE: f32 = 0.24;
@@ -3666,13 +3702,17 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let mb = polled_mouse_buttons(captured);
 
     // Where the player sits, read only when a seat feature is on.
+    let mouse_only = mouse_only_mode();
     let force_on_foot = FORCE_ON_FOOT_MODE.load(Ordering::Relaxed);
-    let seat = if !force_on_foot && (crate::vehicle::keyboard_driving() || cfg.flight.any()) {
+    let seat = if !force_on_foot
+        && (mouse_only || crate::vehicle::keyboard_driving() || cfg.flight.any())
+    {
         crate::vehicle::seat()
     } else {
         crate::vehicle::Seat::None
     };
-    let driving = crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
+    let mouse_only_driving = mouse_only && seat == crate::vehicle::Seat::Driver;
+    let driving = !mouse_only && crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
     let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
     let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
 
@@ -3711,7 +3751,15 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
     let mut left_y = held_f32(keys, mb, &cfg.move_up) - held_f32(keys, mb, &cfg.move_down);
     let mut left_x = held_f32(keys, mb, &cfg.move_right) - held_f32(keys, mb, &cfg.move_left);
-    if driving {
+    if mouse_only_driving {
+        apply_mouse_only_driving(
+            mb,
+            wheel_open,
+            &mut buttons,
+            &mut left_trigger,
+            &mut right_trigger,
+        );
+    } else if driving {
         apply_driving_overrides(
             &cfg,
             keys,
@@ -4936,6 +4984,23 @@ mod tests {
                 "W/S must not drive LT/RT while radial wheel is open (cinematic={cinematic})"
             );
         }
+    }
+
+    #[test]
+    fn mouse_only_driving_maps_rmb_to_lb_and_lmb_to_rb_without_triggers() {
+        let (mut buttons, mut lt, mut rt) = (0u32, 1.0, 1.0);
+        apply_mouse_only_driving(MB_RIGHT, false, &mut buttons, &mut lt, &mut rt);
+        assert_eq!((buttons, lt, rt), (LEFT_SHOULDER, 0.0, 0.0));
+
+        let (mut buttons, mut lt, mut rt) = (0u32, 1.0, 1.0);
+        apply_mouse_only_driving(MB_LEFT, false, &mut buttons, &mut lt, &mut rt);
+        assert_eq!((buttons, lt, rt), (RIGHT_SHOULDER, 0.0, 0.0));
+
+        // While the radial wheel is open, RMB keeps holding LB without strobing,
+        // and LMB does not accidentally fire RB.
+        let (mut buttons, mut lt, mut rt) = (0u32, 1.0, 1.0);
+        apply_mouse_only_driving(MB_LEFT | MB_RIGHT, true, &mut buttons, &mut lt, &mut rt);
+        assert_eq!((buttons, lt, rt), (LEFT_SHOULDER, 0.0, 0.0));
     }
 
     #[test]
