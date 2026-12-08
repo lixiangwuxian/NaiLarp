@@ -19197,13 +19197,14 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
         return true;
     }
     if message == WM_ACTIVATE && hwnd as usize == SHOWN_IN.load(Ordering::Acquire) {
-        let topmost = WINDOWED
+        let (borderless, topmost) = WINDOWED
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_some_and(|w| w.hwnd == hwnd as usize && w.topmost);
+            .filter(|w| w.hwnd == hwnd as usize)
+            .map_or((false, false), |w| (true, w.topmost));
+        let active = (wparam & 0xFFFF) != WA_INACTIVE as usize;
         if topmost {
-            let active = (wparam & 0xFFFF) != WA_INACTIVE as usize;
             let z_after = if active { HWND_TOPMOST } else { HWND_NOTOPMOST };
             // SAFETY: the shown window on its own thread; Z-order update only.
             unsafe {
@@ -19218,6 +19219,21 @@ pub fn alt_enter(hwnd: *mut std::ffi::c_void, message: u32, wparam: usize, lpara
                 );
             }
         }
+        if borderless {
+            sync_vicehook_overlay(HWND(hwnd), active);
+        }
+        return false;
+    }
+    if message == WM_KEYDOWN
+        && (0x70..=0x7B).contains(&wparam)
+        && hwnd as usize == SHOWN_IN.load(Ordering::Acquire)
+        && WINDOWED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|w| w.hwnd == hwnd as usize)
+    {
+        sync_vicehook_overlay(HWND(hwnd), true);
         return false;
     }
     // Alt held: bit 29 of the key's flags.
@@ -19308,6 +19324,121 @@ struct Windowed {
 unsafe impl Send for Windowed {}
 
 static WINDOWED: Mutex<Option<Windowed>> = Mutex::new(None);
+static VICEHOOK_OVERLAY: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static VICEHOOK_OVERLAY_RAISED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Finds a `ViceHookOverlay` window belonging to this process (read-only Win32
+/// queries only; never sends cross-thread messages).
+fn find_vicehook_overlay() -> Option<HWND> {
+    use windows::Win32::System::Threading::GetCurrentProcessId;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetWindowThreadProcessId, IsWindow,
+    };
+    use windows::core::BOOL;
+
+    let cached = VICEHOOK_OVERLAY.load(Ordering::Acquire);
+    if cached != 0 {
+        let h = HWND(cached as *mut std::ffi::c_void);
+        // SAFETY: read-only validity check.
+        if unsafe { IsWindow(Some(h)).as_bool() } {
+            return Some(h);
+        }
+        VICEHOOK_OVERLAY.store(0, Ordering::Release);
+    }
+
+    struct Search {
+        pid: u32,
+        found: usize,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` points to `Search` on our stack for the duration of `EnumWindows`.
+        let search = unsafe { &mut *(lparam.0 as *mut Search) };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid != search.pid {
+            return BOOL(1);
+        }
+        let mut cls = [0u16; 64];
+        let len = unsafe { GetClassNameW(hwnd, &mut cls) };
+        if len > 0 && &cls[..len as usize] == "ViceHookOverlay".encode_utf16().collect::<Vec<u16>>().as_slice() {
+            search.found = hwnd.0 as usize;
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    let mut search = Search {
+        // SAFETY: plain query.
+        pid: unsafe { GetCurrentProcessId() },
+        found: 0,
+    };
+    // SAFETY: `search` stays pinned on this stack frame until `EnumWindows` returns.
+    let _ = unsafe { EnumWindows(Some(visit), LPARAM(&mut search as *mut Search as isize)) };
+    if search.found != 0 {
+        VICEHOOK_OVERLAY.store(search.found, Ordering::Release);
+        Some(HWND(search.found as *mut std::ffi::c_void))
+    } else {
+        None
+    }
+}
+
+/// Keeps `ViceHookOverlay` (Kerosene / ViceHook's layered overlay window) above
+/// the borderless fullscreen game window without ever blocking cross-thread
+/// (`SWP_ASYNCWINDOWPOS`). Drops `HWND_TOPMOST` when Alt-Tabbing away or
+/// returning to windowed mode.
+fn sync_vicehook_overlay(game_hwnd: HWND, raise: bool) {
+    use windows::Win32::UI::WindowsAndMessaging::{GW_HWNDPREV, GetWindow, SWP_ASYNCWINDOWPOS};
+
+    let Some(ov) = find_vicehook_overlay() else {
+        return;
+    };
+    if ov == game_hwnd {
+        return;
+    }
+    if raise {
+        let mut above = false;
+        // SAFETY: read-only Z-order traversal.
+        let mut cur = unsafe { GetWindow(game_hwnd, GW_HWNDPREV) };
+        while let Ok(w) = cur {
+            if w.0.is_null() {
+                break;
+            }
+            if w == ov {
+                above = true;
+                break;
+            }
+            cur = unsafe { GetWindow(w, GW_HWNDPREV) };
+        }
+        if !above || !VICEHOOK_OVERLAY_RAISED.load(Ordering::Acquire) {
+            VICEHOOK_OVERLAY_RAISED.store(true, Ordering::Release);
+            // SAFETY: `SWP_ASYNCWINDOWPOS` posts asynchronously to the overlay's own thread.
+            let _ = unsafe {
+                SetWindowPos(
+                    ov,
+                    Some(HWND_TOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+                )
+            };
+        }
+    } else if VICEHOOK_OVERLAY_RAISED.swap(false, Ordering::AcqRel) {
+        // SAFETY: asynchronous Z-order demotion when Alt-Tabbed away or back to windowed.
+        let _ = unsafe {
+            SetWindowPos(
+                ov,
+                Some(HWND_NOTOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            )
+        };
+    }
+}
 
 /// What decides whether a borderless window stays a pixel short of its
 /// monitor ([`Borderless::stays_short`]).
@@ -19353,6 +19484,7 @@ fn switch_borderless(hwnd: HWND) {
                 (None, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_FRAMECHANGED)
             };
             let _ = SetWindowPos(hwnd, after, 0, 0, 0, 0, flags);
+            sync_vicehook_overlay(hwnd, false);
             tracing::debug!("Alt+Enter: the window is back as it was");
             return;
         }
@@ -19409,6 +19541,7 @@ fn switch_borderless(hwnd: HWND) {
             borderless_h,
             SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
         );
+        sync_vicehook_overlay(hwnd, true);
         *WINDOWED.lock().unwrap_or_else(|e| e.into_inner()) = Some(Windowed {
             hwnd: hwnd.0 as usize,
             style,

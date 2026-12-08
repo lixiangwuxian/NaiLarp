@@ -1897,7 +1897,11 @@ static INPUT_GIVEN: OnceLock<Instant> = OnceLock::new();
 /// ([`input_given_at`]), so whoever sees the moment also sees the hold over.
 fn end_hold() {
     note_hold_ended();
-    HOLD.store(false, Ordering::Relaxed);
+    {
+        let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        HOLD.store(false, Ordering::Release);
+        AVAILABLE.notify_all();
+    }
     let _ = INPUT_GIVEN.set(Instant::now());
 }
 
@@ -2337,11 +2341,15 @@ fn start(p: &Arc<Pending>, priority: u8) {
     }
 }
 
-fn next(worker: usize) -> Arc<Pending> {
+fn next(worker: usize, steady: usize) -> Option<Arc<Pending>> {
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     loop {
+        if leaves(worker, steady, holding_input()) {
+            queue.done(worker);
+            return None;
+        }
         if let Some(p) = queue.pop(worker) {
-            return p;
+            return Some(p);
         }
         queue = AVAILABLE.wait(queue).unwrap_or_else(|e| e.into_inner());
     }
@@ -2416,25 +2424,41 @@ fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
     cpu_target.min(memory_cap(ram_gib)).max(2)
 }
 
-/// The most workers a PC's memory lets compile at once.
+/// The most workers a PC's memory lets compile in steady gameplay.
 fn memory_cap(ram_gib: Option<u64>) -> usize {
-    // (A PC sold with n GiB reports a little under it: 31 for 32.)
+    // (A PC sold with n GiB reports a little under it: 31 for 32, 63 for 64.)
     match ram_gib {
         Some(gb) if gb <= 16 => 4,
         Some(gb) if gb <= 24 => 6,
         Some(gb) if gb <= 32 => 12,
-        Some(gb) if gb <= 64 => 16,
-        Some(_) => 24,
+        Some(gb) if gb <= 64 => 12,
+        Some(_) => 16,
+        None => 8,
+    }
+}
+
+/// The most workers a PC's memory lets compile while held at the menu, before
+/// the game world allocates its full working set.
+fn hold_memory_cap(ram_gib: Option<u64>) -> usize {
+    match ram_gib {
+        Some(gb) if gb <= 16 => 4,
+        Some(gb) if gb <= 24 => 6,
+        Some(gb) if gb <= 32 => 12,
+        Some(gb) if gb <= 48 => 20,
+        Some(_) => 32,
         None => 8,
     }
 }
 
 /// How many workers make pipelines while the title is held at its menu
-/// ([`holding_input`]): one for each logical processor, up to 24 and to what
-/// the memory lets ([`memory_cap`]). The title draws its menu and nothing
-/// else then, and the workers stay below its threads' priority.
+/// ([`holding_input`]): one for each logical processor, up to 32 and to what
+/// the memory lets ([`hold_memory_cap`]). Extra workers above the steady count
+/// exit as soon as the menu hold ends so gameplay keeps full CPU headroom.
 fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    logical.clamp(2, 24).min(memory_cap(ram_gib)).max(default_workers_for(logical, ram_gib))
+    logical
+        .clamp(2, 32)
+        .min(hold_memory_cap(ram_gib))
+        .max(default_workers_for(logical, ram_gib))
 }
 
 /// Whether worker `index` leaves: one of those only the hold has
@@ -2482,13 +2506,11 @@ fn workers() -> bool {
                     };
                     let mut raised: Option<bool> = None;
                     loop {
-                        if leaves(i, steady, holding_input()) {
-                            QUEUE.lock().unwrap_or_else(|e| e.into_inner()).done(i);
+                        let asked = Instant::now();
+                        let Some(p) = next(i, steady) else {
                             WORKERS.fetch_sub(1, Ordering::Relaxed);
                             return;
-                        }
-                        let asked = Instant::now();
-                        let p = next(i);
+                        };
                         // A draw asked for it before this worker took it: a
                         // title thread may be waiting for it since it was
                         // queued, and found no maker to raise then
@@ -3246,10 +3268,10 @@ mod tests {
         assert_eq!(default_workers_for(12, Some(23)), 6);
         assert_eq!(default_workers_for(12, Some(63)), 9);
         assert_eq!(default_workers_for(12, None), 8);
-        // A large PC keeps what it had without the cap.
-        assert_eq!(default_workers_for(32, Some(63)), 16);
-        assert_eq!(default_workers_for(32, Some(127)), 24);
-        assert_eq!(default_workers_for(64, Some(255)), 24);
+        // A large PC keeps steady background workers lean while gameplay runs.
+        assert_eq!(default_workers_for(32, Some(63)), 12);
+        assert_eq!(default_workers_for(32, Some(127)), 16);
+        assert_eq!(default_workers_for(64, Some(255)), 16);
         // Never fewer than 2, and memory never raises the count.
         assert_eq!(default_workers_for(1, Some(7)), 2);
         assert_eq!(default_workers_for(4, Some(127)), 3);
@@ -3365,8 +3387,8 @@ mod tests {
         assert_eq!(hold_workers_for(12, Some(15)), 4);
         assert_eq!(hold_workers_for(12, Some(23)), 6);
         assert_eq!(hold_workers_for(16, Some(31)), 12);
-        assert_eq!(hold_workers_for(32, Some(63)), 16);
-        assert_eq!(hold_workers_for(64, Some(255)), 24);
+        assert_eq!(hold_workers_for(32, Some(63)), 32);
+        assert_eq!(hold_workers_for(64, Some(255)), 32);
         assert_eq!(hold_workers_for(1, None), 2);
         for (logical, ram) in [(1, None), (4, Some(7)), (12, Some(31)), (32, Some(127)), (128, Some(15))] {
             assert!(hold_workers_for(logical, ram) >= default_workers_for(logical, ram), "{logical} {ram:?}");
