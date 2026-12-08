@@ -324,12 +324,12 @@ impl PadActivity {
 
     fn gone(&self, slot: usize) { self.0[slot].store(0, Ordering::Relaxed); }
 
-    fn maps_keys(&self, mode: mouse::ControlsMode, ever_used: bool, now: u64) -> bool {
+    fn maps_keys(&self, mode: mouse::ControlsMode, _ever_used: bool, now: u64) -> bool {
         match mode {
             mouse::ControlsMode::Auto => !self.0.iter().any(|until| now < until.load(Ordering::Relaxed)),
             mouse::ControlsMode::Mnk => true,
-            // Preserve the legacy keyboard stand-in in pad mode.
-            mouse::ControlsMode::Pad => !ever_used,
+            // Strict gamepad-only mode: never feed keyboard keys as a stand-in pad.
+            mouse::ControlsMode::Pad => false,
         }
     }
 }
@@ -1172,7 +1172,12 @@ impl State {
             let pad = pad.map(|p| with_keys(p, &keys));
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
-        self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
+        let game_keys = if mouse::controls_mode() == mouse::ControlsMode::Pad {
+            Vec::new()
+        } else {
+            keys
+        };
+        self.update(devices, KEYBOARD, Some(Value::Keys(game_keys)), now, &mut events);
         events
     }
 
