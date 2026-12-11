@@ -207,18 +207,16 @@ struct Heap {
 }
 
 /// Maximum announcement size buffered into cached RAM for coalescing before
-/// upload staging (`heapfeed` write coalescer). Covers 64 KiB transient pages,
-/// material/record pools, instance lists, and mid-size write-backs so
-/// overlapping and adjacent announcements collapse before staging, while
-/// keeping multi-megabyte initial fills (`fill`) on the direct staging path.
-const SMALL_MAX: usize = 512 << 10;
+/// upload staging (`heapfeed` write coalescer). Kept at 16 KiB so genuinely
+/// fragmented small writes collapse without double-copying 64–512 KiB blocks
+/// through `self.scratch` on the single-threaded submit path.
+const SMALL_MAX: usize = 16 << 10;
 /// Default maximum byte gap between two buffered fed-heap writes that may be
 /// bridged (from CPU title memory, only when outside `cards_own`) into a single
-/// sequential staging write and `CopyBufferRegion`. Matches `LIE_CLOSE` (4 KiB)
-/// so fragmented copies within one page collapse into contiguous blocks.
-const COALESCE_GAP: u64 = 4096;
+/// sequential staging write and `CopyBufferRegion`.
+const COALESCE_GAP: u64 = 512;
 /// Maximum cached-RAM scratch buffered before forcing a flush to upload staging.
-const SCRATCH_CAP: usize = 12 << 20;
+const SCRATCH_CAP: usize = 4 << 20;
 /// Maximum buffered small writes. `SCRATCH_CAP` bounds the snapshotted payload
 /// bytes, but each announcement also keeps a `SmallWrite` and each flush plan a
 /// `CoalescedBlock` per sparse write, so the count is capped separately: the
@@ -228,9 +226,9 @@ const MAX_PENDING_WRITES: usize = 8192;
 /// Maximum length of a single coalesced upload span (caps both `block_buf` and
 /// per-block upload staging allocation even under sparse 1-byte writes, while
 /// staying well below `Staging::ARENA_PIECE_MOST` = 4 MiB).
-const MAX_SPAN_BYTES: u64 = 1 << 20;
+const MAX_SPAN_BYTES: u64 = 256 << 10;
 /// Maximum total gap bytes bridged across one flush batch.
-const MAX_BRIDGED_GAP_BYTES: u64 = 1 << 20;
+const MAX_BRIDGED_GAP_BYTES: u64 = 512 << 10;
 
 fn coalesce_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -2701,21 +2699,21 @@ mod coalesce_tests {
     }
 
     #[test]
-    fn coalesces_4kib_gaps_and_large_transient_overlaps_outside_cards_own() {
+    fn coalesces_gaps_and_overlaps_outside_cards_own() {
         let heap_start = 0x8000_0000usize;
         // cards_own splits [160 KiB .. 164 KiB) so bridging must stop there.
         let cards_own = vec![(heap_start + (160 << 10), heap_start + (164 << 10))];
         let mut writes = vec![
-            // Simulated 64 KiB transient page kicks + full-page retire overlap.
-            SmallWrite { at: 4096, scratch_off: 0, len: 61_440 },
-            SmallWrite { at: 0, scratch_off: 61_440, len: 4096 },
-            SmallWrite { at: 0, scratch_off: 65_536, len: 65_536 },
-            // Next chunk 3,072 B past the 64 KiB page (<= COALESCE_GAP = 4096) -> bridges!
-            SmallWrite { at: 65_536 + 3072, scratch_off: 131_072, len: 8192 },
+            // Simulated overlapping page writes + full override.
+            SmallWrite { at: 4096, scratch_off: 0, len: 12_288 },
+            SmallWrite { at: 0, scratch_off: 12_288, len: 4096 },
+            SmallWrite { at: 0, scratch_off: 16_384, len: 16_384 },
+            // Next chunk 256 B past the page (<= COALESCE_GAP = 512) -> bridges!
+            SmallWrite { at: 16_384 + 256, scratch_off: 32_768, len: 4096 },
             // Chunk after cards_own (gap crosses cards_own) -> must NOT bridge.
-            SmallWrite { at: (164 << 10) + 64, scratch_off: 139_264, len: 4096 },
-            // Gap of 4,097 B (> COALESCE_GAP) -> must NOT bridge.
-            SmallWrite { at: (164 << 10) + 64 + 4096 + COALESCE_GAP + 1, scratch_off: 143_360, len: 4096 },
+            SmallWrite { at: (164 << 10) + 64, scratch_off: 36_864, len: 4096 },
+            // Gap of COALESCE_GAP + 1 -> must NOT bridge.
+            SmallWrite { at: (164 << 10) + 64 + 4096 + COALESCE_GAP + 1, scratch_off: 40_960, len: 4096 },
         ];
         let mut blocks = Vec::new();
         coalesce_spans_into(
@@ -2728,7 +2726,7 @@ mod coalesce_tests {
             &mut blocks,
         );
         assert_eq!(blocks.len(), 3);
-        assert_eq!((blocks[0].start, blocks[0].end, blocks[0].has_overlap), (0, 65_536 + 3072 + 8192, true));
+        assert_eq!((blocks[0].start, blocks[0].end, blocks[0].has_overlap), (0, 16_384 + 256 + 4096, true));
         assert_eq!((blocks[1].start, blocks[1].end, blocks[1].has_overlap), ((164 << 10) + 64, (168 << 10) + 64, false));
         assert_eq!(blocks[2].count, 1);
     }

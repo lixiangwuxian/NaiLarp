@@ -70,8 +70,8 @@ static FIGURES_FRAME: AtomicU64 = AtomicU64::new(0);
 /// 30 GiB total RAM (matching 32 GB+ systems after BIOS/hardware reservation),
 /// 16 GiB currently available physical RAM, and 16 GiB free commit charge.
 const WHOLE_COMMIT_TOTAL_PHYS: u64 = 30 << 30;
-const WHOLE_COMMIT_AVAIL_PHYS: u64 = 16 << 30;
-const WHOLE_COMMIT_AVAIL_COMMIT: u64 = 16 << 30;
+const WHOLE_COMMIT_AVAIL_PHYS: u64 = 24 << 30;
+const WHOLE_COMMIT_AVAIL_COMMIT: u64 = 36 << 30;
 
 fn should_skip_on_demand(total_phys: u64, avail_phys: u64, avail_commit: u64) -> bool {
     total_phys >= WHOLE_COMMIT_TOTAL_PHYS
@@ -518,10 +518,10 @@ mod tests {
         assert!(!should_skip_on_demand(gib(16), gib(14), gib(32)));
         assert!(!should_skip_on_demand(gib(24), gib(20), gib(32)));
         // 32 GiB system under heavy memory or commit pressure keeps on-demand commit enabled.
-        assert!(!should_skip_on_demand(gib(32), gib(12), gib(32)));
-        assert!(!should_skip_on_demand(gib(32), gib(24), gib(12)));
-        // 32 GiB system (31.8 GiB usable) and 64 GiB system with ample RAM & commit skip churn.
-        assert!(should_skip_on_demand(gib(31), gib(20), gib(24)));
+        assert!(!should_skip_on_demand(gib(32), gib(20), gib(40)));
+        assert!(!should_skip_on_demand(gib(32), gib(26), gib(28)));
+        // 32 GiB+ / 64 GiB system with ample RAM & commit headroom skips churn.
+        assert!(should_skip_on_demand(gib(31), gib(24), gib(36)));
         assert!(should_skip_on_demand(gib(64), gib(52), gib(60)));
     }
 }

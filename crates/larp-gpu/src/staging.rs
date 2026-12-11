@@ -223,11 +223,6 @@ pub(crate) struct Want {
     made: fn(bool, u64),
 }
 
-/// Minimum local VRAM budget (14 GiB, matching 16 GiB+ adapters) required to
-/// back reusable staging arenas with `GPU_UPLOAD` (ReBAR) on native Windows so
-/// copy-queue uploads run VRAM-to-VRAM instead of stalling behind PCIe DMA.
-const NATIVE_CARD_STAGING_MIN_BUDGET: u64 = 14 << 30;
-
 /// Allocates CPU-written, GPU-read staging memory.
 ///
 /// Under Wine/Proton (`on_wine == true`) while local card memory stays within
@@ -244,23 +239,16 @@ const NATIVE_CARD_STAGING_MIN_BUDGET: u64 = 14 << 30;
 /// guard keeps VRAM-constrained (e.g. 8 GiB) adapters on host `UPLOAD` memory
 /// once local usage nears budget.
 ///
-/// On native Windows (`on_wine == false`), backs reusable staging arenas
-/// (`own == false`) with `GPU_UPLOAD` (ReBAR) only on high-VRAM adapters
-/// (`budget_bytes >= 14 GiB`, i.e. 16–32 GiB GPUs) while `within_budget()`
-/// holds, turning copy-queue transfers into VRAM-to-VRAM copies; smaller
-/// adapters (`<= 12 GiB`) and one-shot standalone buffers (`own == true`) stay
-/// on standard `UPLOAD` memory.
+/// On native Windows (`on_wine == false`), keeps the existing `UPLOAD` path
+/// unchanged until native Windows ReBAR / 8 GiB VRAM behavior is separately
+/// verified.
 fn allocate_staging<T>(
     on_wine: bool,
-    own: bool,
-    budget_bytes: Option<u64>,
     within_budget: impl FnOnce() -> bool,
     try_card: impl FnOnce() -> Option<T>,
     try_upload: impl FnOnce() -> Option<T>,
 ) -> Option<T> {
-    let prefer_card = on_wine
-        || (!own && budget_bytes.is_some_and(|b| b >= NATIVE_CARD_STAGING_MIN_BUDGET));
-    if prefer_card && within_budget() {
+    if on_wine && within_budget() {
         try_card().or_else(try_upload)
     } else {
         try_upload()
@@ -273,16 +261,8 @@ impl Want {
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
         let bytes = if self.own { self.len } else { ARENA };
-        let on_wine = crate::host::on_wine();
-        let budget = if !on_wine && !self.own {
-            crate::cardmem::figures().map(|f| f.budget)
-        } else {
-            None
-        };
         let (buffer, data) = allocate_staging(
-            on_wine,
-            self.own,
-            budget,
+            crate::host::on_wine(),
             || crate::cardmem::may_place(bytes),
             || host.card_mapped_buffer(crate::hostmem::Pool::Upload, bytes),
             || host.upload_buffer(crate::hostmem::Pool::Upload, bytes),
@@ -323,12 +303,10 @@ mod tests {
     }
 
     #[test]
-    fn allocate_staging_gates_card_mapped_on_wine_and_high_vram_windows() {
+    fn allocate_staging_gates_card_mapped_on_wine_budget_and_falls_back_to_upload() {
         let mut fallback_called = false;
         let got = allocate_staging(
             true,
-            false,
-            None,
             || true,
             || Some("card_mapped"),
             || {
@@ -339,18 +317,16 @@ mod tests {
         assert_eq!(got, Some("card_mapped"));
         assert!(!fallback_called, "fallback must not run when card-mapped allocation succeeds");
 
-        let got = allocate_staging(true, true, None, || true, || None, || Some("upload"));
+        let got = allocate_staging(true, || true, || None, || Some("upload"));
         assert_eq!(got, Some("upload"));
 
-        let got: Option<&str> = allocate_staging(true, false, None, || true, || None, || None);
+        let got: Option<&str> = allocate_staging(true, || true, || None, || None);
         assert_eq!(got, None);
 
         // Over local VRAM budget under Wine: must skip card-mapped and stay on host UPLOAD.
         let mut card_called = false;
         let got = allocate_staging(
             true,
-            false,
-            Some(30 << 30),
             || false,
             || {
                 card_called = true;
@@ -361,84 +337,24 @@ mod tests {
         assert_eq!(got, Some("upload"));
         assert!(!card_called, "over-budget Wine path must not try card-mapped allocation");
 
-        // Native Windows <= 12 GiB (or unknown budget): must neither query budget gate nor try card-mapped.
-        for budget in [None, Some(7 << 30), Some(11 << 30), Some(NATIVE_CARD_STAGING_MIN_BUDGET - 1)] {
-            let mut budget_called = false;
-            let mut card_called = false;
-            let got = allocate_staging(
-                false,
-                false,
-                budget,
-                || {
-                    budget_called = true;
-                    true
-                },
-                || {
-                    card_called = true;
-                    Some("card_mapped")
-                },
-                || Some("upload"),
-            );
-            assert_eq!(got, Some("upload"));
-            assert!(!budget_called, "low/unknown-VRAM Windows path must not query budget gate ({budget:?})");
-            assert!(!card_called, "low/unknown-VRAM Windows path must not try card-mapped ({budget:?})");
-        }
-
-        // Native Windows high-VRAM (>= 14 GiB budget, i.e. 16-32 GiB GPU), reusable arena: uses card-mapped.
-        let mut fallback_called = false;
+        // Native Windows: must neither query the Wine budget gate nor try card-mapped.
+        let mut budget_called = false;
+        let mut card_called = false;
         let got = allocate_staging(
             false,
-            false,
-            Some(31 << 30),
-            || true,
-            || Some("card_mapped"),
             || {
-                fallback_called = true;
-                Some("upload")
+                budget_called = true;
+                true
             },
+            || {
+                card_called = true;
+                Some("card_mapped")
+            },
+            || Some("upload"),
         );
-        assert_eq!(got, Some("card_mapped"));
-        assert!(!fallback_called);
-
-        // Native Windows high-VRAM falls back to UPLOAD if card-mapped unavailable or over budget.
-        assert_eq!(
-            allocate_staging(false, false, Some(15 << 30), || true, || None, || Some("upload")),
-            Some("upload")
-        );
-        let mut card_called = false;
-        assert_eq!(
-            allocate_staging(
-                false,
-                false,
-                Some(31 << 30),
-                || false,
-                || {
-                    card_called = true;
-                    Some("card_mapped")
-                },
-                || Some("upload"),
-            ),
-            Some("upload")
-        );
-        assert!(!card_called);
-
-        // Native Windows standalone one-shot buffer (`own == true`) stays on UPLOAD even on 32 GiB GPU.
-        let mut card_called = false;
-        assert_eq!(
-            allocate_staging(
-                false,
-                true,
-                Some(31 << 30),
-                || true,
-                || {
-                    card_called = true;
-                    Some("card_mapped")
-                },
-                || Some("upload"),
-            ),
-            Some("upload")
-        );
-        assert!(!card_called);
+        assert_eq!(got, Some("upload"));
+        assert!(!budget_called, "native Windows path must not query the Wine budget gate");
+        assert!(!card_called, "native Windows path must not try card-mapped allocation");
     }
 
     #[test]
