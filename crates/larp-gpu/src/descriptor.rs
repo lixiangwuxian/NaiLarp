@@ -114,10 +114,11 @@ impl Heap {
     }
 
     /// The descriptor index of `handle` in this heap, if it lies in it.
+    #[inline]
     pub(crate) fn index(&self, handle: u64) -> Option<u32> {
-        let step = u64::from(increment(self.desc.kind)?);
+        let shift = step_shift(self.desc.kind)?;
         let at = handle.checked_sub(self.start)?;
-        let index = at / step;
+        let index = at >> shift;
         (index < u64::from(self.desc.count)).then_some(index as u32)
     }
 
@@ -334,10 +335,19 @@ impl Drop for Heap {
     }
 }
 
+/// Log2 bytes per descriptor, by heap type (views: 32, samplers: 16, render
+/// targets: 128, depth: 128). Every size is a power of two so address-to-slot
+/// conversion uses a single shift instead of a 64-bit division.
+#[inline]
+fn step_shift(kind: u32) -> Option<u32> {
+    [5, 4, 7, 7].get(kind as usize).copied()
+}
+
 /// Bytes per descriptor, by heap type (views, samplers, render targets,
 /// depth).
+#[inline]
 fn increment(kind: u32) -> Option<u32> {
-    [32, 16, 128, 128].get(kind as usize).copied()
+    step_shift(kind).map(|s| 1u32 << s)
 }
 
 /// Device method.
@@ -517,19 +527,19 @@ struct Views {
     /// ([`Views::entry`]). A placed view that no longer fits in a record
     /// becomes one of these, and nothing else ever frees it.
     ownerless: std::collections::VecDeque<(u32, u32)>,
-    /// How many shapes of views of placed memory there are
-    /// ([`SHAPE_PAGES`]; the number of each: [`SHAPE_INDEX`]).
-    shapes: usize,
 }
 
-static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
+static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     list: Vec::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
     ownerless: std::collections::VecDeque::new(),
-    shapes: 0,
 });
+/// How many shapes of views of placed memory there are ([`SHAPE_PAGES`]; the
+/// number of each: [`SHAPE_INDEX`]). Kept under its own lock so numbering a
+/// new shape never blocks `VIEWS` readers or writers.
+static SHAPE_LOCK: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
@@ -659,7 +669,7 @@ fn shape_number(shape: Shape) -> Option<u32> {
         Err(_) => {
             #[cfg(feature = "diagnostics")]
             had(2);
-            VIEWS.lock().unwrap_or_else(|e| e.into_inner()).shape(shape, h)?
+            number_shape(shape, h)?
         }
     };
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
@@ -758,15 +768,23 @@ fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
     out
 }
 
+/// A placed view's shape from already-normalized `resource`
+/// (`placed_desc_key`) and `desc` (`normalize_placed_desc`, which zeroes
+/// words `12..16`).
+#[inline]
+fn shape_of_normalized(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> Shape {
+    let mut rest = [0u32; 14];
+    rest[..10].copy_from_slice(&desc[..10]);
+    debug_assert_eq!(&desc[12..], &[0; 4]);
+    (unordered, *resource, rest)
+}
+
 /// A placed view's shape and its address.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
     let resource = crate::resource::placed_desc_key(resource);
     let desc = normalize_placed_desc(unordered, desc);
-    let mut rest = [0u32; 14];
-    rest[..10].copy_from_slice(&desc[..10]);
-    rest[10..].copy_from_slice(&desc[12..]);
     (
-        (unordered, resource, rest),
+        shape_of_normalized(unordered, &resource, &desc),
         u64::from(desc[10]) | u64::from(desc[11]) << 32,
     )
 }
@@ -868,28 +886,30 @@ pub(crate) fn fill_line() {
     tracing::info!("{text}");
 }
 
-impl Views {
-    /// The number of `shape`, a new one if it is not there yet; `None` when
-    /// the shapes are full (the view is then a table entry).
-    fn shape(&mut self, shape: Shape, h: u64) -> Option<u32> {
-        // (Another thread may have numbered it since the caller looked.)
-        let place = match shape_indexed(&shape, h) {
-            Ok(n) => return Some(n),
-            Err(place) => place,
-        };
-        if self.shapes >= SHAPES {
-            FILL[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            tell_once(0, || format!("views' table: placed views' shapes are full ({SHAPES}); new ones become entries"));
-            return None;
-        }
-        let at = self.shapes;
-        let page = SHAPE_PAGES[at / SHAPE_PAGE].get_or_init(|| (0..SHAPE_PAGE).map(|_| std::sync::OnceLock::new()).collect());
-        let _ = page[at % SHAPE_PAGE].set(shape);
-        self.shapes += 1;
-        FILL[0].store(self.shapes as u64, std::sync::atomic::Ordering::Relaxed);
-        SHAPE_INDEX[place].store(at as u32 + 1, std::sync::atomic::Ordering::Release);
-        Some(at as u32)
+/// The number of `shape`, a new one if it is not there yet; `None` when
+/// the shapes are full (the view is then a table entry).
+fn number_shape(shape: Shape, h: u64) -> Option<u32> {
+    let mut shapes = SHAPE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    // (Another thread may have numbered it since the caller looked.)
+    let place = match shape_indexed(&shape, h) {
+        Ok(n) => return Some(n),
+        Err(place) => place,
+    };
+    if *shapes >= SHAPES {
+        FILL[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        tell_once(0, || format!("views' table: placed views' shapes are full ({SHAPES}); new ones become entries"));
+        return None;
     }
+    let at = *shapes;
+    let page = SHAPE_PAGES[at / SHAPE_PAGE].get_or_init(|| (0..SHAPE_PAGE).map(|_| std::sync::OnceLock::new()).collect());
+    let _ = page[at % SHAPE_PAGE].set(shape);
+    *shapes += 1;
+    FILL[0].store(*shapes as u64, std::sync::atomic::Ordering::Relaxed);
+    SHAPE_INDEX[place].store(at as u32 + 1, std::sync::atomic::Ordering::Release);
+    Some(at as u32)
+}
+
+impl Views {
 
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
@@ -959,6 +979,31 @@ impl Views {
     }
 }
 
+/// Record words for an already-normalized placed view (`View::Placed`), avoiding
+/// redundant canonicalization and only cloning `view` on the rare `VIEWS` fallback.
+fn placed_words_for_normalized(
+    view: &View,
+    unordered: bool,
+    resource: &[u32; 14],
+    desc: &[u32; 16],
+    address: u64,
+) -> [u32; 2] {
+    let shape = shape_of_normalized(unordered, resource, desc);
+    if crate::mips::is_handle(address)
+        && let Some(shape) = shape_number(shape)
+    {
+        return mip_words(shape, address);
+    }
+    if address >> PLACED_ADDRESS_BITS == 0
+        && let Some(shape) = shape_number(shape)
+    {
+        #[cfg(feature = "diagnostics")]
+        NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return placed_words(shape, address);
+    }
+    VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(view.clone())
+}
+
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
 fn words_for(view: View) -> [u32; 2] {
@@ -987,7 +1032,7 @@ fn words_for(view: View) -> [u32; 2] {
         }
         _ => {}
     }
-    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).entry(view)
+    VIEWS.write().unwrap_or_else(|e| e.into_inner()).entry(view)
 }
 
 /// For the memory line: the distinct views kept ([`Views`]), those of them
@@ -1001,7 +1046,8 @@ fn words_for(view: View) -> [u32; 2] {
 #[cfg(feature = "diagnostics")]
 pub(crate) fn views_kept() -> [u64; 8] {
     use std::sync::atomic::Ordering::Relaxed;
-    let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let shapes = *SHAPE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
     let each = size_of::<(View, u32)>() as u64;
     let shape = size_of::<Shape>() as u64;
     let (mut constants, mut placed) = (0, 0);
@@ -1017,12 +1063,12 @@ pub(crate) fn views_kept() -> [u64; 8] {
         views.free.len() as u64,
         views.list.capacity() as u64 * each
             + views.index.len() as u64 * each * 3 / 2
-            + views.shapes.next_multiple_of(SHAPE_PAGE) as u64 * shape
+            + shapes.next_multiple_of(SHAPE_PAGE) as u64 * shape
             // (The index: a page for each shape until all its pages are touched.)
-            + (views.shapes as u64 * 4096).min(SHAPES as u64 * 8),
+            + (shapes as u64 * 4096).min(SHAPES as u64 * 8),
         constants,
         placed,
-        views.shapes as u64,
+        shapes as u64,
         NAMED_WHOLE[0].load(Relaxed),
         NAMED_WHOLE[1].load(Relaxed),
     ]
@@ -1213,14 +1259,18 @@ fn write_record(handle: u64, view: View) -> bool {
     // record carry nothing.
     let carried = (!matches!(view, View::Sampler(_) | View::ConsoleSampler(_))).then_some([0; 5]);
     let [i, generation] = words_for(view);
-    write_words(handle, i, generation, carried);
+    if generation >> KIND_SHIFT == CONSTANT {
+        write_constant_words(handle, i, generation);
+    } else {
+        write_words(handle, i, generation, carried);
+    }
     true
 }
 
 /// Writes the record words of view entry `i` of `generation` at `handle`
 /// (not 0); in a view's slot (32 bytes) with the five words `carried`
 /// after them ([`Record::carried`]).
-fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) {
+pub(super) fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) {
     let _writing = writing(handle);
     match carried {
         Some([a, b, c, d, e]) => {
@@ -1230,6 +1280,36 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
         // SAFETY: the handle is a descriptor slot, at least 16 bytes.
         None => unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) },
     }
+}
+
+/// Writes a self-contained `CONSTANT` record `[VIEW_TAG, i, generation]` at
+/// `handle` (not 0). On `x86_64` with AVX and a 16-byte-aligned slot, issues
+/// one atomic 16-byte store (`[VIEW_TAG, i, generation, 0]`) without touching
+/// [`STRIPE`] or bytes `16..32`:
+/// - `read_words::<3>` loads bytes `0..16` as one 16-byte aligned access, so
+///   it observes either the whole previous record or the whole `CONSTANT` record.
+/// - `staged_record` (`read_record::<8>`) ignores bytes `16..32` whenever
+///   `generation >> KIND_SHIFT == CONSTANT`; leaving bytes `16..32` untouched
+///   guarantees that a concurrent `staged_record` which loaded an older
+///   non-`CONSTANT` record's bytes `0..16` before this store still reads that
+///   older record's intact bytes `16..32`.
+/// - Any later non-`CONSTANT` write to bytes `16..32` goes through [`writing`],
+///   bumping [`STRIPE`] and forcing concurrent `read_record::<8>` readers to retry.
+pub(super) fn write_constant_words(handle: u64, i: u32, generation: u32) {
+    debug_assert_eq!(generation >> KIND_SHIFT, CONSTANT);
+    #[cfg(target_arch = "x86_64")]
+    if handle.is_multiple_of(16) && std::is_x86_feature_detected!("avx") {
+        // SAFETY: `handle` is a 16-byte-aligned 32-byte view slot; on x86_64
+        // with AVX, aligned 16-byte volatile stores are single-copy atomic
+        // against `read_words`'s aligned 16-byte volatile loads, and x86_64
+        // TSO plus the Release compiler fence order prior stores before it.
+        let four: core::arch::x86_64::__m128i =
+            unsafe { std::mem::transmute([VIEW_TAG, i, generation, 0u32]) };
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::Release);
+        unsafe { (handle as *mut core::arch::x86_64::__m128i).write_volatile(four) };
+        return;
+    }
+    write_words(handle, i, generation, Some([0; 5]));
 }
 
 /// A slot's record is read by threads other than the one that writes it:
@@ -1260,15 +1340,16 @@ fn write_words(handle: u64, i: u32, generation: u32, carried: Option<[u32; 5]>) 
 /// stores it reads the record before or after, never a mix.
 #[repr(align(128))]
 struct Stripe(std::sync::atomic::AtomicU64);
-const STRIPES: usize = 64;
+const STRIPES: usize = 256;
 static STRIPE: [Stripe; STRIPES] = [const { Stripe(std::sync::atomic::AtomicU64::new(0)) }; STRIPES];
 /// A stripe's word: the writes under way below this, the writes done in
 /// units of it.
 const STRIPE_DONE: u64 = 1 << 16;
 
 /// The stripe of the record at `handle`: by its 32-byte slot.
+#[inline]
 fn stripe(handle: u64) -> &'static std::sync::atomic::AtomicU64 {
-    &STRIPE[(handle >> 5) as usize % STRIPES].0
+    &STRIPE[(handle >> 5) as usize & (STRIPES - 1)].0
 }
 
 /// A write of the record at a handle under way ([`writing`]).
@@ -1449,7 +1530,7 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
-    let mut views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut views = VIEWS.write().unwrap_or_else(|e| e.into_inner());
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
@@ -1485,7 +1566,7 @@ pub(crate) fn forget(resource: usize) {
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => {
-            let views = VIEWS.lock().unwrap_or_else(|e| e.into_inner());
+            let views = VIEWS.read().unwrap_or_else(|e| e.into_inner());
             let (view, current) = views.list.get(i as usize)?;
             (*current == generation).then(|| view.clone())
         }
@@ -1575,8 +1656,39 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 /// Device method.
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
+    if handle == 0 {
+        return;
+    }
     if let Some([lo, hi, size, _]) = words(desc) {
         let address = u64::from(lo) | u64::from(hi) << 32;
+        if let Some([i, generation]) = constant_words(address, size) {
+            #[cfg(feature = "diagnostics")]
+            NAMED_WHOLE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if let Some((heap, index)) = shader_slot(handle) {
+                if let Some(host) = heap.host.get() {
+                    if let Some(host) = host {
+                        host.mirror_written_constant(index, handle, i, generation, address, size);
+                    } else {
+                        write_constant_words(handle, i, generation);
+                    }
+                    return;
+                }
+                write_constant_words(handle, i, generation);
+                let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+                match heap.host.get() {
+                    None => pending.push(index),
+                    Some(host) => {
+                        drop(pending);
+                        if let Some(host) = host {
+                            host.mirror_by(index, handle, host::By::Write);
+                        }
+                    }
+                }
+                return;
+            }
+            write_constant_words(handle, i, generation);
+            return;
+        }
         record(handle, View::Constant(address, size));
     }
 }
@@ -1614,28 +1726,32 @@ pub(crate) extern "system" fn create_placed_srv(
     desc: *const [u32; 16],
     handle: u64,
 ) {
+    const BUFFER: u32 = 1;
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         let resource = crate::resource::placed_desc_key(&resource);
         let desc = normalize_placed_desc(false, &desc);
+        let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
         // A mip handle where the address was: the view of the handle's
         // texture (`crate::mips`; the title's view writers call it directly).
-        if crate::mips::is_handle(u64::from(desc[10]) | u64::from(desc[11]) << 32) {
+        if crate::mips::is_handle(address) {
             crate::mips::view_of(&resource, &desc, handle, true);
             return;
         }
         let view = View::Placed(false, resource, desc);
-        // A texture of `crate::texevents`: its levels go up now, and the
-        // slot is made after their copy, at the next submission.
-        if crate::texevents::takes(&view) {
-            crate::texevents::placed(&view);
-            if handle != 0 {
-                event_record(handle, view);
+        if resource[0] != BUFFER {
+            // A texture of `crate::texevents`: its levels go up now, and the
+            // slot is made after their copy, at the next submission.
+            if crate::texevents::takes(&view) {
+                crate::texevents::placed(&view);
+                if handle != 0 {
+                    event_record_normalized(handle, view, address);
+                }
+                return;
             }
-            return;
+            crate::texevents::left(&view);
         }
-        crate::texevents::left(&view);
-        placed_record(handle, view);
+        placed_record_normalized(handle, view, false, address);
     }
 }
 
@@ -1662,7 +1778,21 @@ pub(crate) fn write_mip_view(handle: u64, view: View) {
 fn event_record(handle: u64, view: View) {
     let host = view.clone();
     let [i, generation] = words_for(view);
-    let carried = stage::carry(&host, i, generation);
+    finish_event_record(handle, &host, i, generation);
+}
+
+fn event_record_normalized(handle: u64, view: View, address: u64) {
+    let [i, generation] = match &view {
+        View::Placed(unordered, resource, desc) => {
+            placed_words_for_normalized(&view, *unordered, resource, desc, address)
+        }
+        _ => words_for(view.clone()),
+    };
+    finish_event_record(handle, &view, i, generation);
+}
+
+fn finish_event_record(handle: u64, view: &View, i: u32, generation: u32) {
+    let carried = stage::carry(view, i, generation);
     #[cfg(feature = "diagnostics")]
     RECORDS[EVENT_WRITES].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     apart_from_makings(handle, || {
@@ -1705,24 +1835,43 @@ pub(crate) extern "system" fn create_placed_uav(
     handle: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
-    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
-        let resource = crate::resource::placed_desc_key(&resource);
-        let desc = normalize_placed_desc(true, &desc);
-        placed_record(handle, View::Placed(true, resource, desc));
-    }
-}
-
-/// [`record`] of a view of placed memory: a view of per-frame memory has
-/// its host view made now, by the calling thread, and its record carries
-/// the slot, or it reads bytes of the fed heap and its record carries their
-/// place ([`Record::carried`], `stage::carry`).
-fn placed_record(handle: u64, view: View) {
     if handle == 0 {
         return;
     }
-    let host = view.clone();
-    let [i, generation] = words_for(view);
-    let carried = stage::carry(&host, i, generation);
+    if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        let resource = crate::resource::placed_desc_key(&resource);
+        let desc = normalize_placed_desc(true, &desc);
+        let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+        placed_record_normalized(handle, View::Placed(true, resource, desc), true, address);
+    }
+}
+
+/// [`record`] of an already-normalized view of placed memory: a view of
+/// per-frame memory has its host view made now, by the calling thread, and its
+/// record carries the slot, or it reads bytes of the fed heap and its record
+/// carries their place ([`Record::carried`], `stage::carry`).
+fn placed_record_normalized(handle: u64, view: View, unordered: bool, address: u64) {
+    const BUFFER: u32 = 1;
+    if handle == 0 {
+        return;
+    }
+    let View::Placed(_, ref resource, ref desc) = view else {
+        unreachable!("placed_record_normalized called with non-placed view");
+    };
+    let is_buffer = unordered || resource[0] == BUFFER;
+    let [i, generation] = placed_words_for_normalized(&view, unordered, resource, desc, address);
+    let carried = stage::carry(&view, i, generation);
+    // Fast path for placed buffer views (and placed texture UAVs, which
+    // `View::is_buffer` also defers) written into an initialized shader-visible
+    // heap: writes the record under the slot's stripe lock and updates host
+    // metadata directly without re-reading the record or reconstructing `View`.
+    if is_buffer
+        && let Some((heap, index)) = shader_slot(handle)
+        && let Some(Some(host)) = heap.host.get()
+    {
+        host.mirror_written_placed_buffer(index, handle, &view, i, generation, carried);
+        return;
+    }
     write_words(handle, i, generation, Some(carried));
     // With the padding normalized ([`normalize_placed_desc`]) a view of a
     // texture placed where one of the same shape was gets the record that
@@ -1770,8 +1919,44 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
             // SAFETY: both ranges are descriptor slots the title owns.
             unsafe { std::ptr::copy((src + at) as *const u8, (dst + at) as *mut u8, step as usize) };
         }
-        for i in 0..u64::from(count) {
-            mirror(dst + i * step, host::By::Write);
+        if count > 0 {
+            if let Some((heap, first)) = shader_slot(dst)
+                && increment(heap.desc.kind).map(u64::from) == Some(step)
+                && first.checked_add(count).is_some_and(|e| e <= heap.desc.count)
+            {
+                if let Some(host) = heap.host.get() {
+                    if let Some(host) = host {
+                        for i in 0..count {
+                            host.mirror_by(first + i, dst + u64::from(i) * step, host::By::Write);
+                        }
+                    }
+                } else {
+                    let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    match heap.host.get() {
+                        None => pending.extend(first..first + count),
+                        Some(host) => {
+                            drop(pending);
+                            if let Some(host) = host {
+                                for i in 0..count {
+                                    host.mirror_by(first + i, dst + u64::from(i) * step, host::By::Write);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // SAFETY: null, or a list published for the run.
+                let overlaps = unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }
+                    .is_some_and(|heaps| {
+                        let dst_end = dst.saturating_add(len);
+                        heaps.iter().any(|&(start, end, _)| dst < end && start < dst_end)
+                    });
+                if overlaps {
+                    for i in 0..u64::from(count) {
+                        mirror(dst + i * step, host::By::Write);
+                    }
+                }
+            }
         }
         // The only writes into the title's persistent tables.
         if kind == VIEWS_KIND {
@@ -2016,5 +2201,193 @@ mod tests {
         assert_eq!(norm_uav[10], uav[10]);
         assert_eq!(norm_uav[11], uav[11]);
         assert_eq!(&norm_uav[12..], &[0; 4]);
+    }
+
+    #[test]
+    fn shape_of_normalized_matches_shape_of_for_srv_and_uav() {
+        let mut raw_res = [0x1111_2222u32; 14];
+        raw_res[0] = 1; // buffer
+        raw_res[1] = 0xDEAD_BEEF; // padding
+        raw_res[4] = 4096;
+        raw_res[13] = 0xCAFE_BABE; // trailing padding
+
+        for unordered in [false, true] {
+            let mut raw_desc = [0xAAAA_BBBBu32; 16];
+            raw_desc[0] = if unordered { 39 } else { 0 };
+            raw_desc[1] = 1; // buffer
+            raw_desc[2] = 0x1688;
+            raw_desc[3] = 0x9999_8888;
+            raw_desc[4] = 0;
+            raw_desc[5] = 0;
+            raw_desc[6] = 64;
+            raw_desc[7] = if unordered { 0 } else { 16 };
+            raw_desc[8] = if unordered { 1 } else { 0 };
+            raw_desc[9] = 0x7777_6666;
+            raw_desc[10] = 0x1234_5670;
+            raw_desc[11] = 0x0000_0003;
+
+            let expected = shape_of(unordered, &raw_res, &raw_desc);
+            let norm_res = crate::resource::placed_desc_key(&raw_res);
+            let norm_desc = normalize_placed_desc(unordered, &raw_desc);
+            let address = u64::from(norm_desc[10]) | u64::from(norm_desc[11]) << 32;
+            let got = (super::shape_of_normalized(unordered, &norm_res, &norm_desc), address);
+            assert_eq!(got, expected, "unordered={unordered}");
+        }
+    }
+
+    #[test]
+    fn heap_index_shift_matches_division_for_all_kinds() {
+        for (kind, step) in [(0u32, 32u64), (1, 16), (2, 128), (3, 128)] {
+            assert_eq!(super::increment(kind), Some(step as u32));
+            let heap = super::Heap {
+                object: crate::object::Object::new(&super::FUNCTIONS),
+                desc: super::HeapDesc { kind, count: 100, flags: 0, nodes: 0 },
+                start: 0x1000_0000,
+                memory: None,
+                host: Default::default(),
+                pending: Default::default(),
+            };
+            assert_eq!(heap.index(0x0FFF_FFFF), None);
+            for i in 0..100u32 {
+                let h = heap.handle(i).unwrap();
+                assert_eq!(h, heap.start + u64::from(i) * step);
+                assert_eq!(heap.index(h), Some(i));
+                assert_eq!(heap.index(h + step - 1), Some(i));
+            }
+            assert_eq!(heap.index(heap.end()), None);
+            assert_eq!(heap.index(heap.start + 100 * step), None);
+        }
+        assert_eq!(super::increment(4), None);
+    }
+
+    #[test]
+    fn constant_write_fast_path_has_no_torn_reads_against_concurrent_readers() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[repr(align(32))]
+        struct Slot([u32; 8]);
+
+        let mut slot = Slot([0; 8]);
+        let handle = (&raw mut slot.0) as u64;
+
+        // Valid constant buffer views and a placed view with distinct carried words.
+        let cbv_a = (0x1000_0000_0100u64, 256u32);
+        let cbv_b = (0x2000_0000_0200u64, 16384u32);
+        let [ai, ag] = super::constant_words(cbv_a.0, cbv_a.1).unwrap();
+        let [bi, bg] = super::constant_words(cbv_b.0, cbv_b.1).unwrap();
+
+        let mut res = [0u32; 14];
+        res[0] = 1;
+        res[4] = 4096;
+        let mut desc = [0u32; 16];
+        desc[0] = 39;
+        desc[1] = 1;
+        desc[6] = 1024;
+        desc[8] = 1;
+        desc[10] = 0x0000_1000;
+        let placed = super::View::Placed(false, res, desc);
+        let [pi, pg] = super::words_for(placed.clone());
+        let carried = [0x1111_0001, 0x2222_0002, 0x3333_0003, 0x4444_0004, 0x5555_0005];
+
+        // Seed with placed record so readers always observe a valid record.
+        super::write_words(handle, pi, pg, Some(carried));
+
+        let start = std::sync::Barrier::new(4);
+        let done = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let readers: Vec<_> = (0..3)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        let mut reads = 0u64;
+                        while !done.load(Ordering::Relaxed) {
+                            let v = super::view(handle);
+                            assert!(
+                                v == Some(super::View::Constant(cbv_a.0, cbv_a.1))
+                                    || v == Some(super::View::Constant(cbv_b.0, cbv_b.1))
+                                    || v == Some(placed.clone()),
+                                "torn view read: {v:?}"
+                            );
+                            if let Some(rec) = super::staged_record(handle) {
+                                assert_eq!((rec.i, rec.generation), (pi, pg), "torn staged_record key");
+                                assert_eq!(rec.carried, carried, "torn staged_record carried words");
+                            }
+                            reads += 1;
+                        }
+                        reads
+                    })
+                })
+                .collect();
+
+            start.wait();
+            for iter in 0..40_000u32 {
+                match iter % 3 {
+                    0 => super::write_constant_words(handle, ai, ag),
+                    1 => super::write_constant_words(handle, bi, bg),
+                    _ => super::write_words(handle, pi, pg, Some(carried)),
+                }
+            }
+            done.store(true, Ordering::Relaxed);
+            for r in readers {
+                assert!(r.join().unwrap() > 0);
+            }
+        });
+    }
+
+    #[test]
+    fn create_cbv_and_placed_buffer_views_round_trip_with_single_canonicalization() {
+        #[repr(align(32))]
+        struct Slot([u32; 8]);
+
+        let mut slot = Slot([0xDEAD_BEEF; 8]);
+        let handle = (&raw mut slot.0) as u64;
+
+        // 1. Placed buffer SRV with dirty padding words round-trips cleanly.
+        let mut raw_res = [0u32; 14];
+        raw_res[0] = 1; // buffer
+        raw_res[1] = 0x1111_2222; // padding
+        raw_res[4] = 4096;
+        raw_res[13] = 0x3333_4444; // padding
+        let mut raw_desc = [0u32; 16];
+        raw_desc[0] = 39; // R32_TYPELESS
+        raw_desc[1] = 1; // buffer
+        raw_desc[2] = 0x1688;
+        raw_desc[3] = 0x5555_6666; // SRV alignment padding
+        raw_desc[6] = 1024;
+        raw_desc[8] = 1; // RAW
+        raw_desc[9] = 0x7777_8888; // union tail padding
+        raw_desc[10] = 0x0002_0000;
+        raw_desc[12] = 0x9999_AAAA; // console trailing word
+        super::create_placed_srv(std::ptr::null(), &raw_res, &raw_desc, handle);
+        let expected_srv = super::View::Placed(
+            false,
+            crate::resource::placed_desc_key(&raw_res),
+            normalize_placed_desc(false, &raw_desc),
+        );
+        assert_eq!(super::view(handle), Some(expected_srv));
+        assert!(super::staged_record(handle).is_some());
+
+        // 2. Overwriting with a self-contained CBV updates `view` and clears `staged_record`.
+        let cbv_desc = [0x0004_0100u32, 0x0000_0001u32, 512u32, 0u32];
+        super::create_cbv(std::ptr::null(), &cbv_desc, handle);
+        assert_eq!(super::view(handle), Some(super::View::Constant(0x0000_0001_0004_0100, 512)));
+        assert!(super::staged_record(handle).is_none());
+
+        // 3. Overwriting with a placed buffer UAV round-trips cleanly.
+        let mut uav_desc = [0u32; 16];
+        uav_desc[0] = 42; // R32_UINT
+        uav_desc[1] = 1; // buffer
+        uav_desc[4] = 256;
+        uav_desc[9] = 0xBBBB_CCCC; // tail padding
+        uav_desc[10] = 0x0003_0000;
+        uav_desc[14] = 0xDDDD_EEEE; // console trailing word
+        super::create_placed_uav(std::ptr::null(), &raw_res, &uav_desc, handle);
+        let expected_uav = super::View::Placed(
+            true,
+            crate::resource::placed_desc_key(&raw_res),
+            normalize_placed_desc(true, &uav_desc),
+        );
+        assert_eq!(super::view(handle), Some(expected_uav));
+        assert!(super::staged_record(handle).is_some());
     }
 }
