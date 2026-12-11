@@ -57,12 +57,305 @@ const TARGET_SLOTS: u32 = D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT;
 /// once. The heaps are released when the thread ends; the host device,
 /// static, outlives them.
 struct TargetViews {
-    rtvs: ID3D12DescriptorHeap,
-    dsvs: ID3D12DescriptorHeap,
+    _rtvs: ID3D12DescriptorHeap,
+    _dsvs: ID3D12DescriptorHeap,
+    rtv_base: usize,
+    dsv_base: usize,
 }
 
 thread_local! {
     static TARGET_VIEWS: std::cell::OnceCell<TargetViews> = const { std::cell::OnceCell::new() };
+}
+
+/// Canonical cache key for a persistent CPU render target view descriptor on a
+/// [`crate::resource::HostTexture`]. Active union fields are normalized per
+/// `ViewDimension` so unused union tail bytes never cause false misses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RtvKey {
+    described: bool,
+    format: u32,
+    dimension: u32,
+    fields: [u32; 4],
+}
+
+impl RtvKey {
+    pub(crate) fn from_desc(desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>) -> Self {
+        let Some(d) = desc else {
+            return Self { described: false, format: 0, dimension: 0, fields: [0; 4] };
+        };
+        // SAFETY: union variant is selected by `d.ViewDimension`.
+        let fields = unsafe {
+            match d.ViewDimension {
+                D3D12_RTV_DIMENSION_BUFFER => {
+                    let b = d.Anonymous.Buffer;
+                    [b.FirstElement as u32, (b.FirstElement >> 32) as u32, b.NumElements, 0]
+                }
+                D3D12_RTV_DIMENSION_TEXTURE1D => [d.Anonymous.Texture1D.MipSlice, 0, 0, 0],
+                D3D12_RTV_DIMENSION_TEXTURE1DARRAY => {
+                    let a = d.Anonymous.Texture1DArray;
+                    [a.MipSlice, a.FirstArraySlice, a.ArraySize, 0]
+                }
+                D3D12_RTV_DIMENSION_TEXTURE2D => {
+                    let t = d.Anonymous.Texture2D;
+                    [t.MipSlice, t.PlaneSlice, 0, 0]
+                }
+                D3D12_RTV_DIMENSION_TEXTURE2DARRAY => {
+                    let a = d.Anonymous.Texture2DArray;
+                    [a.MipSlice, a.FirstArraySlice, a.ArraySize, a.PlaneSlice]
+                }
+                D3D12_RTV_DIMENSION_TEXTURE2DMS => [0; 4],
+                D3D12_RTV_DIMENSION_TEXTURE2DMSARRAY => {
+                    let a = d.Anonymous.Texture2DMSArray;
+                    [a.FirstArraySlice, a.ArraySize, 0, 0]
+                }
+                D3D12_RTV_DIMENSION_TEXTURE3D => {
+                    let t = d.Anonymous.Texture3D;
+                    [t.MipSlice, t.FirstWSlice, t.WSize, 0]
+                }
+                _ => {
+                    let w = crate::descriptor::host::view_words(d);
+                    [w[2], w[3], w[4], w[5]]
+                }
+            }
+        };
+        Self {
+            described: true,
+            format: d.Format.0 as u32,
+            dimension: d.ViewDimension.0 as u32,
+            fields,
+        }
+    }
+}
+
+/// Canonical cache key for a persistent CPU depth-stencil view descriptor on a
+/// [`crate::resource::HostTexture`], including `Flags` (`READ_ONLY_DEPTH` /
+/// `READ_ONLY_STENCIL`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DsvKey {
+    described: bool,
+    format: u32,
+    dimension: u32,
+    flags: u32,
+    fields: [u32; 3],
+}
+
+impl DsvKey {
+    pub(crate) fn from_desc(desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>) -> Self {
+        let Some(d) = desc else {
+            return Self { described: false, format: 0, dimension: 0, flags: 0, fields: [0; 3] };
+        };
+        // SAFETY: union variant is selected by `d.ViewDimension`.
+        let fields = unsafe {
+            match d.ViewDimension {
+                D3D12_DSV_DIMENSION_TEXTURE1D => [d.Anonymous.Texture1D.MipSlice, 0, 0],
+                D3D12_DSV_DIMENSION_TEXTURE1DARRAY => {
+                    let a = d.Anonymous.Texture1DArray;
+                    [a.MipSlice, a.FirstArraySlice, a.ArraySize]
+                }
+                D3D12_DSV_DIMENSION_TEXTURE2D => [d.Anonymous.Texture2D.MipSlice, 0, 0],
+                D3D12_DSV_DIMENSION_TEXTURE2DARRAY => {
+                    let a = d.Anonymous.Texture2DArray;
+                    [a.MipSlice, a.FirstArraySlice, a.ArraySize]
+                }
+                D3D12_DSV_DIMENSION_TEXTURE2DMS => [0; 3],
+                D3D12_DSV_DIMENSION_TEXTURE2DMSARRAY => {
+                    let a = d.Anonymous.Texture2DMSArray;
+                    [a.FirstArraySlice, a.ArraySize, 0]
+                }
+                _ => {
+                    let w = crate::descriptor::host::view_words(d);
+                    [w[3], w[4], w[5]]
+                }
+            }
+        };
+        Self {
+            described: true,
+            format: d.Format.0 as u32,
+            dimension: d.ViewDimension.0 as u32,
+            flags: d.Flags.0 as u32,
+            fields,
+        }
+    }
+}
+
+/// Slots per chunk of a persistent non-shader-visible RTV/DSV descriptor pool.
+const CPU_VIEW_CHUNK: u32 = 1024;
+/// Upper bound on total pooled slots per kind (excess falls back to the
+/// thread-local scratch descriptor slot).
+const CPU_VIEW_MAX_SLOTS: u32 = 65_536;
+/// Overflow cap per texture before falling back to thread-local scratch slots.
+const VIEW_CACHE_OVERFLOW_MAX: usize = 64;
+
+/// Pure slot index allocator with recycling for [`CpuViewPool`].
+#[derive(Default)]
+struct ViewSlotAllocator {
+    next: u32,
+    free: Vec<u32>,
+}
+
+impl ViewSlotAllocator {
+    fn alloc(&mut self) -> Option<u32> {
+        if let Some(slot) = self.free.pop() {
+            return Some(slot);
+        }
+        if self.next >= CPU_VIEW_MAX_SLOTS {
+            return None;
+        }
+        let slot = self.next;
+        self.next += 1;
+        Some(slot)
+    }
+
+    fn free(&mut self, slots: &[u32]) {
+        self.free.extend_from_slice(slots);
+    }
+
+    #[inline]
+    fn coords(slot: u32) -> (usize, usize) {
+        ((slot / CPU_VIEW_CHUNK) as usize, (slot % CPU_VIEW_CHUNK) as usize)
+    }
+}
+
+/// Growable slab pool of persistent non-shader-visible CPU descriptors (RTV or
+/// DSV) owned by [`Host`]. Slots stay valid for the lifetime of the owning
+/// [`crate::resource::HostTexture`] and are recycled on `HostTexture::drop`.
+struct CpuViewPool {
+    kind: D3D12_DESCRIPTOR_HEAP_TYPE,
+    step: usize,
+    heaps: Vec<(ID3D12DescriptorHeap, usize)>,
+    slots: ViewSlotAllocator,
+}
+
+impl CpuViewPool {
+    fn new(kind: D3D12_DESCRIPTOR_HEAP_TYPE, step: u32) -> Self {
+        Self {
+            kind,
+            step: step as usize,
+            heaps: Vec::new(),
+            slots: ViewSlotAllocator::default(),
+        }
+    }
+
+    fn alloc(&mut self, device: &ID3D12Device) -> Option<(u32, D3D12_CPU_DESCRIPTOR_HANDLE)> {
+        let slot = self.slots.alloc()?;
+        let (chunk, in_chunk) = ViewSlotAllocator::coords(slot);
+        if chunk >= self.heaps.len() {
+            // SAFETY: plain non-shader-visible CPU descriptor heap creation on our device.
+            let heap = unsafe {
+                device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: self.kind,
+                    NumDescriptors: CPU_VIEW_CHUNK,
+                    ..Default::default()
+                })
+            }
+            .ok()?;
+            // SAFETY: plain query on a live descriptor heap.
+            let base = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
+            self.heaps.push((heap, base));
+        }
+        let ptr = self.heaps[chunk].1 + in_chunk * self.step;
+        Some((slot, D3D12_CPU_DESCRIPTOR_HANDLE { ptr }))
+    }
+
+    fn free(&mut self, slots: &[u32]) {
+        self.slots.free(slots);
+    }
+}
+
+/// Per-texture cache of persistent CPU descriptor handles: two lock-free
+/// `OnceLock` fast slots (covering standard single-RTV targets and writable +
+/// read-only DSV pairs) plus a bounded mutex-guarded overflow list.
+struct ViewSlotCache<K: Copy + Eq> {
+    fast: [OnceLock<(K, u32, usize)>; 2],
+    more: Mutex<Vec<(K, u32, usize)>>,
+}
+
+impl<K: Copy + Eq> Default for ViewSlotCache<K> {
+    fn default() -> Self {
+        Self {
+            fast: [OnceLock::new(), OnceLock::new()],
+            more: Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl<K: Copy + Eq> ViewSlotCache<K> {
+    #[inline]
+    fn get_or_create(&self, key: K, create: impl FnOnce() -> Option<(u32, usize)>) -> Option<usize> {
+        for slot in &self.fast {
+            if let Some(&(k, _, ptr)) = slot.get()
+                && k == key
+            {
+                return Some(ptr);
+            }
+        }
+        self.get_or_create_slow(key, create)
+    }
+
+    #[cold]
+    fn get_or_create_slow(&self, key: K, create: impl FnOnce() -> Option<(u32, usize)>) -> Option<usize> {
+        let mut more = self.more.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in &self.fast {
+            if let Some(&(k, _, ptr)) = slot.get()
+                && k == key
+            {
+                return Some(ptr);
+            }
+        }
+        if let Some(&(_, _, ptr)) = more.iter().find(|&&(k, _, _)| k == key) {
+            return Some(ptr);
+        }
+        let has_fast_room = self.fast.iter().any(|slot| slot.get().is_none());
+        if !has_fast_room && more.len() >= VIEW_CACHE_OVERFLOW_MAX {
+            return None;
+        }
+        let (pool_slot, ptr) = create()?;
+        for slot in &self.fast {
+            if slot.get().is_none() {
+                let _ = slot.set((key, pool_slot, ptr));
+                return Some(ptr);
+            }
+        }
+        more.push((key, pool_slot, ptr));
+        Some(ptr)
+    }
+
+    fn take_slots(mut self) -> Vec<u32> {
+        let mut out = Vec::new();
+        for slot in &mut self.fast {
+            if let Some((_, id, _)) = slot.take() {
+                out.push(id);
+            }
+        }
+        let more = self.more.into_inner().unwrap_or_else(|e| e.into_inner());
+        out.extend(more.into_iter().map(|(_, id, _)| id));
+        out
+    }
+}
+
+/// Persistent CPU RTV/DSV descriptor cache attached lazily to a
+/// [`crate::resource::HostTexture`].
+#[derive(Default)]
+pub(crate) struct TargetViewCache {
+    rtvs: ViewSlotCache<RtvKey>,
+    dsvs: ViewSlotCache<DsvKey>,
+}
+
+impl TargetViewCache {
+    /// Returns all cached RTV and DSV pool slots to the host descriptor pools
+    /// when the owning [`crate::resource::HostTexture`] is dropped.
+    pub(crate) fn release(self) {
+        let rtv_slots = self.rtvs.take_slots();
+        let dsv_slots = self.dsvs.take_slots();
+        if let Some(host) = host_if_initialized() {
+            if !rtv_slots.is_empty() {
+                host.rtv_pool.lock().unwrap_or_else(|e| e.into_inner()).free(&rtv_slots);
+            }
+            if !dsv_slots.is_empty() {
+                host.dsv_pool.lock().unwrap_or_else(|e| e.into_inner()).free(&dsv_slots);
+            }
+        }
+    }
 }
 
 pub(crate) struct Host {
@@ -118,6 +411,10 @@ pub(crate) struct Host {
     /// The size of a render target descriptor, for the slots of the
     /// threads' own view heaps ([`TargetViews`]; the depth heap has one).
     rtv_size: u32,
+    /// Persistent CPU descriptor pools backing per-[`crate::resource::HostTexture`]
+    /// cached RTV and DSV handles.
+    rtv_pool: Mutex<CpuViewPool>,
+    dsv_pool: Mutex<CpuViewPool>,
     /// With `LARP_D3D12_DEBUG` on: the debug layer's messages.
     messages: Option<ID3D12InfoQueue>,
     presenter: Mutex<Option<Presenter>>,
@@ -3342,6 +3639,7 @@ fn create() -> windows::core::Result<Host> {
         let tiles_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+        let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
@@ -3384,6 +3682,8 @@ fn create() -> windows::core::Result<Host> {
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
             event,
             rtv_size,
+            rtv_pool: Mutex::new(CpuViewPool::new(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, rtv_size)),
+            dsv_pool: Mutex::new(CpuViewPool::new(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, dsv_size)),
             messages,
             presenter: Mutex::new(None),
             pix_queue_events: [Mutex::default(), Mutex::default()],
@@ -3583,15 +3883,26 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 }
 
 /// Places of a list's `held_lately`.
-const HELD_LATELY: usize = 8;
+const HELD_LATELY: usize = 32;
+/// Places of a list's `kept_lately`.
+const KEPT_LATELY: usize = 32;
+
+#[inline]
+fn kept_slot(id: usize) -> usize {
+    (((id as u64) >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 59) as usize
+}
 
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
     pub(crate) list: ID3D12GraphicsCommandList,
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
-    /// (`crate::barriers`): cast once when the list is made.
+    /// (`crate::barriers`), `DispatchMesh`, and `WriteBufferImmediate`: cast
+    /// once when the list is made.
     pub(crate) list7: ID3D12GraphicsCommandList7,
+    /// The same list as `ID3D12CommandList`, for `ExecuteCommandLists`: cast
+    /// once when the list is made so submissions pay no per-list `QueryInterface`.
+    pub(crate) cmd: ID3D12CommandList,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
@@ -3599,6 +3910,10 @@ pub(crate) struct HostList {
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
     held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    /// COM object pointers the list already keeps (`Deferred::kept_ids`),
+    /// each at the slot its hash falls on, 0 for none: [`HostList::keep`] and
+    /// [`HostList::keep2`] skip locking `deferred` on repeat binds.
+    kept_lately: [std::sync::atomic::AtomicUsize; KEPT_LATELY],
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -3649,12 +3964,12 @@ pub(crate) struct HostList {
     texture_writes: std::sync::atomic::AtomicU64,
     /// The list that runs just before this one with the fills done on the
     /// card ([`fill_late`]), made when the list first has such fills:
-    /// most lists never have one.
-    prelude: OnceLock<Option<ID3D12GraphicsCommandList>>,
+    /// most lists never have one. Caches its `ID3D12CommandList` interface.
+    prelude: OnceLock<Option<(ID3D12GraphicsCommandList, ID3D12CommandList)>>,
     /// For `crate::copyback`: the list that runs behind the submission
     /// this list ends, copying the textures read through readback buffers
-    /// that it wrote, made when it is first needed.
-    behind: OnceLock<Option<ID3D12GraphicsCommandList>>,
+    /// that it wrote, made when it is first needed. Caches its `ID3D12CommandList`.
+    behind: OnceLock<Option<(ID3D12GraphicsCommandList, ID3D12CommandList)>>,
     /// The leases of the allocators the list, its prelude and its list
     /// behind were last recorded from ([`LEASE_LIST`], [`LEASE_PRELUDE`],
     /// [`LEASE_BEHIND`]), held until that recording is done with: the list
@@ -3665,19 +3980,21 @@ pub(crate) struct HostList {
     pipelines: Mutex<std::collections::BTreeSet<String>>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
-    /// it what the clamp notes about mesh records. In memory the CPU maps.
-    budget: OnceLock<Option<(ID3D12Resource, usize)>>,
+    /// it what the clamp notes about mesh records. In memory the CPU maps,
+    /// with its GPU virtual address cached at creation.
+    budget: OnceLock<Option<(ID3D12Resource, usize, u64)>>,
     /// The same words in the card's own memory ([`card_budget`]), which the
     /// clamp uses instead when there is one: zeroed in the list before its
     /// first clamp, its notes copied to `budget` when the list closes.
-    card_budget: OnceLock<Option<ID3D12Resource>>,
+    /// Stores `(resource, gpu_va)`.
+    card_budget: OnceLock<Option<(ID3D12Resource, u64)>>,
     /// Device-local scratch buffer for clamped indirect arguments (`indirect`),
     /// grown to the largest indirect execution recorded on the list.
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
     /// A device-local buffer constant buffer views of the list read, filled by copies on the card ([`HostList::card_constants`]):
-    /// the buffer, the bytes used, and whether it is in the constant buffer
+    /// the buffer, its cached GPU virtual address, the bytes used, and whether it is in the constant buffer
     /// state (it decays to the common state when a submission has run).
-    card_constants: Mutex<Option<(ID3D12Resource, u64, bool)>>,
+    card_constants: Mutex<Option<(ID3D12Resource, u64, u64, bool)>>,
     /// What those copies read: the host copy (its pointer) and the title
     /// addresses (from, to), for the order between the host queues
     /// ([`Touch`]).
@@ -4329,6 +4646,19 @@ static CLAMP_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 fn timing_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| larp_core::switch::on("LARP_GPU_TIMING"))
+}
+
+/// Whether [`HostList::used_pipeline`] records bound pipeline names into
+/// `HostList::pipelines`. Enabled in diagnostics builds or when DRED / GPU
+/// timing is active; skipped in normal release runs to avoid a per-PSO-switch
+/// mutex lock and `String` allocation.
+#[inline]
+fn track_pipelines() -> bool {
+    if cfg!(feature = "diagnostics") {
+        return true;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| dred_on() || timing_on())
 }
 
 /// [`timing_on`] for the other modules.
@@ -8248,11 +8578,14 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::passes::watch(&list);
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
+            let cmd = list.cast::<ID3D12CommandList>()?;
             Ok(HostList {
                 list,
                 list7,
+                cmd,
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
+                kept_lately: Default::default(),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -11150,7 +11483,7 @@ impl Host {
             self.graphics_lists(&touch, 0);
         }
         let fence = crate::submitzones::host(|| {
-            self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[list.list.cast().ok()])
+            self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[Some(list.cmd.clone())])
         });
         self.card_sent(crate::queues::GRAPHICS);
         let fence = match fence {
@@ -11499,7 +11832,7 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
-                lists.push(list.list.cast().ok());
+                lists.push(Some(list.cmd.clone()));
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
@@ -12110,7 +12443,7 @@ impl Host {
     }
 
     /// This thread's own view heaps ([`TargetViews`]): the start of each,
-    /// render target and depth.
+    /// render target and depth (cached once per thread).
     fn target_views(&self) -> (D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE) {
         TARGET_VIEWS.with(|views| {
             let views = views.get_or_init(|| {
@@ -12125,14 +12458,93 @@ impl Host {
                     }
                     .unwrap_or_else(|e| fail(format_args!("no heap for a thread's target views ({e})")))
                 };
-                TargetViews {
-                    rtvs: heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, TARGET_SLOTS),
-                    dsvs: heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1),
-                }
+                let rtvs = heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, TARGET_SLOTS);
+                let dsvs = heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1);
+                // SAFETY: plain queries of live heaps, valid for the heaps' lifetime.
+                let (rtv_base, dsv_base) = unsafe {
+                    (
+                        rtvs.GetCPUDescriptorHandleForHeapStart().ptr,
+                        dsvs.GetCPUDescriptorHandleForHeapStart().ptr,
+                    )
+                };
+                TargetViews { _rtvs: rtvs, _dsvs: dsvs, rtv_base, dsv_base }
             });
-            // SAFETY: plain queries of live heaps.
-            unsafe { (views.rtvs.GetCPUDescriptorHandleForHeapStart(), views.dsvs.GetCPUDescriptorHandleForHeapStart()) }
+            (
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.rtv_base },
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.dsv_base },
+            )
         })
+    }
+
+    /// A persistent cached host render target view of `copy` for `desc`,
+    /// created once per `(copy, RtvKey)` in [`Host::rtv_pool`] and reused
+    /// lock-free across draws and clears until `copy` drops. Falls back to the
+    /// thread-local scratch slot `slot` if the pool or per-texture cap is full.
+    pub(crate) fn rtv_of(
+        &self,
+        slot: u32,
+        copy: &crate::resource::HostTexture,
+        desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>,
+    ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        let key = RtvKey::from_desc(desc);
+        if let Some(ptr) = copy.target_views().rtvs.get_or_create(key, || {
+            let (pool_slot, handle) = self
+                .rtv_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .alloc(&self.device)?;
+            let resource = match desc {
+                Some(d)
+                    if !crate::descriptor::host::in_texture(
+                        &copy.texture,
+                        &crate::descriptor::host::view_words(d),
+                        2,
+                        true,
+                    ) =>
+                {
+                    None
+                }
+                _ => Some(&copy.texture),
+            };
+            // SAFETY: freshly allocated persistent pool slot and live resource
+            // (or typed null view when out of range).
+            unsafe {
+                self.device
+                    .CreateRenderTargetView(resource, desc.map(|d| d as *const _), handle);
+            }
+            Some((pool_slot, handle.ptr))
+        }) {
+            return D3D12_CPU_DESCRIPTOR_HANDLE { ptr };
+        }
+        self.rtv(slot, Some(&copy.texture), desc)
+    }
+
+    /// A persistent cached host depth-stencil view of `copy` for `desc`,
+    /// created once per `(copy, DsvKey)` in [`Host::dsv_pool`] and reused
+    /// lock-free across draws and clears until `copy` drops. Falls back to the
+    /// thread-local scratch slot if the pool or per-texture cap is full.
+    pub(crate) fn dsv_of(
+        &self,
+        copy: &crate::resource::HostTexture,
+        desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,
+    ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+        let key = DsvKey::from_desc(desc);
+        if let Some(ptr) = copy.target_views().dsvs.get_or_create(key, || {
+            let (pool_slot, handle) = self
+                .dsv_pool
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .alloc(&self.device)?;
+            // SAFETY: freshly allocated persistent pool slot and live texture.
+            unsafe {
+                self.device
+                    .CreateDepthStencilView(&copy.texture, desc.map(|d| d as *const _), handle);
+            }
+            Some((pool_slot, handle.ptr))
+        }) {
+            return D3D12_CPU_DESCRIPTOR_HANDLE { ptr };
+        }
+        self.dsv(&copy.texture, desc)
     }
 
     /// A host render target view of `resource` in this thread's render
@@ -12391,6 +12803,9 @@ impl HostList {
             for held in &self.held_lately {
                 held.store(0, Ordering::Relaxed);
             }
+            for kept in &self.kept_lately {
+                kept.store(0, Ordering::Relaxed);
+            }
         }
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
@@ -12404,7 +12819,9 @@ impl HostList {
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
-        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        if track_pipelines() {
+            self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.rt_read.store(false, Ordering::Relaxed);
         self.rt_write.store(false, Ordering::Relaxed);
@@ -12413,7 +12830,7 @@ impl HostList {
         if let Some(c) = self.card_constants.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             // Every submission of the list has run: the buffer is free, and
             // in the common state again.
-            (c.1, c.2) = (0, false);
+            (c.2, c.3) = (0, false);
         }
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pix_depth.store(0, Ordering::Relaxed);
@@ -12530,19 +12947,36 @@ impl HostList {
         (self.id(), self.uses_changed.load(Ordering::Relaxed))
     }
 
-    /// A barrier of the title's just read for this list leaves the
-    /// subresources `sub` of host texture `copy` in host layout `layout`
-    /// (`crate::barriers` `title_groups`); `written`: the title writes
-    /// the texture in the layout the entry goes to. Kept for the list's
-    /// submission ([`HostList::layouts_submitted`]); the list names the
-    /// texture for the order between the host queues ([`Touch`]), as
-    /// written where the entry says so.
-    pub(crate) fn stated(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, sub: [u32; 6], layout: u32, written: bool) {
+    /// Barriers of the title's just read for this list leave subresources of
+    /// host textures in host layouts (`crate::barriers` `title_groups`), with
+    /// whether each entry's layout writes the texture. Acquires `self.named`
+    /// once and `self.entries` once for the entire barrier slice rather than
+    /// twice per texture barrier.
+    pub(crate) fn stated_many(
+        &self,
+        copies: &[std::sync::Arc<crate::resource::HostTexture>],
+        entries: impl ExactSizeIterator<Item = (usize, [u32; 6], u32, bool)> + Clone,
+    ) {
+        if entries.len() == 0 {
+            return;
+        }
         {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
+            for (at, _, _, written) in entries.clone() {
+                let copy = &copies[at];
+                named
+                    .entry(std::sync::Arc::as_ptr(copy) as usize)
+                    .or_insert_with(|| Named::of(copy))
+                    .write |= written;
+            }
         }
-        self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
+        {
+            let mut list_entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            list_entries.reserve(entries.len());
+            for (at, sub, layout, _) in entries {
+                list_entries.push((copies[at].clone(), sub, layout));
+            }
+        }
     }
 
     /// The list is submitted, in the title's order: its textures are in
@@ -12734,7 +13168,15 @@ impl HostList {
         if fills.is_empty() {
             return None;
         }
-        let Some(list) = self.prelude.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref() else {
+        let Some((list, cmd)) = self
+            .prelude
+            .get_or_init(|| {
+                let list = host()?.prelude_list()?;
+                let cmd = list.cast::<ID3D12CommandList>().ok()?;
+                Some((list, cmd))
+            })
+            .as_ref()
+        else {
             fail(format_args!("no host list for a prelude"));
         };
         // SAFETY: the prelude's last submission has finished (the list's
@@ -12774,7 +13216,7 @@ impl HostList {
         self.closed_side(LEASE_PRELUDE);
         // The copies are held by the list's steps until it is reset.
         drop(fills);
-        list.cast().ok()
+        Some(cmd.clone())
     }
 
     /// Notes what the command about to be recorded does, as a marker
@@ -12985,8 +13427,12 @@ impl HostList {
             && self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
-    /// Notes a pipeline the list binds.
+    /// Notes a pipeline the list binds (skipped in release builds unless
+    /// `LARP_D3D12_DRED` or `LARP_GPU_TIMING` is enabled).
     pub(crate) fn used_pipeline(&self, name: &str) {
+        if !track_pipelines() {
+            return;
+        }
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if !pipelines.contains(name) {
             pipelines.insert(name.to_owned());
@@ -13027,9 +13473,8 @@ impl HostList {
     /// shaders wrote without the wait; title writes to them reach the copy
     /// first, through its refresh.
     pub(crate) fn card_constants(&self, shadow: &crate::shadow::Shadow, address: u64, len: u64) -> Option<u64> {
-        let (buffer, at) = self.card_constants_at(shadow, address, len)?;
-        // SAFETY: a live buffer.
-        Some(unsafe { buffer.GetGPUVirtualAddress() } + at)
+        let (_, at, gpu) = self.card_constants_inner(shadow, address, len, false)?;
+        Some(gpu + at)
     }
 
     /// [`Self::card_constants`], as the buffer and the byte in it (on 256
@@ -13041,6 +13486,17 @@ impl HostList {
         address: u64,
         len: u64,
     ) -> Option<(ID3D12Resource, u64)> {
+        let (buffer, at, _) = self.card_constants_inner(shadow, address, len, true)?;
+        Some((buffer?, at))
+    }
+
+    fn card_constants_inner(
+        &self,
+        shadow: &crate::shadow::Shadow,
+        address: u64,
+        len: u64,
+        need_buffer: bool,
+    ) -> Option<(Option<ID3D12Resource>, u64, u64)> {
         const SIZE: u64 = 1 << 20;
         let host = host()?;
         let offset = shadow.offset_in(address)?;
@@ -13052,10 +13508,13 @@ impl HostList {
         if c.is_none() {
             let buffer = host.uav_buffer(Pool::Bind, SIZE)?;
             name(&buffer, || "list constants on the card".into());
-            *c = Some((buffer, 0, false));
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            *c = Some((buffer, gpu, 0, false));
         }
-        let (buffer, used, readable) = c.as_mut()?;
+        let (buffer, gpu, used, readable) = c.as_mut()?;
         let buffer: &ID3D12Resource = buffer;
+        let gpu = *gpu;
         if *used + room > SIZE {
             return None;
         }
@@ -13085,7 +13544,7 @@ impl HostList {
                 address as usize,
                 (address + len) as usize,
             ));
-            Some((buffer.clone(), at))
+            Some((need_buffer.then(|| buffer.clone()), at, gpu))
         }
     }
 
@@ -13239,7 +13698,14 @@ impl HostList {
     /// As for the prelude, the list is not executing: a host list is
     /// submitted again only once its last submission has run.
     pub(crate) fn record_behind(&self, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> Option<ID3D12CommandList> {
-        let list = self.behind.get_or_init(|| host().and_then(|h| h.prelude_list())).as_ref()?;
+        let (list, cmd) = self
+            .behind
+            .get_or_init(|| {
+                let list = host()?.prelude_list()?;
+                let cmd = list.cast::<ID3D12CommandList>().ok()?;
+                Some((list, cmd))
+            })
+            .as_ref()?;
         // SAFETY: as above; the caller records commands on live objects.
         let recorded = unsafe {
             self.open_side(LEASE_BEHIND, list).and_then(|()| {
@@ -13253,7 +13719,7 @@ impl HostList {
             fail(format_args!("a host list of texture copies back did not record ({e})"));
         }
         self.closed_side(LEASE_BEHIND);
-        list.cast().ok()
+        Some(cmd.clone())
     }
 
     /// For `crate::copyback`: copies into textures' readback buffers
@@ -13420,11 +13886,13 @@ impl HostList {
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
-        let (buffer, data) = self
+        let (_, data, mapped_gpu) = self
             .budget
             .get_or_init(|| {
                 let (b, d) = host()?.shared_buffer(Pool::Bind, 256)?;
-                Some((b, d as usize))
+                // SAFETY: a live buffer.
+                let gpu = unsafe { b.GetGPUVirtualAddress() };
+                Some((b, d as usize, gpu))
             })
             .as_ref()?;
         let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
@@ -13466,47 +13934,43 @@ impl HostList {
                 }
             })));
             drop(deferred);
-            if let Some(card) = card {
-                self.zero_card_budget(card);
+            if let Some((card, card_gpu)) = card {
+                self.zero_card_budget(card, *card_gpu);
             }
         }
-        // SAFETY: a live buffer.
-        Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
+        Some(card.map_or(*mapped_gpu, |(_, gpu)| *gpu))
     }
 
     /// The budget's words in the card's own memory, if the list can zero
     /// them itself (`WriteBufferImmediate`). The clamp charges them with
     /// atomics, at least two in a row for every clamp; in mapped memory on
     /// a card of its own each of them crosses the bus.
-    fn make_card_budget(&self) -> Option<ID3D12Resource> {
-        self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
+    fn make_card_budget(&self) -> Option<(ID3D12Resource, u64)> {
         let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
         name(&buffer, || "indirect budget".to_owned());
-        Some(buffer)
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        Some((buffer, gpu))
     }
 
     /// Records, before the list's first clamp, the zeroing of the card's
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
-    fn zero_card_budget(&self, card: &ID3D12Resource) {
-        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
-            return;
-        };
-        // SAFETY: a live buffer.
-        let at = unsafe { card.GetGPUVirtualAddress() };
+    fn zero_card_budget(&self, card: &ID3D12Resource, at: u64) {
         let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
             Dest: at + offset,
             Value: 0,
         });
-        // SAFETY: an open list; the buffer is the list's own and in the
-        // common state at the start of every recording.
+        // SAFETY: an open list (`list7` inherits `ID3D12GraphicsCommandList2`);
+        // the buffer is the list's own and in the common state at the start of
+        // every recording.
         unsafe {
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+            self.list7.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -13522,7 +13986,7 @@ impl HostList {
         if !self.deferred().budget_zeroed {
             return;
         }
-        let (Some(Some(card)), Some(Some((mapped, _)))) =
+        let (Some(Some((card, _))), Some(Some((mapped, _, _)))) =
             (self.card_budget.get(), self.budget.get())
         else {
             return;
@@ -13681,15 +14145,56 @@ impl HostList {
         self.deferred().copies_held.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
     }
 
-    /// Keeps `object` alive until the list is reset.
+    /// Keeps `object` alive until the list is reset, skipping the `deferred`
+    /// mutex on repeats cached in `kept_lately`.
     pub(crate) fn keep(&self, object: &impl Interface) {
+        let id = object.as_raw() as usize;
+        if id == 0 {
+            return;
+        }
+        let lately = &self.kept_lately[kept_slot(id)];
+        if lately.load(Ordering::Relaxed) == id {
+            return;
+        }
         let mut deferred = self.deferred();
         // Once per list: a pipeline and its root signature are named at
         // every change of pipeline, and one hold keeps them.
-        if deferred.kept_ids.insert(object.as_raw() as usize)
+        if deferred.kept_ids.insert(id)
             && let Ok(object) = object.cast::<windows::core::IUnknown>()
         {
             deferred.kept.push(object);
+        }
+        lately.store(id, Ordering::Relaxed);
+    }
+
+    /// Keeps both `a` and `b` alive until the list is reset, acquiring the
+    /// `deferred` mutex at most once if either misses `kept_lately`.
+    pub(crate) fn keep2(&self, a: &impl Interface, b: &impl Interface) {
+        let id_a = a.as_raw() as usize;
+        let id_b = b.as_raw() as usize;
+        let slot_a = &self.kept_lately[kept_slot(id_a)];
+        let slot_b = &self.kept_lately[kept_slot(id_b)];
+        let need_a = id_a != 0 && slot_a.load(Ordering::Relaxed) != id_a;
+        let need_b = id_b != 0 && slot_b.load(Ordering::Relaxed) != id_b;
+        if !need_a && !need_b {
+            return;
+        }
+        let mut deferred = self.deferred();
+        if need_a {
+            if deferred.kept_ids.insert(id_a)
+                && let Ok(object) = a.cast::<windows::core::IUnknown>()
+            {
+                deferred.kept.push(object);
+            }
+            slot_a.store(id_a, Ordering::Relaxed);
+        }
+        if need_b {
+            if deferred.kept_ids.insert(id_b)
+                && let Ok(object) = b.cast::<windows::core::IUnknown>()
+            {
+                deferred.kept.push(object);
+            }
+            slot_b.store(id_b, Ordering::Relaxed);
         }
     }
 
@@ -20399,17 +20904,20 @@ pub(crate) mod pix_test_support {
         let failures = Arc::new(Mutex::new(Vec::new()));
         let raw = Box::into_raw(Box::new(MockD3D12List {
             vtbl: &raw const MOCK_VTBL.0,
-            refs: AtomicU32::new(2),
+            refs: AtomicU32::new(3),
             ops: Arc::clone(&ops),
             failures: Arc::clone(&failures),
         }));
         let list = unsafe { ID3D12GraphicsCommandList::from_raw(raw.cast()) };
         let list7 = unsafe { ID3D12GraphicsCommandList7::from_raw(raw.cast()) };
+        let cmd = unsafe { ID3D12CommandList::from_raw(raw.cast()) };
         let host_list = HostList {
             list,
             list7,
+            cmd,
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
+            kept_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             scratch: Mutex::default(),
             named: Mutex::default(),
             entries: Mutex::default(),
@@ -20763,5 +21271,226 @@ mod graphics_queue_lock_tests {
         }
         assert_eq!(overlap.load(Ordering::Relaxed), 0);
         assert_eq!(compute_done.load(Ordering::Relaxed), 2000);
+    }
+}
+
+#[cfg(test)]
+mod recording_overhead_tests {
+    use super::pix_test_support::mock_host_list;
+    use super::{
+        CPU_VIEW_CHUNK, CPU_VIEW_MAX_SLOTS, DsvKey, RtvKey, VIEW_CACHE_OVERFLOW_MAX, ViewSlotAllocator, ViewSlotCache,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+
+    #[test]
+    fn rtv_key_distinguishes_all_view_fields_and_ignores_union_tail_padding() {
+        assert_ne!(
+            RtvKey::from_desc(None),
+            RtvKey::from_desc(Some(&D3D12_RENDER_TARGET_VIEW_DESC::default()))
+        );
+
+        let tex2d = |fmt, mip, plane| D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: DXGI_FORMAT(fmt),
+            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_RTV { MipSlice: mip, PlaneSlice: plane },
+            },
+        };
+        let base = tex2d(28, 0, 0);
+        // Same 2D view with different garbage in unused union tail words [4..6] must match.
+        let mut padded = base;
+        // SAFETY: writes inactive union tail bytes for a Texture2D RTV desc.
+        unsafe {
+            let words = std::ptr::from_mut(&mut padded).cast::<[u32; 6]>();
+            (*words)[4] = 0xDEAD_BEEF;
+            (*words)[5] = 0xCAFE_BABE;
+        }
+        assert_eq!(RtvKey::from_desc(Some(&base)), RtvKey::from_desc(Some(&padded)));
+
+        // Different format, mip, plane, dimension, array slice/count, or 3D W slice must differ.
+        assert_ne!(RtvKey::from_desc(Some(&base)), RtvKey::from_desc(Some(&tex2d(10, 0, 0))));
+        assert_ne!(RtvKey::from_desc(Some(&base)), RtvKey::from_desc(Some(&tex2d(28, 1, 0))));
+        assert_ne!(RtvKey::from_desc(Some(&base)), RtvKey::from_desc(Some(&tex2d(28, 0, 1))));
+
+        let arr = |mip, first, size, plane| D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: DXGI_FORMAT(28),
+            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2DARRAY,
+            Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_RTV {
+                    MipSlice: mip,
+                    FirstArraySlice: first,
+                    ArraySize: size,
+                    PlaneSlice: plane,
+                },
+            },
+        };
+        assert_ne!(RtvKey::from_desc(Some(&base)), RtvKey::from_desc(Some(&arr(0, 0, 1, 0))));
+        assert_ne!(RtvKey::from_desc(Some(&arr(0, 0, 1, 0))), RtvKey::from_desc(Some(&arr(0, 1, 1, 0))));
+        assert_ne!(RtvKey::from_desc(Some(&arr(0, 0, 1, 0))), RtvKey::from_desc(Some(&arr(0, 0, 2, 0))));
+        assert_ne!(RtvKey::from_desc(Some(&arr(0, 0, 1, 0))), RtvKey::from_desc(Some(&arr(0, 0, 1, 1))));
+
+        let vol = |mip, first_w, w_size| D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: DXGI_FORMAT(28),
+            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE3D,
+            Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                Texture3D: D3D12_TEX3D_RTV { MipSlice: mip, FirstWSlice: first_w, WSize: w_size },
+            },
+        };
+        assert_ne!(RtvKey::from_desc(Some(&vol(0, 0, 4))), RtvKey::from_desc(Some(&vol(0, 1, 4))));
+        assert_ne!(RtvKey::from_desc(Some(&vol(0, 0, 4))), RtvKey::from_desc(Some(&vol(0, 0, 8))));
+    }
+
+    #[test]
+    fn dsv_key_distinguishes_flags_and_view_fields_and_ignores_union_tail_padding() {
+        assert_ne!(
+            DsvKey::from_desc(None),
+            DsvKey::from_desc(Some(&D3D12_DEPTH_STENCIL_VIEW_DESC::default()))
+        );
+
+        let dsv2d = |fmt, flags, mip| D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: DXGI_FORMAT(fmt),
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+            Flags: flags,
+            Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_DSV { MipSlice: mip },
+            },
+        };
+        let writable = dsv2d(40, D3D12_DSV_FLAG_NONE, 0);
+        let ro_depth = dsv2d(40, D3D12_DSV_FLAG_READ_ONLY_DEPTH, 0);
+        let ro_both = dsv2d(40, D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL, 0);
+
+        let mut padded = writable;
+        // SAFETY: writes inactive union tail words [4..6] for Texture2D DSV desc.
+        unsafe {
+            let words = std::ptr::from_mut(&mut padded).cast::<[u32; 6]>();
+            (*words)[4] = 0x1122_3344;
+            (*words)[5] = 0x5566_7788;
+        }
+        assert_eq!(DsvKey::from_desc(Some(&writable)), DsvKey::from_desc(Some(&padded)));
+        assert_ne!(DsvKey::from_desc(Some(&writable)), DsvKey::from_desc(Some(&ro_depth)));
+        assert_ne!(DsvKey::from_desc(Some(&ro_depth)), DsvKey::from_desc(Some(&ro_both)));
+        assert_ne!(DsvKey::from_desc(Some(&writable)), DsvKey::from_desc(Some(&dsv2d(45, D3D12_DSV_FLAG_NONE, 0))));
+        assert_ne!(DsvKey::from_desc(Some(&writable)), DsvKey::from_desc(Some(&dsv2d(40, D3D12_DSV_FLAG_NONE, 1))));
+    }
+
+    #[test]
+    fn view_slot_allocator_recycles_freed_slots_and_respects_cap() {
+        let mut alloc = ViewSlotAllocator::default();
+        assert_eq!(alloc.alloc(), Some(0));
+        assert_eq!(alloc.alloc(), Some(1));
+        assert_eq!(ViewSlotAllocator::coords(0), (0, 0));
+        assert_eq!(ViewSlotAllocator::coords(CPU_VIEW_CHUNK - 1), (0, CPU_VIEW_CHUNK as usize - 1));
+        assert_eq!(ViewSlotAllocator::coords(CPU_VIEW_CHUNK), (1, 0));
+
+        alloc.free(&[0, 1]);
+        assert_eq!(alloc.alloc(), Some(1));
+        assert_eq!(alloc.alloc(), Some(0));
+        assert_eq!(alloc.alloc(), Some(2));
+
+        alloc.next = CPU_VIEW_MAX_SLOTS;
+        assert_eq!(alloc.alloc(), None);
+        alloc.free(&[42]);
+        assert_eq!(alloc.alloc(), Some(42));
+        assert_eq!(alloc.alloc(), None);
+    }
+
+    #[test]
+    fn view_slot_cache_fast_path_overflow_dedup_and_slot_release() {
+        let cache = ViewSlotCache::<u32>::default();
+        let created = AtomicUsize::new(0);
+        let make = |id: u32| {
+            created.fetch_add(1, Ordering::Relaxed);
+            Some((id, (id as usize + 1) * 0x100))
+        };
+
+        // First two keys land in the lock-free fast slots and deduplicate.
+        assert_eq!(cache.get_or_create(10, || make(0)), Some(0x100));
+        assert_eq!(cache.get_or_create(10, || make(99)), Some(0x100));
+        assert_eq!(cache.get_or_create(20, || make(1)), Some(0x200));
+        assert_eq!(cache.get_or_create(20, || make(99)), Some(0x200));
+        assert_eq!(created.load(Ordering::Relaxed), 2);
+
+        // Overflow holds up to VIEW_CACHE_OVERFLOW_MAX additional distinct keys.
+        for i in 0..VIEW_CACHE_OVERFLOW_MAX as u32 {
+            let key = 100 + i;
+            let slot = 2 + i;
+            assert_eq!(cache.get_or_create(key, || make(slot)), Some((slot as usize + 1) * 0x100));
+        }
+        assert_eq!(created.load(Ordering::Relaxed), 2 + VIEW_CACHE_OVERFLOW_MAX);
+        // Existing overflow key hits without creating; new key beyond cap returns None.
+        assert_eq!(cache.get_or_create(100, || make(999)), Some(0x300));
+        assert_eq!(cache.get_or_create(9999, || make(999)), None);
+        assert_eq!(created.load(Ordering::Relaxed), 2 + VIEW_CACHE_OVERFLOW_MAX);
+
+        let mut released = cache.take_slots();
+        released.sort_unstable();
+        let expected: Vec<u32> = (0..(2 + VIEW_CACHE_OVERFLOW_MAX as u32)).collect();
+        assert_eq!(released, expected);
+    }
+
+    #[test]
+    fn host_list_stated_many_batches_named_and_entries() {
+        let (host_list, _log) = mock_host_list();
+        let tex_a = crate::resource::HostTexture::mock_for_test(0);
+        let tex_b = crate::resource::HostTexture::mock_for_test(0);
+        let copies = [Arc::clone(&tex_a), Arc::clone(&tex_b)];
+
+        let batch = [
+            (0usize, [u32::MAX, 0, 0, 0, 0, 0], 1u32, false),
+            (1usize, [0, 1, 0, 1, 0, 1], 4u32, true),
+            (0usize, [0, 1, 0, 1, 0, 1], 5u32, true),
+        ];
+        host_list.stated_many(&copies, batch.into_iter());
+
+        {
+            let named = host_list.named.lock().unwrap();
+            assert_eq!(named.len(), 2);
+            assert!(named[&(Arc::as_ptr(&tex_a) as usize)].write);
+            assert!(named[&(Arc::as_ptr(&tex_b) as usize)].write);
+        }
+        {
+            let entries = host_list.entries.lock().unwrap();
+            assert_eq!(entries.len(), 3);
+            assert!(Arc::ptr_eq(&entries[0].0, &tex_a));
+            assert_eq!(entries[0].2, 1);
+            assert!(Arc::ptr_eq(&entries[1].0, &tex_b));
+            assert_eq!(entries[1].2, 4);
+            assert!(Arc::ptr_eq(&entries[2].0, &tex_a));
+            assert_eq!(entries[2].2, 5);
+        }
+
+        // Empty batch is a no-op and leaves existing state intact.
+        host_list.stated_many(&copies, std::iter::empty());
+        assert_eq!(host_list.entries.lock().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn host_list_kept_lately_caches_and_resets_on_clear() {
+        let (host_list, log) = mock_host_list();
+        let tex_a = crate::resource::HostTexture::mock_for_test(0);
+        let tex_b = crate::resource::HostTexture::mock_for_test(0);
+
+        assert!(!host_list.kept_for_test(&tex_a.texture));
+        host_list.keep(&tex_a.texture);
+        assert!(host_list.kept_for_test(&tex_a.texture));
+        assert_eq!(host_list.deferred().kept.len(), 1);
+
+        // Repeat keep2 hits kept_lately for tex_a and keeps tex_b under a single lock.
+        host_list.keep2(&tex_a.texture, &tex_b.texture);
+        assert!(host_list.kept_for_test(&tex_a.texture));
+        assert!(host_list.kept_for_test(&tex_b.texture));
+        assert_eq!(host_list.deferred().kept.len(), 2);
+
+        host_list.clear();
+        assert!(!host_list.kept_for_test(&tex_a.texture));
+        assert!(!host_list.kept_for_test(&tex_b.texture));
+        // After clear(), kept_lately must be zeroed so a re-keep re-inserts into deferred.
+        host_list.keep(&tex_a.texture);
+        assert!(host_list.kept_for_test(&tex_a.texture));
+        assert_eq!(host_list.deferred().kept.len(), 1);
+        log.assert_no_failures();
     }
 }

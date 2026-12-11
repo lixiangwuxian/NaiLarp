@@ -7,7 +7,9 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+use std::sync::atomic::fence;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, compiler_fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
 use larp_game::hooks::{Function, HeapEvents, ViewItems};
@@ -140,6 +142,127 @@ mod tests {
         for address in [0x0f00, 0x0fff, 0x1001, 0x11ff, 0x1200] {
             assert!(pool.mark(address).is_none(), "{address:#x}");
         }
+    }
+
+    #[test]
+    fn asymmetric_setting_barrier_orders_stamp_and_setting_across_threads() {
+        use std::sync::{
+            Arc, Barrier,
+            atomic::{AtomicU64, Ordering},
+        };
+
+        const ITERS: usize = 2_000;
+        let stamp = Arc::new(AtomicU64::new(0));
+        let start = Arc::new(Barrier::new(2));
+        let end = Arc::new(Barrier::new(2));
+        let binder_saw_zero = Arc::new(AtomicU64::new(0));
+        let setter_saw_zero = Arc::new(AtomicU64::new(0));
+        let both_zero = Arc::new(AtomicU64::new(0));
+
+        let s_stamp = Arc::clone(&stamp);
+        let s_start = Arc::clone(&start);
+        let s_end = Arc::clone(&end);
+        let s_setter_zero = Arc::clone(&setter_saw_zero);
+
+        let setter = std::thread::spawn(move || {
+            for i in 0..ITERS {
+                s_start.wait();
+                let _setting = super::Setting::new(0x1000 + i);
+                let seen_stamp = s_stamp.load(Ordering::Relaxed);
+                s_setter_zero.store(u64::from(seen_stamp == 0), Ordering::Relaxed);
+                drop(_setting);
+                s_end.wait();
+            }
+        });
+
+        for _ in 0..ITERS {
+            stamp.store(0, Ordering::SeqCst);
+            start.wait();
+            stamp.store(1, Ordering::Relaxed);
+            super::bind_setting_barrier();
+            let seen_setting = super::SETTING.load(Ordering::Relaxed);
+            binder_saw_zero.store(u64::from(seen_setting == 0), Ordering::Relaxed);
+            end.wait();
+            if binder_saw_zero.load(Ordering::Relaxed) != 0
+                && setter_saw_zero.load(Ordering::Relaxed) != 0
+            {
+                both_zero.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        setter.join().unwrap();
+        assert_eq!(
+            both_zero.load(Ordering::Relaxed),
+            0,
+            "asymmetric barrier must forbid binder seeing SETTING==0 while setter sees stamp==0"
+        );
+    }
+
+    #[test]
+    fn map_holds_in_matches_scalar_swiss_table_probe() {
+        const GROUPS: u32 = 4;
+        const STRIDE: usize = 16 + 16 * 8;
+        let mut buf = vec![0u8; GROUPS as usize * STRIDE];
+        for g in 0..GROUPS as usize {
+            buf[g * STRIDE..g * STRIDE + 16].fill(0x80);
+        }
+
+        let hash = |key: u32| -> (u8, u32) {
+            let mut h = key ^ key >> 16;
+            h = h.wrapping_mul(0x85EB_CA6B);
+            h ^= h >> 13;
+            h = h.wrapping_mul(0xC2B2_AE35);
+            h ^= h >> 16;
+            ((h & 0x7F) as u8, (h >> 7) & (GROUPS - 1))
+        };
+
+        // Insert keys across multiple lanes and force a group-overflow spill into the next group.
+        let mut inserted = Vec::new();
+        // Fill group 0 completely so overflow keys must spill into group 1.
+        let mut candidate = 1u32;
+        let mut g0_filled = 0usize;
+        while g0_filled < 18 {
+            let (tag, g) = hash(candidate);
+            if g == 0 {
+                let target_group = if g0_filled < 16 { 0 } else { 1 };
+                let slot = if g0_filled < 16 { g0_filled } else { g0_filled - 16 };
+                let at = target_group * STRIDE;
+                buf[at + slot] = tag;
+                buf[at + 16 + 8 * slot..at + 16 + 8 * slot + 4].copy_from_slice(&candidate.to_le_bytes());
+                inserted.push(candidate);
+                g0_filled += 1;
+            }
+            candidate += 1;
+        }
+        // Also place a key in lane 15 of group 3 with an empty byte in lane 0 (tests match-after-empty).
+        let mut k_g3 = 10_000u32;
+        loop {
+            let (tag, g) = hash(k_g3);
+            if g == 3 {
+                let at = 3 * STRIDE;
+                buf[at + 15] = tag;
+                buf[at + 16 + 8 * 15..at + 16 + 8 * 15 + 4].copy_from_slice(&k_g3.to_le_bytes());
+                inserted.push(k_g3);
+                break;
+            }
+            k_g3 += 1;
+        }
+
+        let ptr = buf.as_ptr() as usize;
+        for &k in &inserted {
+            assert!(unsafe { super::map_holds_in(GROUPS, ptr, STRIDE, k) }, "expected key {k} to be found");
+        }
+        for absent in [0u32, 999_999, 0x1234_5678, 0xFFFF_FFFF] {
+            if !inserted.contains(&absent) {
+                assert!(
+                    !unsafe { super::map_holds_in(GROUPS, ptr, STRIDE, absent) },
+                    "unexpected hit for absent key {absent}"
+                );
+            }
+        }
+        // Invalid table dimensions return false cleanly.
+        assert!(!unsafe { super::map_holds_in(0, ptr, STRIDE, inserted[0]) });
+        assert!(!unsafe { super::map_holds_in(3, ptr, STRIDE, inserted[0]) });
+        assert!(!unsafe { super::map_holds_in(GROUPS, 0, STRIDE, inserted[0]) });
     }
 }
 
@@ -905,14 +1028,53 @@ static SETTING: AtomicUsize = AtomicUsize::new(0);
 /// before its function to after its announcement.
 struct Setting(usize);
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn FlushProcessWriteBuffers();
+}
+
+/// Asymmetric Dekker barrier, hot reader half ([`material_binding`]): prevents
+/// compiler reordering between the title's stamp stores and the load of
+/// [`SETTING`]. On Windows x86-64 hardware visibility is enforced by
+/// [`FlushProcessWriteBuffers`] on the rare setter side ([`Setting::new`]);
+/// other targets fall back to a full `SeqCst` fence.
+#[inline]
+fn bind_setting_barrier() {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        compiler_fence(Ordering::SeqCst);
+    }
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    {
+        fence(Ordering::SeqCst);
+    }
+}
+
+/// Asymmetric Dekker barrier, rare writer half ([`Setting::new`]): after
+/// publishing the setter in [`SETTERS`] and incrementing [`SETTING`], flushes
+/// all processors' store buffers before the setter tests any handle's stamp.
+#[inline]
+fn setter_publish_barrier() {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    // SAFETY: Win32 process-wide memory barrier; takes no arguments.
+    unsafe {
+        FlushProcessWriteBuffers();
+    }
+}
+
 impl Setting {
     /// Entered before the title's function: the count's increment is a
-    /// locked instruction, so it is visible before any store or load of
-    /// the function (the handle's store, the stamp's test).
+    /// locked instruction, and [`setter_publish_barrier`] flushes every
+    /// processor's store buffer so any earlier stamp store is visible to the
+    /// setter's stamp test and any later bind sees [`SETTING`] != 0.
     fn new(material: usize) -> Self {
-        let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
-        materials.push(material);
-        SETTING.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
+            materials.push(material);
+            SETTING.fetch_add(1, Ordering::SeqCst);
+        }
+        setter_publish_barrier();
         Setting(material)
     }
 }
@@ -1086,13 +1248,15 @@ extern "system" fn material_textures_rebuilt(material: usize) -> u64 {
 /// it) is final; then the function, which reads the handles again, binds
 /// and stamps them all; then, while a setter of the material is in flight,
 /// the wait for its announcement ([`setters_done`]). The function's stamps
-/// and the load of [`SETTING`] are kept in order by a full fence: a setter
-/// that the load does not see had not entered when the stamps were stored,
-/// so its stamp test finds them and it writes a new instance this bind did
-/// not name; one that published a handle this bind read had entered before
-/// (the title's stores and loads keep their order on x86-64, and the entry
-/// is a locked instruction). Once per draw: a load per named handle when
-/// there is nothing to copy, the fence, and a load of the count.
+/// and the load of [`SETTING`] are ordered asymmetrically via
+/// [`bind_setting_barrier`] and [`setter_publish_barrier`]: a setter
+/// that the load does not see had not completed its publish barrier when
+/// the stamps were stored, so its stamp test finds them and it writes a
+/// new instance this bind did not name; one that published a handle this
+/// bind read had entered before (the title's stores and loads keep their
+/// order on x86-64, and the entry is a locked instruction). Once per draw:
+/// a load per named handle when there is nothing to copy, a compiler
+/// barrier on Windows x86-64, and a relaxed load of the count.
 extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(MATERIAL_BIND) };
@@ -1128,7 +1292,7 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
         }
     }
     let result = original(material, ctx, descriptor);
-    fence(Ordering::SeqCst);
+    bind_setting_barrier();
     if SETTING.load(Ordering::Relaxed) != 0 {
         setters_done(material);
     }
@@ -1306,29 +1470,53 @@ unsafe fn instance_key(v: &ViewItems, image: usize, object: usize, pool: usize) 
     }
 }
 
-/// Whether the frame's instance map holds `key`, probed as its inserter
-/// probes it (a group with an empty control byte ends the search).
+/// Probes a SwissTable group array `(groups_n, groups)` with stride `map_group`
+/// for `key` (a group with an empty control byte `0x80` ends the search).
 ///
 /// # Safety
-/// The map's globals are the title's, as `v` says, in an image at `image`.
-unsafe fn map_holds(v: &ViewItems, image: usize, key: u32) -> bool {
-    // SAFETY: by the contract: the map's count and groups, each group read
-    // only inside the count.
+/// When `groups_n` is a non-zero power of two and `groups != 0`, `groups`
+/// points to `groups_n` readable groups of `map_group` bytes each, with 16
+/// control bytes followed by 16 8-byte slots per group.
+unsafe fn map_holds_in(groups_n: u32, groups: usize, map_group: usize, key: u32) -> bool {
+    if groups_n == 0 || groups == 0 || !groups_n.is_power_of_two() {
+        return false;
+    }
+    let mut h = key ^ key >> 16;
+    h = h.wrapping_mul(0x85EB_CA6B);
+    h ^= h >> 13;
+    h = h.wrapping_mul(0xC2B2_AE35);
+    h ^= h >> 16;
+    let tag = (h & 0x7F) as u8;
+    let mut group = (h >> 7) & (groups_n - 1);
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: baseline SSE2 on x86-64; each group starts with 16 readable control bytes.
     unsafe {
-        let groups_n = global::<u32>(image + v.map);
-        let groups: usize = global(image + v.map + size_of::<u64>());
-        if groups_n == 0 || groups == 0 || !groups_n.is_power_of_two() {
-            return false;
-        }
-        let mut h = key ^ key >> 16;
-        h = h.wrapping_mul(0x85EB_CA6B);
-        h ^= h >> 13;
-        h = h.wrapping_mul(0xC2B2_AE35);
-        h ^= h >> 16;
-        let tag = (h & 0x7F) as u8;
-        let mut group = (h >> 7) & (groups_n - 1);
+        use std::arch::x86_64::{__m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi8};
+        let v_tag = _mm_set1_epi8(tag as i8);
+        let v_empty = _mm_set1_epi8(0x80u8 as i8);
         for _ in 0..groups_n {
-            let at = groups + v.map_group * group as usize;
+            let at = groups + map_group * group as usize;
+            let ctrl = _mm_loadu_si128(at as *const __m128i);
+            let mut matches = _mm_movemask_epi8(_mm_cmpeq_epi8(ctrl, v_tag)) as u32;
+            while matches != 0 {
+                let i = matches.trailing_zeros() as usize;
+                if load::<u32>(at + 16 + 8 * i) == key {
+                    return true;
+                }
+                matches &= matches - 1;
+            }
+            if _mm_movemask_epi8(_mm_cmpeq_epi8(ctrl, v_empty)) != 0 {
+                return false;
+            }
+            group = (group + 1) & (groups_n - 1);
+        }
+        false
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    // SAFETY: by the contract, each group read inside `groups_n`.
+    unsafe {
+        for _ in 0..groups_n {
+            let at = groups + map_group * group as usize;
             let mut empty = false;
             for i in 0..16 {
                 let control: u8 = load(at + i);
@@ -1343,6 +1531,21 @@ unsafe fn map_holds(v: &ViewItems, image: usize, key: u32) -> bool {
             group = (group + 1) & (groups_n - 1);
         }
         false
+    }
+}
+
+/// Whether the frame's instance map holds `key`, probed as its inserter
+/// probes it (a group with an empty control byte ends the search).
+///
+/// # Safety
+/// The map's globals are the title's, as `v` says, in an image at `image`.
+unsafe fn map_holds(v: &ViewItems, image: usize, key: u32) -> bool {
+    // SAFETY: by the contract: the map's count and groups, each group read
+    // only inside the count.
+    unsafe {
+        let groups_n = global::<u32>(image + v.map);
+        let groups: usize = global(image + v.map + size_of::<u64>());
+        map_holds_in(groups_n, groups, v.map_group, key)
     }
 }
 
@@ -1383,6 +1586,8 @@ unsafe fn without_unheld(vis: usize, original: extern "system" fn(usize) -> u64)
         if entries == 0 || count == 0 || count > WALK_GUARD {
             return original(vis);
         }
+        let groups_n = global::<u32>(image + v.map);
+        let groups: usize = global(image + v.map + size_of::<u64>());
         let unheld = |i: usize| -> Option<(usize, u32, usize)> {
             let entry = entries + v.entry * i;
             let entity: usize = load(entry + v.entry_entity_at);
@@ -1392,7 +1597,7 @@ unsafe fn without_unheld(vis: usize, original: extern "system" fn(usize) -> u64)
             let object: usize = load(entry + v.entry_object_at);
             let pool = if object == 0 { 0 } else { load::<u8>(object + v.pool_at) as usize };
             let key = instance_key(v, image, object, pool)?;
-            (!map_holds(v, image, key)).then_some((object, key, pool))
+            (!map_holds_in(groups_n, groups, v.map_group, key)).then_some((object, key, pool))
         };
         let Some(first) = (0..count).find(|&i| unheld(i).is_some()) else {
             return original(vis);

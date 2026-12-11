@@ -116,7 +116,12 @@ struct List {
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Vec<u8>>>,
     host: Option<crate::host::HostList>,
-    state: std::sync::Mutex<crate::draw::State>,
+    /// Draw state for this title command list. D3D12 command lists are
+    /// single-threaded during recording and exclusively owned during
+    /// close/detach/tables_done/reset (matching `host`, `earlier`, and `gate`),
+    /// so `ExclusiveState` avoids per-command mutex lock/unlock overhead in
+    /// release builds while asserting exclusive access in debug builds.
+    state: ExclusiveState,
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
     earlier: Vec<Part>,
@@ -136,6 +141,76 @@ struct List {
     /// (`cut` / `end_at_write`) preserve the event stack on the replacement host
     /// list and excess `EndEvent`s consume overflowed `BeginEvent`s first.
     open_events: std::sync::Mutex<OpenEvents>,
+}
+
+#[derive(Default)]
+struct ExclusiveState {
+    cell: std::cell::UnsafeCell<crate::draw::State>,
+    #[cfg(debug_assertions)]
+    borrowed: std::sync::atomic::AtomicBool,
+}
+
+impl ExclusiveState {
+    fn new(state: crate::draw::State) -> Self {
+        Self {
+            cell: std::cell::UnsafeCell::new(state),
+            #[cfg(debug_assertions)]
+            borrowed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Borrows the command list's draw state exclusively.
+    ///
+    /// # Safety
+    /// Caller must uphold D3D12's command list single-thread exclusivity
+    /// contract (no concurrent recording, detach, or reset on the same list).
+    #[inline]
+    unsafe fn borrow_mut(&self) -> StateGuard<'_> {
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            !self.borrowed.swap(true, std::sync::atomic::Ordering::Acquire),
+            "concurrent or re-entrant access to List::state"
+        );
+        StateGuard {
+            state: self,
+            // SAFETY: caller guarantees exclusive access to this `List`'s state.
+            ptr: self.cell.get(),
+        }
+    }
+}
+
+struct StateGuard<'a> {
+    state: &'a ExclusiveState,
+    ptr: *mut crate::draw::State,
+}
+
+impl std::ops::Deref for StateGuard<'_> {
+    type Target = crate::draw::State;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        // SAFETY: exclusive access guaranteed by `ExclusiveState::borrow_mut`.
+        unsafe { &*self.ptr }
+    }
+}
+
+impl std::ops::DerefMut for StateGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: exclusive access guaranteed by `ExclusiveState::borrow_mut`.
+        unsafe { &mut *self.ptr }
+    }
+}
+
+impl Drop for StateGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        self.state
+            .borrowed
+            .store(false, std::sync::atomic::Ordering::Release);
+        #[cfg(not(debug_assertions))]
+        let _ = self.state;
+    }
 }
 
 #[derive(Default)]
@@ -178,9 +253,9 @@ fn with_state_raw(
     let Some(list) = host_list(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
-    // SAFETY: the title passes one of our lists.
-    let state = unsafe { &(*this.cast::<List>()).state };
-    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: the title passes one of our lists; D3D12 command lists are
+    // recorded by one thread at a time and not submitted while open.
+    let mut guard = unsafe { (*this.cast::<List>()).state.borrow_mut() };
     if mark_used {
         guard.mark_used();
     }
@@ -206,7 +281,8 @@ pub(crate) fn tables_done(lists: &[This]) {
         // SAFETY: the title passes our lists.
         let list = unsafe { &*this.cast::<List>() };
         if !waits_in(list) {
-            list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
+            // SAFETY: closed list after synchronous execution, before returning to title.
+            unsafe { list.state.borrow_mut() }.tables_done();
         }
     }
 }
@@ -269,7 +345,8 @@ pub(crate) fn with_recording<R>(
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
-    let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: invoked synchronously on the thread recording into `list`.
+    let mut state = unsafe { list.state.borrow_mut() };
     state.mark_used();
     Some(f(host, &mut state))
 }
@@ -530,10 +607,8 @@ fn cut_with(
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+        // SAFETY: `&mut List` is held exclusively here.
+        list.state.cell.get_mut().replay(host);
         crate::query::take_over(host, open);
         replay_open_pix_if(list, host, forward_pix);
     }
@@ -652,10 +727,8 @@ fn end_at_write_with(
     }
     // What the title set so far, on the new host list.
     if let Some(host) = list.host.as_ref() {
-        list.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .replay(host);
+        // SAFETY: `&mut List` is held exclusively here.
+        list.state.cell.get_mut().replay(host);
         crate::query::take_over(host, open);
         replay_open_pix_if(list, host, forward_pix);
     }
@@ -732,7 +805,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = std::mem::replace(list.state.cell.get_mut(), spare);
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
             .into_iter()
@@ -826,7 +899,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let earlier = std::mem::take(&mut list.earlier);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
-        let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
+        let state = std::mem::replace(list.state.cell.get_mut(), spare);
         let mut places = Vec::with_capacity(earlier.len() + 1);
         for part in earlier {
             places.push(taken.len());
@@ -941,7 +1014,7 @@ fn new_list(
         state: {
             let mut state = crate::draw::State::default();
             state.set_pipeline(pipeline);
-            std::sync::Mutex::new(state)
+            ExclusiveState::new(state)
         },
         earlier: Vec::new(),
         gate: Vec::new(),
@@ -977,9 +1050,14 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
-    if let Some(host) = host_list(this) {
-        crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
-        host.close();
+    if !this.is_null() {
+        // SAFETY: the title passes one of our lists, exclusively owned while closing.
+        let list = unsafe { &*this.cast::<List>() };
+        unsafe { list.state.borrow_mut() }.flush_counts();
+        if let Some(host) = list.host.as_ref() {
+            crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
+            host.close();
+        }
     }
     S_OK
 }
@@ -1094,7 +1172,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
         if b.flags & BEGIN_ONLY != 0 {
             return None;
         }
-        if crate::resource::host_side(b.first).is_some() {
+        if crate::resource::host_copy_ref(b.first).is_some() {
             let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
             crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
         }
@@ -1111,7 +1189,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             std::sync::Arc<crate::resource::HostTexture>,
         >,
     > {
-        let (copy, twin) = crate::resource::host_side(r)?;
+        let (copy, twin) = crate::resource::host_side_ref(r)?;
         if prefer_twin
             && let Some(twin) = twin
         {
@@ -1119,13 +1197,13 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             let _ = crate::resource::twin_resource(r);
             return Some(LegacyBarrierHost::Twin(
                 twin.colour.texture.as_raw().cast_const().cast(),
-                twin,
+                twin.clone(),
             ));
         }
         if copy.rest().is_some() {
             Some(LegacyBarrierHost::Owned(
                 copy.texture.as_raw().cast_const().cast(),
-                copy,
+                copy.clone(),
             ))
         } else {
             Some(LegacyBarrierHost::Null)
@@ -1197,8 +1275,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 /// texture.
 #[cfg_attr(feature = "diagnostics", track_caller)]
 pub(crate) fn uses(list: &crate::host::HostList, resource: This, state: u32) {
-    if let Some((copy, _)) = crate::resource::host_side(resource) {
-        list.uses(resource, &copy, state);
+    if let Some(copy) = crate::resource::host_copy_ref(resource) {
+        list.uses(resource, copy, state);
     }
 }
 
@@ -1828,12 +1906,14 @@ extern "system" fn clear_rtv(
     else {
         return;
     };
-    let (Some(texture), Some(host)) = (
-        crate::resource::host_resource(record.resource),
+    let (Some(copy), Some(host)) = (
+        crate::resource::host_copy_ref(record.resource),
         crate::host::host(),
     ) else {
         return;
     };
+    #[cfg(feature = "diagnostics")]
+    let texture = &copy.texture;
     // SAFETY: the title passes four floats (null is tolerated).
     let Some(color) = (unsafe { color.as_ref() }) else {
         return;
@@ -1854,10 +1934,10 @@ extern "system" fn clear_rtv(
     #[cfg(feature = "diagnostics")]
     crate::passrec::clear(list, record.resource as usize, || format!("colour to {color:?}, {count} rectangles"));
     const RENDER_TARGET: u32 = 0x4;
-    let rtv = host.rtv(0, Some(texture), record.desc().as_ref());
-    // SAFETY: an open list, a fresh view of a live texture.
+    let rtv = host.rtv_of(0, copy, record.desc().as_ref());
+    // SAFETY: an open list, a cached or fresh view of a live texture.
     unsafe {
-        uses(list, record.resource, RENDER_TARGET);
+        list.uses(record.resource, copy, RENDER_TARGET);
         list.list.ClearRenderTargetView(rtv, color, rects);
     }
 }
@@ -1879,12 +1959,14 @@ extern "system" fn clear_dsv(
     else {
         return;
     };
-    let (Some(texture), Some(host)) = (
-        crate::resource::host_resource(record.resource),
+    let (Some(copy), Some(host)) = (
+        crate::resource::host_copy_ref(record.resource),
         crate::host::host(),
     ) else {
         return;
     };
+    #[cfg(feature = "diagnostics")]
+    let texture = &copy.texture;
     let rects = (count > 0 && !rects.is_null()).then(|| {
         // SAFETY: the title passes `count` rectangles, laid out as the host's.
         unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
@@ -1903,12 +1985,12 @@ extern "system" fn clear_dsv(
         format!("depth flags {flags:#x} to {depth} stencil {stencil}, {count} rectangles")
     });
     const DEPTH_WRITE: u32 = 0x10;
-    uses(list, record.resource, DEPTH_WRITE);
+    list.uses(record.resource, copy, DEPTH_WRITE);
     if crate::resource::depth_and_unordered(record.resource) {
         crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    let dsv = host.dsv(texture, record.depth_desc().as_ref());
-    // SAFETY: an open list, a fresh view of a live texture.
+    let dsv = host.dsv_of(copy, record.depth_desc().as_ref());
+    // SAFETY: an open list, a cached or fresh view of a live texture.
     unsafe {
         list.list
             .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
