@@ -65,10 +65,57 @@ const DECOMMIT_NS: usize = 7;
 /// Frames presented when [`figures`] last took the per-frame counts.
 static FIGURES_FRAME: AtomicU64 = AtomicU64::new(0);
 
+/// Minimum host memory required to skip on-demand `VirtualAlloc`/`VirtualFree`
+/// churn on the 3.75 GiB write-combined heap and let the title commit it whole:
+/// 30 GiB total RAM (matching 32 GB+ systems after BIOS/hardware reservation),
+/// 16 GiB currently available physical RAM, and 16 GiB free commit charge.
+const WHOLE_COMMIT_TOTAL_PHYS: u64 = 30 << 30;
+const WHOLE_COMMIT_AVAIL_PHYS: u64 = 16 << 30;
+const WHOLE_COMMIT_AVAIL_COMMIT: u64 = 16 << 30;
+
+fn should_skip_on_demand(total_phys: u64, avail_phys: u64, avail_commit: u64) -> bool {
+    total_phys >= WHOLE_COMMIT_TOTAL_PHYS
+        && avail_phys >= WHOLE_COMMIT_AVAIL_PHYS
+        && avail_commit >= WHOLE_COMMIT_AVAIL_COMMIT
+}
+
+fn host_allows_whole_commit() -> bool {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: plain POD structure populated by `GlobalMemoryStatusEx`.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `dwLength` is initialized to the exact struct size.
+    if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+        return false;
+    }
+    let skip = should_skip_on_demand(m.ullTotalPhys, m.ullAvailPhys, m.ullAvailPageFile);
+    if skip {
+        tracing::info!(
+            total_phys_mb = m.ullTotalPhys >> 20,
+            avail_phys_mb = m.ullAvailPhys >> 20,
+            avail_commit_mb = m.ullAvailPageFile >> 20,
+            "write-combined heap: abundant host RAM/commit, committing whole instead of on-demand VirtualAlloc/VirtualFree"
+        );
+    }
+    skip
+}
+
+/// Whether the write-combined heap is currently managed on demand (reserved
+/// without upfront commit, pages committed/decommitted per allocation).
+#[inline]
+pub(crate) fn is_active() -> bool {
+    RANGE[0].load(Relaxed) != 0
+}
+
 /// The detours on the allocator's entries are in place for the allocator
 /// object at `allocator`: from now on the heap's reservation is not
-/// committed. Call before the title runs.
+/// committed unless the host has abundant RAM and commit headroom to commit
+/// the 3.75 GiB heap whole without VirtualAlloc/VirtualFree churn. Call
+/// before the title runs.
 pub fn arm(allocator: usize) {
+    if host_allows_whole_commit() {
+        return;
+    }
     ALLOCATOR.store(allocator, Relaxed);
 }
 
@@ -462,5 +509,19 @@ mod tests {
         assert!(live.is_empty());
         assert_eq!(committed.load(Relaxed), 0);
         assert_eq!(peak.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn whole_commit_skips_on_demand_only_with_abundant_ram_and_commit_headroom() {
+        let gib = |n: u64| n << 30;
+        // 16 GiB and 24 GiB systems must keep on-demand commit enabled.
+        assert!(!should_skip_on_demand(gib(16), gib(14), gib(32)));
+        assert!(!should_skip_on_demand(gib(24), gib(20), gib(32)));
+        // 32 GiB system under heavy memory or commit pressure keeps on-demand commit enabled.
+        assert!(!should_skip_on_demand(gib(32), gib(12), gib(32)));
+        assert!(!should_skip_on_demand(gib(32), gib(24), gib(12)));
+        // 32 GiB system (31.8 GiB usable) and 64 GiB system with ample RAM & commit skip churn.
+        assert!(should_skip_on_demand(gib(31), gib(20), gib(24)));
+        assert!(should_skip_on_demand(gib(64), gib(52), gib(60)));
     }
 }

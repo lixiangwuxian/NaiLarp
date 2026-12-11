@@ -207,14 +207,18 @@ struct Heap {
 }
 
 /// Maximum announcement size buffered into cached RAM for coalescing before
-/// upload staging (`heapfeed` small-write coalescer).
-const SMALL_MAX: usize = 4096;
-/// Default maximum byte gap between two small fed-heap writes that may be
+/// upload staging (`heapfeed` write coalescer). Covers 64 KiB transient pages,
+/// material/record pools, instance lists, and mid-size write-backs so
+/// overlapping and adjacent announcements collapse before staging, while
+/// keeping multi-megabyte initial fills (`fill`) on the direct staging path.
+const SMALL_MAX: usize = 512 << 10;
+/// Default maximum byte gap between two buffered fed-heap writes that may be
 /// bridged (from CPU title memory, only when outside `cards_own`) into a single
-/// sequential staging write and `CopyBufferRegion`.
-const COALESCE_GAP: u64 = 512;
+/// sequential staging write and `CopyBufferRegion`. Matches `LIE_CLOSE` (4 KiB)
+/// so fragmented copies within one page collapse into contiguous blocks.
+const COALESCE_GAP: u64 = 4096;
 /// Maximum cached-RAM scratch buffered before forcing a flush to upload staging.
-const SCRATCH_CAP: usize = 4 << 20;
+const SCRATCH_CAP: usize = 12 << 20;
 /// Maximum buffered small writes. `SCRATCH_CAP` bounds the snapshotted payload
 /// bytes, but each announcement also keeps a `SmallWrite` and each flush plan a
 /// `CoalescedBlock` per sparse write, so the count is capped separately: the
@@ -222,10 +226,11 @@ const SCRATCH_CAP: usize = 4 << 20;
 /// x64) however small the payload writes are.
 const MAX_PENDING_WRITES: usize = 8192;
 /// Maximum length of a single coalesced upload span (caps both `block_buf` and
-/// per-block upload staging allocation even under sparse 1-byte writes).
-const MAX_SPAN_BYTES: u64 = 256 << 10;
+/// per-block upload staging allocation even under sparse 1-byte writes, while
+/// staying well below `Staging::ARENA_PIECE_MOST` = 4 MiB).
+const MAX_SPAN_BYTES: u64 = 1 << 20;
 /// Maximum total gap bytes bridged across one flush batch.
-const MAX_BRIDGED_GAP_BYTES: u64 = 512 << 10;
+const MAX_BRIDGED_GAP_BYTES: u64 = 1 << 20;
 
 fn coalesce_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -373,6 +378,14 @@ fn coalesce_spans_into(
         }
         *out = split;
     }
+}
+
+/// If the chronologically latest write in `group` covers all of
+/// `[span_start, span_end)`, returns it so the caller can stream it directly
+/// into staging without reading gaps or replaying dominated older snapshots.
+fn covering_latest(span_start: u64, span_end: u64, group: &[SmallWrite]) -> Option<SmallWrite> {
+    let latest = *group.iter().max_by_key(|w| w.scratch_off)?;
+    (latest.at <= span_start && latest.at + u64::from(latest.len) >= span_end).then_some(latest)
 }
 
 /// Assembles the exact bytes for coalesced block `[span_start, span_end)` into
@@ -606,8 +619,11 @@ fn take(src: usize, dst: *mut u8, len: usize) {
         return;
     }
     count(FAULTED, 1);
-    // SAFETY: `dst` is mapped upload memory of `len` bytes, written only
-    // by this thread under the feed's lock.
+    // SAFETY: `dst` is writable memory of `len` bytes, owned exclusively by
+    // this thread under the feed's lock. Zero-initialize before creating a
+    // `&mut [u8]` so callers passing spare `Vec` capacity never observe
+    // uninitialized bytes.
+    unsafe { std::ptr::write_bytes(dst, 0, len) };
     let into = unsafe { std::slice::from_raw_parts_mut(dst, len) };
     if !crate::host::read_title(src as *const u8, into) {
         into.fill(0);
@@ -731,6 +747,16 @@ impl Feed {
                     }
                     cursor = w.at + u64::from(w.len);
                 }
+            } else if let Some(latest) = covering_latest(block.start, block.end, group) {
+                // The newest write covers the entire block: stream it directly
+                // into upload memory without gap reads or `block_buf` replay.
+                let trim = (block.start - latest.at) as usize;
+                let src_off = latest.scratch_off as usize + trim;
+                // SAFETY: `data` is mapped upload memory of `block_len` bytes,
+                // and `latest` covers `[block.start, block.end)` inside `scratch`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(self.scratch.as_ptr().add(src_off), data, block_len);
+                }
             } else {
                 assemble_block(block.start, block.end, group, &self.scratch, &mut self.block_buf, |gap_at, dst| {
                     take(heap_start + gap_at as usize, dst.as_mut_ptr(), dst.len());
@@ -799,9 +825,15 @@ impl Feed {
                 self.flush_pending(made)?;
             }
             let scratch_off = self.scratch.len();
-            self.scratch.resize(scratch_off + byte_len, 0);
-            // SAFETY: `scratch` is normal cached RAM of length `scratch_off + byte_len`.
-            take(from, unsafe { self.scratch.as_mut_ptr().add(scratch_off) }, byte_len);
+            self.scratch.reserve(byte_len);
+            // SAFETY: `reserve(byte_len)` ensures `[scratch_off, scratch_off + byte_len)`
+            // lies inside allocated capacity, and `take` initializes every byte
+            // (either via `copy_known` or via zero-init + `read_title` on fault).
+            unsafe {
+                let dst = self.scratch.as_mut_ptr().add(scratch_off);
+                take(from, dst, byte_len);
+                self.scratch.set_len(scratch_off + byte_len);
+            }
             #[cfg(feature = "diagnostics")]
             if let Some(model) = &mut self.model {
                 model[from - start..to - start].copy_from_slice(&self.scratch[scratch_off..scratch_off + byte_len]);
@@ -2666,6 +2698,54 @@ mod coalesce_tests {
             gpu[b.start as usize..b.end as usize].copy_from_slice(&out);
         }
         assert_eq!(gpu, expected);
+    }
+
+    #[test]
+    fn coalesces_4kib_gaps_and_large_transient_overlaps_outside_cards_own() {
+        let heap_start = 0x8000_0000usize;
+        // cards_own splits [160 KiB .. 164 KiB) so bridging must stop there.
+        let cards_own = vec![(heap_start + (160 << 10), heap_start + (164 << 10))];
+        let mut writes = vec![
+            // Simulated 64 KiB transient page kicks + full-page retire overlap.
+            SmallWrite { at: 4096, scratch_off: 0, len: 61_440 },
+            SmallWrite { at: 0, scratch_off: 61_440, len: 4096 },
+            SmallWrite { at: 0, scratch_off: 65_536, len: 65_536 },
+            // Next chunk 3,072 B past the 64 KiB page (<= COALESCE_GAP = 4096) -> bridges!
+            SmallWrite { at: 65_536 + 3072, scratch_off: 131_072, len: 8192 },
+            // Chunk after cards_own (gap crosses cards_own) -> must NOT bridge.
+            SmallWrite { at: (164 << 10) + 64, scratch_off: 139_264, len: 4096 },
+            // Gap of 4,097 B (> COALESCE_GAP) -> must NOT bridge.
+            SmallWrite { at: (164 << 10) + 64 + 4096 + COALESCE_GAP + 1, scratch_off: 143_360, len: 4096 },
+        ];
+        let mut blocks = Vec::new();
+        coalesce_spans_into(
+            &mut writes,
+            heap_start,
+            &cards_own,
+            COALESCE_GAP,
+            MAX_SPAN_BYTES,
+            MAX_BRIDGED_GAP_BYTES,
+            &mut blocks,
+        );
+        assert_eq!(blocks.len(), 3);
+        assert_eq!((blocks[0].start, blocks[0].end, blocks[0].has_overlap), (0, 65_536 + 3072 + 8192, true));
+        assert_eq!((blocks[1].start, blocks[1].end, blocks[1].has_overlap), ((164 << 10) + 64, (168 << 10) + 64, false));
+        assert_eq!(blocks[2].count, 1);
+    }
+
+    #[test]
+    fn covering_latest_detects_full_span_override_and_rejects_partial_newer_write() {
+        let older_a = SmallWrite { at: 0, scratch_off: 0, len: 4096 };
+        let older_b = SmallWrite { at: 4096, scratch_off: 4096, len: 61_440 };
+        let full_latest = SmallWrite { at: 0, scratch_off: 65_536, len: 65_536 };
+        assert_eq!(covering_latest(0, 65_536, &[older_a, full_latest, older_b]), Some(full_latest));
+
+        // Newer partial write does NOT cover the full span -> must return None.
+        let partial_newer = SmallWrite { at: 1024, scratch_off: 131_072, len: 256 };
+        assert_eq!(covering_latest(0, 65_536, &[older_a, full_latest, partial_newer]), None);
+
+        // Split sub-window inside a larger latest write -> covered!
+        assert_eq!(covering_latest(16_384, 32_768, &[older_a, full_latest, older_b]), Some(full_latest));
     }
 }
 
