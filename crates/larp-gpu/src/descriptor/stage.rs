@@ -136,8 +136,14 @@ use crate::object::This;
 /// Slots a thread takes from the region at a time.
 const BLOCK: u32 = 256;
 /// Frames after its last use at which a kept view is let go, and how often
-/// the submitting thread looks.
-const IDLE_FRAMES: u64 = 4;
+/// the submitting thread looks. 64 frames (~1–1.5 s) keeps views used on
+/// multi-frame cadences (shadow cascades, reflection probes, intermittently
+/// visible geometry) staged instead of evicting and re-staging them while
+/// bumping [`MOVED`] every 4 frames.
+const IDLE_FRAMES: u64 = 64;
+/// Shorter idle horizon used only when VRAM is at target or staging slots
+/// exceed 75% occupancy.
+const IDLE_FRAMES_TIGHT: u64 = 8;
 const SWEEP_FRAMES: u64 = 4;
 /// The views of per-frame memory a thread has in one set at most: past it
 /// the thread begins another set within the frame (a title that presents
@@ -255,6 +261,11 @@ pub(crate) struct Staged {
     /// The slot's index in its heap.
     index: u32,
     resource: Option<ID3D12Resource>,
+    /// Packed raw-view byte shift (0, 4, 8 or 12) written into `heap.shifts`
+    /// when the view was made (0 if no shift table or outside `0/4/8/12`).
+    shift: u8,
+    /// Whether `Kept::view` is a texture view (`super::host::is_texture_view`).
+    is_texture: bool,
     /// Diagnostics: what its making noted (`crate::nullviews::last`), for
     /// the stages that read it.
     #[cfg(feature = "diagnostics")]
@@ -386,6 +397,9 @@ pub(crate) struct Framed {
     /// Its staging slot, and the slot's index in its heap.
     slot: u32,
     index: u32,
+    /// Packed raw-view byte shift (0, 4, 8 or 12) written into `heap.shifts`
+    /// when the view was made (0 if no shift table or outside `0/4/8/12`).
+    shift: u8,
     /// The view's memory: a change told that meets it makes the view again.
     range: (u64, u64),
     /// [`SEQ`] when its making began.
@@ -1127,6 +1141,106 @@ pub(crate) struct Quick {
     pub(crate) carried: bool,
 }
 
+/// Result of decoding an already-read 32-byte descriptor slot (`[u32; 8]`).
+#[derive(Clone, Copy)]
+pub(crate) enum ParsedRecord {
+    /// No valid `VIEW_TAG`.
+    None,
+    /// Inline constant buffer view (`CONSTANT`): `(address, size)`.
+    Constant(u64, u32),
+    /// Non-constant view record (`TABLE`, `PLACED`, or `MIP`), ready for
+    /// `carried_bytes` / `quick` / `take` / `find` / `read_at_slot` / `view_of_record`.
+    Staged(Record),
+}
+
+/// Decodes an already-read 32-byte view descriptor slot without re-reading
+/// title descriptor memory or touching descriptor write stripes.
+#[inline]
+pub(crate) fn parse_record(words: [u32; 8]) -> ParsedRecord {
+    let [tag, i, generation, a, b, c, d, e] = words;
+    if tag != super::VIEW_TAG {
+        return ParsedRecord::None;
+    }
+    if generation >> KIND_SHIFT == super::CONSTANT {
+        let View::Constant(address, size) = super::constant_of(i, generation) else {
+            unreachable!();
+        };
+        return ParsedRecord::Constant(address, size);
+    }
+    ParsedRecord::Staged(Record { i, generation, carried: [a, b, c, d, e] })
+}
+
+/// Resolves the [`View`] named by an already-parsed [`Record`] without
+/// re-reading descriptor memory.
+#[inline]
+pub(crate) fn view_of_record(r: &Record) -> Option<View> {
+    view_at(r.i, r.generation)
+}
+
+/// Result of resolving a record at a known staged heap `slot` for
+/// `State::read_entry`: either the caller's readiness check already satisfied
+/// the read, or the live [`Taken`] view at `slot` and its staging slot number.
+pub(crate) enum SlotRead<R> {
+    Ready(R),
+    Taken(Taken, usize),
+}
+
+/// Combined `quick` + `find` lookup for a standing list entry whose word names
+/// heap slot `slot`. Runs `is_ready(staging_slot, is_texture)` before touching
+/// `Entry::view` / `Heap::framed`, avoiding duplicate table / carried-hash
+/// lookups when the slot is not yet ready.
+pub(crate) fn read_at_slot<R>(
+    r: &Record,
+    slot: u32,
+    live: &Live,
+    is_ready: impl FnOnce(usize, bool) -> Option<R>,
+) -> Option<SlotRead<R>> {
+    debug_assert!(live.serial() != 0, "a staged view read for a list not live");
+    let n = numbered(slot)?;
+    match r.generation >> KIND_SHIFT {
+        0 => {
+            let e = entry_made(r.i)?;
+            let key = e.key.load(Acquire);
+            if !answers(key, r.generation) || key as u32 != slot {
+                return None;
+            }
+            let texture = (key >> 32) as u32 & TEXTURE != 0;
+            if let Some(ready) = is_ready(n, texture) {
+                return Some(SlotRead::Ready(ready));
+            }
+            let kept = kept_answering(e, key, r.generation, None)?;
+            Some(SlotRead::Taken(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false }, n))
+        }
+        PLACED | MIP => {
+            if r.generation >> KIND_SHIFT == PLACED
+                && let Some(c) = carried(r)
+            {
+                if c.index != slot {
+                    return None;
+                }
+                if let Some(ready) = is_ready(n, false) {
+                    return Some(SlotRead::Ready(ready));
+                }
+                return take_carried(&c).map(|taken| SlotRead::Taken(taken, n));
+            }
+            let (i, generation) = carried_entry(r)?;
+            let e = PLACED_TABLE.made(i)?;
+            let key = e.key.load(Acquire);
+            if !answers(key, generation) || key as u32 != slot {
+                return None;
+            }
+            let texture = (key >> 32) as u32 & TEXTURE != 0;
+            if let Some(ready) = is_ready(n, texture) {
+                return Some(SlotRead::Ready(ready));
+            }
+            let words = u64::from(r.generation) << 32 | u64::from(r.i);
+            let kept = kept_answering(e, key, generation, Some(words))?;
+            Some(SlotRead::Taken(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false }, n))
+        }
+        _ => None,
+    }
+}
+
 /// The slot of the view record `r` names, if a kept view of the table
 /// answers for it or it carries the slot of a view of per-frame memory
 /// whose set still has it: one load each. (A bind whose list named the
@@ -1310,6 +1424,26 @@ impl Taken {
         match &self.shows {
             Shows::Kept(k) => live_ref(*k).staged.index,
             Shows::Framed(f) => live_ref(*f).index,
+        }
+    }
+
+    /// The packed raw-view byte shift (0, 4, 8 or 12) stored for this staged
+    /// slot in the heap's shift table.
+    #[inline]
+    pub(crate) fn shift(&self) -> u32 {
+        match &self.shows {
+            Shows::Kept(k) => u32::from(live_ref(*k).staged.shift),
+            Shows::Framed(f) => u32::from(live_ref(*f).shift),
+        }
+    }
+
+    /// Whether this staged view is a texture view (`super::host::is_texture_view`),
+    /// precomputed when the view was staged.
+    #[inline]
+    pub(crate) fn is_texture(&self) -> bool {
+        match &self.shows {
+            Shows::Kept(k) => live_ref(*k).staged.is_texture,
+            Shows::Framed(_) => false,
         }
     }
 
@@ -1519,7 +1653,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
         Err(got) => return got,
     };
     let mut flags = 0;
-    if super::host::is_texture_view(&kept.view) {
+    if kept.staged.is_texture {
         flags |= TEXTURE;
     }
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
@@ -1599,7 +1733,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
         Err(got) => return got,
     };
     let mut flags = 0;
-    if super::host::is_texture_view(&kept.view) {
+    if kept.staged.is_texture {
         flags |= TEXTURE;
     }
     let new = u64::from(generation | flags) << 32 | u64::from(kept.staged.index);
@@ -1743,6 +1877,21 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     }
 }
 
+/// Raw-view byte shift value (`0, 4, 8, 12`) that `pack_shift_into_word` packs
+/// into `t252` words when `heap.shifts` covers `index`; 0 otherwise.
+#[inline]
+fn packed_shift(heap: &Heap, index: u32, shift: u32) -> u8 {
+    if heap.shifts.is_some()
+        && index < larp_shader::emit::SLOT_STRIDES_COUNT
+        && shift <= 12
+        && (shift & 3) == 0
+    {
+        shift as u8
+    } else {
+        0
+    }
+}
+
 /// Makes `view`'s host view in a staging slot, as a kept view of record
 /// words `key`; what the list's entry is instead if it cannot.
 fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
@@ -1765,21 +1914,22 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
     }
     // With the bytes its raw view begins early by, for the slot's entry in
     // the heap's table of shifts.
-    let resource = match super::host::make(&view, at) {
-        Some((resource, shift)) => {
-            super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
+    let index = heap.base + slot;
+    let (resource, shift) = match super::host::make(&view, at) {
+        Some((resource, raw_shift)) => {
+            super::host::write_shift(heap.shifts.as_deref(), index, raw_shift);
             #[cfg(feature = "diagnostics")]
             if let Some(resource) = &resource {
-                crate::host::shown_after_let_go(resource, heap.base + slot, "a staged view");
+                crate::host::shown_after_let_go(resource, index, "a staged view");
             }
-            resource
+            (resource, packed_shift(heap, index, raw_shift))
         }
         // The title's own null view: the host's null view of its kind,
         // staged like any other.
         None if null => {
             super::host::null_for(&view, at);
-            super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, 0);
-            None
+            super::host::write_shift(heap.shifts.as_deref(), index, 0);
+            (None, 0)
         }
         None => {
             with_mine(|m| m.slots.push(slot));
@@ -1832,10 +1982,13 @@ fn make_kept(view: View, key: u64) -> Result<Arc<Kept>, Got> {
         t.side.twin.is_none()
             && t.side.copy.as_ref().is_none_or(|c| Some(windows::core::Interface::as_raw(&c.texture)) == shows)
     });
+    let is_texture = super::host::is_texture_view(&view);
     let staged = Staged {
         slot,
-        index: heap.base + slot,
+        index,
         resource,
+        shift,
+        is_texture,
         #[cfg(feature = "diagnostics")]
         why: crate::nullviews::last(),
     };
@@ -2015,10 +2168,12 @@ impl Mine {
             count(N::Refused + refused_kind(&view));
             return Err(Got::Refused(view));
         };
-        super::host::write_shift(heap.shifts.as_deref(), heap.base + slot, shift);
+        let index = heap.base + slot;
+        super::host::write_shift(heap.shifts.as_deref(), index, shift);
+        let shift = packed_shift(heap, index, shift);
         #[cfg(feature = "diagnostics")]
         if let Some(resource) = &resource {
-            crate::host::shown_after_let_go(resource, heap.base + slot, "a staged view");
+            crate::host::shown_after_let_go(resource, index, "a staged view");
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -2032,7 +2187,8 @@ impl Mine {
         let framed = Framed {
             view,
             slot,
-            index: heap.base + slot,
+            index,
+            shift,
             range,
             stamp,
             resolved,
@@ -2143,16 +2299,53 @@ fn range(view: &View) -> Option<(u64, u64)> {
     }
 }
 
+/// Chooses the idle eviction horizon for the current sweep: [`IDLE_FRAMES`]
+/// normally, tightening to [`IDLE_FRAMES_TIGHT`] when VRAM is at target or
+/// staging-slot occupancy reaches 75%.
+fn idle_frames_for(vram_tight: bool, taken: u32, free: usize, slots: u32) -> u64 {
+    if vram_tight {
+        return IDLE_FRAMES_TIGHT;
+    }
+    if slots > 0 {
+        let in_use = taken.saturating_sub(free.min(u32::MAX as usize) as u32);
+        if in_use >= slots - slots / 4 {
+            return IDLE_FRAMES_TIGHT;
+        }
+    }
+    IDLE_FRAMES
+}
+
+fn idle_frames_now() -> u64 {
+    let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
+    let (taken, free, slots) = heap().map_or((0, 0, 0), |h| {
+        (h.next.load(Relaxed), h.free.lock().unwrap_or_else(|e| e.into_inner()).len(), h.slots)
+    });
+    idle_frames_for(vram_tight, taken, free, slots)
+}
+
 /// Sweeps up to `ceil(allocated / 4)` allocated pages of `table` starting at
 /// `*cursor` (wrapping around `0..PAGES`), collecting expired `Ended::Kept`
 /// entries into `retired` outside `e.kept` locks while synchronizing
 /// `ranged.remove()` under `e.kept` only when `kept.range.is_some()`.
+#[cfg(test)]
 fn sweep_table_incremental(
     table: &Table,
     ranged: &Mutex<Option<Ranged<u32, u32>>>,
     let_go: N,
     cursor: &AtomicUsize,
     now: u64,
+    retired: &mut Vec<Ended>,
+) -> usize {
+    sweep_table_incremental_with(table, ranged, let_go, cursor, now, IDLE_FRAMES, retired)
+}
+
+fn sweep_table_incremental_with(
+    table: &Table,
+    ranged: &Mutex<Option<Ranged<u32, u32>>>,
+    let_go: N,
+    cursor: &AtomicUsize,
+    now: u64,
+    idle_frames: u64,
     retired: &mut Vec<Ended>,
 ) -> usize {
     let alloc_count = table.0.iter().filter(|p| p.get().is_some()).count();
@@ -2173,7 +2366,7 @@ fn sweep_table_incremental(
                 continue;
             }
             let key = e.key.load(Acquire);
-            if key != 0 && (used + IDLE_FRAMES >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
+            if key != 0 && (used + idle_frames >= now || e.key.compare_exchange(key, 0, AcqRel, Relaxed).is_err()) {
                 continue;
             }
             if key != 0 {
@@ -2208,7 +2401,8 @@ fn sweep_table_incremental(
 }
 
 /// Every [`SWEEP_FRAMES`] frames: lets go of the kept views no list used
-/// for [`IDLE_FRAMES`] frames and of those that answer no more, and ends
+/// for [`IDLE_FRAMES`] frames (or [`IDLE_FRAMES_TIGHT`] under slot/VRAM
+/// pressure) and of those that answer no more, and ends
 /// the sets of threads that make views no more. Called before a submission
 /// starts, by the thread that submits.
 pub(crate) fn sweep() {
@@ -2221,12 +2415,13 @@ pub(crate) fn sweep() {
         return;
     }
     let now = frame + 1;
+    let idle_frames = idle_frames_now();
     let mut retired: Vec<Ended> = Vec::new();
     for (table, ranged, let_go, cursor) in [
         (&TABLE, &RANGED, N::LetGo, &TABLE_CURSOR),
         (&PLACED_TABLE, &RANGED_ENTRIES, N::LetGoPlaced, &PLACED_CURSOR),
     ] {
-        sweep_table_incremental(table, ranged, let_go, cursor, now, &mut retired);
+        sweep_table_incremental_with(table, ranged, let_go, cursor, now, idle_frames, &mut retired);
     }
     for shared in &SHARED {
         // (Retired and let go after the locks, batched with table sweeps.)
@@ -2235,7 +2430,7 @@ pub(crate) fn sweep() {
         if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
             let idle: Vec<u64> = shared
                 .iter()
-                .filter(|(_, view)| view.used.load(Relaxed) + IDLE_FRAMES < now)
+                .filter(|(_, view)| view.used.load(Relaxed) + idle_frames < now)
                 .map(|(key, _)| *key)
                 .collect();
             gone.extend(idle.iter().filter_map(|key| shared.remove(key)));
@@ -2628,6 +2823,8 @@ mod tests {
                 slot: 0,
                 index: 0,
                 resource: None,
+                shift: 0,
+                is_texture: false,
                 #[cfg(feature = "diagnostics")]
                 why: 0,
             },
@@ -2687,7 +2884,7 @@ mod tests {
         placed[0] = BUFFER;
         let set = FrameSet::new();
         set.add(heap, Framed {
-            view: View::Placed(false, placed, [0; 16]), slot: 1, index: heap.base + 1,
+            view: View::Placed(false, placed, [0; 16]), slot: 1, index: heap.base + 1, shift: 0,
             range: (0, 256), stamp: 0, resolved: None, why: 0,
         }, Some(buffer.clone()));
         drop(set);
@@ -2931,5 +3128,83 @@ mod tests {
              old p50={op50:.2}us p95={op95:.2}us p99={op99:.2}us allocs={old_allocs} bytes={old_bytes} max_pages={old_max_pages} max_retired={old_max_retired} | \
              new p50={np50:.2}us p95={np95:.2}us p99={np99:.2}us allocs={new_allocs} bytes={new_bytes} max_pages={new_max_pages} max_retired={new_max_retired}"
         );
+    }
+
+    #[test]
+    fn parse_record_decodes_none_constant_and_staged_words() {
+        // Non-VIEW_TAG record yields None.
+        assert!(matches!(parse_record([0, 1, 2, 3, 4, 5, 6, 7]), ParsedRecord::None));
+
+        // Small inline constant buffer view (< 16 KiB).
+        let addr_small = 0x0000_1234_5678_9AB0u64;
+        let size_small = 1024u32;
+        let [ci, cg] = super::super::constant_words(addr_small, size_small).expect("fits inline");
+        match parse_record([super::super::VIEW_TAG, ci, cg, 0, 0, 0, 0, 0]) {
+            ParsedRecord::Constant(addr, size) => assert_eq!((addr, size), (addr_small, size_small)),
+            _ => panic!("expected ParsedRecord::Constant for small CBV"),
+        }
+
+        // Large 256-byte-aligned inline constant buffer view (>= 16 KiB).
+        let addr_large = 0x0000_0001_0020_0100u64;
+        let size_large = 65_536u32;
+        let [li, lg] = super::super::constant_words(addr_large, size_large).expect("fits scaled inline");
+        match parse_record([super::super::VIEW_TAG, li, lg, 9, 8, 7, 6, 5]) {
+            ParsedRecord::Constant(addr, size) => assert_eq!((addr, size), (addr_large, size_large)),
+            _ => panic!("expected ParsedRecord::Constant for large CBV"),
+        }
+
+        // Staged record preserves i, generation, and all 5 carried words.
+        let carried = [11, 22, 33, ENTRY, 44];
+        let placed_gen = (PLACED << KIND_SHIFT) | 0x0005_0001;
+        match parse_record([super::super::VIEW_TAG, 0xCAFE_BABE, placed_gen, carried[0], carried[1], carried[2], carried[3], carried[4]]) {
+            ParsedRecord::Staged(r) => {
+                assert_eq!(r.i, 0xCAFE_BABE);
+                assert_eq!(r.generation, placed_gen);
+                assert_eq!(r.carried, carried);
+            }
+            _ => panic!("expected ParsedRecord::Staged"),
+        }
+    }
+
+    #[test]
+    fn idle_frames_policy_and_sweep_respect_horizon_and_reclaim_cleared_immediately() {
+        // Pressure policy checks.
+        assert_eq!(idle_frames_for(false, 100_000, 10_000, 262_144), IDLE_FRAMES);
+        assert_eq!(idle_frames_for(true, 1_000, 0, 262_144), IDLE_FRAMES_TIGHT);
+        // 75% of 262_144 = 196_608: below threshold stays at IDLE_FRAMES, at/above tightens.
+        assert_eq!(idle_frames_for(false, 196_607, 0, 262_144), IDLE_FRAMES);
+        assert_eq!(idle_frames_for(false, 196_608, 0, 262_144), IDLE_FRAMES_TIGHT);
+        assert_eq!(idle_frames_for(false, 250_000, 60_000, 262_144), IDLE_FRAMES);
+        assert_eq!(idle_frames_for(false, 0, 0, 0), IDLE_FRAMES);
+
+        // Entries within IDLE_FRAMES (64) stay staged; cleared entries (key == 0)
+        // are still reclaimed immediately; tight horizon reclaims shorter-idle entries.
+        let table = Table([const { OnceLock::new() }; PAGES]);
+        let ranged = Mutex::new(None);
+        let cursor = AtomicUsize::new(0);
+        init_page(&table, 0);
+        // Entry 0: idle 20 frames (kept under IDLE_FRAMES=64, evicted under IDLE_FRAMES_TIGHT=8).
+        put_entry(&table, &ranged, 0, 80, 1, None);
+        // Entry 1: already cleared (key == 0, e.g. forgot/changed), used 1 frame ago -> reclaimed immediately.
+        put_entry(&table, &ranged, 1, 99, 0, None);
+        // Entry 2: idle 70 frames -> evicted under IDLE_FRAMES=64.
+        put_entry(&table, &ranged, 2, 30, 2, None);
+
+        let mut retired = Vec::new();
+        assert_eq!(sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, &mut retired), 1);
+        assert_eq!(retired.len(), 2, "entry 1 (cleared) and entry 2 (idle > 64) should retire");
+        assert!(table.made(0).unwrap().kept.lock().unwrap().is_some(), "entry 0 (idle 20) must remain staged");
+        assert!(table.made(1).unwrap().kept.lock().unwrap().is_none(), "entry 1 (cleared) must be reclaimed immediately");
+        assert!(table.made(2).unwrap().kept.lock().unwrap().is_none(), "entry 2 (idle 70) must be evicted");
+
+        // Tight horizon evicts entry 0 (idle 20 > 8).
+        retired.clear();
+        cursor.store(0, Relaxed);
+        assert_eq!(
+            sweep_table_incremental_with(&table, &ranged, N::LetGo, &cursor, 100, IDLE_FRAMES_TIGHT, &mut retired),
+            1
+        );
+        assert_eq!(retired.len(), 1);
+        assert!(table.made(0).unwrap().kept.lock().unwrap().is_none());
     }
 }
