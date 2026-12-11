@@ -3594,6 +3594,20 @@ pub(crate) struct HostList {
     pub(crate) list7: ID3D12GraphicsCommandList7,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
+    /// Pre-aggregated read-only summary of `deferred` computed during parallel
+    /// [`HostList::close`] so single-threaded [`Host::submit`] skips repeated
+    /// locking and full scans of `deferred.copies`.
+    closed_summary: Mutex<Option<std::sync::Arc<ClosedSummary>>>,
+    /// Atomic bitmask of [`SUMMARY_CLOSED`] and non-empty category flags
+    /// published on [`HostList::close`] (and updated on post-close
+    /// [`HostList::defer_write`]), reset on [`HostList::clear`] / open.
+    summary_bits: std::sync::atomic::AtomicU32,
+    /// Mirrors `Deferred::ends_at_write` so [`HostList::ends_at_write`] avoids
+    /// locking `deferred`.
+    ends_at_write_flag: std::sync::atomic::AtomicBool,
+    /// Mirrors `leases[LEASE_LIST].is_none()` so [`HostList::released`] avoids
+    /// locking `leases`.
+    is_released: std::sync::atomic::AtomicBool,
     /// Copies the list holds (`Deferred::copies_held`), each at the place
     /// its address falls on, 0 for none: [`HostList::hold_copy`] of one of
     /// them returns with no lock. Written with `deferred` locked, and
@@ -3696,16 +3710,22 @@ pub(crate) struct HostList {
     /// prelude: the scratch chunk and the offset in it, the host copy and
     /// the offset in its buffer, the bytes.
     card_fills: Mutex<Vec<(ID3D12Resource, u64, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>>,
+    /// True when `card_fills` is non-empty for the current submission.
+    has_card_fills: std::sync::atomic::AtomicBool,
     /// With [`copy_late`]: the ranges of host copies this submission's
     /// card copies write (copy, address, bytes), declared as shaders'
     /// writes are (`Step::GpuWrite`) so that the flight's landing puts
     /// them into title memory. Set anew at each submission of the list.
     card_declared: Mutex<Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>>,
+    /// True when `card_declared` is non-empty for the current submission.
+    has_card_declared: std::sync::atomic::AtomicBool,
     /// With [`refresh_late`]: the ranges of host copies this submission's
     /// card copies write from another copy (copy, address, bytes, the
     /// other copy), kept closed until the flight lands ([`Closed`]). Set
     /// anew at each submission of the list.
     card_closed: Mutex<Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, std::sync::Arc<crate::shadow::Shadow>)>>,
+    /// True when `card_closed` is non-empty for the current submission.
+    has_card_closed: std::sync::atomic::AtomicBool,
     /// The list's number ([`fresh_id`]), taken anew at every reset: two
     /// equal ones are the same list with no reset between.
     id: std::sync::atomic::AtomicU64,
@@ -5287,6 +5307,443 @@ impl Deferred {
         fed_reads.reuse();
         *ends_at_write = false;
     }
+
+    /// Pre-aggregates immutable submission metadata for a closed list in a
+    /// single linear pass over `copies` (executed in parallel across recording
+    /// threads during [`HostList::close`]).
+    fn build_summary(&self) -> (u32, Option<ClosedSummary>) {
+        use std::sync::Arc;
+        let had_deferred = !(self.copies.is_empty()
+            && self.uploads.is_empty()
+            && self.kept.is_empty()
+            && self.copies_held.is_empty()
+            && self.held.is_empty()
+            && self.textures.is_empty()
+            && self.writes.is_empty()
+            && self.backs.is_empty()
+            && self.at_close.is_empty());
+        let mut bits = 0u32;
+        if had_deferred {
+            bits |= SUMMARY_HAD_DEFERRED;
+        }
+        if !self.copies.is_empty() {
+            bits |= SUMMARY_HAS_COPIES;
+        }
+        if !self.open_uses.is_empty() {
+            bits |= SUMMARY_HAS_OPEN_USES;
+        }
+        if !self.wrote.is_empty() {
+            bits |= SUMMARY_HAS_WROTE;
+        }
+        if !self.readbacks.is_empty() {
+            bits |= SUMMARY_HAS_READBACKS;
+        }
+        if !self.backs.is_empty() {
+            bits |= SUMMARY_HAS_BACKS;
+        }
+        if !self.writes.is_empty() {
+            bits |= SUMMARY_HAS_WRITES;
+        }
+        if !self.copies_held.is_empty() {
+            bits |= SUMMARY_HAS_COPIES_HELD;
+        }
+        if self.copies.is_empty() && self.copies_held.is_empty() {
+            return (bits, None);
+        }
+
+        let mut plan_items = Vec::with_capacity(self.copies.len());
+        let mut has_run = false;
+        let mut copy_dst_bounds: Option<(usize, usize)> = None;
+        let mut copy_src_bounds: Option<(usize, usize)> = None;
+        let mut fill_bounds: Option<(usize, usize)> = None;
+        let mut host_read_bounds: Option<(usize, usize)> = None;
+        let mut refresh_spans: Vec<(usize, Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+        let mut exact_spans: Vec<(usize, usize, usize)> = Vec::new();
+        let mut refresh_or_exact_spans: Vec<(usize, Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
+        let mut gpu_writes: Vec<Declared> = Vec::new();
+        let mut gpu_write_idx: FastMap<usize, usize> = FastMap::default();
+        let mut touch_reads_map: FastMap<usize, Vec<(usize, usize)>> = FastMap::default();
+        let mut touch_writes_map: FastMap<usize, Vec<(usize, usize)>> = FastMap::default();
+
+        let widen = |bounds: &mut Option<(usize, usize)>, from: usize, to: usize| {
+            if from < to {
+                match bounds {
+                    Some((a, b)) => {
+                        *a = (*a).min(from);
+                        *b = (*b).max(to);
+                    }
+                    None => *bounds = Some((from, to)),
+                }
+            }
+        };
+        let add_shadow_span = |spans: &mut Vec<(usize, Arc<crate::shadow::Shadow>, usize, usize)>,
+                               ptr: usize,
+                               shadow: &Arc<crate::shadow::Shadow>,
+                               from: usize,
+                               to: usize| {
+            if let Some(s) = spans.iter_mut().find(|s| s.0 == ptr) {
+                s.2 = s.2.min(from);
+                s.3 = s.3.max(to);
+            } else {
+                spans.push((ptr, shadow.clone(), from, to));
+            }
+        };
+
+        for (step_idx, step) in self.copies.iter().enumerate() {
+            let at = step as *const Step as usize;
+            match step {
+                &Step::Copy(dst, src, len, _) => {
+                    bits |= SUMMARY_HAS_PLAN_CANDIDATE;
+                    plan_items.push(PlanItem {
+                        step_idx,
+                        at,
+                        kind: 0,
+                        from: dst,
+                        to: dst + len,
+                        src,
+                        shadow_ptr: 0,
+                    });
+                    widen(&mut copy_dst_bounds, dst, dst + len);
+                    widen(&mut copy_src_bounds, src, src + len);
+                }
+                &Step::Fill(dst, src, len, _) => {
+                    bits |= SUMMARY_HAS_PLAN_CANDIDATE;
+                    plan_items.push(PlanItem {
+                        step_idx,
+                        at,
+                        kind: 1,
+                        from: src,
+                        to: src + len,
+                        src: dst,
+                        shadow_ptr: 0,
+                    });
+                    widen(&mut fill_bounds, src, src + len);
+                }
+                Step::Refresh(shadow, address, len, _) => {
+                    bits |= SUMMARY_HAS_PLAN_CANDIDATE | SUMMARY_HAS_REFRESH | SUMMARY_HAS_REFRESH_OR_EXACT;
+                    let ptr = Arc::as_ptr(shadow) as usize;
+                    let (from, to) = (*address, *address + *len);
+                    plan_items.push(PlanItem {
+                        step_idx,
+                        at,
+                        kind: 2,
+                        from,
+                        to,
+                        src: 0,
+                        shadow_ptr: ptr,
+                    });
+                    add_shadow_span(&mut refresh_spans, ptr, shadow, from, to);
+                    add_shadow_span(&mut refresh_or_exact_spans, ptr, shadow, from, to);
+                    touch_reads_map.entry(ptr).or_default().push((from, to));
+                }
+                Step::Exact(shadow, address, len, _) => {
+                    bits |= SUMMARY_HAS_PLAN_CANDIDATE | SUMMARY_HAS_REFRESH_OR_EXACT;
+                    let ptr = Arc::as_ptr(shadow) as usize;
+                    let (from, to) = (*address, *address + *len);
+                    plan_items.push(PlanItem {
+                        step_idx,
+                        at,
+                        kind: 3,
+                        from,
+                        to,
+                        src: 0,
+                        shadow_ptr: ptr,
+                    });
+                    if from < to {
+                        if let Some(s) = exact_spans.iter_mut().find(|s| s.0 == ptr) {
+                            s.1 = s.1.min(from);
+                            s.2 = s.2.max(to);
+                        } else {
+                            exact_spans.push((ptr, from, to));
+                        }
+                    }
+                    add_shadow_span(&mut refresh_or_exact_spans, ptr, shadow, from, to);
+                    touch_reads_map.entry(ptr).or_default().push((from, to));
+                }
+                &Step::HostRead(src, len, _) => {
+                    bits |= SUMMARY_HAS_PLAN_CANDIDATE;
+                    plan_items.push(PlanItem {
+                        step_idx,
+                        at,
+                        kind: 3,
+                        from: src,
+                        to: src + len,
+                        src: 0,
+                        shadow_ptr: 0,
+                    });
+                    widen(&mut host_read_bounds, src, src + len);
+                }
+                Step::GpuWrite(shadow, address, len) => {
+                    bits |= SUMMARY_HAS_GPU_WRITE;
+                    let ptr = Arc::as_ptr(shadow) as usize;
+                    let (from, to) = (*address, *address + *len);
+                    plan_items.push(PlanItem {
+                        step_idx,
+                        at,
+                        kind: 4,
+                        from,
+                        to,
+                        src: 0,
+                        shadow_ptr: ptr,
+                    });
+                    push_declared_range(&mut gpu_writes, &mut gpu_write_idx, ptr, || shadow.clone(), (from, to));
+                    touch_writes_map.entry(ptr).or_default().push((from, to));
+                }
+                Step::Run(_) => {
+                    bits |= SUMMARY_HAS_RUN | SUMMARY_HAS_PLAN_CANDIDATE;
+                    has_run = true;
+                    plan_items.push(PlanItem {
+                        step_idx,
+                        at,
+                        kind: 5,
+                        from: 0,
+                        to: 0,
+                        src: 0,
+                        shadow_ptr: 0,
+                    });
+                }
+                Step::Host(_) => {}
+            }
+        }
+
+        let touch_reads: Vec<(usize, Vec<(usize, usize)>)> = touch_reads_map
+            .into_iter()
+            .map(|(ptr, ranges)| (ptr, crate::shadow::joined(ranges)))
+            .collect();
+        let touch_writes: Vec<(usize, Vec<(usize, usize)>)> = touch_writes_map
+            .into_iter()
+            .map(|(ptr, ranges)| (ptr, crate::shadow::joined(ranges)))
+            .collect();
+        let copies_held_keys: Vec<usize> = self.copies_held.keys().copied().collect();
+
+        (
+            bits,
+            Some(ClosedSummary {
+                plan_items,
+                has_run,
+                copy_dst_bounds,
+                copy_src_bounds,
+                fill_bounds,
+                host_read_bounds,
+                refresh_spans,
+                exact_spans,
+                refresh_or_exact_spans,
+                gpu_writes,
+                touch_reads,
+                touch_writes,
+                copies_held_keys,
+            }),
+        )
+    }
+}
+
+const SUMMARY_CLOSED: u32 = 1 << 0;
+const SUMMARY_HAD_DEFERRED: u32 = 1 << 1;
+const SUMMARY_HAS_COPIES: u32 = 1 << 2;
+const SUMMARY_HAS_RUN: u32 = 1 << 3;
+const SUMMARY_HAS_PLAN_CANDIDATE: u32 = 1 << 4;
+const SUMMARY_HAS_REFRESH: u32 = 1 << 5;
+const SUMMARY_HAS_REFRESH_OR_EXACT: u32 = 1 << 6;
+const SUMMARY_HAS_GPU_WRITE: u32 = 1 << 7;
+const SUMMARY_HAS_OPEN_USES: u32 = 1 << 8;
+const SUMMARY_HAS_WROTE: u32 = 1 << 9;
+const SUMMARY_HAS_READBACKS: u32 = 1 << 10;
+const SUMMARY_HAS_BACKS: u32 = 1 << 11;
+const SUMMARY_HAS_WRITES: u32 = 1 << 12;
+const SUMMARY_HAS_NAMED: u32 = 1 << 13;
+const SUMMARY_HAS_ENTRIES: u32 = 1 << 14;
+const SUMMARY_HAS_CARD_READS: u32 = 1 << 15;
+const SUMMARY_HAS_COPIES_HELD: u32 = 1 << 16;
+
+/// One pre-classified step of a closed `HostList::deferred.copies`, ready for
+/// `plan_card_order` and `blocked_by` without locking `deferred`.
+#[derive(Clone, Copy)]
+struct PlanItem {
+    step_idx: usize,
+    at: usize,
+    kind: u8,
+    from: usize,
+    to: usize,
+    src: usize,
+    shadow_ptr: usize,
+}
+
+/// Immutable per-list summary computed during parallel [`HostList::close`].
+struct ClosedSummary {
+    plan_items: Vec<PlanItem>,
+    has_run: bool,
+    copy_dst_bounds: Option<(usize, usize)>,
+    copy_src_bounds: Option<(usize, usize)>,
+    fill_bounds: Option<(usize, usize)>,
+    host_read_bounds: Option<(usize, usize)>,
+    /// Per-shadow bounding span for `Step::Refresh` (for `ask_once` and pre-filtering).
+    refresh_spans: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// Per-shadow non-empty bounding span for `Step::Exact` (for pre-filtering).
+    exact_spans: Vec<(usize, usize, usize)>,
+    /// Per-shadow bounding span for `Step::Refresh | Step::Exact` (for `stale_under_flights`).
+    refresh_or_exact_spans: Vec<(usize, std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
+    /// Pre-deduplicated `Step::GpuWrite` ranges per shadow (for `declared_writes`).
+    gpu_writes: Vec<Declared>,
+    /// Pre-joined `Step::Refresh | Step::Exact` ranges per shadow (for `Touch::of`).
+    touch_reads: Vec<(usize, Vec<(usize, usize)>)>,
+    /// Pre-joined `Step::GpuWrite` ranges per shadow (for `Touch::of`, `plan_card_order`, and queue coalescing).
+    touch_writes: Vec<(usize, Vec<(usize, usize)>)>,
+    /// Keys of `Deferred::copies_held` (for `Touch::of`).
+    copies_held_keys: Vec<usize>,
+}
+
+impl ClosedSummary {
+    /// Conservative O(distinct-shadows) pre-filter: returns `false` only when
+    /// it is mathematically guaranteed that no step in `plan_items` can overlap
+    /// `written` (or another owner's range in `by_copy` for `Refresh`/`Exact`).
+    fn may_touch(&self, written: &[(usize, usize)], by_copy: &[(usize, usize, usize)]) -> bool {
+        if self.has_run {
+            return true;
+        }
+        if let Some((a, b)) = self.copy_dst_bounds
+            && touches(written, a, b)
+        {
+            return true;
+        }
+        if let Some((a, b)) = self.copy_src_bounds
+            && touches(written, a, b)
+        {
+            return true;
+        }
+        if let Some((a, b)) = self.fill_bounds
+            && touches(written, a, b)
+        {
+            return true;
+        }
+        if let Some((a, b)) = self.host_read_bounds
+            && touches(written, a, b)
+        {
+            return true;
+        }
+        if self
+            .refresh_spans
+            .iter()
+            .any(|&(ptr, _, a, b)| touches_other(written, by_copy, ptr, a, b))
+        {
+            return true;
+        }
+        if self
+            .exact_spans
+            .iter()
+            .any(|&(ptr, a, b)| touches_other(written, by_copy, ptr, a, b))
+        {
+            return true;
+        }
+        false
+    }
+
+    fn refresh_shadow(&self, ptr: usize) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+        self.refresh_spans
+            .iter()
+            .find(|s| s.0 == ptr)
+            .map(|s| s.1.clone())
+    }
+}
+
+/// Checks whether consecutive ready `Held::Run` batches on the same queue can
+/// be coalesced into a single `Host::submit` without introducing any GPU-write
+/// -> CPU-step hazard, `ends_at_write` latency, or extra `setup` sync wait.
+pub(crate) struct CoalesceTracker {
+    extensible: bool,
+    has_setup: bool,
+    written: Vec<(usize, usize)>,
+    by_copy: Vec<(usize, usize, usize)>,
+}
+
+impl CoalesceTracker {
+    pub(crate) fn start(lists: &[crate::list::Detached], order: &[usize]) -> Self {
+        let runs: Vec<&HostList> = order.iter().map(|&idx| lists[idx].host()).collect();
+        Self::start_lists(&runs)
+    }
+
+    fn start_lists(runs: &[&HostList]) -> Self {
+        let mut tracker = CoalesceTracker {
+            extensible: true,
+            has_setup: false,
+            written: Vec::new(),
+            by_copy: Vec::new(),
+        };
+        tracker.record_lists(runs);
+        tracker
+    }
+
+    pub(crate) fn can_extend(&self) -> bool {
+        self.extensible
+    }
+
+    /// Returns `true` and updates accumulated write state if `(lists, order)`
+    /// can safely merge behind the current batch; returns `false` without
+    /// modifying state if merging could hazard or stall the earlier batch.
+    pub(crate) fn try_absorb(&mut self, lists: &[crate::list::Detached], order: &[usize]) -> bool {
+        let runs: Vec<&HostList> = order.iter().map(|&idx| lists[idx].host()).collect();
+        self.try_absorb_lists(&runs)
+    }
+
+    fn try_absorb_lists(&mut self, runs: &[&HostList]) -> bool {
+        if !self.extensible {
+            return false;
+        }
+        for &list in runs {
+            if list.repeat().syncs && !self.has_setup {
+                return false;
+            }
+            let bits = list.summary_bits.load(Ordering::Acquire);
+            if bits & SUMMARY_CLOSED == 0 || bits & SUMMARY_HAS_RUN != 0 {
+                return false;
+            }
+            if !self.written.is_empty() && bits & SUMMARY_HAS_PLAN_CANDIDATE != 0 {
+                let Some(summary) = list.closed_summary() else {
+                    return false;
+                };
+                if summary.may_touch(&self.written, &self.by_copy)
+                    && blocked_by_plan_items(&self.written, &self.by_copy, &summary.plan_items, false).is_some()
+                {
+                    return false;
+                }
+            }
+        }
+        self.record_lists(runs);
+        true
+    }
+
+    fn record_lists(&mut self, runs: &[&HostList]) {
+        let mut added_writes = false;
+        let mut raw_written = Vec::new();
+        let mut raw_by_copy = Vec::new();
+        for &list in runs {
+            self.has_setup |= list.repeat().syncs;
+            let bits = list.summary_bits.load(Ordering::Acquire);
+            if bits & SUMMARY_CLOSED == 0
+                || list.ends_at_write()
+                || bits & (SUMMARY_HAS_RUN | SUMMARY_HAS_BACKS) != 0
+            {
+                self.extensible = false;
+            }
+            if self.extensible
+                && bits & SUMMARY_HAS_GPU_WRITE != 0
+                && let Some(summary) = list.closed_summary()
+            {
+                for (ptr, ranges) in &summary.touch_writes {
+                    for &(a, b) in ranges {
+                        if a < b {
+                            raw_written.push((a, b));
+                            raw_by_copy.push((*ptr, a, b));
+                            added_writes = true;
+                        }
+                    }
+                }
+            }
+        }
+        if added_writes && self.extensible {
+            join_ranges(&mut self.written, raw_written);
+            join_copy_ranges(&mut self.by_copy, raw_by_copy);
+        }
+    }
 }
 
 /// The most bytes of capacity one container of a list's ([`Deferred`],
@@ -5931,18 +6388,54 @@ impl Touch {
     /// what its own work did, `noted`; `from`, its host queue's fence value
     /// signalled last before its lists.
     fn of(runs: &[&HostList], card: Option<&CardPlan>, noted: &PreludeNotes, from: u64) -> Touch {
+        Self::of_with_summaries(runs, None, card, noted, from)
+    }
+
+    fn of_with_summaries(
+        runs: &[&HostList],
+        summaries: Option<&[Option<std::sync::Arc<ClosedSummary>>]>,
+        card: Option<&CardPlan>,
+        noted: &PreludeNotes,
+        from: u64,
+    ) -> Touch {
         use std::sync::Arc;
         let mut t = Touch { from, ..Touch::default() };
         let add = |to: &mut FastMap<usize, Vec<(usize, usize)>>, shadow: usize, from: usize, end: usize| {
             to.entry(shadow).or_default().push((from, end));
         };
-        for list in runs {
+        for (idx, list) in runs.iter().enumerate() {
             t.rt_read |= list.rt_read.load(Ordering::Relaxed);
             t.rt_write |= list.rt_write.load(Ordering::Relaxed);
-            for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
+            let bits = list.summary_bits.load(Ordering::Acquire);
+            let closed = bits & SUMMARY_CLOSED != 0;
+            if !closed || bits & SUMMARY_HAS_NAMED != 0 {
+                for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
+                }
             }
-            {
+            if closed {
+                if bits & (SUMMARY_HAS_REFRESH_OR_EXACT | SUMMARY_HAS_GPU_WRITE | SUMMARY_HAS_COPIES_HELD) != 0 {
+                    let owned;
+                    let summary = match summaries.and_then(|s| s[idx].as_ref()) {
+                        Some(s) => Some(s),
+                        None => {
+                            owned = list.closed_summary();
+                            owned.as_ref()
+                        }
+                    };
+                    if let Some(s) = summary {
+                        for (ptr, ranges) in &s.touch_reads {
+                            t.reads.entry(*ptr).or_default().extend_from_slice(ranges);
+                        }
+                        for (ptr, ranges) in &s.touch_writes {
+                            t.writes.entry(*ptr).or_default().extend_from_slice(ranges);
+                        }
+                        for &key in &s.copies_held_keys {
+                            t.held.insert(key);
+                        }
+                    }
+                }
+            } else {
                 let deferred = list.deferred();
                 for step in &deferred.copies {
                     match step {
@@ -5959,15 +6452,21 @@ impl Touch {
                     t.held.insert(key);
                 }
             }
-            for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
+            if list.has_card_declared.load(Ordering::Relaxed) {
+                for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
+                }
             }
-            for (shadow, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
-                add(&mut t.steps, Arc::as_ptr(from) as usize, *address, *address + *len);
+            if list.has_card_closed.load(Ordering::Relaxed) {
+                for (shadow, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    add(&mut t.writes, Arc::as_ptr(shadow) as usize, *address, *address + *len);
+                    add(&mut t.steps, Arc::as_ptr(from) as usize, *address, *address + *len);
+                }
             }
-            for &(shadow, from, end) in list.card_reads.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                add(&mut t.steps, shadow, from, end);
+            if !closed || bits & SUMMARY_HAS_CARD_READS != 0 {
+                for &(shadow, from, end) in list.card_reads.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                    add(&mut t.steps, shadow, from, end);
+                }
             }
         }
         // The layer's own: a texture taken to a copy layout and back.
@@ -6590,12 +7089,17 @@ thread_local! {
         std::cell::RefCell::new(FastMap::default());
 }
 
-/// Whether the submission's plan takes `step` to the card.
-fn planned(step: &Step) -> bool {
+/// Whether the submission's plan takes the step at `at` to the card.
+fn planned_at(at: usize) -> bool {
     PLANNED.with(|p| {
         let p = p.borrow();
-        !p.is_empty() && p.contains_key(&(step as *const Step as usize))
+        !p.is_empty() && p.contains_key(&at)
     })
+}
+
+/// Whether the submission's plan takes `step` to the card.
+fn planned(step: &Step) -> bool {
+    planned_at(step as *const Step as usize)
 }
 
 /// Since the last frame-rate line: title buffer copies done on the card
@@ -6624,40 +7128,100 @@ fn clone_step_shadow(runs: &[&HostList], list: usize, step_idx: usize) -> Option
     }
 }
 
-/// Before a submission sent ahead is checked against the flights: which of
-/// its steps the card can do in queue order instead ([`copy_late`],
-/// [`refresh_late`]); and, with [`fill_late`], counts its fills that meet
-/// a flight's writes now.
-fn plan_card_order(runs: &[&HostList]) {
+/// Fused [`plan_card_order`] + [`late_blocked`] using pre-computed
+/// [`ClosedSummary`] metadata from parallel [`HostList::close`].
+///
+/// Acquires `line()` at most once (skipping it entirely when no list has a
+/// title-memory read or `Step::Run`), skips step scanning in O(distinct shadows)
+/// via bounding spans when nothing overlaps `line.written`, and checks
+/// `blocked_by` against the same `(written, by_copy)` snapshot.
+fn plan_and_check_blocked(
+    runs: &[&HostList],
+    summaries: &[Option<std::sync::Arc<ClosedSummary>>],
+) -> Option<usize> {
     let _zone = larp_tracy::zone!("plan_card_order");
     use std::sync::Arc;
     PLANNED.with(|p| p.borrow_mut().clear());
     CARD_COPIES.with(|c| c.borrow_mut().clear());
-    if !(copy_late() || refresh_late() || fill_late()) {
-        return;
+
+    let mut any_run = false;
+    let mut any_candidate = false;
+    let mut any_refresh = false;
+    let mut any_unclosed = false;
+    for &list in runs {
+        let bits = list.summary_bits.load(Ordering::Acquire);
+        if bits & SUMMARY_CLOSED != 0 {
+            any_run |= (bits & SUMMARY_HAS_RUN) != 0;
+            any_candidate |= (bits & SUMMARY_HAS_PLAN_CANDIDATE) != 0;
+            any_refresh |= (bits & SUMMARY_HAS_REFRESH) != 0;
+        } else {
+            any_unclosed = true;
+            any_candidate = true;
+            any_refresh = true;
+        }
     }
-    // The card copies go in a list of the card's own work.
-    let card = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    if !any_run && !any_candidate {
+        return None;
+    }
+
+    let do_plan = copy_late() || refresh_late() || fill_late();
+    let card = do_plan && CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+    let need_owners = do_plan && refresh_late() && card && any_refresh;
+
     let (written, by_copy, owners) = {
         let line = line();
         if line.written.is_empty() {
-            return;
+            return None;
+        }
+        if any_run {
+            return Some(WHY_RUN);
         }
         let mut owners: Vec<(usize, Arc<crate::shadow::Shadow>)> = Vec::new();
-        for item in &line.line {
-            if let Late::Run(flight) = item {
-                // (Closed ranges count as the copy's they came from.)
-                for shadow in flight.back.iter().map(|(s, _)| s).chain(flight.closed.iter().map(|(_, _, from)| from)) {
-                    let key = Arc::as_ptr(shadow) as usize;
-                    if !owners.iter().any(|o| o.0 == key) {
-                        owners.push((key, shadow.clone()));
+        if need_owners {
+            for item in &line.line {
+                if let Late::Run(flight) = item {
+                    // (Closed ranges count as the copy's they came from.)
+                    for shadow in flight.back.iter().map(|(s, _)| s).chain(flight.closed.iter().map(|(_, _, from)| from)) {
+                        let key = Arc::as_ptr(shadow) as usize;
+                        if !owners.iter().any(|o| o.0 == key) {
+                            owners.push((key, shadow.clone()));
+                        }
                     }
                 }
             }
         }
         (line.written.clone(), line.by_copy.clone(), owners)
     };
-    let any_written = |from: usize, to: usize| touches(&written, from, to);
+
+    if !any_unclosed
+        && !summaries
+            .iter()
+            .any(|s| s.as_ref().is_some_and(|s| s.may_touch(&written, &by_copy)))
+    {
+        return None;
+    }
+
+    if do_plan {
+        plan_card_order_with(runs, summaries, card, &written, &by_copy, &owners);
+    }
+    crate::submitzones::to(crate::submitzones::Place::Blocked);
+    blocked_by_with_summaries(&written, &by_copy, runs, summaries, true)
+}
+
+/// Before a submission sent ahead is checked against the flights: which of
+/// its steps the card can do in queue order instead ([`copy_late`],
+/// [`refresh_late`]); and, with [`fill_late`], counts its fills that meet
+/// a flight's writes now.
+fn plan_card_order_with(
+    runs: &[&HostList],
+    summaries: &[Option<std::sync::Arc<ClosedSummary>>],
+    card: bool,
+    written: &[(usize, usize)],
+    by_copy: &[(usize, usize, usize)],
+    owners: &[(usize, std::sync::Arc<crate::shadow::Shadow>)],
+) {
+    use std::sync::Arc;
+    let any_written = |from: usize, to: usize| touches(written, from, to);
     // The steps, one list after another: (list, step index, step address, kind,
     // the title bytes it touches, the copy pointer it names). Kinds: 0 copy
     // (and its source second), 1 fill, 2 refresh, 3 other reads, 4 shader
@@ -6672,48 +7236,97 @@ fn plan_card_order(runs: &[&HostList]) {
         src: usize,
         shadow_ptr: usize,
     }
-    let mut items: Vec<Item> = Vec::new();
-    for (i, list) in runs.iter().enumerate() {
-        for (step_idx, step) in list.deferred().copies.iter().enumerate() {
-            let at = step as *const Step as usize;
-            let item = |kind, from, len, src, shadow_ptr| Item {
-                list: i,
-                step_idx,
-                at,
-                kind,
-                from,
-                to: from + len,
-                src,
-                shadow_ptr,
-            };
-            items.push(match step {
-                &Step::Copy(dst, src, len, _) => item(0, dst, len, src, 0),
-                &Step::Fill(dst, src, len, _) => item(1, src, len, dst, 0),
-                Step::Refresh(shadow, address, len, _) => item(2, *address, *len, 0, Arc::as_ptr(shadow) as usize),
-                Step::Exact(shadow, address, len, _) => item(3, *address, *len, 0, Arc::as_ptr(shadow) as usize),
-                &Step::HostRead(src, len, _) => item(3, src, len, 0, 0),
-                Step::GpuWrite(shadow, address, len) => item(4, *address, *len, 0, Arc::as_ptr(shadow) as usize),
-                Step::Run(_) => item(5, 0, 0, 0, 0),
-                Step::Host(_) => continue,
-            });
+    thread_local! {
+        static PLAN_ITEMS: std::cell::RefCell<Vec<Item>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mut items: Vec<Item> = PLAN_ITEMS.with(|v| std::mem::take(&mut *v.borrow_mut()));
+    items.clear();
+    let mut has_run = false;
+    for (i, (list, summary)) in runs.iter().zip(summaries).enumerate() {
+        let bits = list.summary_bits.load(Ordering::Acquire);
+        if bits & SUMMARY_CLOSED != 0 {
+            if let Some(s) = summary {
+                if s.has_run {
+                    has_run = true;
+                    break;
+                }
+                items.extend(s.plan_items.iter().map(|p| Item {
+                    list: i,
+                    step_idx: p.step_idx,
+                    at: p.at,
+                    kind: p.kind,
+                    from: p.from,
+                    to: p.to,
+                    src: p.src,
+                    shadow_ptr: p.shadow_ptr,
+                }));
+            }
+        } else {
+            for (step_idx, step) in list.deferred().copies.iter().enumerate() {
+                let at = step as *const Step as usize;
+                let item = |kind, from, len, src, shadow_ptr| Item {
+                    list: i,
+                    step_idx,
+                    at,
+                    kind,
+                    from,
+                    to: from + len,
+                    src,
+                    shadow_ptr,
+                };
+                let pushed = match step {
+                    &Step::Copy(dst, src, len, _) => item(0, dst, len, src, 0),
+                    &Step::Fill(dst, src, len, _) => item(1, src, len, dst, 0),
+                    Step::Refresh(shadow, address, len, _) => item(2, *address, *len, 0, Arc::as_ptr(shadow) as usize),
+                    Step::Exact(shadow, address, len, _) => item(3, *address, *len, 0, Arc::as_ptr(shadow) as usize),
+                    &Step::HostRead(src, len, _) => item(3, src, len, 0, 0),
+                    Step::GpuWrite(shadow, address, len) => item(4, *address, *len, 0, Arc::as_ptr(shadow) as usize),
+                    Step::Run(_) => {
+                        has_run = true;
+                        item(5, 0, 0, 0, 0)
+                    }
+                    Step::Host(_) => continue,
+                };
+                items.push(pushed);
+            }
+            if has_run {
+                break;
+            }
         }
     }
-    // The ranges each copy's shaders write in this submission (`GpuWrite`
-    // steps), by copy, as (list, from, to): asked for each fill and each
-    // refresh below, where a search of all the steps cost 1.9% of the
-    // submitting thread (a run's profile, `plan_card_order`'s `any`).
-    let mut gpu_writes: FastMap<usize, Vec<(usize, usize, usize)>> = FastMap::default();
-    for t in items.iter().filter(|t| t.kind == 4 && t.shadow_ptr != 0) {
-        gpu_writes.entry(t.shadow_ptr).or_default().push((t.list, t.from, t.to));
-    }
-    let shaders_write = |copy: usize, before_list: usize, from: usize, to: usize| {
-        gpu_writes.get(&copy).is_some_and(|w| w.iter().any(|&(l, a, b)| l < before_list && a < to && from < b))
-    };
     // A step that may write title memory anywhere settles the submission
     // whatever is planned.
-    if items.iter().any(|t| t.kind == 5) {
+    if has_run {
+        items.reuse();
+        PLAN_ITEMS.with(|v| *v.borrow_mut() = items);
         return;
     }
+    // The ranges each copy's shaders write in this submission (`GpuWrite`
+    // steps), by copy, as (list, from, to): built lazily only if an
+    // overlapping fill or refresh actually asks for it.
+    let mut gpu_writes_cell: Option<FastMap<usize, Vec<(usize, usize, usize)>>> = None;
+    let mut shaders_write = |copy: usize, before_list: usize, from: usize, to: usize| -> bool {
+        let map = gpu_writes_cell.get_or_insert_with(|| {
+            let mut m: FastMap<usize, Vec<(usize, usize, usize)>> = FastMap::default();
+            for (i, (list, summary)) in runs.iter().zip(summaries).enumerate() {
+                if list.summary_bits.load(Ordering::Acquire) & SUMMARY_CLOSED != 0 {
+                    if let Some(s) = summary {
+                        for (ptr, ranges) in &s.touch_writes {
+                            let entry = m.entry(*ptr).or_default();
+                            entry.extend(ranges.iter().map(|&(a, b)| (i, a, b)));
+                        }
+                    }
+                } else {
+                    for t in items.iter().filter(|t| t.list == i && t.kind == 4 && t.shadow_ptr != 0) {
+                        m.entry(t.shadow_ptr).or_default().push((t.list, t.from, t.to));
+                    }
+                }
+            }
+            m
+        });
+        map.get(&copy)
+            .is_some_and(|w| w.iter().any(|&(l, a, b)| l < before_list && a < to && from < b))
+    };
     if fill_late() {
         let met = items.iter().filter(|t| t.kind == 1 && any_written(t.from, t.to)).count();
         FILL_LATE[3].fetch_add(met as u64, Ordering::Relaxed);
@@ -6728,7 +7341,15 @@ fn plan_card_order(runs: &[&HostList]) {
         !c.writes_stay() && c.offset_in(from as u64).is_some() && c.left(from as u64) >= len as u64
     };
     let key = |c: &Arc<crate::shadow::Shadow>| Arc::as_ptr(c) as usize;
-    // Reuse `PLANNED`'s allocation (cleared at the top of `plan_card_order`).
+    let find_refresh_shadow = |list_idx: usize, step_idx: usize, ptr: usize| -> Option<Arc<crate::shadow::Shadow>> {
+        if let Some(s) = summaries.get(list_idx).and_then(|s| s.as_ref())
+            && let Some(shadow) = s.refresh_shadow(ptr)
+        {
+            return Some(shadow);
+        }
+        clone_step_shadow(runs, list_idx, step_idx)
+    };
+    // Reuse `PLANNED`'s allocation (cleared at the top of `plan_and_check_blocked`).
     let mut plan: FastMap<usize, Planned> = PLANNED.with(|p| std::mem::take(&mut *p.borrow_mut()));
     // The buffers the card copies read and write: one list does them all,
     // and a buffer is not both (each stays in one state there).
@@ -6771,7 +7392,7 @@ fn plan_card_order(runs: &[&HostList]) {
                     continue;
                 }
                 let why: Result<Planned, &str> = (|| {
-                    if touches(&written, dst, dst + len) {
+                    if touches(written, dst, dst + len) {
                         return Err("flights write its destination");
                     }
                     let source = crate::shadow::find(src as u64, len as u64).ok_or("no host copy of its source")?;
@@ -6815,7 +7436,7 @@ fn plan_card_order(runs: &[&HostList]) {
                                 if extra.iter().any(|e| key(&e.0) == c_ptr) {
                                     continue;
                                 }
-                                let Some(c) = clone_step_shadow(runs, u.list, u.step_idx) else {
+                                let Some(c) = find_refresh_shadow(u.list, u.step_idx, c_ptr) else {
                                     return Err("another step of the submission touches its destination");
                                 };
                                 // All the destination's bytes the copy holds.
@@ -6845,7 +7466,7 @@ fn plan_card_order(runs: &[&HostList]) {
                     Ok(Planned::Copy(source, dest, src, len, extra))
                 })();
                 #[cfg(feature = "diagnostics")]
-                say_blocked_copy(runs[t.list], dst, src, len, &by_copy, why.as_ref().err().copied());
+                say_blocked_copy(runs[t.list], dst, src, len, by_copy, why.as_ref().err().copied());
                 match why {
                     Ok(p) => {
                         plan.insert(t.at, p);
@@ -6861,10 +7482,10 @@ fn plan_card_order(runs: &[&HostList]) {
                 }
                 let (from, to) = (t.from, t.to);
                 let mine = t.shadow_ptr;
-                if !touches_other(&written, &by_copy, mine, from, to) {
+                if !touches_other(written, by_copy, mine, from, to) {
                     continue;
                 }
-                let Some(copy) = clone_step_shadow(runs, t.list, t.step_idx) else {
+                let Some(copy) = find_refresh_shadow(t.list, t.step_idx, mine) else {
                     continue;
                 };
                 let why: Result<Planned, &str> = (|| {
@@ -6900,7 +7521,7 @@ fn plan_card_order(runs: &[&HostList]) {
                     Ok(Planned::Refresh(pieces))
                 })();
                 #[cfg(feature = "diagnostics")]
-                say_blocked_refresh(&copy, from, to, &by_copy, why.as_ref().err().copied());
+                say_blocked_refresh(&copy, from, to, by_copy, why.as_ref().err().copied());
                 match why {
                     Ok(p) => {
                         plan.insert(t.at, p);
@@ -6914,6 +7535,8 @@ fn plan_card_order(runs: &[&HostList]) {
         }
     }
     PLANNED.with(|p| *p.borrow_mut() = plan);
+    items.reuse();
+    PLAN_ITEMS.with(|v| *v.borrow_mut() = items);
 }
 
 /// After the submission's write-watch asking: takes off the plan
@@ -7098,7 +7721,10 @@ fn flying() -> bool {
 /// CPU (the title's buffer copies, fills of upload memory, textures, or
 /// another host copy over the same bytes) and runs steps of ours that may
 /// read or write it anywhere; what the flights write is not there yet.
-fn late_blocked(runs: &[&HostList]) -> Option<usize> {
+fn late_blocked_with_summaries(
+    runs: &[&HostList],
+    summaries: &[Option<std::sync::Arc<ClosedSummary>>],
+) -> Option<usize> {
     let _zone = larp_tracy::zone!("late_blocked");
     let (written, by_copy) = {
         let line = line();
@@ -7107,7 +7733,73 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
         }
         (line.written.clone(), line.by_copy.clone())
     };
-    blocked_by(&written, &by_copy, runs, true)
+    blocked_by_with_summaries(&written, &by_copy, runs, summaries, true)
+}
+
+/// [`blocked_by_steps`] over pre-classified [`PlanItem`]s from [`ClosedSummary`].
+/// When `check_planned` is `true`, skips steps currently planned for the card
+/// in TLS `PLANNED`; when `false` (used by [`CoalesceTracker`]), checks raw
+/// read/write hazards ignoring `PLANNED`.
+fn blocked_by_plan_items(
+    written: &[(usize, usize)],
+    by_copy: &[(usize, usize, usize)],
+    items: &[PlanItem],
+    check_planned: bool,
+) -> Option<(usize, Option<usize>)> {
+    if written.is_empty() {
+        return None;
+    }
+    let any_written = |from: usize, to: usize| touches(written, from, to);
+    let mut read_stat: Option<Option<usize>> = None;
+    for item in items {
+        match item.kind {
+            0 => {
+                // Step::Copy(dst=from, src=src, len=to-from)
+                if check_planned && planned_at(item.at) {
+                    continue;
+                }
+                let len = item.to - item.from;
+                if read_stat.is_none()
+                    && (any_written(item.src, item.src + len) || any_written(item.from, item.to))
+                {
+                    read_stat = Some(Some(15));
+                }
+            }
+            1 => {
+                // Step::Fill(_, src=from..to)
+                if read_stat.is_none()
+                    && !(check_planned && planned_at(item.at))
+                    && any_written(item.from, item.to)
+                {
+                    read_stat = Some(Some(16));
+                }
+            }
+            2 => {
+                // Step::Refresh(shadow=shadow_ptr, from..to)
+                if read_stat.is_none()
+                    && !(check_planned && planned_at(item.at))
+                    && touches_other(written, by_copy, item.shadow_ptr, item.from, item.to)
+                {
+                    read_stat = Some(Some(17));
+                }
+            }
+            3 => {
+                // Step::Exact (shadow_ptr != 0) or Step::HostRead (shadow_ptr == 0)
+                if read_stat.is_none() {
+                    if item.shadow_ptr != 0 {
+                        if touches_other(written, by_copy, item.shadow_ptr, item.from, item.to) {
+                            read_stat = Some(Some(17));
+                        }
+                    } else if any_written(item.from, item.to) {
+                        read_stat = Some(Some(16));
+                    }
+                }
+            }
+            5 => return Some((WHY_RUN, None)),
+            _ => {}
+        }
+    }
+    read_stat.map(|stat| (WHY_READ, stat))
 }
 
 /// [`blocked_by`] over one slice of steps against `written` (joined) and
@@ -7173,22 +7865,41 @@ fn blocked_by_steps<'a>(
     read_stat.map(|stat| (WHY_READ, stat))
 }
 
-/// [`late_blocked`] against `written` (joined) and `by_copy` (per owner);
-/// `count` whether the kind of read is
-/// counted for the frame line.
-fn blocked_by(
+/// [`late_blocked_with_summaries`] against `written` (joined) and `by_copy`
+/// (per owner); `count` whether the kind of read is counted for the frame line.
+fn blocked_by_with_summaries(
     written: &[(usize, usize)],
     by_copy: &[(usize, usize, usize)],
     runs: &[&HostList],
+    summaries: &[Option<std::sync::Arc<ClosedSummary>>],
     count: bool,
 ) -> Option<usize> {
     if written.is_empty() {
         return None;
     }
     let mut read_stat: Option<Option<usize>> = None;
-    for list in runs {
-        let deferred = list.deferred();
-        if let Some((why, stat)) = blocked_by_steps(written, by_copy, &deferred.copies) {
+    for (&list, summary) in runs.iter().zip(summaries) {
+        let bits = list.summary_bits.load(Ordering::Acquire);
+        let hit = if bits & SUMMARY_CLOSED != 0 {
+            if bits & SUMMARY_HAS_RUN != 0 {
+                return Some(WHY_RUN);
+            }
+            if bits & SUMMARY_HAS_PLAN_CANDIDATE == 0 {
+                None
+            } else if let Some(s) = summary {
+                if !s.may_touch(written, by_copy) {
+                    None
+                } else {
+                    blocked_by_plan_items(written, by_copy, &s.plan_items, true)
+                }
+            } else {
+                None
+            }
+        } else {
+            let deferred = list.deferred();
+            blocked_by_steps(written, by_copy, &deferred.copies)
+        };
+        if let Some((why, stat)) = hit {
             if why == WHY_RUN {
                 return Some(WHY_RUN);
             }
@@ -7213,30 +7924,53 @@ fn blocked_by(
 /// may write and that the title wrote since it was last copied. The
 /// refresh leaves ranges shaders are writing alone (`Shadow::update`), so
 /// the title's bytes there would reach the card a submission late.
-fn stale_under_flights(runs: &[&HostList]) -> bool {
+fn stale_under_flights(
+    runs: &[&HostList],
+    summaries: &[Option<std::sync::Arc<ClosedSummary>>],
+) -> bool {
     use std::sync::Arc;
     // Per copy, the span of what is refreshed (a flush brings that much
     // up to date at most).
     let mut spans: Vec<(Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
-    for list in runs {
-        for step in &list.deferred().copies {
-            // A range brought up to date exactly by the engine's size
-            // (`Step::Exact`) leaves what shaders may be writing alone just
-            // as a plain refresh does.
-            let refreshed = match step {
-                Step::Refresh(shadow, address, len, _) => Some((shadow, address, len)),
-                Step::Exact(shadow, address, len, _) => Some((shadow, address, len)),
-                _ => None,
-            };
-            if let Some((shadow, address, len)) = refreshed
-                && shadow.writes_pending()
-            {
-                match spans.iter_mut().find(|s| Arc::ptr_eq(&s.0, shadow)) {
-                    Some(s) => (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len)),
-                    None => spans.push((shadow.clone(), *address, *address + *len)),
+    for (&list, summary) in runs.iter().zip(summaries) {
+        let bits = list.summary_bits.load(Ordering::Acquire);
+        if bits & SUMMARY_CLOSED != 0 {
+            if bits & SUMMARY_HAS_REFRESH_OR_EXACT == 0 {
+                continue;
+            }
+            if let Some(s) = summary {
+                for (_, shadow, from, to) in &s.refresh_or_exact_spans {
+                    if shadow.writes_pending() {
+                        match spans.iter_mut().find(|entry| Arc::ptr_eq(&entry.0, shadow)) {
+                            Some(entry) => (entry.1, entry.2) = (entry.1.min(*from), entry.2.max(*to)),
+                            None => spans.push((shadow.clone(), *from, *to)),
+                        }
+                    }
+                }
+            }
+        } else {
+            for step in &list.deferred().copies {
+                // A range brought up to date exactly by the engine's size
+                // (`Step::Exact`) leaves what shaders may be writing alone just
+                // as a plain refresh does.
+                let refreshed = match step {
+                    Step::Refresh(shadow, address, len, _) => Some((shadow, address, len)),
+                    Step::Exact(shadow, address, len, _) => Some((shadow, address, len)),
+                    _ => None,
+                };
+                if let Some((shadow, address, len)) = refreshed
+                    && shadow.writes_pending()
+                {
+                    match spans.iter_mut().find(|s| Arc::ptr_eq(&s.0, shadow)) {
+                        Some(s) => (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len)),
+                        None => spans.push((shadow.clone(), *address, *address + *len)),
+                    }
                 }
             }
         }
+    }
+    if spans.is_empty() {
+        return false;
     }
     // The title's bytes are put in beside the flights' writes; a settle is
     // still due where that could not be done. At most this many changed
@@ -7974,7 +8708,41 @@ fn push_declared_range<T>(
 
 /// The ranges the shaders of `runs` may write, per host copy, as declared.
 /// One list's lock at a time: a submission may name a list twice.
-fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
+fn declared_writes(
+    runs: &[&HostList],
+    summaries: &[Option<std::sync::Arc<ClosedSummary>>],
+) -> Vec<Declared> {
+    let mut any = false;
+    let mut single_summary: Option<usize> = None;
+    let mut summary_sources = 0usize;
+    for (idx, &list) in runs.iter().enumerate() {
+        let bits = list.summary_bits.load(Ordering::Acquire);
+        let has_card = list.has_card_declared.load(Ordering::Relaxed);
+        if bits & SUMMARY_CLOSED != 0 {
+            let has_gpu = bits & SUMMARY_HAS_GPU_WRITE != 0;
+            if has_gpu || has_card {
+                any = true;
+                if has_gpu && !has_card && summary_sources == 0 {
+                    single_summary = Some(idx);
+                } else {
+                    single_summary = None;
+                }
+                summary_sources += usize::from(has_gpu) + usize::from(has_card);
+            }
+        } else {
+            any = true;
+            single_summary = None;
+            summary_sources += 2;
+        }
+    }
+    if !any {
+        return Vec::new();
+    }
+    if let Some(idx) = single_summary
+        && let Some(s) = summaries[idx].as_ref()
+    {
+        return s.gpu_writes.clone();
+    }
     let mut back: Vec<Declared> = Vec::new();
     let mut by_shadow: FastMap<usize, usize> = FastMap::default();
     let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize| {
@@ -7986,15 +8754,30 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
             (address, address + len),
         );
     };
-    for list in runs {
-        for step in &list.deferred().copies {
-            if let Step::GpuWrite(shadow, address, len) = step {
-                add(shadow, *address, *len);
+    for (&list, summary) in runs.iter().zip(summaries) {
+        let bits = list.summary_bits.load(Ordering::Acquire);
+        if bits & SUMMARY_CLOSED != 0 {
+            if bits & SUMMARY_HAS_GPU_WRITE != 0
+                && let Some(s) = summary
+            {
+                for (shadow, ranges) in &s.gpu_writes {
+                    for &(from, to) in ranges {
+                        add(shadow, from, to - from);
+                    }
+                }
+            }
+        } else {
+            for step in &list.deferred().copies {
+                if let Step::GpuWrite(shadow, address, len) = step {
+                    add(shadow, *address, *len);
+                }
             }
         }
         // What the list's card copies write ([`copy_late`]).
-        for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            add(shadow, *address, *len);
+        if list.has_card_declared.load(Ordering::Relaxed) {
+            for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                add(shadow, *address, *len);
+            }
         }
     }
     back
@@ -8252,6 +9035,10 @@ impl Host {
                 list,
                 list7,
                 deferred: Mutex::default(),
+                closed_summary: Mutex::default(),
+                summary_bits: std::sync::atomic::AtomicU32::new(0),
+                ends_at_write_flag: std::sync::atomic::AtomicBool::new(false),
+                is_released: std::sync::atomic::AtomicBool::new(lease.is_none()),
                 held_lately: Default::default(),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
@@ -8279,8 +9066,11 @@ impl Host {
                 repeat: std::sync::atomic::AtomicU8::new(0),
                 hudless: std::sync::atomic::AtomicU64::new(0),
                 card_fills: Mutex::default(),
+                has_card_fills: std::sync::atomic::AtomicBool::new(false),
                 card_declared: Mutex::default(),
+                has_card_declared: std::sync::atomic::AtomicBool::new(false),
                 card_closed: Mutex::default(),
+                has_card_closed: std::sync::atomic::AtomicBool::new(false),
                 id: std::sync::atomic::AtomicU64::new(fresh_id()),
                 refresh_epoch: std::sync::atomic::AtomicU64::new(0),
                 _alive: Counted::new(),
@@ -11268,21 +12058,21 @@ impl Host {
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
-        if late {
-            plan_card_order(runs);
-        } else {
-            PLANNED.with(|p| p.borrow_mut().clear());
-        }
-        crate::submitzones::to(crate::submitzones::Place::Blocked);
+        let summaries: Vec<Option<std::sync::Arc<ClosedSummary>>> =
+            runs.iter().map(|list| list.closed_summary()).collect();
         if !late {
+            PLANNED.with(|p| p.borrow_mut().clear());
+            crate::submitzones::to(crate::submitzones::Place::Blocked);
             self.settle(&mut submitted, WHY_SYNC);
-        } else if let Some(why) = late_blocked(runs) {
+        } else if let Some(why) = plan_and_check_blocked(runs, &summaries) {
             if why == WHY_READ {
                 #[cfg(feature = "diagnostics")]
                 let read_settle = ReadSettle::begin(runs);
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
-                relay_wait(why, |line| blocked_by(&line.written, &line.by_copy, runs, false).is_none());
+                relay_wait(why, |line| {
+                    blocked_by_with_summaries(&line.written, &line.by_copy, runs, &summaries, false).is_none()
+                });
                 #[cfg(feature = "diagnostics")]
                 read_settle.end();
             } else {
@@ -11336,7 +12126,8 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
-        // Where each run's lists start in `lists`.
+        // Where each run's lists start in `lists` (diagnostics timing only).
+        #[cfg(feature = "diagnostics")]
         let mut firsts = Vec::with_capacity(runs.len());
         // Reuse the submitting thread's `Batch` capacity across submissions.
         thread_local! {
@@ -11361,15 +12152,29 @@ impl Host {
                 let (spans, ranges) = &mut *cell.borrow_mut();
                 spans.reuse();
                 ranges.reuse();
-                for list in runs {
-                    for step in &list.deferred().copies {
-                        if let Step::Refresh(shadow, address, len, _) = step
-                            && !shadow.unwatched()
+                for (&list, summary) in runs.iter().zip(&summaries) {
+                    let bits = list.summary_bits.load(Ordering::Acquire);
+                    if bits & SUMMARY_CLOSED != 0 {
+                        if bits & SUMMARY_HAS_REFRESH != 0
+                            && let Some(s) = summary
                         {
-                            let span = spans
-                                .entry(std::sync::Arc::as_ptr(shadow) as usize)
-                                .or_insert((*address, *address + *len));
-                            *span = (span.0.min(*address), span.1.max(*address + *len));
+                            for &(shadow_ptr, ref shadow, from, to) in &s.refresh_spans {
+                                if !shadow.unwatched() {
+                                    let span = spans.entry(shadow_ptr).or_insert((from, to));
+                                    *span = (span.0.min(from), span.1.max(to));
+                                }
+                            }
+                        }
+                    } else {
+                        for step in &list.deferred().copies {
+                            if let Step::Refresh(shadow, address, len, _) = step
+                                && !shadow.unwatched()
+                            {
+                                let span = spans
+                                    .entry(std::sync::Arc::as_ptr(shadow) as usize)
+                                    .or_insert((*address, *address + *len));
+                                *span = (span.0.min(*address), span.1.max(*address + *len));
+                            }
                         }
                     }
                 }
@@ -11404,11 +12209,13 @@ impl Host {
                 // submission now, the wait it would have had before its steps
                 // (only for the flights that write what it reads), and the
                 // asking again (the landing wrote title memory).
-                if late && recheck_plan() && late_blocked(runs) == Some(WHY_READ) {
+                if late && recheck_plan() && late_blocked_with_summaries(runs, &summaries) == Some(WHY_READ) {
                     let settling = std::time::Instant::now();
                     {
                         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
-                        relay_wait(WHY_READ, |line| blocked_by(&line.written, &line.by_copy, runs, false).is_none());
+                        relay_wait(WHY_READ, |line| {
+                            blocked_by_with_summaries(&line.written, &line.by_copy, runs, &summaries, false).is_none()
+                        });
                     }
                     let waited = settling.elapsed();
                     CARD_ORDER[7].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
@@ -11419,7 +12226,7 @@ impl Host {
                 // may write too, and this submission refreshes it. The flights
                 // are settled, and the asking made again: the copy-back wrote
                 // title memory, which other copies of it must see.
-                if behind && stale_under_flights(runs) {
+                if behind && stale_under_flights(runs, &summaries) {
                     let settling = std::time::Instant::now();
                     self.settle(&mut submitted, WHY_STALE);
                     settled += settling.elapsed();
@@ -11430,10 +12237,14 @@ impl Host {
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
         // Where groups of `lists` end ([`Host::send_groups`]), and per run
-        // the group its list is in.
+        // the group its list is in (allocated only when a list ends at a write).
+        let track_groups = late && runs.iter().any(|r| r.ends_at_write());
         let mut ends: Vec<usize> = Vec::new();
-        let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
-        let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
+        let mut groups_of: Vec<usize> = if track_groups { Vec::with_capacity(runs.len()) } else { Vec::new() };
+        let any_waits = PLANNED.with(|p| {
+            let p = p.borrow();
+            !p.is_empty() && p.values().any(|v| matches!(v, Planned::Wait(..)))
+        });
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
@@ -11463,6 +12274,7 @@ impl Host {
             }
             let had_deferred = list.run_deferred(&mut batch);
             crate::submitzones::to(crate::submitzones::Place::Preludes);
+            #[cfg(feature = "diagnostics")]
             firsts.push(lists.len());
             let repeat = list.repeat();
             if repeat.again
@@ -11507,9 +12319,11 @@ impl Host {
             // A list that ends at a bottom-of-pipe value write a queue may
             // wait for ends a group: the fence is signalled behind it, and
             // the write counts from there, not from the end of the flight.
-            groups_of.push(ends.len());
-            if late && list.ends_at_write() {
-                ends.push(lists.len());
+            if track_groups {
+                groups_of.push(ends.len());
+                if list.ends_at_write() {
+                    ends.push(lists.len());
+                }
             }
         }
         // Copies of the textures the title reads by raw address
@@ -11616,7 +12430,7 @@ impl Host {
         // graphics queue ahead of them.
         crate::sparse::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
-        let back = declared_writes(runs);
+        let back = declared_writes(runs, &summaries);
         let card = self.card_before(runs, &back, flown);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
@@ -11630,7 +12444,7 @@ impl Host {
         let touch = if late {
             let from = submitted[queue];
             if own {
-                let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
+                let t = Box::new(Touch::of_with_summaries(runs, Some(&summaries), card.as_ref(), &noted, from));
                 if queue == crate::queues::GRAPHICS {
                     self.graphics_lists(&t, floor);
                 } else {
@@ -11639,7 +12453,7 @@ impl Host {
                 Some(FlightTouch::Ready(t))
             } else if queue == crate::queues::GRAPHICS {
                 if self.has_flights(crate::queues::COMPUTE, floor) {
-                    let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
+                    let t = Box::new(Touch::of_with_summaries(runs, Some(&summaries), card.as_ref(), &noted, from));
                     self.graphics_lists(&t, floor);
                     Some(FlightTouch::Ready(t))
                 } else {
@@ -11650,7 +12464,7 @@ impl Host {
                     })
                 }
             } else if self.has_flights(crate::queues::GRAPHICS, floor) {
-                let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
+                let t = Box::new(Touch::of_with_summaries(runs, Some(&summaries), card.as_ref(), &noted, from));
                 self.compute_lists(&t, after[crate::queues::GRAPHICS], floor, setup);
                 Some(FlightTouch::Ready(t))
             } else {
@@ -11692,23 +12506,33 @@ impl Host {
             let mut closed: Vec<Closed> = Vec::new();
             let mut backs: Vec<(usize, usize)> = Vec::new();
             let mut writes: Vec<(usize, crate::queue::Written, usize, u64)> = Vec::new();
-            for (&list, &group) in runs.iter().zip(&groups_of) {
-                for (copy, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                    let range = (*address, *address + *len);
-                    match closed
-                        .iter_mut()
-                        .find(|(c, _, f)| std::sync::Arc::ptr_eq(c, copy) && std::sync::Arc::ptr_eq(f, from))
-                    {
-                        Some((_, ranges, _)) => {
-                            if !ranges.contains(&range) {
-                                ranges.push(range);
+            for (idx, &list) in runs.iter().enumerate() {
+                if list.has_card_closed.load(Ordering::Relaxed) {
+                    for (copy, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                        let range = (*address, *address + *len);
+                        match closed
+                            .iter_mut()
+                            .find(|(c, _, f)| std::sync::Arc::ptr_eq(c, copy) && std::sync::Arc::ptr_eq(f, from))
+                        {
+                            Some((_, ranges, _)) => {
+                                if !ranges.contains(&range) {
+                                    ranges.push(range);
+                                }
                             }
+                            None => closed.push((copy.clone(), vec![range], from.clone())),
                         }
-                        None => closed.push((copy.clone(), vec![range], from.clone())),
                     }
                 }
+                let bits = list.summary_bits.load(Ordering::Acquire);
+                if bits & SUMMARY_CLOSED != 0 && bits & (SUMMARY_HAS_BACKS | SUMMARY_HAS_WRITES) == 0 {
+                    continue;
+                }
                 // Each write counts from the signal behind its list's group.
-                let mark = marks.get(group).copied().unwrap_or(fence);
+                let mark = if track_groups {
+                    marks.get(groups_of[idx]).copied().unwrap_or(fence)
+                } else {
+                    fence
+                };
                 let deferred = list.deferred();
                 for &(_, at, [row, rows, pitch]) in &deferred.backs {
                     if row > 0 && rows > 0 {
@@ -11858,6 +12682,7 @@ impl Host {
             }
             let _ = (i, started);
         }
+        #[cfg(feature = "diagnostics")]
         let _ = &firsts;
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::SeqCst);
@@ -12284,12 +13109,31 @@ impl HostList {
         times
     }
 
+    /// Returns the immutable summary built during [`HostList::close`], without
+    /// locking when the list has not been closed or recorded no deferred steps
+    /// or held copies.
+    fn closed_summary(&self) -> Option<std::sync::Arc<ClosedSummary>> {
+        let bits = self.summary_bits.load(Ordering::Acquire);
+        if bits & SUMMARY_CLOSED == 0 || bits & (SUMMARY_HAS_COPIES | SUMMARY_HAS_COPIES_HELD) == 0 {
+            return None;
+        }
+        self.closed_summary.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     pub(crate) fn close(&self) {
         crate::query::close(self);
-        self.card_budget_out();
-        // The fills held for the close (`crate::fillclose`), on the thread
-        // that closes the list.
-        self.deferred().at_close.run(true);
+        let (budget_zeroed, summary, mut bits) = {
+            let mut deferred = self.deferred();
+            let budget_zeroed = deferred.budget_zeroed;
+            // The fills held for the close (`crate::fillclose`), on the thread
+            // that closes the list.
+            deferred.at_close.run(true);
+            let (bits, summary) = deferred.build_summary();
+            (budget_zeroed, summary, bits)
+        };
+        if budget_zeroed {
+            self.card_budget_out_now();
+        }
         // After everything else the list records.
         self.own_back();
         crate::cardzones::close(self);
@@ -12314,6 +13158,19 @@ impl HostList {
             ));
         }
         self.closed_side(LEASE_LIST);
+        if !self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            bits |= SUMMARY_HAS_NAMED;
+        }
+        if !self.entries.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            bits |= SUMMARY_HAS_ENTRIES;
+        }
+        if !self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+            bits |= SUMMARY_HAS_CARD_READS;
+        }
+        if summary.is_some() {
+            *self.closed_summary.lock().unwrap_or_else(|e| e.into_inner()) = summary.map(std::sync::Arc::new);
+        }
+        self.summary_bits.store(bits | SUMMARY_CLOSED, Ordering::Release);
     }
 
     /// Opens the list for recording on one of this thread's allocators,
@@ -12349,13 +13206,14 @@ impl HostList {
     pub(crate) fn release(&self) {
         self.clear();
         *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None];
+        self.is_released.store(true, Ordering::Release);
     }
 
     /// Whether the list was given back ([`HostList::release`]) and not
     /// opened since: it holds nothing, and its allocator may have been
     /// reset, so it is not to be run.
     pub(crate) fn released(&self) -> bool {
-        self.leases.lock().unwrap_or_else(|e| e.into_inner())[LEASE_LIST].is_none()
+        self.is_released.load(Ordering::Acquire)
     }
 
     /// Opens `list` (this list, its prelude or its list behind: `side`, a
@@ -12365,10 +13223,15 @@ impl HostList {
     fn open_side(&self, side: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
         let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         leases[side] = None;
+        if side == LEASE_LIST {
+            self.is_released.store(true, Ordering::Release);
+            self.summary_bits.store(0, Ordering::Relaxed);
+        }
         let lease = crate::submitzones::host(|| crate::allocators::open(crate::allocators::DIRECT, list))?;
         leases[side] = Some(lease);
         if side == LEASE_LIST {
             self.dirty.store(true, Ordering::Relaxed);
+            self.is_released.store(false, Ordering::Release);
         }
         Ok(())
     }
@@ -12385,6 +13248,20 @@ impl HostList {
     fn clear(&self) {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
+        let prev_bits = self.summary_bits.swap(0, Ordering::AcqRel);
+        if prev_bits & (SUMMARY_HAS_COPIES | SUMMARY_HAS_COPIES_HELD) != 0 {
+            *self.closed_summary.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        self.ends_at_write_flag.store(false, Ordering::Relaxed);
+        if self.has_card_fills.swap(false, Ordering::Relaxed) {
+            self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if self.has_card_declared.swap(false, Ordering::Relaxed) {
+            self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if self.has_card_closed.swap(false, Ordering::Relaxed) {
+            self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         {
             let mut deferred = self.deferred();
             deferred.clear();
@@ -12549,6 +13426,10 @@ impl HostList {
     /// the layouts its barriers leave them in
     /// (`crate::resource::HostTexture::stated`).
     fn layouts_submitted(&self) {
+        let bits = self.summary_bits.load(Ordering::Acquire);
+        if bits & SUMMARY_CLOSED != 0 && bits & SUMMARY_HAS_ENTRIES == 0 {
+            return;
+        }
         for (copy, sub, layout) in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             copy.stated(*sub, *layout);
         }
@@ -12728,6 +13609,9 @@ impl HostList {
     /// fills done on the card ([`fill_late`]), if it has any. What it
     /// reads goes into `noted`.
     fn prelude(&self, noted: &mut PreludeNotes) -> Option<ID3D12CommandList> {
+        if !self.has_card_fills.swap(false, Ordering::AcqRel) {
+            return None;
+        }
         let _zone = larp_tracy::zone!("list prelude");
         let fills = std::mem::take(&mut *self.card_fills.lock().unwrap_or_else(|e| e.into_inner()));
         noted.read.extend(fills.iter().map(|(_, _, shadow, _, _)| std::sync::Arc::as_ptr(shadow) as usize));
@@ -12980,9 +13864,14 @@ impl HostList {
     /// [`HostList::run_deferred`] to avoid re-locking `self.deferred` after
     /// `at_close.run(false)`.
     fn skippable_after_steps(&self) -> bool {
-        !self.has_barrier.load(Ordering::Relaxed)
-            && !self.queries.has_work()
-            && self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        if self.has_barrier.load(Ordering::Relaxed) || self.queries.has_work() {
+            return false;
+        }
+        let bits = self.summary_bits.load(Ordering::Acquire);
+        if bits & SUMMARY_CLOSED != 0 {
+            return bits & SUMMARY_HAS_NAMED == 0;
+        }
+        self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     /// Notes a pipeline the list binds.
@@ -13117,6 +14006,7 @@ impl HostList {
             dest.writing(dst, len);
         }
         self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).push((dest.clone(), dst, len));
+        self.has_card_declared.store(true, Ordering::Relaxed);
         CARD_COPIES.with(|c| {
             c.borrow_mut().push(CardCopy {
                 src: source.clone(),
@@ -13231,6 +14121,10 @@ impl HostList {
     /// For `crate::copyback`: the textures the list moved into a write
     /// state since its reset, by resource, with their host copies.
     pub(crate) fn wrote(&self) -> Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)> {
+        let bits = self.summary_bits.load(Ordering::Acquire);
+        if bits & SUMMARY_CLOSED != 0 && bits & SUMMARY_HAS_WROTE == 0 {
+            return Vec::new();
+        }
         self.deferred().wrote.iter().map(|(&k, c)| (k, c.clone())).collect()
     }
 
@@ -13286,6 +14180,10 @@ impl HostList {
     /// For `crate::copyback`: the readback objects' ranges the list
     /// declared written since its reset ([`HostList::note_readback`]).
     pub(crate) fn readback_writes(&self) -> Vec<crate::copyback::readbacks::Writes> {
+        let bits = self.summary_bits.load(Ordering::Acquire);
+        if bits & SUMMARY_CLOSED != 0 && bits & SUMMARY_HAS_READBACKS == 0 {
+            return Vec::new();
+        }
         self.deferred().readbacks.clone()
     }
 
@@ -13303,6 +14201,8 @@ impl HostList {
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
     pub(crate) fn defer_write(&self, dst: *mut u8, what: crate::queue::Written, bytes: usize) {
         self.deferred().writes.push((dst as usize, what, bytes));
+        self.summary_bits
+            .fetch_or(SUMMARY_HAS_WRITES | SUMMARY_HAD_DEFERRED, Ordering::Release);
     }
 
     /// The list ends at a bottom-of-pipe value write a queue may wait for
@@ -13310,11 +14210,12 @@ impl HostList {
     /// fence behind it, and the write counts from that signal.
     pub(crate) fn end_at_write(&self) {
         self.deferred().ends_at_write = true;
+        self.ends_at_write_flag.store(true, Ordering::Release);
     }
 
     /// Whether [`HostList::end_at_write`] was said since the list's reset.
     pub(crate) fn ends_at_write(&self) -> bool {
-        self.deferred().ends_at_write
+        self.ends_at_write_flag.load(Ordering::Acquire)
     }
 
     /// A mapped upload buffer of `size` bytes, alive until the list is
@@ -13518,10 +14419,7 @@ impl HostList {
     /// Before the list closes, if this recording charged the card's copy
     /// of the budget: its notes on mesh records go to the mapped words
     /// (read at the next submission), and it goes back to common.
-    fn card_budget_out(&self) {
-        if !self.deferred().budget_zeroed {
-            return;
-        }
+    fn card_budget_out_now(&self) {
         let (Some(Some(card)), Some(Some((mapped, _)))) =
             (self.card_budget.get(), self.budget.get())
         else {
@@ -13623,7 +14521,15 @@ impl HostList {
     /// The buffer objects noted by [`HostList::note_open_use`] since the
     /// reset, taken (at the list's submission).
     pub(crate) fn take_open_uses(&self) -> Vec<std::sync::Arc<crate::bufobj::Object>> {
-        std::mem::take(&mut self.deferred().open_uses)
+        let bits = self.summary_bits.load(Ordering::Acquire);
+        if bits & SUMMARY_CLOSED != 0 && bits & SUMMARY_HAS_OPEN_USES == 0 {
+            return Vec::new();
+        }
+        let used = std::mem::take(&mut self.deferred().open_uses);
+        if bits & SUMMARY_CLOSED != 0 {
+            self.summary_bits.fetch_and(!SUMMARY_HAS_OPEN_USES, Ordering::AcqRel);
+        }
+        used
     }
 
     /// What the list's refreshes are at: its number and how often
@@ -13768,9 +14674,26 @@ impl HostList {
         let _zone = larp_tracy::zone!("steps of a list");
         #[cfg(feature = "diagnostics")]
         crate::texlevels::submitted(std::ptr::from_ref(self) as usize, started());
-        let had_deferred = {
-            let mut deferred = self.deferred();
-            let had_work = !(deferred.copies.is_empty()
+        // Diagnostics: the pass recorder's executions on the list get their
+        // submission (`crate::passrec`).
+        #[cfg(feature = "diagnostics")]
+        crate::passrec::submitted(self);
+        if self.has_card_declared.swap(false, Ordering::Relaxed) {
+            self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if self.has_card_closed.swap(false, Ordering::Relaxed) {
+            self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        let bits = self.summary_bits.load(Ordering::Acquire);
+        #[cfg(not(feature = "diagnostics"))]
+        if bits & SUMMARY_CLOSED != 0 && bits & SUMMARY_HAS_COPIES == 0 {
+            return bits & SUMMARY_HAD_DEFERRED != 0;
+        }
+        let mut deferred = self.deferred();
+        let had_deferred = if bits & SUMMARY_CLOSED != 0 {
+            bits & SUMMARY_HAD_DEFERRED != 0
+        } else {
+            !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
                 && deferred.copies_held.is_empty()
@@ -13778,33 +14701,25 @@ impl HostList {
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
-                && deferred.at_close.is_empty());
-            // Fills held for a close that did not come; with the check,
-            // those done at the close against their sources now.
-            deferred.at_close.run(false);
-            #[cfg(feature = "diagnostics")]
-            deferred.at_close.check();
-            // Diagnostics: the constants read in the heap view, as a fill
-            // done now would copy them.
-            #[cfg(feature = "diagnostics")]
-            deferred.heap_constants.take();
-            // Diagnostics, with the fed heap's check: what the list reads in
-            // the fed heap against what went up, before this submission's
-            // copies are sent.
-            #[cfg(feature = "diagnostics")]
-            deferred.fed_reads.check();
-            had_work
+                && deferred.at_close.is_empty())
         };
-        // Diagnostics: the pass recorder's executions on the list get their
-        // submission (`crate::passrec`).
-        #[cfg(feature = "diagnostics")]
-        crate::passrec::submitted(self);
-        self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        if !had_deferred {
-            return false;
+        if bits & SUMMARY_CLOSED == 0 {
+            // Fills held for a close that did not come.
+            deferred.at_close.run(false);
         }
-        for step in &self.deferred().copies {
+        // Diagnostics: fills done at close against their sources now,
+        // constants read in the heap view, and fed heap reads.
+        #[cfg(feature = "diagnostics")]
+        {
+            deferred.at_close.check();
+            deferred.heap_constants.take();
+            deferred.fed_reads.check();
+        }
+        if !had_deferred || deferred.copies.is_empty() {
+            return had_deferred;
+        }
+        let has_plan = PLANNED.with(|p| !p.borrow().is_empty());
+        for step in &deferred.copies {
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
                 use larp_tracy::location as at;
@@ -13837,10 +14752,13 @@ impl HostList {
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
                     // On the card, behind the flights ([`copy_late`]).
-                    if let Some((source, dest, extra)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
-                        Some(Planned::Copy(a, b, _, _, extra)) => Some((a.clone(), b.clone(), extra.clone())),
-                        _ => None,
-                    }) {
+                    if has_plan
+                        && let Some((source, dest, extra)) =
+                            PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
+                                Some(Planned::Copy(a, b, _, _, extra)) => Some((a.clone(), b.clone(), extra.clone())),
+                                _ => None,
+                            })
+                    {
                         self.copy_on_card(&source, &dest, dst, src, len, batch);
                         CARD_ORDER[0].fetch_add(1, Ordering::Relaxed);
                         CARD_ORDER[1].fetch_add(len as u64, Ordering::Relaxed);
@@ -13874,15 +14792,21 @@ impl HostList {
                     #[cfg(not(feature = "diagnostics"))]
                     let _ = made;
                     // On the card, in the list's prelude ([`fill_late`]).
-                    if let Some((shadow, chunk, at, from)) = PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
-                        Some(Planned::Fill(shadow, chunk, at, from, ..)) => Some((shadow.clone(), chunk.clone(), *at, *from)),
-                        _ => None,
-                    }) {
+                    if has_plan
+                        && let Some((shadow, chunk, at, from)) =
+                            PLANNED.with(|p| match p.borrow().get(&(step as *const Step as usize)) {
+                                Some(Planned::Fill(shadow, chunk, at, from, ..)) => {
+                                    Some((shadow.clone(), chunk.clone(), *at, *from))
+                                }
+                                _ => None,
+                            })
+                    {
                         // The title's bytes there first (the refresh leaves
                         // what the shaders are writing alone); they go up
                         // ahead of the lists.
                         batch.add(&shadow, src, len, Ask::sized(Who::Fill, len as u64));
                         self.card_fills.lock().unwrap_or_else(|e| e.into_inner()).push((chunk, at, shadow, from, len as u64));
+                        self.has_card_fills.store(true, Ordering::Release);
                         FILL_LATE[0].fetch_add(1, Ordering::Relaxed);
                         FILL_LATE[4].fetch_add(len as u64, Ordering::Relaxed);
                         #[cfg(feature = "diagnostics")]
@@ -13910,38 +14834,41 @@ impl HostList {
                     // bytes closed to this copy's refreshes first (the
                     // refresh leaves them as they are), until this flight
                     // lands.
-                    PLANNED.with(|p| {
-                        if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
-                            for (source, a, b) in pieces {
-                                if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
-                                    {
-                                        let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
-                                        shadow.closing(*a, b - a);
+                    if has_plan {
+                        PLANNED.with(|p| {
+                            if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
+                                for (source, a, b) in pieces {
+                                    if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
+                                        {
+                                            let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
+                                            shadow.closing(*a, b - a);
+                                        }
+                                        self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).push((
+                                            shadow.clone(),
+                                            *a,
+                                            b - a,
+                                            source.clone(),
+                                        ));
+                                        self.has_card_closed.store(true, Ordering::Relaxed);
+                                        CARD_COPIES.with(|c| {
+                                            c.borrow_mut().push(CardCopy {
+                                                src: source.clone(),
+                                                from,
+                                                dst: shadow.clone(),
+                                                to,
+                                                len: (b - a) as u64,
+                                            })
+                                        });
+                                        CARD_ORDER[4].fetch_add((b - a) as u64, Ordering::Relaxed);
                                     }
-                                    self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).push((
-                                        shadow.clone(),
-                                        *a,
-                                        b - a,
-                                        source.clone(),
-                                    ));
-                                    CARD_COPIES.with(|c| {
-                                        c.borrow_mut().push(CardCopy {
-                                            src: source.clone(),
-                                            from,
-                                            dst: shadow.clone(),
-                                            to,
-                                            len: (b - a) as u64,
-                                        })
-                                    });
-                                    CARD_ORDER[4].fetch_add((b - a) as u64, Ordering::Relaxed);
+                                }
+                                CARD_ORDER[3].fetch_add(1, Ordering::Relaxed);
+                                if !shadow.carded() {
+                                    CARD_ORDER[9].fetch_add(1, Ordering::Relaxed);
                                 }
                             }
-                            CARD_ORDER[3].fetch_add(1, Ordering::Relaxed);
-                            if !shadow.carded() {
-                                CARD_ORDER[9].fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                    });
+                        });
+                    }
                     batch.add(shadow, *address, *len, *ask);
                     continue;
                 }
@@ -20409,6 +21336,10 @@ pub(crate) mod pix_test_support {
             list,
             list7,
             deferred: Mutex::default(),
+            closed_summary: Mutex::default(),
+            summary_bits: std::sync::atomic::AtomicU32::new(0),
+            ends_at_write_flag: std::sync::atomic::AtomicBool::new(false),
+            is_released: std::sync::atomic::AtomicBool::new(true),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             scratch: Mutex::default(),
             named: Mutex::default(),
@@ -20436,8 +21367,11 @@ pub(crate) mod pix_test_support {
             repeat: std::sync::atomic::AtomicU8::new(0),
             hudless: std::sync::atomic::AtomicU64::new(0),
             card_fills: Mutex::default(),
+            has_card_fills: std::sync::atomic::AtomicBool::new(false),
             card_declared: Mutex::default(),
+            has_card_declared: std::sync::atomic::AtomicBool::new(false),
             card_closed: Mutex::default(),
+            has_card_closed: std::sync::atomic::AtomicBool::new(false),
             id: std::sync::atomic::AtomicU64::new(fresh_id()),
             refresh_epoch: std::sync::atomic::AtomicU64::new(0),
             _alive: Counted::new(),
@@ -20520,6 +21454,197 @@ pub(crate) mod pix_test_support {
 
         crate::query::reset(&host_list);
         assert!(host_list.skippable_after_steps());
+    }
+
+    #[test]
+    fn closed_summary_tracks_bounds_flags_and_post_close_defer_write() {
+        // 1. Empty closed list produces no ClosedSummary allocation and skips deferred locks.
+        let (empty, _log) = mock_host_list();
+        assert_eq!(empty.summary_bits.load(Ordering::Acquire), 0);
+        empty.close();
+        let bits = empty.summary_bits.load(Ordering::Acquire);
+        assert_ne!(bits & SUMMARY_CLOSED, 0);
+        assert_eq!(bits & SUMMARY_HAD_DEFERRED, 0);
+        assert!(empty.closed_summary().is_none());
+        assert!(empty.skippable_after_steps());
+        assert!(!empty.ends_at_write());
+        assert!(empty.wrote().is_empty());
+        assert!(empty.readback_writes().is_empty());
+        assert!(empty.take_open_uses().is_empty());
+
+        // Post-close `defer_write` (used by `list.rs` `end_at_write_with`) must flip
+        // `SUMMARY_HAS_WRITES | SUMMARY_HAD_DEFERRED` so `run_deferred` never skips the list.
+        let mut word = 0u64;
+        empty.defer_write(&raw mut word as *mut u8, crate::queue::Written::Value(7), 8);
+        let bits = empty.summary_bits.load(Ordering::Acquire);
+        assert_ne!(bits & SUMMARY_HAS_WRITES, 0);
+        assert_ne!(bits & SUMMARY_HAD_DEFERRED, 0);
+        let mut batch = Batch::default();
+        assert!(empty.run_deferred(&mut batch));
+
+        // 2. Non-empty closed list computes exact bounds, skips Step::Host in plan_items,
+        //    and preserves step pointers matching `deferred.copies`.
+        let (list, _log2) = mock_host_list();
+        list.defer_copy(0x2000 as *mut u8, 0x1000 as *const u8, 0x100, StepFrom::CopyRegion);
+        list.defer_copy(0x2400 as *mut u8, 0x1800 as *const u8, 0x40, StepFrom::CopyRegion);
+        list.defer_fill(0x9000 as *mut u8, 0x3000 as *const u8, 0x80, StepFrom::FillUpload);
+        list.defer_host(|| {});
+        list.defer_host_read(0x5000 as *const u8, 0x20, || {});
+        list.end_at_write();
+        list.close();
+
+        assert!(list.ends_at_write());
+        let summary = list.closed_summary().expect("closed list with steps must have summary");
+        assert!(!summary.has_run);
+        assert_eq!(summary.copy_dst_bounds, Some((0x2000, 0x2440)));
+        assert_eq!(summary.copy_src_bounds, Some((0x1000, 0x1840)));
+        assert_eq!(summary.fill_bounds, Some((0x3000, 0x3080)));
+        assert_eq!(summary.host_read_bounds, Some((0x5000, 0x5020)));
+        // 2 Copies + 1 Fill + 1 HostRead = 4 items (Step::Host omitted).
+        assert_eq!(summary.plan_items.len(), 4);
+        {
+            let deferred = list.deferred();
+            for item in &summary.plan_items {
+                let expected = &deferred.copies[item.step_idx] as *const Step as usize;
+                assert_eq!(item.at, expected);
+            }
+        }
+
+        // Bounding-span pre-filter rejects disjoint ranges and accepts overlapping ones.
+        assert!(!summary.may_touch(&[(0x0, 0x1000), (0x1840, 0x2000), (0x6000, 0x7000)], &[]));
+        assert!(summary.may_touch(&[(0x1050, 0x1060)], &[])); // copy src
+        assert!(summary.may_touch(&[(0x2410, 0x2420)], &[])); // copy dst
+        assert!(summary.may_touch(&[(0x3070, 0x3090)], &[])); // fill
+        assert!(summary.may_touch(&[(0x5000, 0x5004)], &[])); // host read
+
+        // `clear()` resets summary bits, summary handle, and atomic flags.
+        list.clear();
+        assert_eq!(list.summary_bits.load(Ordering::Acquire), 0);
+        assert!(list.closed_summary().is_none());
+        assert!(!list.ends_at_write());
+    }
+
+    #[test]
+    fn blocked_by_with_summaries_matches_reference_steps_and_precedence() {
+        PLANNED.with(|p| p.borrow_mut().clear());
+
+        let (read_list, _l1) = mock_host_list();
+        read_list.defer_copy(0x2000 as *mut u8, 0x1000 as *const u8, 0x100, StepFrom::CopyRegion);
+        read_list.defer_fill(0x9000 as *mut u8, 0x3000 as *const u8, 0x80, StepFrom::FillUpload);
+        read_list.defer_host_read(0x5000 as *const u8, 0x40, || {});
+        read_list.close();
+
+        let (run_list, _l2) = mock_host_list();
+        run_list.defer(|| {});
+        run_list.close();
+
+        let runs_read = [&read_list];
+        let sum_read = [read_list.closed_summary()];
+        let runs_both = [&read_list, &run_list];
+        let sum_both = [read_list.closed_summary(), run_list.closed_summary()];
+
+        // Disjoint: neither blocks.
+        let disjoint = [(0x8000usize, 0x8100usize)];
+        assert_eq!(blocked_by_with_summaries(&disjoint, &[], &runs_read, &sum_read, false), None);
+
+        // Overlapping Copy src / Fill / HostRead all report WHY_READ.
+        for written in [
+            [(0x1020usize, 0x1030usize)],
+            [(0x2080usize, 0x2090usize)],
+            [(0x3040usize, 0x3050usize)],
+            [(0x5010usize, 0x5020usize)],
+        ] {
+            let got = blocked_by_with_summaries(&written, &[], &runs_read, &sum_read, false);
+            let ref_res = blocked_by_steps(&written, &[], &read_list.deferred().copies).map(|(w, _)| w);
+            assert_eq!(got, Some(WHY_READ));
+            assert_eq!(got, ref_res);
+        }
+
+        // WHY_RUN takes precedence over an earlier list's WHY_READ.
+        let overlap = [(0x1020usize, 0x1030usize)];
+        assert_eq!(
+            blocked_by_with_summaries(&overlap, &[], &runs_both, &sum_both, false),
+            Some(WHY_RUN)
+        );
+        // Empty written range never blocks even with Step::Run.
+        assert_eq!(blocked_by_with_summaries(&[], &[], &runs_both, &sum_both, false), None);
+    }
+
+    #[test]
+    fn coalesce_tracker_enforces_hazards_setup_and_ends_at_write() {
+        let make_closed = || {
+            let (l, _log) = mock_host_list();
+            l.defer_host(|| {});
+            l.close();
+            l
+        };
+
+        // 1. Clean closed lists coalesce freely.
+        let (a, b) = (make_closed(), make_closed());
+        let mut tracker = CoalesceTracker::start_lists(&[&a]);
+        assert!(tracker.can_extend());
+        assert!(tracker.try_absorb_lists(&[&b]));
+        assert!(tracker.can_extend());
+
+        // 2. Unclosed list cannot extend or be absorbed.
+        let (unclosed, _lu) = mock_host_list();
+        assert!(!CoalesceTracker::start_lists(&[&unclosed]).can_extend());
+        assert!(!tracker.try_absorb_lists(&[&unclosed]));
+
+        // 3. `ends_at_write` in Run1 prevents extending; in Run2 absorbs once then stops extending.
+        let (end_list, _le) = mock_host_list();
+        end_list.end_at_write();
+        end_list.close();
+        assert!(!CoalesceTracker::start_lists(&[&end_list]).can_extend());
+        let mut t2 = CoalesceTracker::start_lists(&[&a]);
+        assert!(t2.try_absorb_lists(&[&end_list]));
+        assert!(!t2.can_extend());
+        assert!(!t2.try_absorb_lists(&[&b]));
+
+        // 4. `repeat.syncs` (setup) in Run2 is rejected when Run1 had no setup, allowed if Run1 did.
+        let setup_list = make_closed();
+        setup_list.mark(Repeat { syncs: true, again: false, worked: false });
+        let mut t_no_setup = CoalesceTracker::start_lists(&[&a]);
+        assert!(!t_no_setup.try_absorb_lists(&[&setup_list]));
+        let mut t_with_setup = CoalesceTracker::start_lists(&[&setup_list]);
+        assert!(t_with_setup.try_absorb_lists(&[&make_closed()]));
+        let setup_list2 = make_closed();
+        setup_list2.mark(Repeat { syncs: true, again: false, worked: false });
+        assert!(t_with_setup.try_absorb_lists(&[&setup_list2]));
+
+        // 5. `Step::Run` is rejected for coalescing.
+        let (run_step, _lr) = mock_host_list();
+        run_step.defer(|| {});
+        run_step.close();
+        assert!(!CoalesceTracker::start_lists(&[&run_step]).can_extend());
+        let mut t_clean = CoalesceTracker::start_lists(&[&a]);
+        assert!(!t_clean.try_absorb_lists(&[&run_step]));
+
+        // 6. GPU-write -> CPU-step hazard detection: overlapping Copy/Fill/HostRead rejected,
+        //    disjoint Fill allowed.
+        let mut t_writes = CoalesceTracker::start_lists(&[&a]);
+        join_ranges(&mut t_writes.written, [(0x4000, 0x4200)]);
+        join_copy_ranges(&mut t_writes.by_copy, [(0xAAA0, 0x4000, 0x4200)]);
+
+        let (hit_copy, _lc) = mock_host_list();
+        hit_copy.defer_copy(0x8000 as *mut u8, 0x4100 as *const u8, 0x40, StepFrom::CopyRegion);
+        hit_copy.close();
+        assert!(!t_writes.try_absorb_lists(&[&hit_copy]));
+
+        let (hit_fill, _lf) = mock_host_list();
+        hit_fill.defer_fill(0x9000 as *mut u8, 0x4180 as *const u8, 0x100, StepFrom::FillUpload);
+        hit_fill.close();
+        assert!(!t_writes.try_absorb_lists(&[&hit_fill]));
+
+        let (hit_host_read, _lhr) = mock_host_list();
+        hit_host_read.defer_host_read(0x4000 as *const u8, 0x10, || {});
+        hit_host_read.close();
+        assert!(!t_writes.try_absorb_lists(&[&hit_host_read]));
+
+        let (disjoint_fill, _ld) = mock_host_list();
+        disjoint_fill.defer_fill(0x9000 as *mut u8, 0x6000 as *const u8, 0x80, StepFrom::FillUpload);
+        disjoint_fill.close();
+        assert!(t_writes.try_absorb_lists(&[&disjoint_fill]));
     }
 }
 

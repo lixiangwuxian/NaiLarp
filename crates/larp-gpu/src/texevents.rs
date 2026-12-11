@@ -93,9 +93,9 @@
 //! held and installed under the lock afterwards, what was decided before
 //! decided again there ([`upload_then`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -812,10 +812,12 @@ struct Late {
     hosted: Arc<Hosted>,
     shape: Arc<Shape>,
     address: u64,
+    #[cfg(feature = "diagnostics")]
+    serial: u64,
     state: Mutex<Bytes>,
     /// Told when a read ends or the upload is dropped (a drain waits for a
-    /// read the texture thread is in).
-    settled: std::sync::Condvar,
+    /// read a texture worker is in).
+    settled: Condvar,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Late {}
@@ -836,8 +838,16 @@ enum Bytes {
 }
 
 impl Late {
-    fn new(hosted: Arc<Hosted>, shape: Arc<Shape>, address: u64) -> Arc<Late> {
-        Arc::new(Late { hosted, shape, address, state: Mutex::new(Bytes::Waiting), settled: std::sync::Condvar::new() })
+    fn new(hosted: Arc<Hosted>, shape: Arc<Shape>, address: u64, #[cfg(feature = "diagnostics")] serial: u64) -> Arc<Late> {
+        Arc::new(Late {
+            hosted,
+            shape,
+            address,
+            #[cfg(feature = "diagnostics")]
+            serial,
+            state: Mutex::new(Bytes::Waiting),
+            settled: Condvar::new(),
+        })
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, Bytes> {
@@ -845,14 +855,25 @@ impl Late {
     }
 }
 
-/// Reads and detiles `late`'s bytes unless that is done, being done by the
-/// other reader (a drain then waits for it) or of no use any more.
-/// `by_drain`: a drain reads what the texture thread has not reached; the
-/// texture thread leaves an upload over the upload bound to the drain.
+/// Reads and detiles `late`'s bytes unless that is done, being done by
+/// another reader (a drain with `wait_if_reading` waits for it) or of no use
+/// any more. `by_drain`: a drain reads what the texture workers have not
+/// reached; workers leave an upload over the upload bound to the drain.
 fn read_late(late: &Late, by_drain: bool) {
+    read_late_inner(late, by_drain, by_drain);
+}
+
+/// Cooperative drain fast pass: detiles `late` only if it is still
+/// `Bytes::Waiting`, returning immediately without blocking when a background
+/// texture worker is already detiling it (`Bytes::Reading`).
+fn try_read_waiting(late: &Late) {
+    read_late_inner(late, true, false);
+}
+
+fn read_late_inner(late: &Late, by_drain: bool, wait_if_reading: bool) {
     {
         let mut state = late.state();
-        while by_drain && matches!(*state, Bytes::Reading) {
+        while wait_if_reading && matches!(*state, Bytes::Reading) {
             state = late.settled.wait(state).unwrap_or_else(|e| e.into_inner());
         }
         if !matches!(*state, Bytes::Waiting) {
@@ -943,6 +964,11 @@ fn read_late(late: &Late, by_drain: bool) {
             if let Some(e) = r.entries.get_mut(&late.address)
                 && Arc::ptr_eq(&e.hosted, &late.hosted)
             {
+                #[cfg(feature = "diagnostics")]
+                if hash.is_some() && e.serial == late.serial {
+                    e.hash = hash;
+                }
+                #[cfg(not(feature = "diagnostics"))]
                 if hash.is_some() {
                     e.hash = hash;
                 }
@@ -956,28 +982,104 @@ fn read_late(late: &Late, by_drain: bool) {
     }
 }
 
-/// Hands `late` to the texture thread, started at the first one. Without
-/// the thread the drain reads it.
-fn send_late(late: &Arc<Late>) {
-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
-    let thread = THREAD.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
-        let work = move || {
-            crate::host::frame_thread();
-            for late in receive {
-                read_late(&late, false);
+/// Bounded worker count for background CPU texture detiling: 2–4 threads,
+/// scaled to a quarter of available hardware concurrency so streaming bursts
+/// stay ahead of `Host::submit` without oversubscribing recording threads.
+fn detile_worker_count_for(cpus: usize) -> usize {
+    (cpus / 4).clamp(2, 4)
+}
+
+fn detile_worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| detile_worker_count_for(n.get()))
+        .unwrap_or(2)
+}
+
+/// Shared FIFO work queue driving the background texture detiling worker pool
+/// without holding any global mutex while workers read/detile texture data.
+struct DetilePool<T> {
+    state: Mutex<(VecDeque<T>, bool)>,
+    ready: Condvar,
+}
+
+impl<T: Send + 'static> DetilePool<T> {
+    fn spawn(
+        workers: usize,
+        name_prefix: &str,
+        work: fn(T),
+    ) -> Option<(Arc<Self>, Vec<std::thread::JoinHandle<()>>)> {
+        let pool = Arc::new(DetilePool {
+            state: Mutex::new((VecDeque::new(), false)),
+            ready: Condvar::new(),
+        });
+        let mut handles = Vec::with_capacity(workers);
+        for i in 0..workers {
+            let shared = pool.clone();
+            let name = format!("{name_prefix}-{i}");
+            let spawn = std::thread::Builder::new().name(name).spawn(move || {
+                crate::host::frame_thread();
+                loop {
+                    let item = {
+                        let mut g = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(item) = g.0.pop_front() {
+                                break Some(item);
+                            }
+                            if g.1 {
+                                break None;
+                            }
+                            g = shared.ready.wait(g).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    let Some(item) = item else { break };
+                    work(item);
+                }
+            });
+            match spawn {
+                Ok(h) => handles.push(h),
+                Err(e) => {
+                    tracing::warn!("texture events: failed to spawn worker {i}: {e}");
+                }
             }
-        };
-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
-            Ok(_) => Some(Mutex::new(send)),
-            Err(e) => {
-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
+        }
+        if handles.is_empty() {
+            return None;
+        }
+        Some((pool, handles))
+    }
+
+    fn push(&self, item: T) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.0.push_back(item);
+        drop(g);
+        self.ready.notify_one();
+    }
+
+    #[cfg(test)]
+    fn close(&self) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        g.1 = true;
+        drop(g);
+        self.ready.notify_all();
+    }
+}
+
+/// Hands `late` to the background texture detiling worker pool, started at the
+/// first one. Without any worker thread the drain reads it.
+fn send_late(late: &Arc<Late>) {
+    static POOL: OnceLock<Option<Arc<DetilePool<Arc<Late>>>>> = OnceLock::new();
+    let pool = POOL.get_or_init(|| {
+        let count = detile_worker_count();
+        match DetilePool::spawn(count, "larp-textures", |late: Arc<Late>| read_late(&late, false)) {
+            Some((pool, _handles)) => Some(pool),
+            None => {
+                tracing::warn!("texture events: no texture worker threads, the drains read the textures' bytes");
                 None
             }
         }
     });
-    if let Some(send) = thread {
-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
+    if let Some(pool) = pool {
+        pool.push(late.clone());
     }
 }
 
@@ -1373,7 +1475,7 @@ pub(crate) fn placed(view: &View) {
     let frame = crate::frame::current();
     #[cfg(feature = "diagnostics")]
     let chain = if check_on() { crate::writers::title_chain() } else { Default::default() };
-    with_registry(|r| {
+    let late = with_registry(|r| {
         if !refilled {
             hosted.enter();
             let replaced = r.entries.insert(
@@ -1414,11 +1516,15 @@ pub(crate) fn placed(view: &View) {
         }
         // Under the registry's lock: the queue's order is the registry's.
         hosted.queued.fetch_add(1, Relaxed);
-        let late = Late::new(hosted, shape, address);
+        let late = Late::new(hosted, shape, address, #[cfg(feature = "diagnostics")] serial);
         with_queue(|q| q.uploads.push(Pending { late: late.clone(), frame }));
+        late
+    });
+    drop(_one);
+    {
         let _zone = larp_tracy::zone!("texture events: the placement handed to the reader");
         send_late(&late);
-    });
+    }
     #[cfg(not(feature = "diagnostics"))]
     let _ = others;
     #[cfg(feature = "diagnostics")]
@@ -2713,7 +2819,13 @@ pub(crate) fn ours(at: usize, len: usize) {
                     e.hosted.queued.fetch_add(1, Relaxed);
                     // (Read at the drain, after the write.)
                     q.uploads.push(Pending {
-                        late: Late::new(e.hosted.clone(), e.shape.clone(), a),
+                        late: Late::new(
+                            e.hosted.clone(),
+                            e.shape.clone(),
+                            a,
+                            #[cfg(feature = "diagnostics")]
+                            e.serial,
+                        ),
                         frame: crate::frame::current(),
                     });
                 }
@@ -3658,29 +3770,49 @@ pub(crate) fn take() -> Option<Drained> {
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
     // Every upload that waits has its bytes before it leaves the queue,
-    // where a release of its memory still finds it: the drain reads those
-    // the texture thread has not reached, and waits for the one it is in.
+    // where a release of its memory still finds it: the fast path takes an
+    // empty or already-detiled queue in a single lock; otherwise the drain
+    // helps detile remaining `Waiting` uploads from the back while background
+    // workers finish the front in parallel, then waits for any `Reading` item.
+    enum Poll {
+        Empty,
+        Ready(Vec<Pending>, Vec<u64>, Vec<(u64, Arc<Hosted>)>),
+        Unread(Vec<Arc<Late>>),
+    }
     let (pending, mirrors, unbind) = loop {
-        let unread: Vec<Arc<Late>> = with_queue(|q| {
-            let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
-            q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
-        });
-        for late in &unread {
-            read_late(late, true);
-        }
-        let taken = with_queue(|q| {
-            if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
-                return None;
-            }
+        let polled = with_queue(|q| {
             if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
-                return Some(None);
+                return Poll::Empty;
+            }
+            let unread: Vec<Arc<Late>> = q
+                .uploads
+                .iter()
+                .filter(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading))
+                .map(|p| p.late.clone())
+                .collect();
+            if !unread.is_empty() {
+                return Poll::Unread(unread);
             }
             q.bytes = 0;
-            Some(Some((std::mem::take(&mut q.uploads), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
+            Poll::Ready(
+                std::mem::take(&mut q.uploads),
+                std::mem::take(&mut q.mirrors),
+                std::mem::take(&mut q.unbind),
+            )
         });
-        match taken {
-            Some(taken) => break taken?,
-            None => continue,
+        match polled {
+            Poll::Empty => return None,
+            Poll::Ready(pending, mirrors, unbind) => break (pending, mirrors, unbind),
+            Poll::Unread(unread) => {
+                // Help from the back so we don't collide with workers pulling from the front.
+                for late in unread.iter().rev() {
+                    try_read_waiting(late);
+                }
+                // Wait for any in-progress worker reads and pick up anything left `Waiting` by `BOUND`.
+                for late in &unread {
+                    read_late(late, true);
+                }
+            }
         }
     };
     add(DRAINS, 1);
@@ -4954,5 +5086,128 @@ mod slots_showing_batch_tests {
         let slots = collect_slots_showing(&[0x1000, 0x9999, 0x2000, 0x1000], &by_address);
         assert_eq!(slots, vec![11, 12, 13]);
         assert!(collect_slots_showing(&[], &by_address).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod detile_pool_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    use super::{DetilePool, detile_worker_count_for};
+
+    #[test]
+    fn detile_worker_count_clamps_between_two_and_four() {
+        assert_eq!(detile_worker_count_for(1), 2);
+        assert_eq!(detile_worker_count_for(4), 2);
+        assert_eq!(detile_worker_count_for(8), 2);
+        assert_eq!(detile_worker_count_for(12), 3);
+        assert_eq!(detile_worker_count_for(16), 4);
+        assert_eq!(detile_worker_count_for(32), 4);
+        assert_eq!(detile_worker_count_for(64), 4);
+    }
+
+    #[test]
+    fn detile_pool_processes_items_exactly_once_preserves_order_and_respects_drops() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum State {
+            Waiting,
+            Reading,
+            Read(usize),
+            Dropped,
+        }
+
+        struct Job {
+            id: usize,
+            state: Mutex<State>,
+            settled: Condvar,
+            runs: AtomicUsize,
+        }
+
+        fn process(job: &Job, wait_if_reading: bool) {
+            {
+                let mut s = job.state.lock().unwrap();
+                while wait_if_reading && matches!(*s, State::Reading) {
+                    s = job.settled.wait(s).unwrap();
+                }
+                if !matches!(*s, State::Waiting) {
+                    return;
+                }
+                *s = State::Reading;
+            }
+            // Simulate CPU detiling outside any lock.
+            job.runs.fetch_add(1, Ordering::Relaxed);
+            let value = job.id.wrapping_mul(2654435761) ^ 0xA5A5;
+            let mut s = job.state.lock().unwrap();
+            if matches!(*s, State::Reading) {
+                *s = State::Read(value);
+            }
+            drop(s);
+            job.settled.notify_all();
+        }
+
+        fn worker_fn(job: Arc<Job>) {
+            process(&job, false);
+        }
+
+        let (pool, handles) = DetilePool::spawn(4, "test-tex", worker_fn).expect("spawn worker pool");
+
+        let count = 96usize;
+        let jobs: Vec<Arc<Job>> = (0..count)
+            .map(|id| {
+                Arc::new(Job {
+                    id,
+                    state: Mutex::new(State::Waiting),
+                    settled: Condvar::new(),
+                    runs: AtomicUsize::new(0),
+                })
+            })
+            .collect();
+
+        // Mark every 7th item dropped concurrently while submitting, mirroring `release()`.
+        for job in &jobs {
+            pool.push(Arc::clone(job));
+            if job.id % 7 == 0 {
+                let mut s = job.state.lock().unwrap();
+                *s = State::Dropped;
+                drop(s);
+                job.settled.notify_all();
+            }
+        }
+
+        // Cooperative drain mirrors `take()`: help from the back without blocking on `Reading`,
+        // then wait for every in-flight worker read, then collect results in exact FIFO order.
+        for job in jobs.iter().rev() {
+            process(job, false);
+        }
+        for job in &jobs {
+            process(job, true);
+        }
+
+        let mut drained = Vec::with_capacity(count);
+        for job in &jobs {
+            let state = *job.state.lock().unwrap();
+            let runs = job.runs.load(Ordering::Relaxed);
+            if job.id % 7 == 0 {
+                assert_eq!(state, State::Dropped, "dropped job {} must never become Read", job.id);
+                assert!(runs <= 1, "dropped job {} ran {} times", job.id, runs);
+                drained.push((job.id, None));
+            } else {
+                let expected = job.id.wrapping_mul(2654435761) ^ 0xA5A5;
+                assert_eq!(state, State::Read(expected), "job {} result mismatch", job.id);
+                assert_eq!(runs, 1, "live job {} must be detiled exactly once", job.id);
+                drained.push((job.id, Some(expected)));
+            }
+        }
+
+        // Verify strict FIFO event order across all drained entries.
+        for (idx, (id, _)) in drained.iter().enumerate() {
+            assert_eq!(*id, idx);
+        }
+
+        pool.close();
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }
