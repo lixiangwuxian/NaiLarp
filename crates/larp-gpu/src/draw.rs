@@ -40,7 +40,7 @@ enum Root {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct VertexView {
     address: u64,
     size: u32,
@@ -48,7 +48,7 @@ pub(crate) struct VertexView {
 }
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct IndexView {
     address: u64,
     size: u32,
@@ -401,6 +401,12 @@ pub(crate) struct State {
     /// descriptors since.
     target_views: Vec<crate::descriptor::RtvRecord>,
     depth_view: Option<crate::descriptor::RtvRecord>,
+    /// Last `OMSetRenderTargets` binding emitted on the host list:
+    /// `(title_resource, host_copy_ptr, RtvKey)` per bound RTV and
+    /// `Option<(title_resource, host_copy_ptr, DsvKey)>` for the DSV.
+    bound_rtvs: Vec<(usize, usize, crate::host::RtvKey)>,
+    bound_dsv: Option<(usize, usize, crate::host::DsvKey)>,
+    bound_targets_valid: bool,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     /// Reused output for the HUD's projected scissors; avoids one Vec allocation per draw.
@@ -495,6 +501,13 @@ pub(crate) struct State {
     scratch: Scratch,
     /// Host copies the list's draws found by address ([`Memo`]).
     memo: Memo,
+    /// Non-owned buffer ranges already sent to `HostList::defer_refresh` /
+    /// `defer_exact` since `list.refresh_key()` last changed.
+    refreshed: RefreshedMemo,
+    /// Per-list draw and dispatch counts accumulated without atomic contention
+    /// and flushed to [`DRAWN`] / [`DISPATCHED`] on list close, cut, clear, or drop.
+    local_drawn: u64,
+    local_dispatched: u64,
     /// What the host list's vertex buffers and its index buffer were recorded
     /// from ([`InputKey`]); none: the next draw that reads them records them.
     input_vertex: Option<InputKey>,
@@ -605,10 +618,15 @@ impl Memo {
         }
     }
 
-    /// The copy `crate::shadow::find(address, len)` gives now: kept, or
-    /// found and kept.
+    /// The copy `crate::shadow::find(address, len)` gives now, borrowed
+    /// directly from the fed heap or the memo slot without `Arc` refcount churn.
     #[track_caller]
-    fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+    fn find_ref(
+        &mut self,
+        address: u64,
+        len: u64,
+        asker: Asker,
+    ) -> Option<&std::sync::Arc<crate::shadow::Shadow>> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(not(feature = "diagnostics"))]
@@ -633,7 +651,7 @@ impl Memo {
                     fresh.as_ref().map(|f| (f, address, len)),
                 );
             }
-            return Some(fed.clone());
+            return Some(fed);
         }
         // Before the find: a change it does not see moves the count after.
         let seq = crate::descriptor::stage::seq();
@@ -648,10 +666,8 @@ impl Memo {
         }
         let h = (address ^ address >> 17 ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let i = (h >> 58) as usize % MEMO_SLOTS;
-        if let Some((a, l, shadow)) = &self.slots[i]
-            && *a == address
-            && *l == len
-        {
+        if matches!(&self.slots[i], Some((a, l, _)) if *a == address && *l == len) {
+            let (_, _, shadow) = self.slots[i].as_ref().unwrap();
             #[cfg(feature = "diagnostics")]
             {
                 drawstat::add(drawstat::RESOLVED_MEMO, 1);
@@ -668,7 +684,7 @@ impl Memo {
                 );
             }
             shadow.used_again();
-            return Some(shadow.clone());
+            return Some(shadow);
         }
         #[cfg(feature = "diagnostics")]
         drawstat::add(
@@ -678,14 +694,66 @@ impl Memo {
             },
             1,
         );
-        let found = crate::shadow::find(address, len);
-        if let Some(shadow) = &found {
-            if self.slots[i].is_none() {
-                self.filled += 1;
-            }
-            self.slots[i] = Some((address, len, shadow.clone()));
+        let found = crate::shadow::find(address, len)?;
+        if self.slots[i].is_none() {
+            self.filled += 1;
         }
-        found
+        let (_, _, stored) = self.slots[i].insert((address, len, found));
+        Some(stored)
+    }
+
+    /// The copy `crate::shadow::find(address, len)` gives now, owned.
+    #[track_caller]
+    fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+        self.find_ref(address, len, asker).cloned()
+    }
+}
+
+/// Slots of a [`RefreshedMemo`].
+const REFRESHED_MEMO_SLOTS: usize = 64;
+
+/// Direct-mapped cache of non-owned `(shadow_ptr, address, len_or_exact)`
+/// refreshes already recorded on the active [`HostList`] since its
+/// `refresh_key()` last changed, avoiding repeated `HostList::deferred` mutex
+/// locks on repeated root view binds within one list.
+struct RefreshedMemo {
+    key: (u64, u64),
+    slots: [(usize, usize, usize); REFRESHED_MEMO_SLOTS],
+}
+
+impl Default for RefreshedMemo {
+    fn default() -> Self {
+        Self {
+            key: (0, 0),
+            slots: [(0, 0, 0); REFRESHED_MEMO_SLOTS],
+        }
+    }
+}
+
+impl RefreshedMemo {
+    fn clear(&mut self) {
+        self.key = (0, 0);
+    }
+
+    /// Returns `true` if `(ptr, address, len_tag)` is not known to have been
+    /// deferred since `list_key` began, recording it in the memo.
+    #[inline]
+    fn needs(&mut self, list_key: (u64, u64), ptr: usize, address: usize, len_tag: usize) -> bool {
+        if self.key != list_key {
+            self.slots.fill((0, 0, 0));
+            self.key = list_key;
+        }
+        let h = ((ptr as u64)
+            ^ (address as u64).rotate_left(17)
+            ^ (len_tag as u64).rotate_left(37))
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let i = (h >> 58) as usize;
+        let entry = (ptr, address, len_tag);
+        if self.slots[i] == entry {
+            return false;
+        }
+        self.slots[i] = entry;
+        true
     }
 }
 
@@ -774,8 +842,11 @@ struct Scratch {
     /// constants.
     addresses: Vec<u64>,
     constants: Vec<u32>,
-    /// [`State::set_targets`]: the host's render target views.
+    /// [`State::set_targets`]: the host's render target views and temporary
+    /// parsed records / keys for equality diffing.
     rtvs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    target_views: Vec<crate::descriptor::RtvRecord>,
+    rtv_keys: Vec<(usize, usize, crate::host::RtvKey)>,
     /// [`State::table_lists`]: the words of the stage's own lists, where
     /// the stage reads each table's list, and the entries one table
     /// selects.
@@ -787,12 +858,25 @@ struct Scratch {
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected } = self;
+        let Scratch {
+            values,
+            made,
+            addresses,
+            constants,
+            rtvs,
+            target_views,
+            rtv_keys,
+            words,
+            starts,
+            selected,
+        } = self;
         values.reuse();
         made.reuse();
         addresses.reuse();
         constants.reuse();
         rtvs.reuse();
+        target_views.reuse();
+        rtv_keys.reuse();
         words.reuse();
         starts.reuse();
         selected.reuse();
@@ -820,6 +904,7 @@ static UPLOAD_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 impl Drop for State {
     fn drop(&mut self) {
+        self.flush_counts();
         for &(heap, first, n) in &self.dynamic {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -827,6 +912,18 @@ impl Drop for State {
 }
 
 impl State {
+    /// Flushes this list's local draw and dispatch counts to the global
+    /// [`DRAWN`] and [`DISPATCHED`] counters once per list instead of per draw.
+    pub(crate) fn flush_counts(&mut self) {
+        if self.local_drawn != 0 {
+            DRAWN.fetch_add(self.local_drawn, Ordering::Relaxed);
+            self.local_drawn = 0;
+        }
+        if self.local_dispatched != 0 {
+            DISPATCHED.fetch_add(self.local_dispatched, Ordering::Relaxed);
+            self.local_dispatched = 0;
+        }
+    }
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its lists and root views took, and what those slots
     /// show, are given back, not kept until the title resets the list.
@@ -1548,7 +1645,7 @@ fn table_constants(
     // copies). The ask for its refresh moves no bytes: the submission reads
     // it as the list's read of that memory.
     if crate::heapfeed::holds(address, u64::from(size))
-        && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
+        && let Some(shadow) = memo.find_ref(address, u64::from(size), Asker::Constants)
         && shadow.fed()
     {
         if let Some(units) = host.heap_view(address, size) {
@@ -1624,17 +1721,17 @@ fn table_constants(
     };
     if crate::host::late()
         && crate::host::flights_write(address as usize, address as usize + size as usize)
-        && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
+        && let Some(shadow) = memo.find_ref(address, u64::from(size), Asker::Constants)
         && !shadow.writes_stay()
-        && crate::host::flights_write_only(&shadow, address as usize, address as usize + size as usize)
-        && let Some(at) = on_card(&shadow, 0)
+        && crate::host::flights_write_only(shadow, address as usize, address as usize + size as usize)
+        && let Some(at) = on_card(shadow, 0)
     {
         return Some(at);
     }
     if (crate::regions::owned(address as usize, size as usize) || crate::pieces::holds(address, u64::from(size)))
-        && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
+        && let Some(shadow) = memo.find_ref(address, u64::from(size), Asker::Constants)
         && shadow.owned()
-        && let Some(at) = on_card(&shadow, 3)
+        && let Some(at) = on_card(shadow, 3)
     {
         return Some(at);
     }
@@ -2102,13 +2199,19 @@ pub(crate) fn dispatched() -> u64 {
 /// (cut at their buffer's end).
 ///
 /// `size`: what the engine's setter stored for the view (0: nothing).
-fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Option<u64> {
+fn root_view(
+    list: &HostList,
+    memo: &mut Memo,
+    refreshed: &mut RefreshedMemo,
+    address: u64,
+    size: u64,
+) -> Option<u64> {
     // A root view at a null address: a buffer of zeros, what a null view
     // reads, and no copy of the memory from 0 on.
     if crate::shadow::in_null_page(address) {
         return crate::shadow::zeros();
     }
-    let shadow = memo.find(address, 1, Asker::RootCbv)?;
+    let shadow = memo.find_ref(address, 1, Asker::RootCbv)?;
     let left = shadow.left(address);
     #[cfg(feature = "diagnostics")]
     crate::copystat::ROOT_WINDOW_REACH.note(shadow.window(), size, left);
@@ -2117,14 +2220,23 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
     // Who asks: with the engine's size, it is what the reader may read.
     let ask = if size != 0 { Ask::sized(Who::RootCbv, size) } else { Ask::sizeless(Who::RootCbv) };
     if gpu % 256 == 0 {
-        shadow.refresh(list, address, len, ask);
+        if shadow.only_held()
+            || refreshed.needs(
+                list.refresh_key(),
+                std::sync::Arc::as_ptr(shadow) as usize,
+                address as usize,
+                len as usize,
+            )
+        {
+            shadow.refresh(list, address, len, ask);
+        }
         return Some(gpu);
     }
     // Memory the GPU owns: from its host copy, on the card where the list
     // stands.
     if shadow.owned() {
         shadow.refresh(list, address, len, ask);
-        if let Some(gpu) = list.card_constants(&shadow, address, len) {
+        if let Some(gpu) = list.card_constants(shadow, address, len) {
             crate::host::CARD_CONSTANTS[6].fetch_add(1, Ordering::Relaxed);
             return Some(gpu);
         }
@@ -2136,16 +2248,16 @@ fn root_view(list: &HostList, memo: &mut Memo, address: u64, size: u64) -> Optio
 }
 
 /// The user-data dword `USER_VIEW_BIAS` of the root view at `slot` of
-/// `roots`: the bytes it begins past 16 in the host copy `find` gives for
-/// its address (`State::root_uav`, `State::root_srv`), or in a block
-/// of `blocks` the list handed out (on 16 bytes in title memory and in the
-/// list's upload memory alike).
+/// `roots`: the bytes it begins past 16 in the host copy whose offset
+/// `offset_of` gives for its address (`State::root_uav`, `State::root_srv`),
+/// or in a block of `blocks` the list handed out (on 16 bytes in title memory
+/// and in the list's upload memory alike).
 /// shortcut: found again here, not taken from the list's slot.
 fn view_bias(
     roots: &[Root],
     blocks: &[UploadBlock],
     slot: u8,
-    find: impl FnOnce(u64) -> Option<std::sync::Arc<crate::shadow::Shadow>>,
+    offset_of: impl FnOnce(u64) -> Option<u64>,
 ) -> u32 {
     let Some(&Root::View(address, _)) = roots.get(usize::from(slot)) else {
         return 0;
@@ -2153,11 +2265,7 @@ fn view_bias(
     if blocks.iter().any(|b| b.start <= address && address - b.start < b.len) {
         return (address & 15) as u32;
     }
-    find(address).map_or(0, |s| {
-        // SAFETY: a live buffer.
-        let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-        ((s.gpu(address) - base) & 15) as u32
-    })
+    offset_of(address).map_or(0, |offset| (offset & 15) as u32)
 }
 
 /// Brings a root shader resource view at `address` in `shadow` up to date
@@ -2165,7 +2273,14 @@ fn view_bias(
 /// that many bytes, copied whole at submission with nothing asked of the
 /// guards (`Shadow::refresh_exact`); without one `len` bytes from there,
 /// as root views always were. Counted either way (diagnostics).
-fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, size: u64, len: u64) {
+fn refresh_root_srv(
+    list: &HostList,
+    refreshed: &mut RefreshedMemo,
+    shadow: &std::sync::Arc<crate::shadow::Shadow>,
+    address: u64,
+    size: u64,
+    len: u64,
+) {
     let left = shadow.left(address);
     if size != 0 {
         let len = size.min(left);
@@ -2174,12 +2289,31 @@ fn refresh_root_srv(list: &HostList, shadow: &std::sync::Arc<crate::shadow::Shad
             crate::rootsize::used(false, address, size, len, left);
             crate::finals::view_bound(address as usize, len as usize);
         }
-        shadow.refresh_exact(list, address, len, Ask::sized(Who::RootSrvSized, size));
+        if shadow.only_held()
+            || refreshed.needs(
+                list.refresh_key(),
+                std::sync::Arc::as_ptr(shadow) as usize,
+                address as usize,
+                (len as usize) | (1usize << 63),
+            )
+        {
+            shadow.refresh_exact(list, address, len, Ask::sized(Who::RootSrvSized, size));
+        }
         return;
     }
     #[cfg(feature = "diagnostics")]
     crate::rootsize::used(false, address, size, len, left);
-    shadow.refresh(list, address, len, Ask::sizeless(Who::RootSrv));
+    let len = len.min(left);
+    if shadow.only_held()
+        || refreshed.needs(
+            list.refresh_key(),
+            std::sync::Arc::as_ptr(shadow) as usize,
+            address as usize,
+            len as usize,
+        )
+    {
+        shadow.refresh(list, address, len, Ask::sizeless(Who::RootSrv));
+    }
 }
 
 /// Binds host address `gpu` as the root SRV at `param`, or with none the
@@ -2577,6 +2711,7 @@ impl State {
     /// copies, goes after the slots).
     pub(crate) fn clear(&mut self) {
         use crate::host::Reuse;
+        self.flush_counts();
         let State {
             hud_radar_group,
             pipeline,
@@ -2597,6 +2732,9 @@ impl State {
             targets_set,
             target_views,
             depth_view,
+            bound_rtvs,
+            bound_dsv,
+            bound_targets_valid,
             viewports,
             scissors,
             hud_scissors,
@@ -2631,6 +2769,9 @@ impl State {
             part,
             scratch,
             memo,
+            refreshed,
+            local_drawn,
+            local_dispatched,
             input_vertex,
             input_index,
             input_copies,
@@ -2658,6 +2799,9 @@ impl State {
         *targets_set = false;
         target_views.reuse();
         *depth_view = None;
+        bound_rtvs.reuse();
+        *bound_dsv = None;
+        *bound_targets_valid = false;
         viewports.reuse();
         scissors.reuse();
         hud_scissors.reuse();
@@ -2702,6 +2846,9 @@ impl State {
         *part = 0;
         scratch.clear();
         memo.clear();
+        refreshed.clear();
+        *local_drawn = 0;
+        *local_dispatched = 0;
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
@@ -2950,29 +3097,118 @@ impl State {
     }
 
     pub(crate) fn set_vertex_buffers(&mut self, start: u32, views: &[VertexView]) {
-        self.input_vertex = None;
+        let mut changed = false;
         for (i, v) in views.iter().enumerate() {
-            if let Some(slot) = self.vertex.get_mut(start as usize + i) {
+            if let Some(slot) = self.vertex.get_mut(start as usize + i)
+                && *slot != *v
+            {
                 *slot = *v;
+                changed = true;
             }
+        }
+        if changed {
+            self.input_vertex = None;
         }
     }
 
     pub(crate) fn clear_vertex_buffers(&mut self, start: u32, count: u32) {
-        self.input_vertex = None;
+        let mut changed = false;
+        let empty = VertexView::default();
         for slot in self.vertex.iter_mut().skip(start as usize).take(count as usize) {
-            *slot = VertexView::default();
+            if *slot != empty {
+                *slot = empty;
+                changed = true;
+            }
+        }
+        if changed {
+            self.input_vertex = None;
         }
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
-        self.input_index = None;
-        self.index = view.copied().unwrap_or_default();
+        let next = view.copied().unwrap_or_default();
+        if self.index != next {
+            self.index = next;
+            self.input_index = None;
+        }
     }
 
-    /// Render targets and depth, set on the host list at once.
+    /// Returns whether the currently bound render targets and depth target on
+    /// the host list already match `(rtv_keys, dsv_key)`.
+    #[inline]
+    fn targets_unchanged(
+        &self,
+        rtv_keys: &[(usize, usize, crate::host::RtvKey)],
+        dsv_key: Option<(usize, usize, crate::host::DsvKey)>,
+    ) -> bool {
+        self.targets_set
+            && self.bound_targets_valid
+            && self.bound_rtvs.as_slice() == rtv_keys
+            && self.bound_dsv == dsv_key
+    }
+
+    /// Render targets and depth, set on the host list at once (skipped when
+    /// the resolved target resources and view descriptions match the active
+    /// binding on the host list).
     pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
         if crate::host::host().is_none() {
+            return;
+        }
+        let mut new_views = std::mem::take(&mut self.scratch.target_views);
+        new_views.clear();
+        for &h in handles {
+            match crate::descriptor::rtv_record(h) {
+                Some(record) => new_views.push(record),
+                None => once!(
+                    handle = format_args!("{h:#x}"),
+                    "render target: no recorded view"
+                ),
+            }
+        }
+        let new_depth = crate::descriptor::dsv_record(depth);
+        if new_depth.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
+            crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
+        }
+        let mut new_rtv_keys = std::mem::take(&mut self.scratch.rtv_keys);
+        new_rtv_keys.clear();
+        for record in &new_views {
+            let desc = record.desc();
+            match crate::resource::host_copy_ref(record.resource) {
+                Some(copy) => {
+                    new_rtv_keys.push((
+                        record.resource as usize,
+                        std::sync::Arc::as_ptr(copy) as usize,
+                        crate::host::RtvKey::from_desc(desc.as_ref()),
+                    ));
+                }
+                None => {
+                    if let Some(d) = desc.filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0) {
+                        new_rtv_keys.push((
+                            record.resource as usize,
+                            0,
+                            crate::host::RtvKey::from_desc(Some(&d)),
+                        ));
+                    }
+                }
+            }
+        }
+        let new_dsv_key = new_depth.and_then(|record| {
+            let copy = crate::resource::host_copy_ref(record.resource)?;
+            let desc = record.depth_desc();
+            Some((
+                record.resource as usize,
+                std::sync::Arc::as_ptr(copy) as usize,
+                crate::host::DsvKey::from_desc(desc.as_ref()),
+            ))
+        });
+        if self.targets_unchanged(&new_rtv_keys, new_dsv_key) {
+            if self.target_handles.as_slice() != handles {
+                self.target_handles.clear();
+                self.target_handles.extend_from_slice(handles);
+            }
+            self.depth_handle = depth;
+            self.scratch.target_views = new_views;
+            self.scratch.rtv_keys = new_rtv_keys;
             return;
         }
         self.target_handles.clear();
@@ -2980,19 +3216,10 @@ impl State {
         self.depth_handle = depth;
         self.targets_set = true;
         self.target_views.clear();
-        for &h in handles {
-            match crate::descriptor::rtv_record(h) {
-                Some(record) => self.target_views.push(record),
-                None => once!(
-                    handle = format_args!("{h:#x}"),
-                    "render target: no recorded view"
-                ),
-            }
-        }
-        self.depth_view = crate::descriptor::dsv_record(depth);
-        if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
-            crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
-        }
+        self.target_views.extend_from_slice(&new_views);
+        self.depth_view = new_depth;
+        self.scratch.target_views = new_views;
+        self.scratch.rtv_keys = new_rtv_keys;
         self.targets_viewed(list);
     }
 
@@ -3006,41 +3233,59 @@ impl State {
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         self.targets_noted = None;
         self.targets.clear();
+        self.bound_rtvs.clear();
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
         for record in &self.target_views {
-            let Some(texture) = crate::resource::host_resource(record.resource) else {
+            let desc = record.desc();
+            let Some(copy) = crate::resource::host_copy_ref(record.resource) else {
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move
                 // into it and the pixel shader's outputs reach the wrong
                 // targets.
                 // shortcut: a view without a description or a format has no
                 // null view to stand for it and is left out, as before.
-                let null = record
-                    .desc()
-                    .filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
+                let null = desc.filter(|d| d.Format.0 != 0 && d.ViewDimension.0 != 0);
                 if let Some(desc) = null {
+                    self.bound_rtvs.push((
+                        record.resource as usize,
+                        0,
+                        crate::host::RtvKey::from_desc(Some(&desc)),
+                    ));
                     rtvs.push(host.rtv(rtvs.len() as u32, None, Some(&desc)));
                 }
                 continue;
             };
             self.targets.push(record.resource as usize);
+            self.bound_rtvs.push((
+                record.resource as usize,
+                std::sync::Arc::as_ptr(copy) as usize,
+                crate::host::RtvKey::from_desc(desc.as_ref()),
+            ));
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref()));
+            rtvs.push(host.rtv_of(rtvs.len() as u32, copy, desc.as_ref()));
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
+        self.bound_dsv = None;
         let dsv = self.depth_view.and_then(|record| {
-            let texture = crate::resource::host_resource(record.resource)?;
+            let copy = crate::resource::host_copy_ref(record.resource)?;
+            let desc = record.depth_desc();
             self.depth = record.resource as usize;
-            self.depth_state = depth_state(texture, record.depth_desc().as_ref());
+            self.depth_state = depth_state(&copy.texture, desc.as_ref());
+            self.bound_dsv = Some((
+                record.resource as usize,
+                std::sync::Arc::as_ptr(copy) as usize,
+                crate::host::DsvKey::from_desc(desc.as_ref()),
+            ));
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            Some(host.dsv(texture, record.depth_desc().as_ref()))
+            Some(host.dsv_of(copy, desc.as_ref()))
         });
+        self.bound_targets_valid = true;
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
-        // SAFETY: an open list; the views were just made.
+        // SAFETY: an open list; the views are persistent pool entries or fresh scratch slots.
         unsafe {
             list.list.OMSetRenderTargets(
                 rtvs.len() as u32,
@@ -3165,6 +3410,7 @@ impl State {
     /// them stay: the parts before the cut have not run yet, and they are
     /// given back when the title's list has run or is reset.
     pub(crate) fn replay(&mut self, list: &HostList) {
+        self.flush_counts();
         self.mark_used();
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
@@ -3191,6 +3437,9 @@ impl State {
         if self.targets_set {
             self.targets_viewed(list);
         } else {
+            self.bound_rtvs.clear();
+            self.bound_dsv = None;
+            self.bound_targets_valid = false;
             // The title set none: none of ours stays set (the depth target
             // of the pass that draws a twin into its depth plane).
             // SAFETY: an open list.
@@ -3288,7 +3537,7 @@ impl State {
             // ([`view_bias`]; a bind takes it with the list's memo,
             // `State::bind`.)
             return view_bias(self.roots_ref(compute), &self.upload_blocks, slot, |a| {
-                crate::descriptor::host::find_in_list(a, 1)
+                crate::descriptor::host::find_in_list(a, 1).map(|s| s.offset(a))
             });
         }
         if kind.wrapping_sub(larp_shader::emit::sites::USER_RTAS) < u32::from(larp_shader::emit::sites::RTAS_VIEWS) {
@@ -3616,8 +3865,7 @@ impl State {
             self.host_pipeline = p.pso.as_raw() as usize;
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
+            list.keep2(&p.pso, &p.root);
         }
         for stage in &p.stages {
             let t = stage.translated();
@@ -3702,7 +3950,7 @@ impl State {
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
                         let roots = if compute { &self.compute } else { &self.graphics };
                         values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
-                            self.memo.find(a, 1, Asker::ViewBias)
+                            self.memo.find_ref(a, 1, Asker::ViewBias).map(|s| s.offset(a))
                         });
                         continue;
                     }
@@ -3811,7 +4059,7 @@ impl State {
                         .upload_view(list, address)
                         .map(|(_, _, gpu, _)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
-                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
+                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, &mut self.refreshed, address, size)) else {
                         continue;
                     };
                     // SAFETY: an open list; the address is in live memory.
@@ -3893,11 +4141,20 @@ impl State {
             }
             Some(s)
         };
-        let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>| {
+        let ready = |a: u64, s: &std::sync::Arc<crate::shadow::Shadow>, refreshed: &mut RefreshedMemo| {
             let len = s.left(a);
             #[cfg(feature = "diagnostics")]
             crate::rootsize::used(true, a, 0, len, s.left(a));
-            s.refresh(list, a, len, Ask::sizeless(Who::RootUav));
+            if s.only_held()
+                || refreshed.needs(
+                    list.refresh_key(),
+                    std::sync::Arc::as_ptr(s) as usize,
+                    a as usize,
+                    len as usize,
+                )
+            {
+                s.refresh(list, a, len, Ask::sizeless(Who::RootUav));
+            }
             if writes {
                 s.gpu_writes(list, a, len);
             }
@@ -3911,44 +4168,42 @@ impl State {
             return false;
         };
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0), 0);
-        let (index, shadow) = match self.root_uav_slots.get(&key) {
-            Some((index, shadow)) => (*index, address.zip(shadow.clone())),
-            None => {
-                let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1) else {
-                    return false;
-                };
-                #[cfg(feature = "diagnostics")]
-                crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS, 1);
-                self.dynamic.push((key.0, index, 1));
-                if let Some((a, s)) = &shadow {
-                    // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                    let offset = s.gpu(*a) - base;
-                    // Raw views start on 16 bytes: from the 16 bytes
-                    // below, and the shader adds the rest to its offsets
-                    // (`larp_shader::emit::USER_VIEW_BIAS`).
-                    let bias = offset & 15;
-                    let len = s.left(*a);
-                    host.raw_uav_at(index, &s.buffer, offset - bias, len + bias);
-                }
-                if shadow.is_none() {
-                    host.null_raw_uav_at(index);
-                    #[cfg(feature = "diagnostics")]
-                    if let Some(a) = address {
-                        use crate::descriptor::host::buffer_null as w;
-                        crate::nullviews::path(crate::nullviews::PATH_ROOT);
-                        crate::nullviews::made_null(if crate::shadow::find(a, 1).is_some() { w::NOT_WRITABLE } else { w::NO_COPY });
-                    }
-                }
-                self.root_uav_slots
-                    .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
-                (index, shadow)
+        let index = if let Some((index, shadow)) = self.root_uav_slots.get(&key) {
+            if let (Some(a), Some(s)) = (address, shadow.as_ref()) {
+                ready(a, s, &mut self.refreshed);
             }
+            *index
+        } else {
+            let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
+            let Some(index) = host.dynamic(1) else {
+                return false;
+            };
+            #[cfg(feature = "diagnostics")]
+            crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS, 1);
+            self.dynamic.push((key.0, index, 1));
+            if let Some((a, s)) = &shadow {
+                let offset = s.offset(*a);
+                // Raw views start on 16 bytes: from the 16 bytes
+                // below, and the shader adds the rest to its offsets
+                // (`larp_shader::emit::USER_VIEW_BIAS`).
+                let bias = offset & 15;
+                let len = s.left(*a);
+                host.raw_uav_at(index, &s.buffer, offset - bias, len + bias);
+                ready(*a, s, &mut self.refreshed);
+            }
+            if shadow.is_none() {
+                host.null_raw_uav_at(index);
+                #[cfg(feature = "diagnostics")]
+                if let Some(a) = address {
+                    use crate::descriptor::host::buffer_null as w;
+                    crate::nullviews::path(crate::nullviews::PATH_ROOT);
+                    crate::nullviews::made_null(if crate::shadow::find(a, 1).is_some() { w::NOT_WRITABLE } else { w::NO_COPY });
+                }
+            }
+            self.root_uav_slots
+                .insert(key, (index, shadow.map(|(_, s)| s)));
+            index
         };
-        if let Some((a, s)) = &shadow {
-            ready(*a, s);
-        }
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe { self.sent.set(list, compute, param, Arg::Table, handle.ptr) };
@@ -3994,7 +4249,7 @@ impl State {
             };
             (gpu, offset)
         } else {
-            let Some(s) = self.memo.find(address, 1, Asker::RootSrv) else {
+            let Some(s) = self.memo.find_ref(address, 1, Asker::RootSrv) else {
                 #[cfg(feature = "diagnostics")]
                 null(buffer_null::NO_COPY);
                 return None;
@@ -4002,10 +4257,8 @@ impl State {
             let left = s.left(address);
             #[cfg(feature = "diagnostics")]
             crate::copystat::ROOT_WINDOW_REACH.note(s.window(), size, left);
-            refresh_root_srv(list, &s, address, size, left);
-            // SAFETY: a live buffer.
-            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-            (s.gpu(address), s.gpu(address) - base)
+            refresh_root_srv(list, &mut self.refreshed, s, address, size, left);
+            (s.gpu(address), s.offset(address))
         };
         match (biased, offset & 15) {
             (true, bias) => Some(gpu - bias),
@@ -4559,7 +4812,7 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        self.local_dispatched += 1;
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -4704,10 +4957,8 @@ impl State {
         // A host copy at a title address: its buffer and the address's
         // offset there.
         let copy_at = |s: &crate::shadow::Shadow, address: u64| -> (ID3D12Resource, u64, String, u64) {
-            // SAFETY: a live buffer.
-            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
             let what = format!("copy {} {}", s.id(), s.placement());
-            (s.buffer.clone(), s.gpu(address) - base, what, s.left(address))
+            (s.buffer.clone(), s.offset(address), what, s.left(address))
         };
         // A buffer view's host bytes: the copy the slot's making finds.
         let buffer_view = |view: &View| -> Option<(u64, u64, Host)> {
@@ -5357,32 +5608,28 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, false, true)
-            && match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
-                    #[cfg(feature = "diagnostics")]
-                    list.note_op(|| self.op_text(format!("mesh {x}"), false));
-                    #[cfg(not(feature = "diagnostics"))]
-                    list.note_program(|| self.program_text("mesh"));
-                    #[cfg(feature = "diagnostics")]
-                    self.draw_bytes(list, None);
-                    #[cfg(feature = "diagnostics")]
-                    let cells = self.cells_before(list);
-                    #[cfg(feature = "diagnostics")]
-                    let recorded = self.record_before(list, false, || format!("mesh {x}"));
-                    // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x, 1, 1) };
-                    #[cfg(feature = "diagnostics")]
-                    crate::passrec::after(list, recorded);
-                    #[cfg(feature = "diagnostics")]
-                    self.cells_after(list, cells);
-                    #[cfg(feature = "diagnostics")]
-                    self.note_views(list, false, None);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
-                    true
-                }
-                Err(_) => false,
-            };
+        let ran = self.prepare_for(list, false, true);
+        if ran {
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| self.op_text(format!("mesh {x}"), false));
+            #[cfg(not(feature = "diagnostics"))]
+            list.note_program(|| self.program_text("mesh"));
+            #[cfg(feature = "diagnostics")]
+            self.draw_bytes(list, None);
+            #[cfg(feature = "diagnostics")]
+            let cells = self.cells_before(list);
+            #[cfg(feature = "diagnostics")]
+            let recorded = self.record_before(list, false, || format!("mesh {x}"));
+            // SAFETY: an open list with everything set; `list7` inherits `ID3D12GraphicsCommandList6`.
+            unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            #[cfg(feature = "diagnostics")]
+            crate::passrec::after(list, recorded);
+            #[cfg(feature = "diagnostics")]
+            self.cells_after(list, cells);
+            #[cfg(feature = "diagnostics")]
+            self.note_views(list, false, None);
+            self.local_drawn += 1;
+        }
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -6790,7 +7037,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.local_drawn += 1;
         }
         self.queried(list, ran);
         if !ran {
@@ -6836,7 +7083,7 @@ impl State {
             return None;
         }
         let &[target] = self.targets.as_slice() else { return None };
-        let resource = crate::resource::host_copy_made(target as This)?;
+        let resource = crate::resource::host_copy_made_ref(target as This)?;
         // SAFETY: the shared host copy remains live for this query.
         let desc = unsafe { resource.texture.GetDesc() };
         let [viewport] = self.viewports.as_slice() else { return None };
@@ -6867,7 +7114,7 @@ impl State {
             }
             let Root::Table(table) = self.roots_ref(false).first()? else { return None };
             let View::Shader(source, _) = crate::descriptor::view(*table)? else { return None };
-            let source = crate::resource::host_copy_made(source as This)?;
+            let source = crate::resource::host_copy_made_ref(source as This)?;
             // SAFETY: the shared host copy remains live for this query.
             let source = unsafe { source.texture.GetDesc() };
             // The isolated radar surface observed in the retail Series X capture.
@@ -7090,7 +7337,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.local_drawn += 1;
         }
         self.queried(list, ran);
         if !ran {
@@ -7322,9 +7569,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            self.local_dispatched += 1;
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            self.local_drawn += 1;
         }
         true
     }
@@ -8939,5 +9186,156 @@ mod table_word_tests {
 
         // A table containing only shift-0 slots and BYTES_IN_HEAP words reports no packed shifts.
         assert!(!has_packed_shift(&[0, 123, 999_999, heap_word]));
+    }
+}
+
+#[cfg(test)]
+mod recording_state_tests {
+    use super::{IndexView, RefreshedMemo, State, VertexView, dispatched, drawn};
+    use crate::host::{DsvKey, RtvKey};
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+
+    #[test]
+    fn vertex_and_index_buffer_diffing_preserves_and_invalidates_input_keys() {
+        let mut state = State::default();
+        let vb0 = VertexView { address: 0x1000, size: 256, stride: 16 };
+        let vb1 = VertexView { address: 0x2000, size: 512, stride: 32 };
+        let key = ((1, 0), 7, 3, 0b11);
+
+        state.set_vertex_buffers(0, &[vb0, vb1]);
+        state.input_vertex = Some(key);
+        // Re-setting identical views preserves cached input_vertex.
+        state.set_vertex_buffers(0, &[vb0, vb1]);
+        assert_eq!(state.input_vertex, Some(key));
+
+        // Clearing an already-empty range preserves input_vertex.
+        state.clear_vertex_buffers(2, 4);
+        assert_eq!(state.input_vertex, Some(key));
+
+        // Changing one slot invalidates input_vertex.
+        let vb1_alt = VertexView { address: 0x3000, size: 512, stride: 32 };
+        state.set_vertex_buffers(1, &[vb1_alt]);
+        assert_eq!(state.input_vertex, None);
+
+        // Clearing a non-empty slot invalidates input_vertex.
+        state.input_vertex = Some(key);
+        state.clear_vertex_buffers(0, 1);
+        assert_eq!(state.input_vertex, None);
+
+        let ib = IndexView { address: 0x4000, size: 128, format: 57 };
+        let ib_key = ((1, 0), 7, 3, 0);
+        state.set_index_buffer(Some(&ib));
+        state.input_index = Some(ib_key);
+        state.set_index_buffer(Some(&ib));
+        assert_eq!(state.input_index, Some(ib_key));
+        state.set_index_buffer(None);
+        assert_eq!(state.input_index, None);
+
+        // Clearing the state resets vertex/index bindings and cached keys.
+        state.set_vertex_buffers(0, &[vb0]);
+        state.set_index_buffer(Some(&ib));
+        state.input_vertex = Some(key);
+        state.input_index = Some(ib_key);
+        state.clear();
+        assert_eq!(state.input_vertex, None);
+        assert_eq!(state.input_index, None);
+        assert_eq!(state.vertex[0], VertexView::default());
+        assert_eq!(state.index, IndexView::default());
+    }
+
+    #[test]
+    fn targets_unchanged_diffing_and_clear_reset() {
+        let mut state = State::default();
+        let rtv_key = RtvKey::from_desc(Some(&D3D12_RENDER_TARGET_VIEW_DESC {
+            Format: DXGI_FORMAT(28),
+            ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_RENDER_TARGET_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_RTV { MipSlice: 0, PlaneSlice: 0 },
+            },
+        }));
+        let dsv_write = DsvKey::from_desc(Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: DXGI_FORMAT(40),
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+            Flags: D3D12_DSV_FLAG_NONE,
+            Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_DSV { MipSlice: 0 },
+            },
+        }));
+        let dsv_read = DsvKey::from_desc(Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: DXGI_FORMAT(40),
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+            Flags: D3D12_DSV_FLAG_READ_ONLY_DEPTH,
+            Anonymous: D3D12_DEPTH_STENCIL_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_DSV { MipSlice: 0 },
+            },
+        }));
+
+        let rtvs = [(0x1000usize, 0xAAAAusize, rtv_key)];
+        let dsv = Some((0x2000usize, 0xBBBBusize, dsv_write));
+
+        // Before targets_set / bound_targets_valid, nothing counts as unchanged.
+        assert!(!state.targets_unchanged(&rtvs, dsv));
+
+        state.targets_set = true;
+        state.bound_targets_valid = true;
+        state.bound_rtvs.extend_from_slice(&rtvs);
+        state.bound_dsv = dsv;
+
+        assert!(state.targets_unchanged(&rtvs, dsv));
+        // Host texture pointer change (e.g. freed + reallocated at same title address) must miss.
+        assert!(!state.targets_unchanged(&[(0x1000, 0xCCCC, rtv_key)], dsv));
+        // Depth read-only flag change must miss.
+        assert!(!state.targets_unchanged(&rtvs, Some((0x2000, 0xBBBB, dsv_read))));
+
+        // State::clear invalidates the target binding cache cleanly.
+        state.clear();
+        assert!(!state.targets_set);
+        assert!(!state.bound_targets_valid);
+        assert!(!state.targets_unchanged(&rtvs, dsv));
+    }
+
+    #[test]
+    fn refreshed_memo_deduplicates_until_refresh_key_changes() {
+        let mut memo = RefreshedMemo::default();
+        let key1 = (10, 0);
+        assert!(memo.needs(key1, 0x1000, 0x2000, 256));
+        assert!(!memo.needs(key1, 0x1000, 0x2000, 256));
+        // Exact-tagged refresh uses a distinct key from plain refresh.
+        assert!(memo.needs(key1, 0x1000, 0x2000, 256 | (1usize << 63)));
+        assert!(!memo.needs(key1, 0x1000, 0x2000, 256 | (1usize << 63)));
+        // Bumping refresh_epoch invalidates all cached entries.
+        let key2 = (10, 1);
+        assert!(memo.needs(key2, 0x1000, 0x2000, 256));
+        // Clearing resets the memo.
+        memo.clear();
+        assert!(memo.needs(key2, 0x1000, 0x2000, 256));
+    }
+
+    #[test]
+    fn local_draw_and_dispatch_counts_flush_on_close_clear_and_drop() {
+        let mut state = State::default();
+        let d0 = drawn();
+        let p0 = dispatched();
+
+        state.local_drawn += 7;
+        state.local_dispatched += 3;
+        // Not yet visible globally until flush.
+        assert_eq!(state.local_drawn, 7);
+        assert_eq!(state.local_dispatched, 3);
+
+        state.flush_counts();
+        assert_eq!(state.local_drawn, 0);
+        assert_eq!(state.local_dispatched, 0);
+        assert!(drawn() >= d0 + 7);
+        assert!(dispatched() >= p0 + 3);
+
+        let d1 = drawn();
+        let p1 = dispatched();
+        state.local_drawn += 5;
+        state.local_dispatched += 2;
+        drop(state);
+        assert!(drawn() >= d1 + 5);
+        assert!(dispatched() >= p1 + 2);
     }
 }
