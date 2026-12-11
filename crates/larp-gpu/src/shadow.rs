@@ -124,6 +124,9 @@ pub(crate) struct Shadow {
     /// up to it at its making and at each range the title announces
     /// written; what shaders write stays in it.
     fed: bool,
+    /// Whether this copy incremented `SMALL[0]` at creation (keeps `Drop`
+    /// accounting exact even if the VRAM-scaled cap tier initializes later).
+    small_counted: bool,
     /// Of the fed heap: the host heap `buffer` is placed over, for buffers
     /// of the same bytes on another element grid ([`Shadow::on_element`]).
     lines: Option<Lines>,
@@ -269,6 +272,70 @@ const CARD_LEAST: u64 = 1 << 20;
 /// counted: a copy shaders write takes its size twice).
 const CARD_MOST: u64 = 1024 << 20;
 
+/// Adapter-scaled VRAM residency caps for mirrored card copies and
+/// card-mapped loose windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CardCaps {
+    card_least: u64,
+    card_most: u64,
+    window_mapped_most: u64,
+}
+
+const DEFAULT_CARD_CAPS: CardCaps = CardCaps {
+    card_least: CARD_LEAST,
+    card_most: CARD_MOST,
+    window_mapped_most: WINDOW_MAPPED_MOST,
+};
+
+/// Selects residency caps from the adapter's reported DXGI VRAM budget:
+/// - `<= 12 GiB` (or unknown budget `< 14 GiB`): exact conservative defaults
+///   (`1 MiB` / `1 GiB` / `4 GiB`).
+/// - `16 GiB` tier (`14 GiB..22 GiB` DXGI budget): `512 KiB` / `2 GiB` / `6 GiB`.
+/// - `24–32 GiB` tier (`>= 22 GiB` DXGI budget): `256 KiB` / `4 GiB` / `8 GiB`.
+///
+/// Actual allocations still obey `cardmem::may_place` (`<= 80%` of budget) and
+/// `host::host_ram_ok()`.
+fn card_caps_for(budget: Option<u64>) -> CardCaps {
+    match budget {
+        Some(b) if b >= 22 << 30 => CardCaps {
+            card_least: 256 << 10,
+            card_most: 4096 << 20,
+            window_mapped_most: 8192 << 20,
+        },
+        Some(b) if b >= 14 << 30 => CardCaps {
+            card_least: 512 << 10,
+            card_most: 2048 << 20,
+            window_mapped_most: 6144 << 20,
+        },
+        _ => DEFAULT_CARD_CAPS,
+    }
+}
+
+/// Latched residency caps for the run (derived once from the first DXGI budget
+/// observed so threshold fluctuations mid-run cannot oscillate tier choices).
+fn card_caps() -> CardCaps {
+    static LATCHED: std::sync::OnceLock<CardCaps> = std::sync::OnceLock::new();
+    if let Some(&caps) = LATCHED.get() {
+        return caps;
+    }
+    match crate::cardmem::figures() {
+        Some(f) => *LATCHED.get_or_init(|| {
+            let caps = card_caps_for(Some(f.budget));
+            if caps != DEFAULT_CARD_CAPS {
+                tracing::info!(
+                    budget_mb = f.budget >> 20,
+                    card_least_kb = caps.card_least >> 10,
+                    card_most_mb = caps.card_most >> 20,
+                    window_mapped_most_mb = caps.window_mapped_most >> 20,
+                    "host copies: scaled card residency caps for high-VRAM adapter"
+                );
+            }
+            caps
+        }),
+        None => DEFAULT_CARD_CAPS,
+    }
+}
+
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -316,7 +383,8 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    let caps = card_caps();
+    let (least, most) = (caps.card_least, caps.card_most);
     if size < least || size >= 1 << 30 {
         return None;
     }
@@ -432,7 +500,8 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
     let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+    let most = card_caps().window_mapped_most;
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > most {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
@@ -790,22 +859,74 @@ fn merge_piece(now: &[u8], was: &[u8], title: &mut [u8], at: usize, runs: &mut V
 /// stays) is a run every few bytes ([`STORED`] counts them). The bytes
 /// stored; the runs not wholly stored (title memory not writable there,
 /// `crate::host::write_mapped`) are added to `failed`, in order.
+/// Yields non-empty runs coalesced only where consecutive runs touch or overlap
+/// (`next_a <= cur_end`). Strictly NEVER merges across an unchanged gap (`next_a > cur_end`)
+/// so concurrent title CPU writes between runs can never be overwritten.
+fn for_coalesced_runs(runs: &[(usize, usize)], mut emit: impl FnMut(usize, usize)) {
+    let mut cur: Option<(usize, usize)> = None;
+    for &(a, n) in runs {
+        if n == 0 {
+            continue;
+        }
+        let end = a.saturating_add(n);
+        match cur {
+            Some((ca, cend)) if a <= cend => cur = Some((ca, cend.max(end))),
+            Some((ca, cend)) => {
+                emit(ca, cend - ca);
+                cur = Some((a, end));
+            }
+            None => cur = Some((a, end)),
+        }
+    }
+    if let Some((ca, cend)) = cur {
+        emit(ca, cend - ca);
+    }
+}
+
+/// Whether `[at, at + len)` lies inside a title heap committed whole as
+/// `PAGE_READWRITE` for the run and not subject to `wcdemand` page decommits,
+/// allowing in-place `safecopy::copy_known` stores under `watch::our_write`
+/// (with `write_mapped` fallback) instead of per-run `NtWriteVirtualMemory`.
+fn can_write_in_place(at: usize, len: usize) -> bool {
+    crate::regions::in_committed_heap(at, len)
+        && (!crate::wcdemand::is_active() || !crate::regions::meets_wc_heap(at, len))
+}
+
 fn store_runs(start: usize, bytes: &[u8], runs: &[(usize, usize)], failed: &mut Vec<(usize, usize)>) -> usize {
-    let (Some(&(first, _)), Some(&(last, n))) = (runs.first(), runs.last()) else {
+    let (mut first, mut cover_end) = (usize::MAX, 0usize);
+    for &(a, n) in runs {
+        if n > 0 {
+            first = first.min(a);
+            cover_end = cover_end.max(a.saturating_add(n));
+        }
+    }
+    if first >= cover_end {
         return 0;
-    };
+    }
+    let cover_len = cover_end - first;
+    let direct = can_write_in_place(start + first, cover_len);
     let mut stored = 0;
-    crate::watch::our_write(start + first, last + n - first, || {
-        for &(a, n) in runs {
-            if crate::host::write_mapped((start + a) as *mut u8, bytes[a..a + n].as_ptr(), n) {
+    #[cfg(feature = "diagnostics")]
+    let mut emitted = 0usize;
+    crate::watch::our_write(start + first, cover_len, || {
+        for_coalesced_runs(runs, |a, n| {
+            #[cfg(feature = "diagnostics")]
+            {
+                emitted += 1;
+            }
+            let dst = (start + a) as *mut u8;
+            let src = bytes[a..a + n].as_ptr();
+            let ok = (direct && crate::safecopy::copy_known(src, dst, n))
+                || crate::host::write_mapped(dst, src, n);
+            if ok {
                 stored += n;
             } else {
                 failed.push((a, n));
             }
-        }
+        });
     });
     #[cfg(feature = "diagnostics")]
-    for (count, v) in STORED.iter().zip([1, runs.len(), last + n - first, stored]) {
+    for (count, v) in STORED.iter().zip([1, emitted, cover_len, stored]) {
         count.fetch_add(v as u64, Ordering::Relaxed);
     }
     stored
@@ -1651,7 +1772,7 @@ impl Drop for Shadow {
                 TAKEN_LIVE[0].fetch_sub(1, Ordering::Relaxed);
                 TAKEN_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
             }
-        } else if self.card.is_none() && !window && !self.mapped && self.len.next_multiple_of(1 << 16) < CARD_LEAST {
+        } else if self.small_counted {
             SMALL[0].fetch_sub(1, Ordering::Relaxed);
         }
         if let Some(card) = &mut self.card {
@@ -2154,6 +2275,7 @@ impl Shadow {
             taken: false,
             pieces: false,
             fed: false,
+            small_counted: false,
             lines: None,
             uploaded: None,
             readback: None,
@@ -4635,7 +4757,7 @@ fn windows_in_heaps() -> (u64, u64) {
 
 /// Small copies asked for this frame, by placement ([`SMALL`]).
 fn note_small(shadow: &Shadow) {
-    if !shadow.owned && !shadow.mapped && shadow.len.next_multiple_of(1 << 16) < CARD_LEAST {
+    if !shadow.owned && !shadow.mapped && shadow.len.next_multiple_of(1 << 16) < card_caps().card_least {
         // Read first: most asks find it noted (a store each time made
         // every binding thread write the copy's line).
         let frame = crate::frame::current();
@@ -4958,8 +5080,9 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     }
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     // A small one in the PC's memory alone: counted alive until its drop.
-    if card.is_none() && size < CARD_LEAST {
+    if card.is_none() && size < card_caps().card_least {
         SMALL[0].fetch_add(1, Ordering::Relaxed);
+        shadow.small_counted = true;
     }
     shadow.card = card;
     Some(shadow)
@@ -5415,6 +5538,64 @@ mod tests {
             assert!(!crate::host::write_mapped(at.add(0x1000), bytes.as_ptr(), 64));
             assert_ne!(VirtualFree(region, 0, MEM_RELEASE), 0);
         }
+    }
+
+    #[test]
+    fn card_caps_scale_by_vram_budget_and_preserve_low_vram_defaults() {
+        let gib = |n: u64| n << 30;
+        let mib = |n: u64| n << 20;
+        let kib = |n: u64| n << 10;
+
+        // Unknown, 8 GiB (~7.1 GiB DXGI budget), and 12 GiB (~11.2 GiB DXGI budget): exact conservative defaults.
+        for budget in [None, Some(gib(7)), Some(gib(11) + mib(200)), Some(gib(14) - 1)] {
+            assert_eq!(card_caps_for(budget), DEFAULT_CARD_CAPS, "budget={budget:?}");
+        }
+
+        // 16 GiB tier (~15 GiB DXGI budget).
+        for budget in [Some(gib(14)), Some(gib(15) + mib(256)), Some(gib(22) - 1)] {
+            assert_eq!(
+                card_caps_for(budget),
+                CardCaps { card_least: kib(512), card_most: mib(2048), window_mapped_most: mib(6144) },
+                "budget={budget:?}"
+            );
+        }
+
+        // 24–32 GiB tier (~23 GiB and ~31.4 GiB DXGI budget).
+        for budget in [Some(gib(22)), Some(gib(23)), Some(mib(31_419))] {
+            assert_eq!(
+                card_caps_for(budget),
+                CardCaps { card_least: kib(256), card_most: mib(4096), window_mapped_most: mib(8192) },
+                "budget={budget:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn store_runs_coalescing_merges_touching_or_overlapping_and_preserves_gaps() {
+        let collect = |runs: &[(usize, usize)]| -> Vec<(usize, usize)> {
+            let mut out = Vec::new();
+            for_coalesced_runs(runs, |a, n| out.push((a, n)));
+            out
+        };
+
+        assert!(collect(&[]).is_empty());
+        assert!(collect(&[(0, 0), (16, 0)]).is_empty());
+        assert_eq!(collect(&[(10, 4)]), vec![(10, 4)]);
+
+        // Touching runs merge into one write; 1-byte gap MUST stay separate.
+        assert_eq!(
+            collect(&[(0, 4), (4, 8), (12, 4), (17, 3), (20, 5)]),
+            vec![(0, 16), (17, 8)]
+        );
+
+        // Overlapping runs (including fully contained shorter run) merge cleanly.
+        assert_eq!(
+            collect(&[(100, 20), (105, 5), (115, 15), (131, 4)]),
+            vec![(100, 30), (131, 4)]
+        );
+
+        // Zero-length run between touching runs must not split them.
+        assert_eq!(collect(&[(8, 4), (12, 0), (12, 4)]), vec![(8, 8)]);
     }
 }
 

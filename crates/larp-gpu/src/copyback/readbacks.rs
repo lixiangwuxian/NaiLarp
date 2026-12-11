@@ -536,6 +536,94 @@ pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
     last.defer_readback_backs(backs);
 }
 
+/// Fast 256-bit non-cryptographic content fingerprint for release-build
+/// readback change detection (CPU writes during `tex_lock`). Processes 32 bytes
+/// per iteration across 4 independent 64-bit lanes and cross-mixes all lanes so
+/// every input bit avalanches across all 256 output bits.
+#[cfg_attr(any(feature = "diagnostics", test), allow(dead_code))]
+fn fast_hash_256(bytes: &[u8]) -> [u8; 32] {
+    const K0: u64 = 0x9E37_79B9_7F4A_7C15;
+    const K1: u64 = 0xBF58_476D_1CE4_E5B9;
+    const K2: u64 = 0x94D0_49BB_1331_11EB;
+    const K3: u64 = 0xD6E8_FEB8_6659_FD93;
+
+    #[inline(always)]
+    fn mix(mut x: u64, k: u64) -> u64 {
+        x = (x ^ (x >> 30)).wrapping_mul(k);
+        x ^= x >> 27;
+        x = x.wrapping_mul(K2);
+        x ^ (x >> 31)
+    }
+
+    let len = bytes.len() as u64;
+    let mut s0 = len.wrapping_mul(K0) ^ 0x243F_6A88_85A3_08D3;
+    let mut s1 = len.wrapping_mul(K1) ^ 0x1319_8A2E_0370_7344;
+    let mut s2 = len.wrapping_mul(K2) ^ 0xA409_3822_299F_31D0;
+    let mut s3 = len.wrapping_mul(K3) ^ 0x082E_FA98_EC4E_6C89;
+
+    let (chunks, rem) = bytes.as_chunks::<32>();
+    for c in chunks {
+        let v0 = u64::from_le_bytes(c[0..8].try_into().unwrap());
+        let v1 = u64::from_le_bytes(c[8..16].try_into().unwrap());
+        let v2 = u64::from_le_bytes(c[16..24].try_into().unwrap());
+        let v3 = u64::from_le_bytes(c[24..32].try_into().unwrap());
+        s0 = (s0 ^ v0).wrapping_mul(K0).wrapping_add(K1).rotate_left(27);
+        s1 = (s1 ^ v1).wrapping_mul(K1).wrapping_add(K2).rotate_left(31);
+        s2 = (s2 ^ v2).wrapping_mul(K2).wrapping_add(K3).rotate_left(29);
+        s3 = (s3 ^ v3).wrapping_mul(K3).wrapping_add(K0).rotate_left(33);
+    }
+
+    let (words, tail) = rem.as_chunks::<8>();
+    for (i, w) in words.iter().enumerate() {
+        let v = u64::from_le_bytes(*w);
+        match i {
+            0 => s0 = (s0 ^ v).wrapping_mul(K0).wrapping_add(K1).rotate_left(27),
+            1 => s1 = (s1 ^ v).wrapping_mul(K1).wrapping_add(K2).rotate_left(31),
+            _ => s2 = (s2 ^ v).wrapping_mul(K2).wrapping_add(K3).rotate_left(29),
+        }
+    }
+    if !tail.is_empty() {
+        let mut last = 0u64;
+        for (i, &b) in tail.iter().enumerate() {
+            last |= u64::from(b) << (i * 8);
+        }
+        s3 = (s3 ^ last ^ (tail.len() as u64).rotate_left(56))
+            .wrapping_mul(K3)
+            .wrapping_add(K0)
+            .rotate_left(33);
+    }
+
+    let a = mix(s0 ^ s2.rotate_left(19), K0);
+    let b = mix(s1 ^ s3.rotate_left(37), K1);
+    let o0 = mix(s0 ^ a ^ b.rotate_left(13), K0);
+    let o1 = mix(s1 ^ b ^ a.rotate_left(29), K1);
+    let o2 = mix(s2 ^ a ^ b.rotate_left(43), K2);
+    let o3 = mix(s3 ^ b ^ a.rotate_left(53), K3);
+
+    let mut out = [0u8; 32];
+    out[0..8].copy_from_slice(&o0.to_le_bytes());
+    out[8..16].copy_from_slice(&o1.to_le_bytes());
+    out[16..24].copy_from_slice(&o2.to_le_bytes());
+    out[24..32].copy_from_slice(&o3.to_le_bytes());
+    out
+}
+
+/// Content fingerprint used to detect CPU writes between readback landings and
+/// `tex_unlock`. Keeps `blake3` in `diagnostics` / `test` builds (matched by
+/// `verify()` and `tests.rs`), and uses [`fast_hash_256`] in release builds to
+/// avoid cryptographic hashing overhead on the hot path.
+#[inline]
+fn content_hash(bytes: &[u8]) -> [u8; 32] {
+    #[cfg(any(feature = "diagnostics", test))]
+    {
+        *blake3::hash(bytes).as_bytes()
+    }
+    #[cfg(not(any(feature = "diagnostics", test)))]
+    {
+        fast_hash_256(bytes)
+    }
+}
+
 /// The hash of the object's title memory now; `None` if not readable.
 fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
     thread_local! {
@@ -543,8 +631,11 @@ fn title_hash(rb: &Readback) -> Option<[u8; 32]> {
     }
     SCRATCH.with(|s| {
         let mut s = s.borrow_mut();
-        s.resize(rb.len, 0);
-        crate::host::read_title(rb.start as *const u8, &mut s).then(|| *blake3::hash(&s).as_bytes())
+        if s.len() < rb.len {
+            s.resize(rb.len, 0);
+        }
+        let buf = &mut s[..rb.len];
+        crate::host::read_title(rb.start as *const u8, buf).then(|| content_hash(buf))
     })
 }
 
@@ -579,20 +670,32 @@ pub(crate) fn land(backs: Vec<Back>) {
             once!("a readback object's read-back buffer could not be mapped: not written");
             continue;
         }
+        let mut wrote_all = true;
         rb.begin_land();
         for &(from, to) in &c.ranges {
             let at = rb.start + from;
             let len = to - from;
             crate::watch::our_write(at, len, || {
                 // SAFETY: this interval lies in the mapped range and was copied by the GPU.
-                crate::host::write_mapped(at as *mut u8, unsafe { data.cast::<u8>().add(from) }, len);
+                if !crate::host::write_mapped(at as *mut u8, unsafe { data.cast::<u8>().add(from) }, len) {
+                    wrote_all = false;
+                }
             });
         }
+        let landed_hash = if wrote_all && c.ranges.len() == 1 && c.ranges[0] == (0, rb.len) {
+            // Every byte of the object was just written from `data`; hash the
+            // mapped readback buffer directly instead of re-reading title memory.
+            // SAFETY: `data` is mapped over `[0, rb.len)` and exclusively owned here.
+            let slice = unsafe { std::slice::from_raw_parts(data.cast::<u8>().cast_const(), rb.len) };
+            Some(content_hash(slice))
+        } else {
+            None
+        };
         // SAFETY: mapped above; nothing written.
         unsafe { c.buffer.Unmap(0, Some(&D3D12_RANGE::default())) };
         // The whole object as the layer leaves it: what a lock's close and
         // the check compare title memory with.
-        rb.finish_land(title_hash(rb));
+        rb.finish_land(landed_hash.or_else(|| title_hash(rb)));
         rb.landed_sent.store(back.frame + 1, Relaxed);
         #[cfg(feature = "diagnostics")]
         rb.landings.fetch_add(1, Relaxed);
@@ -604,7 +707,7 @@ pub(crate) fn land(backs: Vec<Back>) {
 /// `bytes`, the object's title memory, went up to its card copy
 /// (`crate::shadow`'s uploads): what the layer left on the card.
 pub(crate) fn sent_up(rb: &Readback, bytes: &[u8]) {
-    rb.finish_upload(*blake3::hash(bytes).as_bytes());
+    rb.finish_upload(content_hash(bytes));
 }
 
 // ----- The title's locks -----
@@ -908,4 +1011,46 @@ pub(super) fn report(frames: f64) {
         ever[VERIFY_EQUAL] + ever[VERIFY_DIFFERENT],
         ever[VERIFY_DIFFERENT],
     );
+}
+
+#[cfg(test)]
+mod fast_hash_tests {
+    use super::fast_hash_256;
+
+    #[test]
+    fn fast_hash_256_is_deterministic_length_sensitive_and_bit_sensitive() {
+        // Distinct lengths of all-zero buffers must produce distinct hashes (no zero trap).
+        let h0 = fast_hash_256(&[]);
+        let h1 = fast_hash_256(&[0u8; 1]);
+        let h32 = fast_hash_256(&[0u8; 32]);
+        let h64 = fast_hash_256(&[0u8; 64]);
+        let h96 = fast_hash_256(&[0u8; 96]);
+        assert_eq!(h64, fast_hash_256(&[0u8; 64]));
+        let zeros = [h0, h1, h32, h64, h96];
+        for i in 0..zeros.len() {
+            for j in i + 1..zeros.len() {
+                assert_ne!(zeros[i], zeros[j], "zero buffers {i} and {j} collided");
+            }
+        }
+
+        // Single-bit flip at every byte offset across chunks, 8-byte words, and byte tail.
+        for len in [1usize, 7, 8, 15, 24, 31, 32, 33, 63, 71, 103] {
+            let base: Vec<u8> = (0..len).map(|i| (i as u8).wrapping_mul(37).wrapping_add(11)).collect();
+            let base_hash = fast_hash_256(&base);
+            for pos in 0..len {
+                let mut mutated = base.clone();
+                mutated[pos] ^= 1 << (pos % 8);
+                let h = fast_hash_256(&mutated);
+                assert_ne!(h, base_hash, "len={len} pos={pos} did not change hash");
+                // Verify all 4 64-bit output lanes react to the flip.
+                for lane in 0..4 {
+                    assert_ne!(
+                        h[lane * 8..(lane + 1) * 8],
+                        base_hash[lane * 8..(lane + 1) * 8],
+                        "len={len} pos={pos} lane={lane} unchanged"
+                    );
+                }
+            }
+        }
+    }
 }
