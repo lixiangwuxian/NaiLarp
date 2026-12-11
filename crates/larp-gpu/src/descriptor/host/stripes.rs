@@ -1,6 +1,7 @@
-//! LARP_DESCRIPTOR_STRIPES selects the mapping once per heap. The default keeps the
-//! original 64 low-bit locks. Modes 1 and 2 hash the slot into at most 1024 and
-//! 16384 cache-line-sized locks respectively (64 KiB and 1 MiB per large heap).
+//! LARP_DESCRIPTOR_STRIPES selects the mapping once per heap. Default is mode 1
+//! (up to 1024 hashed cache-line-sized locks, 64 KiB per large heap). Mode 0 keeps
+//! the original 64 low-bit locks, and mode 2 uses up to 16384 hashed locks (1 MiB
+//! per large heap).
 
 // Adapted from Darner 710852a (descriptor/host.rs), based on ReVIctory
 // 74ff043. The mapping is fixed for each heap's entire lifetime. Every
@@ -9,6 +10,10 @@ pub(super) struct Stripes {
     bits: u32,
     hash: bool,
 }
+pub(super) fn parse_mode(raw: Option<&str>) -> u8 {
+    raw.and_then(|v| v.trim().parse().ok()).unwrap_or(1)
+}
+
 impl Stripes {
     pub(super) fn new(count: usize, mode: u8) -> Self {
         let cap = match mode {
@@ -77,5 +82,17 @@ mod tests {
         }
         assert_eq!(Stripes::new(1_000_000, 1).len(), 1024);
         assert_eq!(Stripes::new(1_000_000, 2).len(), 16384);
+    }
+
+    #[test]
+    fn parse_mode_defaults_to_1024_stripes_and_honors_explicit_overrides() {
+        assert_eq!(parse_mode(None), 1);
+        assert_eq!(parse_mode(Some("")), 1);
+        assert_eq!(parse_mode(Some("bad")), 1);
+        assert_eq!(parse_mode(Some("0")), 0);
+        assert_eq!(parse_mode(Some(" 0 ")), 0);
+        assert_eq!(parse_mode(Some("1")), 1);
+        assert_eq!(parse_mode(Some("2")), 2);
+        assert_eq!(Stripes::new(1_000_000, parse_mode(None)).len(), 1024);
     }
 }
