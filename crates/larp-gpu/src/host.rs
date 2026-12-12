@@ -21150,7 +21150,9 @@ unsafe fn record_uav_to_buffer_barriers<'a>(
                 SyncBefore: SHADOW_WRITE_SYNC_BEFORE,
                 SyncAfter: sync_after,
                 AccessBefore: SHADOW_WRITE_ACCESS_BEFORE,
-                AccessAfter: access_after,
+                // D3D12 global barriers with `ACCESS_COMMON` before must pair with
+                // `ACCESS_COMMON` after (`D3D12Core.dll` rejects `COMMON -> COPY_DEST`).
+                AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
             };
             let group = D3D12_BARRIER_GROUP {
                 Type: D3D12_BARRIER_TYPE_GLOBAL,
