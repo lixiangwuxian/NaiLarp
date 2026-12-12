@@ -367,6 +367,9 @@ struct Change {
     /// one of its users and reads nothing (but with [`kept_check`]); with
     /// the texture's hashes.
     found: bool,
+    /// Background pre-creation already failed once and replaced `hosted` with
+    /// a fresh uninitialized [`Hosted`] for drain-time retry after trimming.
+    retried: bool,
     found_hashes: Option<Arc<Hashes>>,
     /// With [`kept_check`]: the hashes of the pieces its reads brought.
     hashes: Hashes,
@@ -600,6 +603,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         done: BTreeSet::new(),
         name,
         found,
+        retried: false,
         found_hashes,
         hashes: Hashes::new(),
     });
@@ -984,7 +988,16 @@ pub fn landed(into: Destination, ok: bool) {
     // The buffer, once all its bytes have landed, with what its change
     // needs for the detiling (or, a read for the check, the found texture).
     enum Work {
-        Change { id: u64, shape: Arc<Shape>, hosted: Arc<Hosted>, new: (u32, u32), cpu: bool, image: Image, origin: (Kind, bool) },
+        Change {
+            id: u64,
+            shape: Arc<Shape>,
+            hosted: Arc<Hosted>,
+            new: (u32, u32),
+            cpu: bool,
+            precreate: bool,
+            image: Image,
+            origin: (Kind, bool),
+        },
         Check(Box<Check>, Image),
     }
     type Image = Option<(Option<larp_formats::texture::Layout>, u32)>;
@@ -1047,7 +1060,7 @@ pub fn landed(into: Destination, ok: bool) {
         let c = r.changes.iter_mut().find(|c| c.id == id)?;
         if let (Some(shape), Some(hosted), false) = (c.shape.clone(), c.hosted.clone(), b.failed) {
             let image = (r.range.shifted && c.first > 0).then(|| (shifted_layout(&r.key, c.first), c.first));
-            return Some((b, Work::Change { id, shape, hosted, new: c.new, cpu, image, origin }));
+            return Some((b, Work::Change { id, shape, hosted, new: c.new, cpu, precreate: !c.retried, image, origin }));
         }
         // (Nothing to detile: the change goes on without it.)
         c.open -= 1;
@@ -1074,14 +1087,14 @@ pub fn landed(into: Destination, ok: bool) {
     let (id, d, shape, new, origin) = match work {
         Work::Check(check, image) => {
             let image = shifted_image(image);
-            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true);
+            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true, false);
             // (Its upload is not queued: the found texture stays as it is.)
             compare(&check, handle, &d.hashes);
             return;
         }
-        Work::Change { id, shape, hosted, new, cpu, image, origin } => {
+        Work::Change { id, shape, hosted, new, cpu, precreate, image, origin } => {
             let image = shifted_image(image);
-            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check(), precreate);
             (id, d, shape, new, origin)
         }
     };
@@ -1109,10 +1122,6 @@ pub fn landed(into: Destination, ok: bool) {
     drop(b);
     with_mips(|m| {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
-        // Queued under the handles' lock, before a completion it allows.
-        if let Some(upload) = d.upload {
-            queue([upload]);
-        }
         for (slice, image) in d.cpu {
             r.cpu_slices.insert(slice, image);
         }
@@ -1120,6 +1129,26 @@ pub fn landed(into: Destination, ok: bool) {
             r.cpu_image = cpu_image_of(r, &shape);
         }
         let Some(c) = r.changes.iter_mut().find(|c| c.id == id) else { return };
+        // If background pre-creation failed transiently (before `Host::sweep` /
+        // `Store::trim` reclaimed VRAM), replace `c.hosted` once with a fresh
+        // uninitialized `Hosted` and retarget every upload for this change to it
+        // so `Host::mips_send` retries creation (`Maker::Drain`) after trimming.
+        if !c.retried
+            && c.hosted.as_ref().is_some_and(|h| h.unmade())
+            && let Some(fresh) = Hosted::for_handle(&shape)
+        {
+            c.hosted = Some(fresh);
+            c.retried = true;
+        }
+        // Queued under the handles' lock, before a completion it allows.
+        if let Some(mut upload) = d.upload {
+            if let (Op::Upload { into, .. }, Some(current)) = (&mut upload, &c.hosted)
+                && !Arc::ptr_eq(into, current)
+            {
+                *into = current.clone();
+            }
+            queue([upload]);
+        }
         c.done.extend(d.done);
         c.hashes.extend(d.hashes.into_iter().map(|(piece, hash)| (piece, (hash, origin.0, origin.1))));
         c.open -= 1;
@@ -1302,21 +1331,6 @@ fn footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<SubresourceFootprint> 
     })
 }
 
-/// Detiles level 0 of `in_layout` into a tight CPU-readable image buffer.
-fn detile_cpu_level0(
-    layout: &larp_formats::texture::Layout,
-    r: &larp_formats::texture::Layout,
-    bytes: &[u8],
-    in_layout: u32,
-) -> Option<Vec<u8>> {
-    let m = layout.mips.first()?;
-    let row_bytes = m.width as usize * layout.desc.element_bytes as usize;
-    let mut image = vec![0u8; row_bytes * m.height as usize];
-    let slice_bytes = image.len();
-    r.detile(bytes, 0, in_layout, &mut image, row_bytes, slice_bytes).ok()?;
-    Some(image)
-}
-
 /// `layout` with the levels `pieces` names of slice `slice` placed where they
 /// lie in a buffer that holds the range's image from `offset`, `len` bytes:
 /// one slice of the buffer's size, those levels at their offsets in it (the
@@ -1363,6 +1377,7 @@ fn detile(
     image: Option<&(larp_formats::texture::Layout, u32)>,
     count: usize,
     hashes: bool,
+    precreate: bool,
 ) -> Detiled {
     let _zone = larp_tracy::zone!("mips: detile a read");
     let mut d = Detiled {
@@ -1425,29 +1440,14 @@ fn detile(
     if parts.is_empty() {
         return d;
     }
-    // Pre-create the D3D12 texture on this background storage/placement thread
-    // so `CreatePlacedResource`/`CreateHeap`/`GetResourceAllocationInfo` stay
-    // off the `Host::submit` critical path (`OnceLock` keeps this idempotent
-    // with `Host::mips_send` and `object_asked`). If creation fails (e.g. OOM),
-    // skip upload allocation and GPU detiling cleanly while still preserving
-    // any CPU-readable level-0 snapshot.
-    if hosted.texture(crate::texevents::Maker::Thread).is_none() {
-        if cpu {
-            let slices: BTreeSet<u32> = parts.iter().filter(|p| p.0 == 0).map(|p| p.1).collect();
-            for slice in slices {
-                let relocated_layout;
-                let (r, in_layout) = if whole {
-                    (layout, slice)
-                } else {
-                    relocated_layout = relocated(layout, slice, offset, len, &pieces, shift);
-                    (&relocated_layout, 0)
-                };
-                if let Some(image) = detile_cpu_level0(layout, r, bytes, in_layout) {
-                    d.cpu.push((slice, image));
-                }
-            }
-        }
-        return d;
+    if precreate {
+        // Warm up the D3D12 texture on this background storage thread so
+        // `CreatePlacedResource`/`CreateHeap`/`GetResourceAllocationInfo` stay
+        // off `Host::submit` (`OnceLock` keeps this idempotent with
+        // `Host::mips_send` and `object_asked`). Still detile on transient
+        // failure so the caller can retarget the upload to a fresh `Hosted`
+        // for drain-time retry after `Host::sweep` / `Store::trim`.
+        let _ = hosted.texture(crate::texevents::Maker::Thread);
     }
     let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
         add(NO_UPLOAD, 1);
@@ -1490,10 +1490,14 @@ fn detile(
             copies.push((sub, f));
         }
         // The title's CPU reads level 0: a plain image of it, tight rows.
-        if cpu && these.iter().any(|p| p.0 == 0)
-            && let Some(image) = detile_cpu_level0(layout, r, bytes, in_layout)
-        {
-            d.cpu.push((slice, image));
+        if cpu && these.iter().any(|p| p.0 == 0) {
+            let m = &layout.mips[0];
+            let row_bytes = m.width as usize * layout.desc.element_bytes as usize;
+            let mut image = vec![0u8; row_bytes * m.height as usize];
+            let slice_bytes = image.len();
+            if r.detile(bytes, 0, in_layout, &mut image, row_bytes, slice_bytes).is_ok() {
+                d.cpu.push((slice, image));
+            }
         }
     }
     if !copies.is_empty() {
@@ -1562,8 +1566,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
         .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
         .filter(|p| !c.done.contains(p))
         .count();
-    let unmade = hosted.unmade();
-    if missing > 0 && !unmade {
+    if missing > 0 {
         premise(PLACE, || {
             format!(
                 "handle {handle:#x}: {missing} of the (level, slice) pieces of levels {}..{} it brings were in no read \
@@ -1577,11 +1580,11 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
         return;
     }
     // Whether it will hold every piece of its levels, and their hashes.
-    let mut whole = missing == 0 && !unmade;
+    let mut whole = missing == 0;
     let mut hashes = c.hashes;
     let mut ops = Vec::new();
     let kept: Vec<u32> = (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).collect();
-    if !kept.is_empty() && !unmade {
+    if !kept.is_empty() {
         match &r.shown {
             Some((_, old_shape, old)) => {
                 whole &= r.shown_whole;
@@ -2242,7 +2245,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     add(LOADED_HANDED, 1);
     let key = crate::resource::placed_desc_key(&l.desc);
     let shape = crate::texevents::handle_shape(&key, 0);
-    let hosted = shape.as_deref().and_then(Hosted::for_loaded);
+    let mut hosted = shape.as_deref().and_then(Hosted::for_loaded);
     let texture = l.texture;
     let bytes: &[u8] = if l.memory == 0 || l.size == 0 {
         &[]
@@ -2278,34 +2281,39 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, row_prefix, unsent: None, sent: false })),
     };
     let mut ops = Vec::new();
-    match (&shape, &hosted) {
+    match (&shape, &mut hosted) {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
-            // Pre-create the D3D12 texture on this placing thread so
+            // Warm up the D3D12 texture on this placing thread so
             // `Host::mips_send` and `object_asked` hit the initialized `OnceLock`.
-            // If creation fails (e.g. OOM), skip upload allocation and detiling
-            // cleanly without firing a layout mismatch premise.
-            if hosted.texture(crate::texevents::Maker::Thread).is_some() {
-                let mips = shape.layout().desc.mips;
-                let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
-                let layout = shape.layout();
-                let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-                let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
-                if d.misplaced || missing > 0 {
-                    premise(PLACE, || {
-                        format!(
-                            "loaded texture {texture:#x}: {missing} of its (level, slice) pieces are not in its {:#x} bytes \
-                             where the layout puts them (size {:#x}): not uploaded",
-                            l.size, layout.size
-                        )
-                    });
-                }
-                if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
-                    && let Some(loading) = record.loaded.as_mut()
-                {
-                    loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
-                }
-                ops.extend(d.upload);
+            // If creation fails transiently (before `Host::sweep`/`Store::trim`),
+            // swap in a fresh uninitialized `Hosted` so `Host::mips_send` retries
+            // creation (`Maker::Drain`) after trimming, and still detile so
+            // `loading.unsent` stays populated for CPU `level_image()` readers.
+            if hosted.texture(crate::texevents::Maker::Thread).is_none()
+                && let Some(fresh) = Hosted::for_loaded(shape)
+            {
+                *hosted = fresh;
             }
+            let mips = shape.layout().desc.mips;
+            let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false, false);
+            let layout = shape.layout();
+            let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
+            let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
+            if d.misplaced || missing > 0 {
+                premise(PLACE, || {
+                    format!(
+                        "loaded texture {texture:#x}: {missing} of its (level, slice) pieces are not in its {:#x} bytes \
+                         where the layout puts them (size {:#x}): not uploaded",
+                        l.size, layout.size
+                    )
+                });
+            }
+            if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
+                && let Some(loading) = record.loaded.as_mut()
+            {
+                loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
+            }
+            ops.extend(d.upload);
             ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
             record.shown = Some((0, shape.clone(), hosted.clone()));
         }

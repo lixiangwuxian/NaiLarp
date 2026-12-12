@@ -359,19 +359,18 @@ const POSITIONS_WHOLE_BUDGET: u64 = 18 << 30;
 
 /// Whether an adapter with `dedicated_vram` bytes and current card memory
 /// `figures` has enough VRAM headroom to commit a [`Class::Positions`] pool of
-/// `size` bytes whole instead of tile-mapping it.
+/// `size` bytes whole instead of tile-mapping it. Stays sparse when `figures`
+/// is unavailable so `--card-budget` caps and VRAM headroom are never bypassed.
 #[inline]
 fn positions_whole_fits(dedicated_vram: u64, size: u64, figures: Option<crate::cardmem::Figures>) -> bool {
     if dedicated_vram < POSITIONS_WHOLE_VRAM || size == 0 || size > POSITIONS_WHOLE_MAX_BYTES {
         return false;
     }
-    match figures {
-        Some(f) => {
-            f.budget >= POSITIONS_WHOLE_BUDGET
-                && f.used.saturating_add(size).saturating_add(f.reserve()) <= f.target()
-        }
-        None => true,
-    }
+    let Some(f) = figures else {
+        return false;
+    };
+    f.budget >= POSITIONS_WHOLE_BUDGET
+        && f.used.saturating_add(size).saturating_add(f.reserve()) <= f.target()
 }
 
 impl Sparse {
@@ -803,11 +802,14 @@ mod span_tests {
         assert!(!positions_whole_fits(16 << 30, pool, None));
         assert!(!positions_whole_fits(POSITIONS_WHOLE_VRAM - 1, pool, roomy_20g));
 
-        // >= 20 GiB dedicated VRAM with default 512 MiB pool commits whole.
+        // >= 20 GiB dedicated VRAM with default 512 MiB pool commits whole when budget figures confirm headroom.
         assert!(positions_whole_fits(POSITIONS_WHOLE_VRAM, pool, roomy_20g));
         assert!(positions_whole_fits(24 << 30, pool, roomy_24g));
         assert!(positions_whole_fits(32 << 30, pool, roomy_32g));
-        assert!(positions_whole_fits(24 << 30, pool, None));
+
+        // Unavailable DXGI figures (`None`) stay sparse rather than bypassing `--card-budget` / headroom checks.
+        assert!(!positions_whole_fits(24 << 30, pool, None));
+        assert!(!positions_whole_fits(32 << 30, pool, None));
 
         // Zero or oversized (> 1 GiB explicit LARP_RT_POSITIONS_MB) pools stay sparse.
         assert!(!positions_whole_fits(32 << 30, 0, roomy_32g));
