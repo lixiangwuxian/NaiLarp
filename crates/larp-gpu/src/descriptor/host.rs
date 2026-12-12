@@ -568,7 +568,7 @@ impl DynamicSlots {
     /// emptied BEFORE its taken bit is cleared with `Release`, so no new taker
     /// can claim the slot and store a new resource before the old one is taken.
     fn give_back<T>(&self, kept: &[Mutex<Option<T>>], base: u32, at: u32, n: u32) -> (u32, Vec<T>) {
-        use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+        use std::sync::atomic::Ordering::{Acquire, Release};
         if n == 0 || at >= self.dynamic {
             return (0, Vec::new());
         }

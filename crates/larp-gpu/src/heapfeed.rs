@@ -269,6 +269,44 @@ struct CoalescedBlock {
     has_overlap: bool,
 }
 
+/// Merges `cards_own` with already-queued copy destinations (`extra` `(at, len)`
+/// relative to `heap_start`) into sorted, disjoint `[from, to)` title-address
+/// intervals in `out` so gap bridging never reads live CPU memory over an
+/// earlier queued snapshot or GPU-owned range.
+fn merge_skip_ranges(
+    cards_own: &[(usize, usize)],
+    heap_start: usize,
+    extra: impl IntoIterator<Item = (u64, u64)>,
+    out: &mut Vec<(usize, usize)>,
+) {
+    out.clear();
+    out.extend_from_slice(cards_own);
+    for (at, len) in extra {
+        let from = heap_start.saturating_add(at as usize);
+        let to = from.saturating_add(len as usize);
+        if from < to {
+            out.push((from, to));
+        }
+    }
+    if out.len() <= 1 {
+        return;
+    }
+    out.sort_unstable_by_key(|&(a, b)| (a, b));
+    let mut write = 0usize;
+    for read in 1..out.len() {
+        let (a, b) = out[read];
+        if a <= out[write].1 {
+            if b > out[write].1 {
+                out[write].1 = b;
+            }
+        } else {
+            write += 1;
+            out[write] = (a, b);
+        }
+    }
+    out.truncate(write + 1);
+}
+
 /// Returns whether `[from, to)` intersects any sorted, disjoint range in `skip`.
 fn intersects_sorted(from: usize, to: usize, skip: &[(usize, usize)]) -> bool {
     let idx = skip.partition_point(|&(_, end)| end <= from);
@@ -510,6 +548,9 @@ struct Feed {
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
     cards_own: Vec<(usize, usize)>,
+    /// Scratch buffer holding the sorted union of `cards_own` and already-queued
+    /// destination ranges whenever `flush_pending` bridges gaps with non-empty `queued`.
+    skip_buf: Vec<(usize, usize)>,
     /// The heap's named parts ([`regions`]), for the check's report.
     #[cfg(feature = "diagnostics")]
     regions: Vec<Region>,
@@ -534,6 +575,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     block_buf: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
+    skip_buf: Vec::new(),
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -693,17 +735,30 @@ impl Feed {
                 false
             }
         };
-        // Coalesce touching and overlapping writes only (`max_gap = 0`): never
-        // bridge across unannounced CPU bytes, which may hold a newer generation
-        // than an earlier queued direct snapshot covering that gap.
-        let _ = check_active;
-        let max_gap = 0;
+        // Keep gap bridging disabled while `cards_own` is empty (before the first
+        // frame-heap flip registers GPU-written heaps 4 & 5) or when LARP_HEAP_CHECK=1
+        // is active, so CPU-side gap reads can never overwrite GPU-owned ranges.
+        // When `self.queued` already contains earlier direct/flushed snapshots,
+        // merge their destination ranges into `skip_buf` so gap bridging never
+        // reads newer live CPU bytes over an earlier queued snapshot.
+        let max_gap = if self.cards_own.is_empty() || check_active { 0 } else { COALESCE_GAP };
         let mut writes = std::mem::take(&mut self.pending_small);
         let mut blocks = std::mem::take(&mut self.coalesced_blocks);
+        let skip: &[(usize, usize)] = if max_gap > 0 && !self.queued.is_empty() {
+            merge_skip_ranges(
+                &self.cards_own,
+                heap_start,
+                self.queued.iter().map(|q| (q.at, q.len)),
+                &mut self.skip_buf,
+            );
+            &self.skip_buf
+        } else {
+            &self.cards_own
+        };
         coalesce_spans_into(
             &mut writes,
             heap_start,
-            &self.cards_own,
+            skip,
             max_gap,
             MAX_SPAN_BYTES,
             MAX_BRIDGED_GAP_BYTES,
@@ -2745,6 +2800,48 @@ mod coalesce_tests {
 
         // Split sub-window inside a larger latest write -> covered!
         assert_eq!(covering_latest(16_384, 32_768, &[older_a, full_latest, older_b]), Some(full_latest));
+    }
+
+    #[test]
+    fn queued_direct_destination_blocks_gap_bridging_while_disjoint_gaps_still_coalesce() {
+        let heap_start = 0x5000_0000usize;
+        let cards_own = vec![(heap_start + 0x10_0000, heap_start + 0x10_1000)];
+        let mut skip = Vec::new();
+        // Simulate an already-queued direct snapshot covering [0, 16640) plus an
+        // overlapping/touching queued entry to verify interval merging too.
+        merge_skip_ranges(&cards_own, heap_start, [(0, 16_640), (16_000, 640)], &mut skip);
+        assert_eq!(
+            skip,
+            vec![
+                (heap_start, heap_start + 16_640),
+                (heap_start + 0x10_0000, heap_start + 0x10_1000),
+            ]
+        );
+
+        // Small writes [0, 8192) and [8448, 16640) have a 256B gap inside [0, 16640):
+        // must NOT bridge across [8192, 8448) so live CPU mutations cannot overwrite
+        // the earlier queued snapshot. Meanwhile, disjoint [32768, 36864) and
+        // [37120, 41216) with a 256B gap MUST still coalesce.
+        let mut writes = vec![
+            SmallWrite { at: 0, scratch_off: 0, len: 8192 },
+            SmallWrite { at: 8448, scratch_off: 8192, len: 8192 },
+            SmallWrite { at: 32_768, scratch_off: 16_384, len: 4096 },
+            SmallWrite { at: 37_120, scratch_off: 20_480, len: 4096 },
+        ];
+        let mut blocks = Vec::new();
+        coalesce_spans_into(
+            &mut writes,
+            heap_start,
+            &skip,
+            COALESCE_GAP,
+            MAX_SPAN_BYTES,
+            MAX_BRIDGED_GAP_BYTES,
+            &mut blocks,
+        );
+        assert_eq!(blocks.len(), 3);
+        assert_eq!((blocks[0].start, blocks[0].end), (0, 8192));
+        assert_eq!((blocks[1].start, blocks[1].end), (8448, 16_640));
+        assert_eq!((blocks[2].start, blocks[2].end), (32_768, 41_216));
     }
 }
 
