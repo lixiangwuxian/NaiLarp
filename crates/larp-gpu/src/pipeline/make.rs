@@ -2451,11 +2451,14 @@ fn hold_memory_cap(ram_gib: Option<u64>) -> usize {
 }
 
 /// How many workers make pipelines while the title is held at its menu
-/// ([`holding_input`]): one for each logical processor, up to 32 and to what
-/// the memory lets ([`hold_memory_cap`]). Extra workers above the steady count
-/// exit as soon as the menu hold ends so gameplay keeps full CPU headroom.
+/// ([`holding_input`]): leaves one physical core (two logical processors)
+/// free for the OS/desktop so compilation does not freeze the PC, up to 32
+/// and to what the memory lets ([`hold_memory_cap`]). Extra workers above the
+/// steady count exit as soon as the menu hold ends so gameplay keeps full CPU
+/// headroom.
 fn hold_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
     logical
+        .saturating_sub(2)
         .clamp(2, 32)
         .min(hold_memory_cap(ram_gib))
         .max(default_workers_for(logical, ram_gib))
@@ -3383,17 +3386,19 @@ mod tests {
 
     #[test]
     fn the_hold_has_a_worker_for_each_processor_within_the_memory_and_the_extra_leave_after() {
-        assert_eq!(hold_workers_for(12, Some(31)), 12);
+        // Reserves 1 physical core (2 logical threads) for OS responsiveness when logical > 4.
+        assert_eq!(hold_workers_for(8, Some(31)), 6);
+        assert_eq!(hold_workers_for(12, Some(31)), 10);
         assert_eq!(hold_workers_for(12, Some(15)), 4);
         assert_eq!(hold_workers_for(12, Some(23)), 6);
         assert_eq!(hold_workers_for(16, Some(31)), 12);
-        assert_eq!(hold_workers_for(32, Some(63)), 32);
+        assert_eq!(hold_workers_for(32, Some(63)), 30);
         assert_eq!(hold_workers_for(64, Some(255)), 32);
         assert_eq!(hold_workers_for(1, None), 2);
         for (logical, ram) in [(1, None), (4, Some(7)), (12, Some(31)), (32, Some(127)), (128, Some(15))] {
             assert!(hold_workers_for(logical, ram) >= default_workers_for(logical, ram), "{logical} {ram:?}");
         }
-        // Workers 0..9 stay; 9..12 leave once the hold is over, not before.
+        // Workers 0..9 stay; 9..10 leave once the hold is over, not before.
         assert!(!leaves(8, 9, false));
         assert!(!leaves(9, 9, true));
         assert!(leaves(9, 9, false));
