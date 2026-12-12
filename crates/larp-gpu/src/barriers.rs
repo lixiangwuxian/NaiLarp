@@ -81,8 +81,11 @@
 //! the frame dump's ops file, and the diagnostics report counts them.
 
 use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
-    D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
+    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_GLOBAL,
+    D3D12_BARRIER_TYPE_TEXTURE, D3D12_BUFFER_BARRIER, D3D12_GLOBAL_BARRIER, D3D12_RESOURCE_BARRIER,
+    D3D12_RESOURCE_BARRIER_0, D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_UAV,
+    D3D12_RESOURCE_UAV_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7,
+    ID3D12Resource,
 };
 use windows::core::Interface;
 
@@ -91,19 +94,39 @@ use crate::host::HostList;
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
+const SYNC_PIXEL_SHADING: u32 = 0x10;
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
-const SYNC_COMPUTE_SHADING: u32 = 0x80;
+const SYNC_RENDER_TARGET: u32 = 0x40;
+pub(crate) const SYNC_COMPUTE_SHADING: u32 = 0x80;
+const SYNC_RAYTRACING: u32 = 0x100;
 pub(crate) const SYNC_COPY: u32 = 0x200;
+const SYNC_RESOLVE: u32 = 0x400;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
+pub(crate) const SYNC_CLEAR_UNORDERED_ACCESS_VIEW: u32 = 0x8000;
+const SYNC_VIDEO_DECODE: u32 = 0x10_0000;
+const SYNC_VIDEO_PROCESS: u32 = 0x20_0000;
+const SYNC_VIDEO_ENCODE: u32 = 0x40_0000;
+pub(crate) const SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE: u32 = 0x80_0000;
 // D3D12_BARRIER_ACCESS bits.
 pub(crate) const ACCESS_COMMON: u32 = 0;
+const ACCESS_RENDER_TARGET: u32 = 0x8;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
+const ACCESS_DEPTH_STENCIL_READ: u32 = 0x40;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
+const ACCESS_RESOLVE_DEST: u32 = 0x1000;
+const ACCESS_RESOLVE_SOURCE: u32 = 0x2000;
+const ACCESS_SHADING_RATE_SOURCE: u32 = 0x1_0000;
+const ACCESS_VIDEO_DECODE_READ: u32 = 0x2_0000;
+const ACCESS_VIDEO_DECODE_WRITE: u32 = 0x4_0000;
+const ACCESS_VIDEO_PROCESS_READ: u32 = 0x8_0000;
+const ACCESS_VIDEO_PROCESS_WRITE: u32 = 0x10_0000;
+const ACCESS_VIDEO_ENCODE_READ: u32 = 0x20_0000;
+const ACCESS_VIDEO_ENCODE_WRITE: u32 = 0x40_0000;
 const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
@@ -120,7 +143,24 @@ pub(crate) const LAYOUT_COPY_DEST: u32 = 8;
 const LAYOUT_RESOLVE_SOURCE: u32 = 9;
 const LAYOUT_RESOLVE_DEST: u32 = 10;
 const LAYOUT_SHADING_RATE_SOURCE: u32 = 11;
+const LAYOUT_VIDEO_DECODE_READ: u32 = 12;
+const LAYOUT_VIDEO_DECODE_WRITE: u32 = 13;
+const LAYOUT_VIDEO_PROCESS_READ: u32 = 14;
+const LAYOUT_VIDEO_PROCESS_WRITE: u32 = 15;
+const LAYOUT_VIDEO_ENCODE_READ: u32 = 16;
+const LAYOUT_VIDEO_ENCODE_WRITE: u32 = 17;
+const LAYOUT_DIRECT_QUEUE_COMMON: u32 = 18;
 const LAYOUT_DIRECT_GENERIC_READ: u32 = 19;
+const LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS: u32 = 20;
+const LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE: u32 = 21;
+const LAYOUT_DIRECT_QUEUE_COPY_SOURCE: u32 = 22;
+const LAYOUT_DIRECT_QUEUE_COPY_DEST: u32 = 23;
+const LAYOUT_COMPUTE_QUEUE_COMMON: u32 = 24;
+const LAYOUT_COMPUTE_QUEUE_GENERIC_READ: u32 = 25;
+const LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS: u32 = 26;
+const LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE: u32 = 27;
+const LAYOUT_COMPUTE_QUEUE_COPY_SOURCE: u32 = 28;
+const LAYOUT_COMPUTE_QUEUE_COPY_DEST: u32 = 29;
 const LAYOUT_DISPLAYED: u32 = 31;
 
 /// The sync bits the title's sync mapping gives (`gctx_state_code_to_barrier_sync`
@@ -185,9 +225,63 @@ const ALL_SUBRESOURCES: u32 = u32::MAX;
 const _: () = assert!(size_of::<Group>() == 16);
 const _: () = assert!(size_of::<BufferRecord>() == 40);
 const _: () = assert!(size_of::<TextureRecord>() == 64);
+const _: () = assert!(size_of::<Buffer>() == size_of::<D3D12_BUFFER_BARRIER>());
+const _: () = assert!(align_of::<Buffer>() == align_of::<D3D12_BUFFER_BARRIER>());
 const _: () = assert!(size_of::<Global>() == size_of::<D3D12_GLOBAL_BARRIER>());
 const _: () = assert!(size_of::<Texture>() == size_of::<D3D12_TEXTURE_BARRIER>());
 const _: () = assert!(size_of::<Texture>() == size_of::<TextureRecord>());
+
+/// A buffer barrier on a host buffer (`D3D12_BUFFER_BARRIER`'s layout):
+/// sync and access before and after, the buffer (borrowed: whoever records
+/// the barrier holds it), offset 0, and size `u64::MAX` (whole buffer, as
+/// D3D12 Enhanced Barriers require).
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(crate) struct Buffer {
+    pub(crate) sync: [u32; 2],
+    pub(crate) access: [u32; 2],
+    resource: *mut core::ffi::c_void,
+    offset: u64,
+    size: u64,
+}
+
+impl Buffer {
+    /// A whole-buffer enhanced barrier on `resource` (`Offset = 0`, `Size = u64::MAX`).
+    pub(crate) fn whole(resource: &ID3D12Resource, sync: [u32; 2], access: [u32; 2]) -> Self {
+        Self { sync, access, resource: resource.as_raw(), offset: 0, size: u64::MAX }
+    }
+}
+
+/// A legacy NULL UAV barrier (synchronizes all UAV / RTAS resources).
+pub(crate) fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                pResource: std::mem::ManuallyDrop::new(None),
+            }),
+        },
+    }
+}
+
+/// A legacy targeted UAV barrier on a single host resource.
+///
+/// The returned barrier borrows `resource` without incrementing its refcount
+/// (matching [`crate::host::transition`]); the caller must keep `resource`
+/// alive across the `ResourceBarrier` call.
+pub(crate) fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: borrowed COM pointer; `ManuallyDrop` never releases it.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+            }),
+        },
+    }
+}
 
 /// A texture barrier on a host texture (`D3D12_TEXTURE_BARRIER`'s layout):
 /// sync, access and layout before and after, the texture (borrowed: whoever
@@ -328,23 +422,104 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
     (there, back)
 }
 
+/// Derives the tightest D3D12 Enhanced Barriers `(sync, access)` pair valid for
+/// any texture subresource in host `layout`.
+///
+/// Single-access layouts map to their exact pipeline sync and access bits.
+/// Multi-access layouts (`COMMON`, `GENERIC_READ`, and their queue-specific
+/// variants) use `ACCESS_COMMON` with the exact union of sync scopes legal for
+/// that layout so textures without depth/UAV/SRV creation flags never violate
+/// D3D12 Debug Layer resource-flag checks. `UNDEFINED` maps to
+/// `(SYNC_NONE, ACCESS_NO_ACCESS)`, and unrecognized layouts fall back
+/// conservatively to `(SYNC_ALL, ACCESS_COMMON)`.
+pub(crate) fn layout_sync_access(layout: u32) -> (u32, u32) {
+    match layout {
+        LAYOUT_UNDEFINED => (SYNC_NONE, ACCESS_NO_ACCESS),
+        LAYOUT_COMMON => (SYNC_ALL_SHADING | SYNC_COPY, ACCESS_COMMON),
+        LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => {
+            (SYNC_ALL_SHADING | SYNC_DEPTH_STENCIL | SYNC_COPY | SYNC_RESOLVE, ACCESS_COMMON)
+        }
+        LAYOUT_RENDER_TARGET => (SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET),
+        LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS => {
+            (SYNC_ALL_SHADING | SYNC_CLEAR_UNORDERED_ACCESS_VIEW, ACCESS_UNORDERED_ACCESS)
+        }
+        LAYOUT_DEPTH_STENCIL_WRITE => (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_WRITE),
+        LAYOUT_DEPTH_STENCIL_READ => (SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_READ),
+        LAYOUT_SHADER_RESOURCE | LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE => (SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE),
+        LAYOUT_COPY_SOURCE | LAYOUT_DIRECT_QUEUE_COPY_SOURCE | LAYOUT_COMPUTE_QUEUE_COPY_SOURCE => {
+            (SYNC_COPY, ACCESS_COPY_SOURCE)
+        }
+        LAYOUT_COPY_DEST | LAYOUT_DIRECT_QUEUE_COPY_DEST | LAYOUT_COMPUTE_QUEUE_COPY_DEST => {
+            (SYNC_COPY, ACCESS_COPY_DEST)
+        }
+        LAYOUT_RESOLVE_SOURCE => (SYNC_RESOLVE, ACCESS_RESOLVE_SOURCE),
+        LAYOUT_RESOLVE_DEST => (SYNC_RESOLVE, ACCESS_RESOLVE_DEST),
+        LAYOUT_SHADING_RATE_SOURCE => (SYNC_PIXEL_SHADING, ACCESS_SHADING_RATE_SOURCE),
+        LAYOUT_VIDEO_DECODE_READ => (SYNC_VIDEO_DECODE, ACCESS_VIDEO_DECODE_READ),
+        LAYOUT_VIDEO_DECODE_WRITE => (SYNC_VIDEO_DECODE, ACCESS_VIDEO_DECODE_WRITE),
+        LAYOUT_VIDEO_PROCESS_READ => (SYNC_VIDEO_PROCESS, ACCESS_VIDEO_PROCESS_READ),
+        LAYOUT_VIDEO_PROCESS_WRITE => (SYNC_VIDEO_PROCESS, ACCESS_VIDEO_PROCESS_WRITE),
+        LAYOUT_VIDEO_ENCODE_READ => (SYNC_VIDEO_ENCODE, ACCESS_VIDEO_ENCODE_READ),
+        LAYOUT_VIDEO_ENCODE_WRITE => (SYNC_VIDEO_ENCODE, ACCESS_VIDEO_ENCODE_WRITE),
+        LAYOUT_COMPUTE_QUEUE_GENERIC_READ => (SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | SYNC_COPY, ACCESS_COMMON),
+        LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS => {
+            (SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | SYNC_CLEAR_UNORDERED_ACCESS_VIEW, ACCESS_UNORDERED_ACCESS)
+        }
+        LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE => (SYNC_COMPUTE_SHADING | SYNC_RAYTRACING, ACCESS_SHADER_RESOURCE),
+        // `DIRECT_QUEUE_COMMON` (18), `COMPUTE_QUEUE_COMMON` (24) — which permit UAV clears
+        // while `D3D12Core.dll` rejects `SYNC_CLEAR_UNORDERED_ACCESS_VIEW` with `ACCESS_COMMON` —
+        // `VIDEO_QUEUE_COMMON` (30), and any unrecognized layout fall back conservatively.
+        LAYOUT_DIRECT_QUEUE_COMMON | LAYOUT_COMPUTE_QUEUE_COMMON => (SYNC_ALL, ACCESS_COMMON),
+        _ => (SYNC_ALL, ACCESS_COMMON),
+    }
+}
+
+/// Whether `shadow.buffer` was created under the Enhanced Barriers model
+/// (`Host::owned_title_buffer` via `CreateCommittedResource3`/`CreatePlacedResource2`),
+/// as opposed to a legacy-created buffer (`Shadow::pieces`, `fed_copy`, `uploaded_copy`,
+/// `mirrored`) that may have been implicitly promoted and must not be named directly in
+/// an Enhanced `D3D12_BUFFER_BARRIER`.
+pub(crate) fn is_enhanced_shadow(shadow: &crate::shadow::Shadow) -> bool {
+    shadow.owned() && !shadow.pieces_buffer()
+}
+
 /// The two barriers that take the subresources `sub` of `texture` from
 /// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
 /// [`ACCESS_COPY_DEST`] or [`ACCESS_SHADER_RESOURCE`]) and back.
+///
+/// The entry barrier keeps its before-side conservative (`SYNC_ALL` /
+/// `ACCESS_COMMON`, or `SYNC_NONE` / `ACCESS_NO_ACCESS` for `LAYOUT_UNDEFINED`)
+/// so D3D12 Sequential Barriers containment holds behind preceding
+/// `title_transition()` or widened title barriers that ended with `SYNC_ALL` in
+/// the same `ExecuteCommandLists` scope. The exit barrier narrows its after-side
+/// to [`layout_sync_access`]`(layout)`.
 pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, access: u32) -> [Texture; 2] {
     use windows::core::Interface;
+    let resource = texture.as_raw();
+    let ([to_sync, back_sync], [to_access, back_access], [to_layout, back_layout]) = around_fields(layout, access);
+    [
+        Texture { sync: to_sync, access: to_access, layout: to_layout, resource, sub, flags: 0 },
+        Texture { sync: back_sync, access: back_access, layout: back_layout, resource, sub, flags: 0 },
+    ]
+}
+
+fn around_fields(layout: u32, access: u32) -> ([[u32; 2]; 2], [[u32; 2]; 2], [[u32; 2]; 2]) {
     let (to, used) = match access {
         ACCESS_COPY_DEST => (LAYOUT_COPY_DEST, SYNC_COPY),
         ACCESS_SHADER_RESOURCE => (LAYOUT_SHADER_RESOURCE, SYNC_ALL_SHADING),
         _ => (LAYOUT_COPY_SOURCE, SYNC_COPY),
     };
-    let resource = texture.as_raw();
-    // (UNDEFINED holds no access, and is left and entered with no sync.)
-    let (sync, held) = if layout == LAYOUT_UNDEFINED { (SYNC_NONE, ACCESS_NO_ACCESS) } else { (SYNC_ALL, ACCESS_COMMON) };
-    [
-        Texture { sync: [sync, used], access: [held, access], layout: [layout, to], resource, sub, flags: 0 },
-        Texture { sync: [used, sync], access: [access, held], layout: [to, layout], resource, sub, flags: 0 },
-    ]
+    let (sync_back, held_back) = layout_sync_access(layout);
+    let (sync_in, held_in) = if layout == LAYOUT_UNDEFINED {
+        (SYNC_NONE, ACCESS_NO_ACCESS)
+    } else {
+        (SYNC_ALL, ACCESS_COMMON)
+    };
+    (
+        [[sync_in, used], [used, sync_back]],
+        [[held_in, access], [access, held_back]],
+        [[layout, to], [to, layout]],
+    )
 }
 
 /// Diagnostics (the pass recorder's and the capture's copies inside a
@@ -378,6 +553,40 @@ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Text
     }
     match list.cast::<ID3D12GraphicsCommandList7>() {
         Ok(list7) => record(&list7, &[], barriers),
+        Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
+    }
+}
+
+/// One `Barrier` call of a single global barrier into `list7`.
+pub(crate) fn record_global_7(list7: &ID3D12GraphicsCommandList7, sync: [u32; 2], access: [u32; 2]) {
+    let g = Global { sync, access };
+    record(list7, std::slice::from_ref(&g), &[]);
+}
+
+/// One `Barrier` call of the buffer barriers `barriers` into `list7` (nothing
+/// for none).
+pub(crate) fn record_buffers_7(list7: &ID3D12GraphicsCommandList7, barriers: &[Buffer]) {
+    if barriers.is_empty() {
+        return;
+    }
+    let group = D3D12_BARRIER_GROUP {
+        Type: D3D12_BARRIER_TYPE_BUFFER,
+        NumBarriers: barriers.len() as u32,
+        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: barriers.as_ptr().cast() },
+    };
+    // SAFETY: an open list; `Buffer` has `D3D12_BUFFER_BARRIER`'s layout,
+    // the slice outlives the call, and the buffers are held by the caller.
+    unsafe { list7.Barrier(std::slice::from_ref(&group)) };
+}
+
+/// One `Barrier` call of the buffer barriers `barriers` into `list`, a
+/// list of the layer's own (nothing for none).
+pub(crate) fn record_buffers(list: &ID3D12GraphicsCommandList, barriers: &[Buffer]) {
+    if barriers.is_empty() {
+        return;
+    }
+    match list.cast::<ID3D12GraphicsCommandList7>() {
+        Ok(list7) => record_buffers_7(&list7, barriers),
         Err(e) => crate::host::fail(format_args!("a host list is no ID3D12GraphicsCommandList7 ({e})")),
     }
 }
@@ -1041,6 +1250,32 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
     record(&list.list7, &[wait.global()], &[]);
+}
+
+/// Records the wait `wait` of the layer's own into `list` as targeted
+/// `D3D12_BUFFER_BARRIER`s on the known `buffers` instead of a global barrier.
+pub(crate) fn wait_buffers(list: &HostList, wait: Wait, buffers: &[Buffer]) {
+    if buffers.is_empty() {
+        return;
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = wait;
+    list.noted_barrier();
+    #[cfg(feature = "diagnostics")]
+    {
+        let first = Global { sync: buffers[0].sync, access: buffers[0].access };
+        let count = buffers.len();
+        let line = || format!("wait (ours, {}): {count} buffer barrier(s) {}", wait.name(), first.text());
+        if wait == Wait::Dump {
+            crate::capture::keep_last_op(|| list.note_op(line));
+        } else {
+            list.note_op(line);
+        }
+        recorded(list, wait.site());
+    }
+    #[cfg(feature = "diagnostics")]
+    crate::passes::by(wait.site());
+    record_buffers_7(&list.list7, buffers);
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
@@ -1843,5 +2078,451 @@ mod tests {
         assert_eq!(r.kept[0].sync, [SYNC_DEPTH_STENCIL, SYNC_ALL]);
         assert_eq!(r.kept[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
         assert_eq!(r.any_access, 1);
+    }
+
+    #[test]
+    fn layout_sync_access_covers_every_d3d12_layout_and_obeys_spec_rules() {
+        use windows::Win32::Graphics::Direct3D12::*;
+
+        let expected: &[(D3D12_BARRIER_LAYOUT, u32, u32)] = &[
+            (D3D12_BARRIER_LAYOUT_UNDEFINED, SYNC_NONE, ACCESS_NO_ACCESS),
+            (D3D12_BARRIER_LAYOUT_COMMON, SYNC_ALL_SHADING | SYNC_COPY, ACCESS_COMMON),
+            (D3D12_BARRIER_LAYOUT_PRESENT, SYNC_ALL_SHADING | SYNC_COPY, ACCESS_COMMON),
+            (
+                D3D12_BARRIER_LAYOUT_GENERIC_READ,
+                SYNC_ALL_SHADING | SYNC_DEPTH_STENCIL | SYNC_COPY | SYNC_RESOLVE,
+                ACCESS_COMMON,
+            ),
+            (D3D12_BARRIER_LAYOUT_RENDER_TARGET, SYNC_RENDER_TARGET, ACCESS_RENDER_TARGET),
+            (
+                D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+                SYNC_ALL_SHADING | SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
+                ACCESS_UNORDERED_ACCESS,
+            ),
+            (D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE, SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_WRITE),
+            (D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_READ, SYNC_DEPTH_STENCIL, ACCESS_DEPTH_STENCIL_READ),
+            (D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE),
+            (D3D12_BARRIER_LAYOUT_COPY_SOURCE, SYNC_COPY, ACCESS_COPY_SOURCE),
+            (D3D12_BARRIER_LAYOUT_COPY_DEST, SYNC_COPY, ACCESS_COPY_DEST),
+            (D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE, SYNC_RESOLVE, ACCESS_RESOLVE_SOURCE),
+            (D3D12_BARRIER_LAYOUT_RESOLVE_DEST, SYNC_RESOLVE, ACCESS_RESOLVE_DEST),
+            (D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE, SYNC_PIXEL_SHADING, ACCESS_SHADING_RATE_SOURCE),
+            (D3D12_BARRIER_LAYOUT_VIDEO_DECODE_READ, SYNC_VIDEO_DECODE, ACCESS_VIDEO_DECODE_READ),
+            (D3D12_BARRIER_LAYOUT_VIDEO_DECODE_WRITE, SYNC_VIDEO_DECODE, ACCESS_VIDEO_DECODE_WRITE),
+            (D3D12_BARRIER_LAYOUT_VIDEO_PROCESS_READ, SYNC_VIDEO_PROCESS, ACCESS_VIDEO_PROCESS_READ),
+            (D3D12_BARRIER_LAYOUT_VIDEO_PROCESS_WRITE, SYNC_VIDEO_PROCESS, ACCESS_VIDEO_PROCESS_WRITE),
+            (D3D12_BARRIER_LAYOUT_VIDEO_ENCODE_READ, SYNC_VIDEO_ENCODE, ACCESS_VIDEO_ENCODE_READ),
+            (D3D12_BARRIER_LAYOUT_VIDEO_ENCODE_WRITE, SYNC_VIDEO_ENCODE, ACCESS_VIDEO_ENCODE_WRITE),
+            (D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON, SYNC_ALL, ACCESS_COMMON),
+            (
+                D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_GENERIC_READ,
+                SYNC_ALL_SHADING | SYNC_DEPTH_STENCIL | SYNC_COPY | SYNC_RESOLVE,
+                ACCESS_COMMON,
+            ),
+            (
+                D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS,
+                SYNC_ALL_SHADING | SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
+                ACCESS_UNORDERED_ACCESS,
+            ),
+            (D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE, SYNC_ALL_SHADING, ACCESS_SHADER_RESOURCE),
+            (D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_SOURCE, SYNC_COPY, ACCESS_COPY_SOURCE),
+            (D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST, SYNC_COPY, ACCESS_COPY_DEST),
+            (D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COMMON, SYNC_ALL, ACCESS_COMMON),
+            (
+                D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ,
+                SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | SYNC_COPY,
+                ACCESS_COMMON,
+            ),
+            (
+                D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS,
+                SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | SYNC_CLEAR_UNORDERED_ACCESS_VIEW,
+                ACCESS_UNORDERED_ACCESS,
+            ),
+            (
+                D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE,
+                SYNC_COMPUTE_SHADING | SYNC_RAYTRACING,
+                ACCESS_SHADER_RESOURCE,
+            ),
+            (D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE, SYNC_COPY, ACCESS_COPY_SOURCE),
+            (D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST, SYNC_COPY, ACCESS_COPY_DEST),
+            (D3D12_BARRIER_LAYOUT_VIDEO_QUEUE_COMMON, SYNC_ALL, ACCESS_COMMON),
+        ];
+
+        // Compute-queue layouts must never emit graphics-only sync scopes.
+        let graphics_only_sync = SYNC_PIXEL_SHADING | SYNC_DEPTH_STENCIL | SYNC_RENDER_TARGET | SYNC_RESOLVE | SYNC_ALL_SHADING;
+
+        for &(layout, want_sync, want_access) in expected {
+            let raw = layout.0 as u32;
+            let (sync, access) = layout_sync_access(raw);
+            assert_eq!((sync, access), (want_sync, want_access), "mismatch for layout {raw}");
+
+            // Spec invariant 1: SYNC_NONE iff ACCESS_NO_ACCESS (and only for UNDEFINED here).
+            assert_eq!(sync == SYNC_NONE, access == ACCESS_NO_ACCESS, "NONE/NO_ACCESS mismatch for layout {raw}");
+            if raw == LAYOUT_UNDEFINED {
+                assert_eq!((sync, access), (SYNC_NONE, ACCESS_NO_ACCESS));
+            } else {
+                assert_ne!(sync, SYNC_NONE, "non-UNDEFINED layout {raw} must have non-NONE sync");
+                assert_ne!(access, ACCESS_NO_ACCESS, "non-UNDEFINED layout {raw} must not use NO_ACCESS");
+            }
+
+            // Spec invariant 2: SYNC_ALL must never be combined with other sync bits.
+            if sync & SYNC_ALL != 0 {
+                assert_eq!(sync, SYNC_ALL, "SYNC_ALL combined with other bits for layout {raw}");
+            }
+
+            // Spec invariant 3: ACCESS_NO_ACCESS must never be combined with other access bits.
+            if access & ACCESS_NO_ACCESS != 0 {
+                assert_eq!(access, ACCESS_NO_ACCESS, "ACCESS_NO_ACCESS combined with other bits for layout {raw}");
+            }
+
+            // Spec invariant 4: Compute-queue layouts must only use compute-legal sync bits.
+            if (24..=29).contains(&raw) {
+                assert_eq!(sync & graphics_only_sync, 0, "graphics-only sync on compute layout {raw}");
+            }
+        }
+
+        // Unrecognized / console-only layout falls back safely to (SYNC_ALL, ACCESS_COMMON).
+        assert_eq!(layout_sync_access(LAYOUT_DISPLAYED), (SYNC_ALL, ACCESS_COMMON));
+        assert_eq!(layout_sync_access(999), (SYNC_ALL, ACCESS_COMMON));
+    }
+
+    #[test]
+    fn around_brackets_symmetrically_with_narrowed_layout_sync_and_access() {
+        // Verify `around_fields` preserves Sequential Barriers containment on entry
+        // (SYNC_ALL/ACCESS_COMMON for non-UNDEFINED, SYNC_NONE/ACCESS_NO_ACCESS for
+        // UNDEFINED) while narrowing the return transition via `layout_sync_access`.
+        let targets = [
+            (ACCESS_COPY_SOURCE, LAYOUT_COPY_SOURCE, SYNC_COPY),
+            (ACCESS_COPY_DEST, LAYOUT_COPY_DEST, SYNC_COPY),
+            (ACCESS_SHADER_RESOURCE, LAYOUT_SHADER_RESOURCE, SYNC_ALL_SHADING),
+        ];
+        let layouts = [
+            LAYOUT_UNDEFINED,
+            LAYOUT_COMMON,
+            LAYOUT_GENERIC_READ,
+            LAYOUT_RENDER_TARGET,
+            LAYOUT_UNORDERED_ACCESS,
+            LAYOUT_DEPTH_STENCIL_WRITE,
+            LAYOUT_DEPTH_STENCIL_READ,
+            LAYOUT_SHADER_RESOURCE,
+            LAYOUT_COPY_SOURCE,
+            LAYOUT_COPY_DEST,
+            LAYOUT_RESOLVE_SOURCE,
+            LAYOUT_RESOLVE_DEST,
+            LAYOUT_SHADING_RATE_SOURCE,
+            LAYOUT_DIRECT_QUEUE_COMMON,
+            LAYOUT_DIRECT_GENERIC_READ,
+            LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS,
+            LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE,
+            LAYOUT_DIRECT_QUEUE_COPY_SOURCE,
+            LAYOUT_DIRECT_QUEUE_COPY_DEST,
+        ];
+        for (access, to_layout, used_sync) in targets {
+            for layout in layouts {
+                let (sync_back, held_back) = layout_sync_access(layout);
+                // Every layout except DIRECT_QUEUE_COMMON (18) must narrow off SYNC_ALL on exit.
+                if layout != LAYOUT_DIRECT_QUEUE_COMMON {
+                    assert_ne!(sync_back, SYNC_ALL, "known layout {layout} still emitted SYNC_ALL");
+                }
+                let ([to_sync, back_sync], [to_access, back_access], [to_lay, back_lay]) =
+                    around_fields(layout, access);
+                let (want_in_sync, want_in_access) = if layout == LAYOUT_UNDEFINED {
+                    (SYNC_NONE, ACCESS_NO_ACCESS)
+                } else {
+                    (SYNC_ALL, ACCESS_COMMON)
+                };
+                assert_eq!(to_sync, [want_in_sync, used_sync]);
+                assert_eq!(to_access, [want_in_access, access]);
+                assert_eq!(to_lay, [layout, to_layout]);
+                // Sequential Barriers: `back.SyncBefore` contains `to.SyncAfter`.
+                assert_eq!(back_sync, [used_sync, sync_back]);
+                assert_eq!(back_access, [access, held_back]);
+                assert_eq!(back_lay, [to_layout, layout]);
+            }
+        }
+    }
+
+    #[test]
+    fn around_and_buffer_barriers_validate_on_d3d12() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipped: no host GPU here");
+            return;
+        };
+        let Ok(device10) = host.device.cast::<ID3D12Device10>() else {
+            eprintln!("skipped: no ID3D12Device10 here");
+            return;
+        };
+        let info_queue = host.device.cast::<ID3D12InfoQueue>().ok();
+        if let Some(q) = &info_queue {
+            // SAFETY: live debug info queue.
+            unsafe { q.ClearStoredMessages() };
+        }
+
+        let make_tex = |format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS, initial: D3D12_BARRIER_LAYOUT| -> ID3D12Resource {
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC1 {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 16,
+                Height: 16,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                Flags: flags,
+                ..Default::default()
+            };
+            let mut out: Option<ID3D12Resource> = None;
+            // SAFETY: plain enhanced-barrier texture creation on live device.
+            unsafe {
+                device10
+                    .CreateCommittedResource3(&heap, D3D12_HEAP_FLAG_NONE, &desc, initial, None, None, None, &mut out)
+                    .unwrap();
+            }
+            out.unwrap()
+        };
+
+        let plain_tex = make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_BARRIER_LAYOUT_COMMON);
+        let enh_buf = host.owned_title_buffer(4096, None).expect("owned_title_buffer");
+        let legacy_buf = host.uav_buffer(crate::hostmem::Pool::Bind, 4096).expect("uav_buffer");
+
+        // SAFETY: standalone direct queue/allocator/list/fence on live host device.
+        unsafe {
+            let queue: ID3D12CommandQueue = host
+                .device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap();
+            let alloc: ID3D12CommandAllocator =
+                host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let fence: ID3D12Fence = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let mut fence_val = 0u64;
+
+            let mut failures: Vec<String> = Vec::new();
+            let mut check_case = |label: &str, f: &mut dyn FnMut(&ID3D12GraphicsCommandList, &ID3D12GraphicsCommandList7)| {
+                alloc.Reset().unwrap();
+                let list: ID3D12GraphicsCommandList =
+                    host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+                let list7: ID3D12GraphicsCommandList7 = list.cast().unwrap();
+                f(&list, &list7);
+                if let Err(e) = list.Close() {
+                    eprintln!("REJECTED '{label}': {e:?}");
+                    failures.push(format!("REJECTED '{label}': {e:?}"));
+                    return;
+                }
+                let cmd: ID3D12CommandList = list.cast().unwrap();
+                queue.ExecuteCommandLists(&[Some(cmd)]);
+                fence_val += 1;
+                queue.Signal(&fence, fence_val).unwrap();
+                while fence.GetCompletedValue() < fence_val {
+                    std::thread::yield_now();
+                }
+                host.device.GetDeviceRemovedReason().unwrap();
+            };
+
+            let mut check_tex_layouts = |prefix: &str, tex_fn: &dyn Fn(u32) -> ID3D12Resource, layouts: &[u32], access: u32| {
+                for &lay in layouts {
+                    let init = if lay == LAYOUT_UNDEFINED { LAYOUT_COMMON } else { lay };
+                    let tex = tex_fn(init);
+                    check_case(&format!("{prefix} layout={lay} access={access:#x}"), &mut |_, l7| {
+                        let [to, back] = around(&tex, WHOLE, lay, access);
+                        record(l7, &[], &[to]);
+                        record(l7, &[], &[back]);
+                    });
+                }
+            };
+
+            let mk_plain = |init: u32| make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_NONE, D3D12_BARRIER_LAYOUT(init as i32));
+            let mk_rt_uav = |init: u32| make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_BARRIER_LAYOUT(init as i32));
+            let mk_depth = |init: u32| make_tex(DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL | D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT(init as i32));
+            let mk_vrs = |init: u32| make_tex(DXGI_FORMAT_R8_UINT, D3D12_RESOURCE_FLAG_NONE, D3D12_BARRIER_LAYOUT(init as i32));
+
+            // 1. Plain SRV/Copy texture (no RTV/UAV/DSV flags).
+            check_tex_layouts(
+                "plain",
+                &mk_plain,
+                &[
+                    LAYOUT_COMMON,
+                    LAYOUT_GENERIC_READ,
+                    LAYOUT_SHADER_RESOURCE,
+                    LAYOUT_COPY_SOURCE,
+                    LAYOUT_COPY_DEST,
+                    LAYOUT_RESOLVE_SOURCE,
+                    LAYOUT_RESOLVE_DEST,
+                    LAYOUT_DIRECT_QUEUE_COMMON,
+                    LAYOUT_DIRECT_GENERIC_READ,
+                    LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE,
+                    LAYOUT_DIRECT_QUEUE_COPY_SOURCE,
+                    LAYOUT_DIRECT_QUEUE_COPY_DEST,
+                    LAYOUT_UNDEFINED,
+                ],
+                ACCESS_COPY_SOURCE,
+            );
+
+            // 2. RTV + UAV texture.
+            check_tex_layouts(
+                "rt_uav",
+                &mk_rt_uav,
+                &[LAYOUT_RENDER_TARGET, LAYOUT_UNORDERED_ACCESS, LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS],
+                ACCESS_COPY_SOURCE,
+            );
+
+            // 3. Depth texture with DENY_SHADER_RESOURCE.
+            check_tex_layouts(
+                "depth",
+                &mk_depth,
+                &[
+                    LAYOUT_DEPTH_STENCIL_WRITE,
+                    LAYOUT_DEPTH_STENCIL_READ,
+                    LAYOUT_COMMON,
+                    LAYOUT_DIRECT_GENERIC_READ,
+                ],
+                ACCESS_COPY_SOURCE,
+            );
+
+            // 4. VRS shading-rate source texture (R8_UINT).
+            check_tex_layouts("vrs", &mk_vrs, &[LAYOUT_SHADING_RATE_SOURCE], ACCESS_COPY_SOURCE);
+            drop(check_tex_layouts);
+
+            check_case("plain UNDEFINED->COPY_DEST", &mut |_, l7| {
+                let [to, back] = around(&plain_tex, WHOLE, LAYOUT_UNDEFINED, ACCESS_COPY_DEST);
+                record(l7, &[], &[to]);
+                record(l7, &[], &[back]);
+            });
+            check_case("plain UNDEFINED->SRV", &mut |_, l7| {
+                let [to, back] = around(&plain_tex, WHOLE, LAYOUT_UNDEFINED, ACCESS_SHADER_RESOURCE);
+                record(l7, &[], &[to]);
+                record(l7, &[], &[back]);
+            });
+
+            // 5. Buffer barriers (enhanced + legacy COMMON).
+            check_case("buf CopyBefore+Copy+CopyBetween+CopyAfter", &mut |l, l7| {
+                record_buffers_7(
+                    l7,
+                    &[
+                        Buffer::whole(&enh_buf, [SYNC_ALL, SYNC_COPY], [ACCESS_COMMON, ACCESS_COPY_DEST]),
+                        Buffer::whole(&legacy_buf, [SYNC_ALL, SYNC_COPY], [ACCESS_COMMON, ACCESS_COPY_SOURCE]),
+                    ],
+                );
+                l.CopyBufferRegion(&enh_buf, 0, &legacy_buf, 0, 256);
+                record_buffers_7(
+                    l7,
+                    &[
+                        Buffer::whole(&enh_buf, [SYNC_COPY, SYNC_COPY], [ACCESS_COPY_DEST, ACCESS_COPY_SOURCE]),
+                        Buffer::whole(&legacy_buf, [SYNC_COPY, SYNC_ALL], [ACCESS_COPY_SOURCE, ACCESS_COMMON]),
+                    ],
+                );
+            });
+            check_case("buf readbacks All/Common->CopySource", &mut |_, l7| {
+                record_buffers_7(
+                    l7,
+                    &[Buffer::whole(&enh_buf, [SYNC_ALL, SYNC_COPY], [ACCESS_COMMON, ACCESS_COPY_SOURCE])],
+                );
+            });
+            check_case("buf rt before/mid/after Enhanced barriers", &mut |_, l7| {
+                assert_eq!(
+                    SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
+                    D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32
+                );
+                let rt_sync = SYNC_COMPUTE_SHADING | SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
+                record_buffers_7(
+                    l7,
+                    &[Buffer::whole(&enh_buf, [SYNC_ALL, rt_sync], [ACCESS_COMMON, ACCESS_COMMON])],
+                );
+                record_buffers_7(
+                    l7,
+                    &[Buffer::whole(&enh_buf, [rt_sync, rt_sync], [ACCESS_COMMON, ACCESS_COMMON])],
+                );
+                record_buffers_7(
+                    l7,
+                    &[Buffer::whole(&enh_buf, [rt_sync, SYNC_ALL], [ACCESS_COMMON, ACCESS_COMMON])],
+                );
+                record_global_7(l7, [SYNC_ALL, rt_sync], [ACCESS_COMMON, ACCESS_COMMON]);
+                record_global_7(l7, [rt_sync, rt_sync], [ACCESS_COMMON, ACCESS_COMMON]);
+                record_global_7(l7, [rt_sync, SYNC_ALL], [ACCESS_COMMON, ACCESS_COMMON]);
+            });
+            drop(check_case);
+
+            // 6. Compute-queue layouts on a real D3D12_COMMAND_LIST_TYPE_COMPUTE queue/list.
+            {
+                let cqueue: ID3D12CommandQueue = host
+                    .device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let calloc: ID3D12CommandAllocator =
+                    host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).unwrap();
+                for (lay, is_uav) in [
+                    (LAYOUT_COMPUTE_QUEUE_COMMON, false),
+                    (LAYOUT_COMPUTE_QUEUE_GENERIC_READ, false),
+                    (LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS, true),
+                    (LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE, false),
+                    (LAYOUT_COMPUTE_QUEUE_COPY_SOURCE, false),
+                    (LAYOUT_COMPUTE_QUEUE_COPY_DEST, false),
+                ] {
+                    let flags = if is_uav {
+                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+                    } else {
+                        D3D12_RESOURCE_FLAG_NONE
+                    };
+                    let tex = make_tex(DXGI_FORMAT_R8G8B8A8_UNORM, flags, D3D12_BARRIER_LAYOUT(lay as i32));
+                    calloc.Reset().unwrap();
+                    let clist: ID3D12GraphicsCommandList = host
+                        .device
+                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &calloc, None)
+                        .unwrap();
+                    let clist7: ID3D12GraphicsCommandList7 = clist.cast().unwrap();
+                    let [to, back] = around(&tex, WHOLE, lay, ACCESS_COPY_SOURCE);
+                    record(&clist7, &[], &[to]);
+                    record(&clist7, &[], &[back]);
+                    if let Err(e) = clist.Close() {
+                        failures.push(format!("REJECTED 'compute layout={lay}': {e:?}"));
+                    } else {
+                        let cmd: ID3D12CommandList = clist.cast().unwrap();
+                        cqueue.ExecuteCommandLists(&[Some(cmd)]);
+                        fence_val += 1;
+                        cqueue.Signal(&fence, fence_val).unwrap();
+                        while fence.GetCompletedValue() < fence_val {
+                            std::thread::yield_now();
+                        }
+                        host.device.GetDeviceRemovedReason().unwrap();
+                    }
+                }
+            }
+            assert!(failures.is_empty(), "D3D12 rejected cases:\n{}", failures.join("\n"));
+        }
+
+        if let Some(q) = &info_queue {
+            // SAFETY: reading stored messages from the live debug info queue.
+            unsafe {
+                let count = q.GetNumStoredMessagesAllowedByRetrievalFilter();
+                let mut errors = Vec::new();
+                for i in 0..count {
+                    let mut len = 0usize;
+                    let _ = q.GetMessage(i, None, &mut len);
+                    if len == 0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u8; len];
+                    if q.GetMessage(i, Some(buf.as_mut_ptr().cast()), &mut len).is_ok() {
+                        let msg = &*(buf.as_ptr().cast::<D3D12_MESSAGE>());
+                        if msg.Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION
+                            || msg.Severity == D3D12_MESSAGE_SEVERITY_ERROR
+                        {
+                            let text = std::ffi::CStr::from_ptr(msg.pDescription.cast()).to_string_lossy();
+                            errors.push(format!("[{:?} id={}] {text}", msg.Severity, msg.ID.0));
+                        }
+                    }
+                }
+                assert!(errors.is_empty(), "D3D12 Debug Layer reported barrier errors:\n{}", errors.join("\n"));
+            }
+        }
     }
 }

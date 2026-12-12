@@ -106,6 +106,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Interface, PCSTR, s};
 
 use crate::askwhy::{Ask, Who};
+use crate::barriers::{uav_barrier, uav_barrier_for};
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
@@ -605,6 +606,15 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
         crate::host::note_buffer(what, &made, size);
         return Some(made);
     }
+    committed_uav_buffer(size, state, what)
+}
+
+/// Allocates a standalone committed device-local `ALLOW_UNORDERED_ACCESS` buffer
+/// counted in `Pool::RayTracing`, bypassing 128 MiB `heaps::Card` suballocation
+/// so long-lived pooled scratch buffers never pin large card heaps.
+#[track_caller]
+fn committed_uav_buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option<ID3D12Resource> {
+    let host = host()?;
     crate::made::at(what, size);
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {
@@ -2080,10 +2090,10 @@ struct Job {
     /// A build's in a reserved block: the span of its destination's bytes, and the bytes it was
     /// taken for ([`placed`]).
     span: Option<(Arc<Span>, u64)>,
-    /// A build's: its range of the title's scratch buffer, the host address and the bytes
-    /// ([`title_scratch`]). `None` for a rehydrate's: the title gives a rehydrate no scratch,
-    /// and the layer's own is used.
-    scratch: Option<(u64, u64)>,
+    /// A build's: its range of the title's scratch buffer, the host buffer, host address,
+    /// bytes, and whether the shadow uses Enhanced Barriers ([`title_scratch`]). `None` for
+    /// a rehydrate's: the title gives a rehydrate no scratch, and the layer's own is used.
+    scratch: Option<(ID3D12Resource, u64, u64, bool)>,
     /// Where the title asks for the structure's compacted size (its post-build
     /// descriptions' destinations).
     posts: Vec<u64>,
@@ -2153,7 +2163,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
 /// reuse the buffer the title puts an unordered access barrier, as on the console. Refused,
 /// counted (the record at `dest` ends), when the description names no scratch, the address
 /// is in no memory the card owns, or its host address is not on 256 bytes.
-fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
+fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(ID3D12Resource, u64, u64, bool)> {
     let refuse = |why: usize| {
         C[why].fetch_add(1, Ordering::Relaxed);
         map().as_mut().and_then(|m| gone(m, dest));
@@ -2180,8 +2190,10 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
     if !gpu.is_multiple_of(256) {
         return refuse(C_SCRATCH_UNALIGNED);
     }
+    let res = copy.buffer.clone();
+    let enhanced = crate::barriers::is_enhanced_shadow(&copy);
     COPIES.with(|c| c.borrow_mut().push((copy, at, range)));
-    Some((gpu, range))
+    Some((res, gpu, range, enhanced))
 }
 
 /// The compacted-size asks of the 80-byte build description at `d`: its post-build
@@ -2984,7 +2996,7 @@ fn record(list: usize, jobs: Vec<Job>, rehydrate: bool) {
         for (copy, at, len) in &copies {
             copy.refresh(l, *at, *len, Ask::sized(Who::RtRange, *len));
         }
-        let passes = record_jobs(ready, l, jobs, rehydrate);
+        let passes = record_jobs(ready, l, &copies, jobs, rehydrate);
         if passes {
             // Our passes set the compute root signature and pipeline.
             state.host_compute_lost();
@@ -3071,8 +3083,139 @@ mod indexed_table_tests {
     }
 }
 
+/// Bounded pool of reusable device-local `UNORDERED_ACCESS` scratch buffers for
+/// per-frame `INSTANCES` and `DECODE`/`POSITIONS` passes in [`record_jobs`].
+///
+/// Every pooled buffer enters and leaves a command list in
+/// `D3D12_RESOURCE_STATE_UNORDERED_ACCESS` and is only returned to the pool
+/// through [`crate::host::retire`] once all GPU work in flight has completed.
+const RT_UAV_POOL_MAX_COUNT: usize = 8;
+const RT_UAV_POOL_MAX_BYTES: u64 = 16 << 20;
+const RT_UAV_POOL_MIN_BYTES: u64 = 64 << 10;
+
+fn uav_pool_alloc_size(need: u64) -> u64 {
+    let min = need.max(RT_UAV_POOL_MIN_BYTES);
+    if min <= 4 << 20 {
+        min.next_power_of_two()
+    } else {
+        min.next_multiple_of(256 << 10)
+    }
+}
+
+struct UavPool<T> {
+    entries: Vec<(T, u64)>,
+    total_bytes: u64,
+}
+
+impl<T> UavPool<T> {
+    const fn new() -> Self {
+        Self { entries: Vec::new(), total_bytes: 0 }
+    }
+
+    fn take(&mut self, need: u64) -> Option<(T, u64)> {
+        let max_cap = need.max(RT_UAV_POOL_MIN_BYTES).saturating_mul(4);
+        let best = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, cap))| *cap >= need && *cap <= max_cap)
+            .min_by_key(|(_, (_, cap))| *cap)
+            .map(|(i, _)| i)?;
+        let (item, cap) = self.entries.swap_remove(best);
+        self.total_bytes -= cap;
+        Some((item, cap))
+    }
+
+    fn take_any(&mut self, need: u64) -> Option<(T, u64)> {
+        let best = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, cap))| *cap >= need)
+            .min_by_key(|(_, (_, cap))| *cap)
+            .map(|(i, _)| i)?;
+        let (item, cap) = self.entries.swap_remove(best);
+        self.total_bytes -= cap;
+        Some((item, cap))
+    }
+
+    fn give(&mut self, item: T, cap: u64) -> Option<T> {
+        if cap <= RT_UAV_POOL_MAX_BYTES
+            && self.entries.len() < RT_UAV_POOL_MAX_COUNT
+            && self.total_bytes.saturating_add(cap) <= RT_UAV_POOL_MAX_BYTES
+        {
+            self.entries.push((item, cap));
+            self.total_bytes += cap;
+            None
+        } else {
+            Some(item)
+        }
+    }
+}
+
+struct PooledUav {
+    resource: ID3D12Resource,
+    capacity: u64,
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for PooledUav {}
+
+struct SendUavPool(UavPool<ID3D12Resource>);
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for SendUavPool {}
+
+static UAV_POOL: Mutex<SendUavPool> = Mutex::new(SendUavPool(UavPool::new()));
+
+struct ReturnUav(Option<PooledUav>);
+
+impl Drop for ReturnUav {
+    fn drop(&mut self) {
+        let Some(buf) = self.0.take() else { return };
+        let rejected = {
+            let mut pool = UAV_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            pool.0.give(buf.resource, buf.capacity)
+        };
+        drop(rejected);
+    }
+}
+
+struct RetireUav(Option<ReturnUav>);
+
+impl Drop for RetireUav {
+    fn drop(&mut self) {
+        if let Some(r) = self.0.take() {
+            crate::host::retire(r);
+        }
+    }
+}
+
+#[track_caller]
+fn take_uav_scratch(need: u64, what: &'static str) -> Option<PooledUav> {
+    let need = need.max(256).next_multiple_of(256);
+    {
+        let mut pool = UAV_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((resource, capacity)) = pool.0.take(need) {
+            return Some(PooledUav { resource, capacity });
+        }
+    }
+    let capacity = uav_pool_alloc_size(need);
+    if let Some(resource) = committed_uav_buffer(capacity, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, what) {
+        return Some(PooledUav { resource, capacity });
+    }
+    let mut pool = UAV_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    pool.0.take_any(need).map(|(resource, capacity)| PooledUav { resource, capacity })
+}
+
 /// [`record`] on the host list `l`; whether a pass of ours ran.
-fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool) -> bool {
+fn record_jobs(
+    ready: &Ready,
+    l: &HostList,
+    copies: &[(Arc<crate::shadow::Shadow>, u64, u64)],
+    mut jobs: Vec<Job>,
+    rehydrate: bool,
+) -> bool {
     let _zone = larp_tracy::zone!("ray tracing: host structure builds recorded");
     let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else { return false };
     place_transforms(l, &mut jobs);
@@ -3090,9 +3233,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         .sum();
     let mut passes = false;
     let mut written: Vec<ID3D12Resource> = Vec::new();
+    let mut pooled_uavs: Vec<PooledUav> = Vec::new();
     if decoded > 0
-        && let Some(out) = buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")
+        && let Some(pooled) = take_uav_scratch(decoded, "ray tracing decoded inputs")
     {
+        let out = pooled.resource.clone();
         // SAFETY: a live buffer.
         let base = unsafe { out.GetGPUVirtualAddress() };
         let mut at = 0u64;
@@ -3136,6 +3281,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         passes = true;
         written.push(out);
+        pooled_uavs.push(pooled);
     } else if decoded > 0 {
         // No buffer: the structures with packed indices or quantised positions get none.
         jobs.retain(|j| {
@@ -3161,10 +3307,6 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // No room for its instance array: the top level gets no host structure.
             continue;
         };
-        let Some(out) = buffer(u64::from(job.count) * 64, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing instances")
-        else {
-            continue;
-        };
         let live = live();
         let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
         let ranges = live.ranges.clone();
@@ -3176,6 +3318,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
         // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
         unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+        let Some(pooled) = take_uav_scratch(u64::from(job.count) * 64, "ray tracing instances") else {
+            continue;
+        };
+        let out = pooled.resource.clone();
         ready.copies.instances.bind(l);
         l.hold(Box::new(array.clone()));
         #[cfg(feature = "diagnostics")]
@@ -3204,11 +3350,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         passes = true;
         tables.push((k, (out.clone(), holds, ranges)));
         written.push(out);
+        pooled_uavs.push(pooled);
     }
     if !written.is_empty() {
         let mut barriers = Vec::with_capacity(written.len() + 2);
-        barriers.push(uav_barrier_for(&ready.counts));
-        barriers.push(uav_barrier_for(&ready.copies._pool));
+        if !tables.is_empty() {
+            barriers.push(uav_barrier_for(&ready.counts));
+            barriers.push(uav_barrier_for(&ready.copies._pool));
+        }
         barriers.extend(written.iter().map(|w| {
             transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
         }));
@@ -3220,11 +3369,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     }
     // The builds.
     let mut descs = Vec::new();
-    // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
-    // offset in it, for a rehydrate).
-    // Each built structure's scratch position (Ok(title_gpu) or Err(layer_offset)),
-    // scratch byte size, and destination byte size, paired with `descs`.
-    let mut scratch_at: Vec<(Result<u64, u64>, u64, u64)> = Vec::new();
+    // Each build's scratch: the title's (buffer + host address + enhanced flag) or a range of
+    // the layer's buffer (an offset in it, for a rehydrate).
+    // Each built structure's scratch position (Ok((title_buf, title_gpu, enhanced)) or
+    // Err(layer_offset)), scratch byte size, and destination byte size, paired with `descs`.
+    let mut scratch_at: Vec<(Result<(ID3D12Resource, u64, bool), u64>, u64, u64)> = Vec::new();
     let mut scratch_len = 0u64;
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
@@ -3322,15 +3471,15 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 }
             }
             let need = if updating { info.UpdateScratchDataSizeInBytes } else { info.ScratchDataSizeInBytes };
-            let scratch_pos = match job.scratch {
+            let scratch_pos = match &job.scratch {
                 // (an update the layer makes a full build needs the full build's scratch, more
                 // than the title gave it)
-                Some((_, range)) if need > range => {
+                Some((_, _, range, _)) if need > *range => {
                     C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
                     gone(m, job.dest);
                     continue;
                 }
-                Some((at, _)) => Ok(at),
+                Some((buf, at, _, enhanced)) => Ok((buf.clone(), *at, *enhanced)),
                 None => {
                     let offset = scratch_len;
                     scratch_len += need.max(1).next_multiple_of(256);
@@ -3403,6 +3552,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             }
             let (compacted, updated) =
                 if updating { (m.get(&job.dest).and_then(|s| s.compacted.clone()), slot) } else { (slot, None) };
+            let dest_res = resource.clone();
             put(
                 m,
                 job.dest,
@@ -3433,6 +3583,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 },
                 k,
                 at,
+                dest_res,
             ));
             let counter = match (rehydrate, job.top, updating) {
                 (true, ..) => C_REHYDRATES,
@@ -3492,7 +3643,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         let Some(scratch) = buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else {
             // The structures stay mapped but unbuilt this time: they are taken out.
             let mut m = map();
-            for (_, k, _) in &descs {
+            for (_, k, _, _) in &descs {
                 m.as_mut().and_then(|m| gone(m, jobs[*k].dest));
             }
             return passes;
@@ -3501,13 +3652,50 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     };
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
-    // One barrier for the builds and the copies of the positions: both read what shaders
-    // wrote earlier on this list (skinned vertices), and a copy written again in place may
-    // have been read by a dispatch before it.
-    let mut before = vec![uav_barrier()];
+    // Synchronize Enhanced-Barrier title shadows (`owned_title_buffer` via
+    // `is_enhanced_shadow`) with Enhanced `D3D12_BUFFER_BARRIER`s using a consistent
+    // `CS | BUILD_RTAS` sync scope (satisfying D3D12 Sequential Barriers containment across
+    // pre/mid/post-build), and route legacy-created shadows (`pieces`, `fed`, `uploaded`,
+    // `mirrored`), AS destination buffers, positions pool, and `post` through legacy barriers.
+    let rt_sync =
+        crate::barriers::SYNC_COMPUTE_SHADING | crate::barriers::SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
+    let enh_before_targets = bounded_uav_targets(
+        copies
+            .iter()
+            .filter(|(c, _, _)| crate::barriers::is_enhanced_shadow(c))
+            .map(|(c, _, _)| &c.buffer),
+        |r| r.as_raw() as usize,
+    );
+    let enh_before_sync = [crate::barriers::SYNC_ALL, rt_sync];
+    let enh_access = [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COMMON];
+    match enh_before_targets {
+        Some(targets) if !targets.is_empty() => {
+            let enh: Vec<crate::barriers::Buffer> = targets
+                .into_iter()
+                .map(|buf| crate::barriers::Buffer::whole(buf, enh_before_sync, enh_access))
+                .collect();
+            crate::barriers::record_buffers_7(&l.list7, &enh);
+        }
+        Some(_) => {}
+        None => crate::barriers::record_global_7(&l.list7, enh_before_sync, enh_access),
+    }
+    let before_legacy_targets = bounded_uav_targets(
+        copies
+            .iter()
+            .filter(|(c, _, _)| !crate::barriers::is_enhanced_shadow(c))
+            .map(|(c, _, _)| &c.buffer)
+            .chain(descs.iter().map(|(_, _, _, res)| res))
+            .chain((!writes.is_empty()).then_some(&ready.copies._pool)),
+        |r| r.as_raw() as usize,
+    );
+    let mut before: Vec<D3D12_RESOURCE_BARRIER> = match before_legacy_targets {
+        Some(targets) if !targets.is_empty() => targets.into_iter().map(uav_barrier_for).collect(),
+        _ => vec![uav_barrier()],
+    };
     if let Some(p) = &post {
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     }
+    l.noted_barrier();
     // SAFETY: an open list; the post-build buffer is new, in the common state.
     unsafe { l4.ResourceBarrier(&before) };
     l.note_rt_write();
@@ -3524,21 +3712,70 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         // (the post-build buffer's GPU address: a live buffer)
         let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
         // Track scratch and destination intervals written since the last UAV barrier in this
-        // batch. When the title supplies overlapping scratch ranges (or two builds in one batch
-        // target overlapping destinations), insert a UAV barrier so back-to-back AS builds do not
-        // race on shared scratch or BVH memory. Disjoint builds emit zero extra barriers.
+        // batch. When the title supplies overlapping scratch ranges, two builds target overlapping
+        // destinations, or a TLAS follows a BLAS within one batch, insert a targeted UAV barrier
+        // on the active written resources so back-to-back AS builds never race. Disjoint
+        // homogeneous builds emit zero extra barriers.
         let mut active_scratch: Vec<(u64, u64)> = Vec::new();
         let mut active_dest: Vec<(u64, u64)> = Vec::new();
-        for ((desc, _, slot), &(at, need, dest_size)) in descs.iter_mut().zip(&scratch_at) {
-            let s_addr = match at {
-                Ok(title) => title,
-                Err(offset) => base + offset,
+        let mut active_legacy_resources: Vec<&ID3D12Resource> = Vec::new();
+        let mut active_enhanced_scratch: Vec<&ID3D12Resource> = Vec::new();
+        let mut active_has_blas = false;
+        for ((desc, _, slot, dest_res), (at, need, dest_size)) in descs.iter_mut().zip(&scratch_at) {
+            let (enh_scratch_res, legacy_scratch_res, s_addr) = match at {
+                Ok((buf, title, true)) => (Some(buf), None, *title),
+                Ok((buf, title, false)) => (None, Some(buf), *title),
+                Err(offset) => (None, scratch.as_ref(), base + *offset),
             };
-            let s_range = (s_addr, s_addr.saturating_add(need));
+            let s_range = (s_addr, s_addr.saturating_add(*need));
             let d_addr = desc.DestAccelerationStructureData;
-            let d_range = (d_addr, d_addr.saturating_add(dest_size));
-            if batch_needs_barrier(&mut active_scratch, &mut active_dest, s_range, d_range) {
-                l4.ResourceBarrier(&[uav_barrier()]);
+            let d_range = (d_addr, d_addr.saturating_add(*dest_size));
+            let is_top = desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+            let need_barrier = if active_has_blas && is_top {
+                active_scratch.clear();
+                active_dest.clear();
+                active_scratch.push(s_range);
+                active_dest.push(d_range);
+                true
+            } else {
+                batch_needs_barrier(&mut active_scratch, &mut active_dest, s_range, d_range)
+            };
+            if need_barrier {
+                if !active_legacy_resources.is_empty() {
+                    match bounded_uav_targets(active_legacy_resources.iter().copied(), |r| r.as_raw() as usize) {
+                        Some(targets) => {
+                            let mid: Vec<D3D12_RESOURCE_BARRIER> = targets.into_iter().map(uav_barrier_for).collect();
+                            l4.ResourceBarrier(&mid);
+                        }
+                        None => l4.ResourceBarrier(&[uav_barrier()]),
+                    }
+                }
+                if !active_enhanced_scratch.is_empty() {
+                    let mid_sync = [rt_sync, rt_sync];
+                    match bounded_uav_targets(active_enhanced_scratch.iter().copied(), |r| r.as_raw() as usize) {
+                        Some(targets) => {
+                            let enh: Vec<crate::barriers::Buffer> = targets
+                                .into_iter()
+                                .map(|buf| crate::barriers::Buffer::whole(buf, mid_sync, enh_access))
+                                .collect();
+                            crate::barriers::record_buffers_7(&l.list7, &enh);
+                        }
+                        None => crate::barriers::record_global_7(&l.list7, mid_sync, enh_access),
+                    }
+                }
+                active_legacy_resources.clear();
+                active_enhanced_scratch.clear();
+                active_has_blas = false;
+            }
+            active_legacy_resources.push(dest_res);
+            if let Some(s_res) = legacy_scratch_res {
+                active_legacy_resources.push(s_res);
+            }
+            if let Some(t_res) = enh_scratch_res {
+                active_enhanced_scratch.push(t_res);
+            }
+            if !is_top {
+                active_has_blas = true;
             }
             desc.ScratchAccelerationStructureData = s_addr;
             let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
@@ -3547,7 +3784,72 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             });
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        l4.ResourceBarrier(&[uav_barrier()]);
+        // Single legacy post-build barrier batch covering every written destination AS buffer,
+        // legacy title scratch buffers, positions pool (if written), transitioning `post` to
+        // COPY_SOURCE for `give_sizes` (eliminating the redundant second barrier call there),
+        // and restoring pooled UAV scratch buffers back to UNORDERED_ACCESS for reuse.
+        let has_writes = !writes.is_empty();
+        let after_legacy_targets = bounded_uav_targets(
+            descs
+                .iter()
+                .map(|(_, _, _, res)| res)
+                .chain(scratch_at.iter().filter_map(|(at, _, _)| match at {
+                    Ok((buf, _, false)) => Some(buf),
+                    _ => None,
+                }))
+                .chain(
+                    copies
+                        .iter()
+                        .filter(|(c, _, _)| has_writes && !crate::barriers::is_enhanced_shadow(c))
+                        .map(|(c, _, _)| &c.buffer),
+                )
+                .chain(has_writes.then_some(&ready.copies._pool)),
+            |r| r.as_raw() as usize,
+        );
+        let mut after: Vec<D3D12_RESOURCE_BARRIER> = match after_legacy_targets {
+            Some(targets) if !targets.is_empty() => targets.into_iter().map(uav_barrier_for).collect(),
+            _ => vec![uav_barrier()],
+        };
+        if let Some(p) = &post {
+            after.push(transition(
+                &p.resource,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            ));
+        }
+        for pooled in &pooled_uavs {
+            after.push(transition(
+                &pooled.resource,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ));
+        }
+        l4.ResourceBarrier(&after);
+        // Enhanced post-build barriers closing every Enhanced shadow opened in `before`
+        // (and any Enhanced title scratch) back to `SYNC_ALL` / `ACCESS_COMMON`.
+        let enh_after_iter = copies
+            .iter()
+            .filter(|(c, _, _)| crate::barriers::is_enhanced_shadow(c))
+            .map(|(c, _, _)| &c.buffer)
+            .chain(scratch_at.iter().filter_map(|(at, _, _)| match at {
+                Ok((buf, _, true)) => Some(buf),
+                _ => None,
+            }));
+        let enh_after_sync = [rt_sync, crate::barriers::SYNC_ALL];
+        match bounded_uav_targets(enh_after_iter, |r| r.as_raw() as usize) {
+            Some(targets) if !targets.is_empty() => {
+                let enh: Vec<crate::barriers::Buffer> = targets
+                    .into_iter()
+                    .map(|buf| crate::barriers::Buffer::whole(buf, enh_after_sync, enh_access))
+                    .collect();
+                crate::barriers::record_buffers_7(&l.list7, &enh);
+            }
+            Some(_) => {}
+            None => crate::barriers::record_global_7(&l.list7, enh_after_sync, enh_access),
+        }
+    }
+    for pooled in pooled_uavs {
+        l.hold(Box::new(RetireUav(Some(ReturnUav(Some(pooled))))));
     }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
@@ -3577,30 +3879,26 @@ fn post_build(qwords: u64) -> Option<Arc<PostBuild>> {
 }
 
 /// After the builds of [`record_jobs`] on `l` (their post-build information
-/// written into `post`, in unordered access), each title ask for a compacted size of a
-/// structure built here is answered: the qword copied from `post` into the host copy of the
-/// title's destination, declared written, so that the layer puts it back into title memory
-/// after the submission, where the title reads it (`gbuf_readback_size_qword_then_alloc_q`,
-/// two BVH frames later). As a title copy into that memory is (`list.rs` `copy_owned`): a
-/// buffer object there leaves its class first; a destination whose copy is the GPU's own
-/// memory, or that has no copy, is not answered (counted).
+/// written into `post`, already transitioned to `COPY_SOURCE` by the post-build
+/// barrier), each title ask for a compacted size of a structure built here is
+/// answered: the qword copied from `post` into the host copy of the title's
+/// destination, declared written, so that the layer puts it back into title
+/// memory after the submission, where the title reads it
+/// (`gbuf_readback_size_qword_then_alloc_q`, two BVH frames later). As a title
+/// copy into that memory is (`list.rs` `copy_owned`): a buffer object there
+/// leaves its class first; a destination whose copy is the GPU's own memory, or
+/// that has no copy, is not answered (counted).
 fn give_sizes(
     l: &HostList,
     post: Option<&Arc<PostBuild>>,
     jobs: &[Job],
-    descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
+    descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>, ID3D12Resource)],
 ) {
     if let Some(post) = post {
-        // SAFETY: an open list; the buffer was written by this list's builds.
-        unsafe {
-            l.list.ResourceBarrier(&[
-                transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                uav_barrier(),
-            ]);
-        }
         l.keep(&post.resource);
     }
-    for (_, k, slot) in descs {
+    let mut pending: Vec<(Arc<crate::shadow::Shadow>, u64, u32)> = Vec::new();
+    for (_, k, slot, _) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
             continue;
@@ -3636,14 +3934,24 @@ fn give_sizes(
             };
             copy.refresh(l, dest, 8, Ask::sized(Who::RtRange, 8));
             copy.gpu_writes(l, dest, 8);
-            // SAFETY: an open list; both buffers live while the list holds them (the copy is
-            // kept by its refresh).
-            unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
-            C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
+            pending.push((copy, dest, *slot));
         }
     }
-    // SAFETY: an open list.
-    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    if pending.is_empty() {
+        return;
+    }
+    let Some(post) = post else { return };
+    // Every `give_sizes` destination is `!c.owned()` (legacy-created shadow); use global
+    // Enhanced `CopyBefore`/`CopyAfter` barriers rather than directly naming promoted
+    // legacy buffers in `D3D12_BUFFER_BARRIER`. Zero barriers emit when no copies run.
+    crate::barriers::wait(l, crate::barriers::Wait::CopyBefore);
+    for (copy, dest, slot) in &pending {
+        // SAFETY: an open list; both buffers live while the list holds them (the copy is
+        // kept by its refresh, and `post` is kept above).
+        unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(*dest), &post.resource, 8 * u64::from(*slot), 8) };
+        C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
+    }
+    crate::barriers::wait(l, crate::barriers::Wait::CopyAfter);
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads
@@ -3885,27 +4193,31 @@ fn geom_signature(top: bool, count: u32, geometries: &[D3D12_RAYTRACING_GEOMETRY
     h.finish()
 }
 
-fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
-    D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
-        },
-    }
-}
+/// Maximum number of deduplicated resources emitted as individual targeted
+/// `uav_barrier_for` entries before falling back to a single NULL UAV barrier.
+const MAX_TARGETED_UAV_BARRIERS: usize = 32;
 
-fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
-    D3D12_RESOURCE_BARRIER {
-        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                // SAFETY: borrowed pointer; barrier does not release it (same as host::transition).
-                pResource: unsafe { std::mem::transmute_copy(resource) },
-            }),
-        },
+/// Deduplicates `items` by `key` up to [`MAX_TARGETED_UAV_BARRIERS`]. Returns
+/// `None` if more distinct keys appear so callers fall back cleanly to a single
+/// NULL UAV barrier.
+fn bounded_uav_targets<T, K: Copy + Eq>(
+    items: impl IntoIterator<Item = T>,
+    mut key: impl FnMut(&T) -> K,
+) -> Option<Vec<T>> {
+    let mut keys = Vec::new();
+    let mut out = Vec::new();
+    for item in items {
+        let k = key(&item);
+        if keys.contains(&k) {
+            continue;
+        }
+        if keys.len() == MAX_TARGETED_UAV_BARRIERS {
+            return None;
+        }
+        keys.push(k);
+        out.push(item);
     }
+    Some(out)
 }
 
 /// Deduplicated resources that need a UAV barrier ahead of
@@ -4209,8 +4521,42 @@ ByteAddressBuffer vb : register(t0);
 ByteAddressBuffer ib : register(t1);
 ByteAddressBuffer tf : register(t2);
 RWByteAddressBuffer outb : register(u0);
-uint byte_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 3u) * 8u)) & 0xFFu; }
-uint half_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 2u) * 8u)) & 0xFFFFu; }
+uint3 half3_at(uint a) {
+    uint2 w = vb.Load2(a & ~3u);
+    if ((a & 2u) == 0u) return uint3(w.x & 0xFFFFu, w.x >> 16u, w.y & 0xFFFFu);
+    return uint3(w.x >> 16u, w.y & 0xFFFFu, w.y >> 16u);
+}
+uint2 half2_at(uint a) {
+    if ((a & 2u) == 0u) {
+        uint w = vb.Load(a & ~3u);
+        return uint2(w & 0xFFFFu, w >> 16u);
+    }
+    uint2 w = vb.Load2(a & ~3u);
+    return uint2(w.x >> 16u, w.y & 0xFFFFu);
+}
+uint3 byte3_at(uint a) {
+    uint rem = a & 3u;
+    uint base = a & ~3u;
+    uint packed;
+    if (rem <= 1u) {
+        packed = vb.Load(base) >> (rem * 8u);
+    } else {
+        uint2 w = vb.Load2(base);
+        uint shift = rem * 8u;
+        packed = (w.x >> shift) | (w.y << (32u - shift));
+    }
+    return uint3(packed & 0xFFu, (packed >> 8u) & 0xFFu, (packed >> 16u) & 0xFFu);
+}
+uint2 byte2_at(uint a) {
+    uint rem = a & 3u;
+    uint base = a & ~3u;
+    if (rem <= 2u) {
+        uint w = vb.Load(base) >> (rem * 8u);
+        return uint2(w & 0xFFu, (w >> 8u) & 0xFFu);
+    }
+    uint2 w = vb.Load2(base);
+    return uint2(w.x >> 24u, w.y & 0xFFu);
+}
 float unorm16(uint h) { return float(h) / 65535.0; }
 float snorm16(uint h) { return max(float(asint(h << 16u) >> 16) / 32767.0, -1.0); }
 float unorm8(uint b) { return float(b) / 255.0; }
@@ -4218,29 +4564,55 @@ float snorm8(uint b) { return max(float(asint(b << 24u) >> 24) / 127.0, -1.0); }
 float3 vertex(uint v) {
     uint a = vbias + stride * min(v, vertices - 1u);
     if (format == 6u) return asfloat(vb.Load3(a));
-    if (format == 10u) return f16tof32(uint3(half_at(a), half_at(a + 2u), half_at(a + 4u)));
-    if (format == 34u) return float3(f16tof32(uint2(half_at(a), half_at(a + 2u))), 0.0);
-    if (format == 13u) return float3(snorm16(half_at(a)), snorm16(half_at(a + 2u)), snorm16(half_at(a + 4u)));
-    if (format == 37u) return float3(snorm16(half_at(a)), snorm16(half_at(a + 2u)), 0.0);
-    if (format == 11u) return float3(unorm16(half_at(a)), unorm16(half_at(a + 2u)), unorm16(half_at(a + 4u)));
-    if (format == 35u) return float3(unorm16(half_at(a)), unorm16(half_at(a + 2u)), 0.0);
+    if (format == 10u) return f16tof32(half3_at(a));
+    if (format == 34u) return float3(f16tof32(half2_at(a)), 0.0);
+    if (format == 13u) {
+        uint3 h = half3_at(a);
+        return float3(snorm16(h.x), snorm16(h.y), snorm16(h.z));
+    }
+    if (format == 37u) {
+        uint2 h = half2_at(a);
+        return float3(snorm16(h.x), snorm16(h.y), 0.0);
+    }
+    if (format == 11u) {
+        uint3 h = half3_at(a);
+        return float3(unorm16(h.x), unorm16(h.y), unorm16(h.z));
+    }
+    if (format == 35u) {
+        uint2 h = half2_at(a);
+        return float3(unorm16(h.x), unorm16(h.y), 0.0);
+    }
     if (format == 24u) {
         uint w = vb.Load(a);
         return float3(float(w & 0x3FFu), float((w >> 10) & 0x3FFu), float((w >> 20) & 0x3FFu)) / 1023.0;
     }
-    if (format == 28u) return float3(unorm8(byte_at(a)), unorm8(byte_at(a + 1u)), unorm8(byte_at(a + 2u)));
-    if (format == 31u) return float3(snorm8(byte_at(a)), snorm8(byte_at(a + 1u)), snorm8(byte_at(a + 2u)));
-    if (format == 49u) return float3(unorm8(byte_at(a)), unorm8(byte_at(a + 1u)), 0.0);
-    if (format == 51u) return float3(snorm8(byte_at(a)), snorm8(byte_at(a + 1u)), 0.0);
+    if (format == 28u) {
+        uint3 b = byte3_at(a);
+        return float3(unorm8(b.x), unorm8(b.y), unorm8(b.z));
+    }
+    if (format == 31u) {
+        uint3 b = byte3_at(a);
+        return float3(snorm8(b.x), snorm8(b.y), snorm8(b.z));
+    }
+    if (format == 49u) {
+        uint2 b = byte2_at(a);
+        return float3(unorm8(b.x), unorm8(b.y), 0.0);
+    }
+    if (format == 51u) {
+        uint2 b = byte2_at(a);
+        return float3(snorm8(b.x), snorm8(b.y), 0.0);
+    }
     return float3(0.0, 0.0, 0.0);
 }
-uint index_of(uint k) {
-    if (index_size == 0u) return k;
+uint3 indices_of(uint k) {
+    if (index_size == 0u) return uint3(k, k + 1u, k + 2u);
     if (index_size == 2u) {
         uint a = ibias + 2u * k;
-        return (ib.Load(a & ~3u) >> ((a & 2u) * 8u)) & 0xFFFFu;
+        uint2 w = ib.Load2(a & ~3u);
+        if ((a & 2u) == 0u) return uint3(w.x & 0xFFFFu, w.x >> 16u, w.y & 0xFFFFu);
+        return uint3(w.x >> 16u, w.y & 0xFFFFu, w.y >> 16u);
     }
-    return ib.Load(ibias + 4u * k);
+    return ib.Load3(ibias + 4u * k);
 }
 float3 placed(float3 p, float4 r0, float4 r1, float4 r2) {
     if (transform == 0u) return p;
@@ -4263,9 +4635,10 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
     uint area = 4u * (geometries + 2u);
     for (uint t = id.x; t < triangles; t += threads) {
-        float3 p0 = placed(vertex(index_of(3u * t)), r0, r1, r2);
-        float3 p1 = placed(vertex(index_of(3u * t + 1u)), r0, r1, r2);
-        float3 p2 = placed(vertex(index_of(3u * t + 2u)), r0, r1, r2);
+        uint3 idx = indices_of(3u * t);
+        float3 p0 = placed(vertex(idx.x), r0, r1, r2);
+        float3 p1 = placed(vertex(idx.y), r0, r1, r2);
+        float3 p2 = placed(vertex(idx.z), r0, r1, r2);
         uint at = area + 36u * (first + t);
         outb.Store3(at, asuint(p0));
         outb.Store3(at + 12u, asuint(p1));
@@ -5914,5 +6287,360 @@ mod live_parts_tests {
         // Same AS buffer and no positions copy: single barrier.
         let (targets, len) = pre_copy_uav_targets(1u32, 1, None);
         assert_eq!(&targets[..len], &[1]);
+    }
+
+    #[test]
+    fn bounded_uav_targets_deduplicates_and_falls_back_past_cap() {
+        use super::{MAX_TARGETED_UAV_BARRIERS, bounded_uav_targets};
+
+        assert_eq!(bounded_uav_targets(std::iter::empty::<u32>(), |&x| x), Some(vec![]));
+        assert_eq!(bounded_uav_targets([10u32, 20, 10, 30, 20], |&x| x), Some(vec![10, 20, 30]));
+        let exact: Vec<usize> = (0..MAX_TARGETED_UAV_BARRIERS).collect();
+        assert_eq!(bounded_uav_targets(exact.iter().copied(), |&x| x), Some(exact));
+        let overflow: Vec<usize> = (0..=MAX_TARGETED_UAV_BARRIERS).collect();
+        assert_eq!(bounded_uav_targets(overflow.iter().copied(), |&x| x), None);
+    }
+
+    #[test]
+    fn uav_pool_selects_smallest_fit_and_enforces_count_and_byte_caps() {
+        use super::{
+            RT_UAV_POOL_MAX_BYTES, RT_UAV_POOL_MAX_COUNT, RT_UAV_POOL_MIN_BYTES, UavPool, uav_pool_alloc_size,
+        };
+
+        // Allocation rounding: power-of-two up to 4 MiB, 256 KiB multiples above.
+        assert_eq!(uav_pool_alloc_size(256), RT_UAV_POOL_MIN_BYTES);
+        assert_eq!(uav_pool_alloc_size(64 << 10), 64 << 10);
+        assert_eq!(uav_pool_alloc_size((64 << 10) + 1), 128 << 10);
+        assert_eq!(uav_pool_alloc_size(4 << 20), 4 << 20);
+        assert_eq!(uav_pool_alloc_size((4 << 20) + 1), (4 << 20) + (256 << 10));
+
+        let mut pool: UavPool<u32> = UavPool::new();
+        assert_eq!(pool.give(1, 512 << 10), None);
+        assert_eq!(pool.give(2, 128 << 10), None);
+        assert_eq!(pool.give(3, 256 << 10), None);
+        assert_eq!(pool.total_bytes, (512 + 128 + 256) << 10);
+
+        // Picks smallest buffer >= need within 4x ratio.
+        assert_eq!(pool.take(100 << 10), Some((2, 128 << 10)));
+        assert_eq!(pool.take(150 << 10), Some((3, 256 << 10)));
+        // Rejects oversized buffer (> 4x max(need, 64 KiB) = 256 KiB), while `take_any`
+        // still recovers it on committed-allocation failure.
+        assert_eq!(pool.take(64 << 10), None);
+        assert_eq!(pool.take_any(64 << 10), Some((1, 512 << 10)));
+        assert_eq!(pool.give(1, 512 << 10), None);
+        // Accepts 512 KiB buffer when need >= 128 KiB (4x = 512 KiB).
+        assert_eq!(pool.take(128 << 10), Some((1, 512 << 10)));
+        assert_eq!(pool.total_bytes, 0);
+
+        // Enforces max count cap.
+        for i in 0..RT_UAV_POOL_MAX_COUNT {
+            assert_eq!(pool.give(i as u32, 64 << 10), None);
+        }
+        assert_eq!(pool.give(999, 64 << 10), Some(999));
+
+        // Enforces max byte cap.
+        let mut big: UavPool<u32> = UavPool::new();
+        assert_eq!(big.give(1, 8 << 20), None);
+        assert_eq!(big.give(2, 8 << 20), None);
+        assert_eq!(big.total_bytes, RT_UAV_POOL_MAX_BYTES);
+        assert_eq!(big.give(3, 64 << 10), Some(3));
+    }
+
+    #[test]
+    fn triangles_vectorized_loads_are_bit_exact_on_gpu() {
+        use super::{TRIANGLES, TRIANGLES_ROOT, pass};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipped: no host GPU here");
+            return;
+        };
+        let tri_pass = pass(&host.device, "test triangles", TRIANGLES, &TRIANGLES_ROOT)
+            .expect("TRIANGLES PSO");
+        // Original scalar-load TRIANGLES shader as bit-exact GPU ground truth.
+        const SCALAR_TRIANGLES: &str = r"
+cbuffer C : register(b0) {
+    uint triangles; uint first; uint geometry; uint geometries;
+    uint format; uint stride; uint vertices; uint vbias;
+    uint index_size; uint ibias; uint transform; uint tbias;
+    uint threads; uint unused0; uint unused1; uint unused2;
+};
+ByteAddressBuffer vb : register(t0);
+ByteAddressBuffer ib : register(t1);
+ByteAddressBuffer tf : register(t2);
+RWByteAddressBuffer outb : register(u0);
+uint byte_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 3u) * 8u)) & 0xFFu; }
+uint half_at(uint a) { return (vb.Load(a & ~3u) >> ((a & 2u) * 8u)) & 0xFFFFu; }
+float unorm16(uint h) { return float(h) / 65535.0; }
+float snorm16(uint h) { return max(float(asint(h << 16u) >> 16) / 32767.0, -1.0); }
+float unorm8(uint b) { return float(b) / 255.0; }
+float snorm8(uint b) { return max(float(asint(b << 24u) >> 24) / 127.0, -1.0); }
+float3 vertex(uint v) {
+    uint a = vbias + stride * min(v, vertices - 1u);
+    if (format == 6u) return asfloat(vb.Load3(a));
+    if (format == 10u) return f16tof32(uint3(half_at(a), half_at(a + 2u), half_at(a + 4u)));
+    if (format == 34u) return float3(f16tof32(uint2(half_at(a), half_at(a + 2u))), 0.0);
+    if (format == 13u) return float3(snorm16(half_at(a)), snorm16(half_at(a + 2u)), snorm16(half_at(a + 4u)));
+    if (format == 37u) return float3(snorm16(half_at(a)), snorm16(half_at(a + 2u)), 0.0);
+    if (format == 11u) return float3(unorm16(half_at(a)), unorm16(half_at(a + 2u)), unorm16(half_at(a + 4u)));
+    if (format == 35u) return float3(unorm16(half_at(a)), unorm16(half_at(a + 2u)), 0.0);
+    if (format == 24u) {
+        uint w = vb.Load(a);
+        return float3(float(w & 0x3FFu), float((w >> 10) & 0x3FFu), float((w >> 20) & 0x3FFu)) / 1023.0;
+    }
+    if (format == 28u) return float3(unorm8(byte_at(a)), unorm8(byte_at(a + 1u)), unorm8(byte_at(a + 2u)));
+    if (format == 31u) return float3(snorm8(byte_at(a)), snorm8(byte_at(a + 1u)), snorm8(byte_at(a + 2u)));
+    if (format == 49u) return float3(unorm8(byte_at(a)), unorm8(byte_at(a + 1u)), 0.0);
+    if (format == 51u) return float3(snorm8(byte_at(a)), snorm8(byte_at(a + 1u)), 0.0);
+    return float3(0.0, 0.0, 0.0);
+}
+uint index_of(uint k) {
+    if (index_size == 0u) return k;
+    if (index_size == 2u) {
+        uint a = ibias + 2u * k;
+        return (ib.Load(a & ~3u) >> ((a & 2u) * 8u)) & 0xFFFFu;
+    }
+    return ib.Load(ibias + 4u * k);
+}
+float3 placed(float3 p, float4 r0, float4 r1, float4 r2) {
+    if (transform == 0u) return p;
+    return float3(dot(r0.xyz, p) + r0.w, dot(r1.xyz, p) + r1.w, dot(r2.xyz, p) + r2.w);
+}
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x == 0u) {
+        if (geometry == 0u) outb.Store(0u, geometries);
+        outb.Store(4u + 4u * geometry, first);
+        if (geometry + 1u == geometries) outb.Store(8u + 4u * geometry, first + triangles);
+    }
+    float4 r0 = float4(0.0, 0.0, 0.0, 0.0);
+    float4 r1 = float4(0.0, 0.0, 0.0, 0.0);
+    float4 r2 = float4(0.0, 0.0, 0.0, 0.0);
+    if (transform != 0u && id.x < triangles) {
+        r0 = asfloat(tf.Load4(tbias));
+        r1 = asfloat(tf.Load4(tbias + 16u));
+        r2 = asfloat(tf.Load4(tbias + 32u));
+    }
+    uint area = 4u * (geometries + 2u);
+    for (uint t = id.x; t < triangles; t += threads) {
+        float3 p0 = placed(vertex(index_of(3u * t)), r0, r1, r2);
+        float3 p1 = placed(vertex(index_of(3u * t + 1u)), r0, r1, r2);
+        float3 p2 = placed(vertex(index_of(3u * t + 2u)), r0, r1, r2);
+        uint at = area + 36u * (first + t);
+        outb.Store3(at, asuint(p0));
+        outb.Store3(at + 12u, asuint(p1));
+        outb.Store3(at + 24u, asuint(p2));
+    }
+}
+";
+        let scalar_pass = pass(&host.device, "test scalar triangles", SCALAR_TRIANGLES, &TRIANGLES_ROOT)
+            .expect("SCALAR_TRIANGLES PSO");
+
+        let queue_desc = D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        };
+        // SAFETY: standalone D3D12 objects created on the live host device for this test.
+        let (queue, alloc, list, fence): (
+            ID3D12CommandQueue,
+            ID3D12CommandAllocator,
+            ID3D12GraphicsCommandList,
+            ID3D12Fence,
+        ) = unsafe {
+            let q = host.device.CreateCommandQueue(&queue_desc).unwrap();
+            let a = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let l: ID3D12GraphicsCommandList =
+                host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None).unwrap();
+            l.Close().unwrap();
+            let f = host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            (q, a, l, f)
+        };
+
+        let make_buf = |heap_type: D3D12_HEAP_TYPE,
+                        size: u64,
+                        flags: D3D12_RESOURCE_FLAGS,
+                        state: D3D12_RESOURCE_STATES|
+         -> ID3D12Resource {
+            let heap = D3D12_HEAP_PROPERTIES { Type: heap_type, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: size,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: flags,
+                ..Default::default()
+            };
+            let mut out: Option<ID3D12Resource> = None;
+            // SAFETY: valid buffer creation parameters.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut out)
+                    .unwrap();
+            }
+            out.unwrap()
+        };
+
+        let mut fence_val = 0u64;
+        let mut run_triangles = |pass_obj: &super::Pass,
+                                 vb_bytes: &[u8],
+                                 ib_bytes: &[u8],
+                                 format: u32,
+                                 stride: u32,
+                                 vertices: u32,
+                                 vbias: u32,
+                                 index_size: u32,
+                                 ibias: u32,
+                                 triangles: u32|
+         -> Vec<[u32; 3]> {
+            let vb_size = vb_bytes.len().max(256) as u64;
+            let ib_size = ib_bytes.len().max(256) as u64;
+            let out_len = 12 + 36 * triangles as usize;
+            let out_size = (out_len as u64).max(256);
+
+            let vb = make_buf(D3D12_HEAP_TYPE_UPLOAD, vb_size, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let ib = make_buf(D3D12_HEAP_TYPE_UPLOAD, ib_size, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+            let output = make_buf(
+                D3D12_HEAP_TYPE_DEFAULT,
+                out_size,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            let readback = make_buf(
+                D3D12_HEAP_TYPE_READBACK,
+                out_size,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            );
+            let constants = [
+                triangles, 0, 0, 1, format, stride, vertices, vbias, index_size, ibias, 0, 0, 64, 0, 0, 0,
+            ];
+
+            // SAFETY: mapped buffers match sizes; command list submitted and awaited before readback.
+            unsafe {
+                for (buf, data, cap) in [(&vb, vb_bytes, vb_size as usize), (&ib, ib_bytes, ib_size as usize)] {
+                    let mut ptr = std::ptr::null_mut();
+                    buf.Map(0, None, Some(&mut ptr)).unwrap();
+                    std::ptr::write_bytes(ptr.cast::<u8>(), 0, cap);
+                    std::ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast::<u8>(), data.len());
+                    buf.Unmap(0, None);
+                }
+
+                alloc.Reset().unwrap();
+                list.Reset(&alloc, Some(&pass_obj.pso)).unwrap();
+                list.SetComputeRootSignature(&pass_obj.root);
+                list.SetComputeRoot32BitConstants(0, constants.len() as u32, constants.as_ptr().cast(), 0);
+                list.SetComputeRootShaderResourceView(1, vb.GetGPUVirtualAddress());
+                list.SetComputeRootShaderResourceView(2, ib.GetGPUVirtualAddress());
+                list.SetComputeRootShaderResourceView(3, vb.GetGPUVirtualAddress());
+                list.SetComputeRootUnorderedAccessView(4, output.GetGPUVirtualAddress());
+                list.Dispatch(1, 1, 1);
+                list.ResourceBarrier(&[crate::host::transition(
+                    &output,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                list.CopyBufferRegion(&readback, 0, &output, 0, out_size);
+                list.Close().unwrap();
+
+                let cmd: ID3D12CommandList = windows::core::Interface::cast(&list).unwrap();
+                queue.ExecuteCommandLists(&[Some(cmd)]);
+                fence_val += 1;
+                queue.Signal(&fence, fence_val).unwrap();
+                while fence.GetCompletedValue() < fence_val {
+                    std::thread::yield_now();
+                }
+
+                let mut rptr = std::ptr::null_mut();
+                readback.Map(0, None, Some(&mut rptr)).unwrap();
+                let raw = std::slice::from_raw_parts(rptr.cast::<u8>(), out_len);
+                let verts: Vec<[u32; 3]> = raw[12..]
+                    .chunks_exact(12)
+                    .map(|c| {
+                        [
+                            u32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+                            u32::from_le_bytes([c[4], c[5], c[6], c[7]]),
+                            u32::from_le_bytes([c[8], c[9], c[10], c[11]]),
+                        ]
+                    })
+                    .collect();
+                readback.Unmap(0, None);
+                verts
+            }
+        };
+
+        // 1. Half3 (FLOAT16=10, UNORM16=11, SNORM16=13) and Half2 (FLOAT16=34, UNORM16=35, SNORM16=37)
+        //    at vbias 0 and 2, stride 6 and 8, plus index_size 0, 2 (ibias 0 and 2), and 4 (ibias 4).
+        let halves: [[u16; 3]; 4] = [
+            [0x0000, 0x3C00, 0xBC00],
+            [0x8000, 0x8001, 0x7BFF],
+            [0x04D2, 0x162E, 0x2334],
+            [0xFFFF, 0x0001, 0x4000],
+        ];
+        for vbias in [0u32, 2u32] {
+            for stride in [6u32, 8u32] {
+                let mut vb = vec![0xAAu8; vbias as usize];
+                for h in &halves {
+                    for &c in h {
+                        vb.extend_from_slice(&c.to_le_bytes());
+                    }
+                    vb.resize(vb.len() + (stride as usize - 6), 0x55);
+                }
+                for (index_size, ibias, ib) in [
+                    (0u32, 0u32, vec![0u8; 16]),
+                    (
+                        2u32,
+                        0u32,
+                        [0u16, 2, 1, 3, 1, 2].iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>(),
+                    ),
+                    (
+                        2u32,
+                        2u32,
+                        std::iter::repeat(0xCCu8)
+                            .take(2)
+                            .chain([0u16, 2, 1, 3, 1, 2].iter().flat_map(|i| i.to_le_bytes()))
+                            .collect::<Vec<u8>>(),
+                    ),
+                    (
+                        4u32,
+                        4u32,
+                        std::iter::repeat(0xDDu8)
+                            .take(4)
+                            .chain([0u32, 2, 1, 3, 1, 2].iter().flat_map(|i| i.to_le_bytes()))
+                            .collect::<Vec<u8>>(),
+                    ),
+                ] {
+                    let tris = if index_size == 0 { 1 } else { 2 };
+                    for fmt in [10u32, 11, 13, 34, 35, 37] {
+                        let got = run_triangles(&tri_pass, &vb, &ib, fmt, stride, 4, vbias, index_size, ibias, tris);
+                        let want =
+                            run_triangles(&scalar_pass, &vb, &ib, fmt, stride, 4, vbias, index_size, ibias, tris);
+                        assert_eq!(
+                            got, want,
+                            "bit mismatch vs scalar TRIANGLES for fmt={fmt} stride={stride} vbias={vbias} index_size={index_size} ibias={ibias}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. Byte3 (UNORM8=28, SNORM8=31) and Byte2 (UNORM8=49, SNORM8=51) across ALL 4 byte
+        //    alignments (vbias 0, 1, 2, 3) with odd stride=3 hitting every dword crossing.
+        let bytes: [[u8; 3]; 3] = [[0, 127, 255], [128, 129, 1], [42, 200, 17]];
+        let ib_dummy = vec![0u8; 16];
+        for vbias in 0u32..4u32 {
+            let mut vb = vec![0xEEu8; vbias as usize];
+            for b in &bytes {
+                vb.extend_from_slice(b);
+            }
+            for fmt in [28u32, 31, 49, 51] {
+                let got = run_triangles(&tri_pass, &vb, &ib_dummy, fmt, 3, 3, vbias, 0, 0, 1);
+                let want = run_triangles(&scalar_pass, &vb, &ib_dummy, fmt, 3, 3, vbias, 0, 0, 1);
+                assert_eq!(got, want, "bit mismatch vs scalar TRIANGLES for fmt={fmt} vbias={vbias}");
+            }
+        }
     }
 }
