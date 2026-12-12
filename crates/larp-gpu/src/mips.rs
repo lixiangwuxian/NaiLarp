@@ -1440,19 +1440,19 @@ fn detile(
     if parts.is_empty() {
         return d;
     }
-    if precreate {
-        // Warm up the D3D12 texture on this background storage thread so
-        // `CreatePlacedResource`/`CreateHeap`/`GetResourceAllocationInfo` stay
-        // off `Host::submit` (`OnceLock` keeps this idempotent with
-        // `Host::mips_send` and `object_asked`). Still detile on transient
-        // failure so the caller can retarget the upload to a fresh `Hosted`
-        // for drain-time retry after `Host::sweep` / `Store::trim`.
-        let _ = hosted.texture(crate::texevents::Maker::Thread);
-    }
     let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
         add(NO_UPLOAD, 1);
         return d;
     };
+    if precreate {
+        // Warm up the D3D12 texture on this background storage thread (after
+        // reserving upload memory) so `CreatePlacedResource`/`CreateHeap`/
+        // `GetResourceAllocationInfo` stay off `Host::submit` (`OnceLock` keeps
+        // this idempotent with `Host::mips_send` and `object_asked`). Still
+        // detile on transient failure so the caller can retarget the upload to
+        // a fresh `Hosted` for drain-time retry after `Host::sweep`/`Store::trim`.
+        let _ = hosted.texture(crate::texevents::Maker::Thread);
+    }
     let mut copies = Vec::with_capacity(parts.len());
     let slices: BTreeSet<u32> = parts.iter().map(|p| p.1).collect();
     for slice in slices {
@@ -1580,14 +1580,14 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
         return;
     }
     // Whether it will hold every piece of its levels, and their hashes.
-    let mut whole = missing == 0;
+    let mut whole = missing == 0 && !hosted.unmade();
     let mut hashes = c.hashes;
     let mut ops = Vec::new();
     let kept: Vec<u32> = (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).collect();
     if !kept.is_empty() {
         match &r.shown {
             Some((_, old_shape, old)) => {
-                whole &= r.shown_whole;
+                whole &= r.shown_whole && !old.unmade();
                 let mut subresources = Vec::new();
                 let mut lacking = 0;
                 #[cfg(feature = "diagnostics")]
@@ -2283,19 +2283,8 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let mut ops = Vec::new();
     match (&shape, &mut hosted) {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
-            // Warm up the D3D12 texture on this placing thread so
-            // `Host::mips_send` and `object_asked` hit the initialized `OnceLock`.
-            // If creation fails transiently (before `Host::sweep`/`Store::trim`),
-            // swap in a fresh uninitialized `Hosted` so `Host::mips_send` retries
-            // creation (`Maker::Drain`) after trimming, and still detile so
-            // `loading.unsent` stays populated for CPU `level_image()` readers.
-            if hosted.texture(crate::texevents::Maker::Thread).is_none()
-                && let Some(fresh) = Hosted::for_loaded(shape)
-            {
-                *hosted = fresh;
-            }
             let mips = shape.layout().desc.mips;
-            let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false, false);
+            let mut d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false, false);
             let layout = shape.layout();
             let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
             let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
@@ -2312,6 +2301,20 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
                 && let Some(loading) = record.loaded.as_mut()
             {
                 loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
+            }
+            // Warm up the D3D12 texture on this placing thread *after* upload
+            // memory and `loading.unsent` are secured, so `Host::mips_send` and
+            // `object_asked` hit the initialized `OnceLock`. On transient OOM
+            // (before `Host::sweep`/`Store::trim`), swap in a fresh uninitialized
+            // `Hosted` and retarget `d.upload` so `Host::mips_send` retries
+            // `Maker::Drain` cleanly after trimming.
+            if hosted.texture(crate::texevents::Maker::Thread).is_none()
+                && let Some(fresh) = Hosted::for_loaded(shape)
+            {
+                *hosted = fresh;
+                if let Some(Op::Upload { into, .. }) = &mut d.upload {
+                    *into = hosted.clone();
+                }
             }
             ops.extend(d.upload);
             ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
