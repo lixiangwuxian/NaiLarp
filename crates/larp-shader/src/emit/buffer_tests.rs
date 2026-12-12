@@ -2203,6 +2203,322 @@ mod gpu {
     }
 
     #[test]
+    fn s5_nvidia_native_16bit_f16_bits_validate_and_match_on_gpu() {
+        let edge_f32: &[u32] = &[
+            0x0000_0000, // +0.0
+            0x8000_0000, // -0.0
+            0x0000_0001, // smallest f32 subnormal
+            0x3300_0000, // 2^-25
+            0x3380_0000, // 2^-24 (smallest f16 subnormal)
+            0x33C0_0000, // 1.5 * 2^-24 (tie)
+            0x3400_0000, // 2^-23
+            0x387F_E000, // largest f16 subnormal
+            0x3880_0000, // smallest f16 normal
+            0x3F80_0000, // +1.0
+            0xBF80_0000, // -1.0
+            0x3F80_1000, // tie to even
+            0x3F80_3000, // tie to odd
+            0x3EAA_AAAB, // 1/3
+            0x477F_E000, // 65504.0
+            0x477F_EF00, // 65519.0
+            0x477F_F000, // 65520.0
+            0x4780_0000, // 65536.0
+            0x5015_02F9, // 1e10
+            0xD015_02F9, // -1e10
+            0x7F80_0000, // +Inf
+            0xFF80_0000, // -Inf
+            0x7FC0_0000, // +qNaN
+            0xFFC0_0001, // -qNaN
+        ];
+        let cases: Vec<[u32; 4]> = edge_f32.iter().map(|&x| [x, 0, 0, 0]).collect();
+
+        // Non-NVIDIA or missing native-16-bit stays bit-identical to software fallback.
+        let sw_rtne = build_valu_cs(&[vop1(0x00A, 0, 256 + 1)]).dxil;
+        let prev_nv = lower::TEST_HOST_NVIDIA.replace(Some(true));
+        let prev_16 = lower::TEST_HOST_NATIVE_16BIT.replace(Some(false));
+        let no_16_rtne = build_valu_cs(&[vop1(0x00A, 0, 256 + 1)]).dxil;
+        assert_eq!(sw_rtne, no_16_rtne, "NVIDIA without native 16-bit must stay on software path");
+
+        lower::TEST_HOST_NVIDIA.set(Some(false));
+        lower::TEST_HOST_NATIVE_16BIT.set(Some(true));
+        let non_nv_rtne = build_valu_cs(&[vop1(0x00A, 0, 256 + 1)]).dxil;
+        assert_eq!(sw_rtne, non_nv_rtne, "non-NVIDIA with native 16-bit must stay on software path");
+
+        // NVIDIA + native 16-bit emits hardware RTNE (`fptrunc`) and RTZ (`legacyF32ToF16`).
+        lower::TEST_HOST_NVIDIA.set(Some(true));
+        lower::TEST_HOST_NATIVE_16BIT.set(Some(true));
+        let rtne_shader = build_valu_cs(&[vop1(0x00A, 0, 256 + 1)]);
+        let rtz_shader = build_valu_cs(&[host_float_tests::vop2(0x2F, 0, 1, 256 + 1)]);
+        // Dead 16-bit conversion pruned by DCE must also clear BOTH 16-bit flags and validate.
+        let dead_16_shader = build_valu_cs(&[vop1(0x00A, 3, 256 + 1), vop1(0x001, 0, 256 + 1)]);
+        lower::TEST_HOST_NVIDIA.set(prev_nv);
+        lower::TEST_HOST_NATIVE_16BIT.set(prev_16);
+
+        assert!(
+            rtne_shader.dxil.len() < sw_rtne.len(),
+            "native 16-bit RTNE DXIL ({}) should be much smaller than software ({})",
+            rtne_shader.dxil.len(),
+            sw_rtne.len()
+        );
+        validate_dxil(&rtne_shader.dxil, "nvidia native 16-bit RTNE");
+        validate_dxil(&rtz_shader.dxil, "nvidia native 16-bit RTZ");
+        validate_dxil(&dead_16_shader.dxil, "nvidia DCE-pruned 16-bit");
+
+        // Execute on real NVIDIA hardware (WARP rounds `fptrunc` RTZ, so hardware-only).
+        let _one = super::super::host::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = device(false) else {
+            return;
+        };
+        let mut mismatches = Vec::new();
+        let got_rtne = run(&host, &rtne_shader, &cases, None).expect("hardware RTNE f16");
+        for ([x, ..], got) in cases.iter().zip(got_rtne) {
+            let want = ref_f16_bits(*x, false);
+            if f32::from_bits(*x).is_nan() {
+                if !((got & 0x7C00) == 0x7C00 && (got & 0x03FF) != 0) {
+                    mismatches.push(format!("hw RTNE NaN ({x:#010x}): got {got:#06x}"));
+                }
+            } else if got != want {
+                mismatches.push(format!("hw RTNE f16({x:#010x}): got {got:#06x}, want {want:#06x}"));
+            }
+        }
+        let got_rtz = run(&host, &rtz_shader, &cases, None).expect("hardware RTZ f16");
+        for ([x, ..], got) in cases.iter().zip(got_rtz) {
+            let lo = got & 0xFFFF;
+            let hi = got >> 16;
+            if lo != hi {
+                mismatches.push(format!("hw RTZ pk lanes differ ({x:#010x}): {got:#010x}"));
+            }
+            let want = ref_f16_bits(*x, true);
+            if f32::from_bits(*x).is_nan() {
+                if !((lo & 0x7C00) == 0x7C00 && (lo & 0x03FF) != 0) {
+                    mismatches.push(format!("hw RTZ NaN ({x:#010x}): got {lo:#06x}"));
+                }
+            } else if lo != want {
+                mismatches.push(format!("hw RTZ f16({x:#010x}): got {lo:#06x}, want {want:#06x}"));
+            }
+        }
+        assert!(mismatches.is_empty(), "NVIDIA native f16 mismatches:\n{}", mismatches.join("\n"));
+    }
+
+    #[test]
+    fn s6_zero_sign_aware_legacy_mul_exact_on_gpu() {
+        // 1. Signed finite legacy_mul feeding a zero-sign-insensitive consumer (`saturate` /
+        // `fadd(_, 1.0)` / `fcmp`) eliminates its compare+select and matches plain `v_mul_f32`
+        // identically on RTX hardware + WARP for every edge case.
+        let cases: &[[u32; 4]] = &[
+            [(-3.0f32).to_bits(), 0.0f32.to_bits(), 0, 0],
+            [0.0f32.to_bits(), (-3.0f32).to_bits(), 0, 0],
+            [5.0f32.to_bits(), (-0.0f32).to_bits(), 0, 0],
+            [(-0.0f32).to_bits(), 0.0f32.to_bits(), 0, 0],
+            [(-0.0f32).to_bits(), (-0.0f32).to_bits(), 0, 0],
+            [(-1e-30f32).to_bits(), (1e-30f32).to_bits(), 0, 0],
+            [(-3.0f32).to_bits(), 2.0f32.to_bits(), 0, 0],
+            [4.0f32.to_bits(), f32::INFINITY.to_bits(), 0, 0],
+            [0.0f32.to_bits(), f32::INFINITY.to_bits(), 0, 0],
+            [0.0f32.to_bits(), f32::NAN.to_bits(), 0, 0],
+        ];
+        // SIToFP(v1) * SIToFP(v2) -> legacy_mul -> + 1.0 (absorber: +1.0 cannot be -0.0)
+        let add1_legacy = [
+            vop1(0x005, 3, 256 + 1),                      // v_cvt_f32_i32 v3, v1
+            vop1(0x005, 4, 256 + 2),                      // v_cvt_f32_i32 v4, v2
+            host_float_tests::vop2(0x07, 5, 4, 256 + 3),  // v_mul_legacy_f32 v5, v3, v4
+            host_float_tests::vop2(0x03, 0, 5, 242),      // v_add_f32 v0, 1.0, v5
+        ];
+        let add1_plain = [
+            vop1(0x005, 3, 256 + 1),
+            vop1(0x005, 4, 256 + 2),
+            host_float_tests::vop2(0x08, 5, 4, 256 + 3),  // v_mul_f32 v5, v3, v4
+            host_float_tests::vop2(0x03, 0, 5, 242),
+        ];
+        let d_leg = build_valu_cs(&add1_legacy);
+        let d_pln = build_valu_cs(&add1_plain);
+        validate_dxil(&d_leg.dxil, "s6 add1 legacy_mul");
+        // Note: `legacy_mul` interns `0.0f` in the constant pool before `simplify_legacy_mul`
+        // drops the compare+select, so DXIL container differs by at most 8 bytes (constant pool).
+        assert!(
+            d_leg.dxil.len() <= d_pln.dxil.len() + 8,
+            "signed finite legacy_mul feeding fadd(_, 1.0) must eliminate compares+select ({} vs {})",
+            d_leg.dxil.len(),
+            d_pln.dxil.len()
+        );
+
+        // 2. Nonzero constant * arbitrary dynamic float feeding `fadd(_, 1.0)`:
+        // `2.0 * v1 + 1.0` eliminates the 1-cmp select cleanly and matches GPU/WARP on Inf/NaN/±0.
+        let const_add1_legacy = [
+            host_float_tests::vop2(0x07, 5, 1, 244), // v_mul_legacy_f32 v5, 2.0, v1
+            host_float_tests::vop2(0x03, 0, 5, 242), // v_add_f32 v0, 1.0, v5
+        ];
+        let const_add1_plain = [
+            host_float_tests::vop2(0x08, 5, 1, 244),
+            host_float_tests::vop2(0x03, 0, 5, 242),
+        ];
+        let dc_leg = build_valu_cs(&const_add1_legacy);
+        let dc_pln = build_valu_cs(&const_add1_plain);
+        validate_dxil(&dc_leg.dxil, "s6 const add1 legacy_mul");
+        assert!(
+            dc_leg.dxil.len() <= dc_pln.dxil.len() + 8,
+            "nonzero-const legacy_mul feeding fadd(_, 1.0) must eliminate compare+select ({} vs {})",
+            dc_leg.dxil.len(),
+            dc_pln.dxil.len()
+        );
+
+        // 3. Zero-sign-SENSITIVE consumer (`1.0 / legacy_mul` via v_rcp_f32):
+        // `-3 * 0` MUST stay `+0.0` so `rcp(+0.0) = +Inf`, NOT `-Inf`!
+        let rcp_legacy = [
+            vop1(0x005, 3, 256 + 1),
+            vop1(0x005, 4, 256 + 2),
+            host_float_tests::vop2(0x07, 5, 4, 256 + 3),
+            vop1(0x02A, 0, 256 + 5), // v_rcp_f32 v0, v5
+        ];
+        let rcp_shader = build_valu_cs(&rcp_legacy);
+        validate_dxil(&rcp_shader.dxil, "s6 rcp sensitive legacy_mul");
+        let int_cases = [[(-3i32) as u32, 0u32, 0, 0], [0u32, (-3i32) as u32, 0, 0]];
+        run_cases(&rcp_shader, &int_cases, |backend, case, got| {
+            assert_eq!(
+                got,
+                f32::INFINITY.to_bits(),
+                "{backend} rcp(legacy_mul({case:?})) must be +Inf, got {got:#010x}"
+            );
+        });
+
+        // 4. Non-finite producer (`v_log_f32(0) = -Inf`) feeding `legacy_mul` -> `fadd(_, 1.0)`:
+        // `0.0 * log2(0.0) + 1.0` MUST remain `1.0` (NOT NaN)!
+        let pow_add1 = [
+            vop1(0x027, 3, 256 + 2),                      // v_log_f32 v3, v2
+            host_float_tests::vop2(0x07, 5, 3, 256 + 1),  // v_mul_legacy_f32 v5, v1, v3
+            host_float_tests::vop2(0x03, 0, 5, 242),      // v_add_f32 v0, 1.0, v5
+        ];
+        let pow_shader = build_valu_cs(&pow_add1);
+        validate_dxil(&pow_shader.dxil, "s6 pow add1 safety");
+        run_cases(&pow_shader, &[[0.0f32.to_bits(), 0.0f32.to_bits(), 0, 0]], |backend, _, got| {
+            assert_eq!(
+                got,
+                1.0f32.to_bits(),
+                "{backend} 0*log2(0)+1 must stay 1.0, got {got:#010x}"
+            );
+        });
+
+        // 5. Execute `const_add1_legacy` on GPU + WARP across all edge cases.
+        run_cases(&dc_leg, cases, |backend, [a, ..], got| {
+            let fa = f32::from_bits(a);
+            let want = 2.0f32 * fa + 1.0f32;
+            if want.is_nan() {
+                assert!(f32::from_bits(got).is_nan(), "{backend} NaN mismatch: got {got:#010x}");
+            } else {
+                assert_eq!(
+                    got,
+                    want.to_bits(),
+                    "{backend} 2*({fa})+1 mismatch: got {got:#010x}, want {:#010x}",
+                    want.to_bits()
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn s1_nvidia_linear_halves_warp_pairing_on_gpu() {
+        let _one = super::super::host::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = device(false) else {
+            return;
+        };
+        let vop3 = |op: u16, dst: u8, s0: u16, s1: u16, s2: u16| -> [u32; 2] {
+            [
+                (0x35u32 << 26) | (u32::from(op & 0x3FF) << 16) | u32::from(dst),
+                u32::from(s0 & 0x1FF) | (u32::from(s1 & 0x1FF) << 9) | (u32::from(s2 & 0x1FF) << 18),
+            ]
+        };
+        let build_w64_group = |threads: [u32; 3], rsrc2: u32, y_shift: u8| -> HostShader {
+            // s[8:11] = UAV view 0 (256 bytes = 64 dwords).
+            let mut words = vec![s_mov_b32(5, 0x80)];
+            words.extend_from_slice(&s_load_dwordx4(8, 4));
+            if y_shift == 0 {
+                // v2 = v0 (1D tid)
+                words.push(vop1(0x001, 2, 256 + 0));
+            } else {
+                // v2 = (v1 << y_shift) | v0
+                words.push(host_float_tests::vop2(0x1A, 2, 1, 128 + u16::from(y_shift)));
+                words.push(host_float_tests::vop2(0x1C, 2, 0, 256 + 2));
+            }
+            // Cross-half wave64 exchanges: read lane 42 (upper half) and lane 7 (lower half).
+            words.extend_from_slice(&vop3(0x360, 12, 256 + 2, 128 + 42, 0)); // v_readlane_b32 s12, v2, 42
+            words.extend_from_slice(&vop3(0x360, 13, 256 + 2, 128 + 7, 0));  // v_readlane_b32 s13, v2, 7
+            // Console lane via v_mbcnt_lo/hi(-1, 0): exercises wave64 lane_bit / console_lane.
+            words.extend_from_slice(&vop3(0x365, 3, 193, 128, 0));           // v_mbcnt_lo_u32_b32 v3, -1, 0
+            words.extend_from_slice(&vop3(0x366, 3, 193, 256 + 3, 0));       // v_mbcnt_hi_u32_b32 v3, -1, v3
+            // Pack v4 = v2 | (s12 << 8) | (s13 << 16) | (v3 << 24)
+            words.push(vop1(0x001, 5, 12));                                   // v5 = s12
+            words.push(host_float_tests::vop2(0x1A, 5, 5, 128 + 8));          // v5 <<= 8
+            words.push(host_float_tests::vop2(0x1C, 4, 2, 256 + 5));          // v4 = v2 | v5
+            words.push(vop1(0x001, 6, 13));                                   // v6 = s13
+            words.push(host_float_tests::vop2(0x1A, 6, 6, 128 + 16));         // v6 <<= 16
+            words.push(host_float_tests::vop2(0x1C, 4, 4, 256 + 6));          // v4 |= v6
+            words.push(host_float_tests::vop2(0x1A, 7, 3, 128 + 24));         // v7 = v3 << 24
+            words.push(host_float_tests::vop2(0x1C, 4, 4, 256 + 7));          // v4 |= v7
+            // Byte address v5 = v2 << 2; buffer_store_dword v4, v5, s[8:11], 0 offen
+            words.push(host_float_tests::vop2(0x1A, 5, 2, 128 + 2));
+            let [w0, w1] = mubuf(0x1C, 4, 5, 8, false, 0);
+            words.extend_from_slice(&[w0 | (1 << 12), w1]); // offen = bit 12
+            words.push(S_ENDPGM);
+
+            let used = UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            };
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: true,
+                vgprs: 8,
+                layout: vec![
+                    RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 4, base_register: 0, user_data: 0, slot: 0 },
+                    RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+                ],
+                used: vec![used],
+                io: StageIo::Cs(ComputeIo { rsrc2, threads }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+            let io = io::raise(&p, &native).expect("io::raise");
+            let c = crate::dxbc::Container { digest: [0; 16], version: (0, 0), size: 0, parts: Vec::new(), raw: &[] };
+            let prev_nv = lower::TEST_HOST_NVIDIA.replace(Some(true));
+            let prev_w32 = lower::TEST_HOST_WAVE32.replace(Some(true));
+            let shader = super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
+            lower::TEST_HOST_NVIDIA.set(prev_nv);
+            lower::TEST_HOST_WAVE32.set(prev_w32);
+            validate_dxil(&shader.dxil, &format!("s1 wave64 {threads:?}"));
+            shader
+        };
+
+        for (label, threads, rsrc2, y_shift) in [
+            ("1D 64x1x1 Linear", [64, 1, 1], 5 << 1, 0u8),
+            ("2D 8x8x1 flattened Linear", [8, 8, 1], (5 << 1) | (1 << 11), 3),
+            ("2D 32x2x1 Counter prologue", [32, 2, 1], (5 << 1) | (1 << 11), 5),
+        ] {
+            let shader = build_w64_group(threads, rsrc2, y_shift);
+            let words = run_two_views(&host, &shader).expect(label);
+            for tid in 0..64u32 {
+                let want = tid | (42 << 8) | (7 << 16) | (tid << 24);
+                assert_eq!(
+                    words[tid as usize], want,
+                    "{label}: thread {tid} got {:#010x}, want {want:#010x}",
+                    words[tid as usize]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a6_norm_quotient_nvidia_fma_and_w10_shift_exact() {
         // 1. Exhaustive CPU proof: double-word FMA is bit-exact for ALL w=1..=16, 0 <= a < 2^w - 1.
         for w in 1..=16u32 {

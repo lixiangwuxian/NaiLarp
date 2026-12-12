@@ -21,7 +21,7 @@
 //! - Rules by the program's own hash ([`Rule`], [`WHOLE`], [`IDLE_LDS_READS`], and the
 //!   lowering lists [`ALIKE`], [`HALF_WAVE_LDS`], [`BATCHED_LANE_READS`], [`COUNTED_VIEWS`],
 //!   [`CHOSEN_SAMPLERS`], [`OWN_BARRIERS`], [`ORDERED_VIEWS`], [`EXCHANGED_ADDS`],
-//!   [`BOUNDED_SCALAR_READS`], [`ROUNDED_POINT_SAMPLES`], [`STRIPPED_GONE`]): a
+//!   [`BOUNDED_SCALAR_READS`], [`ROUNDED_POINT_SAMPLES`], [`NO_SPLIT_LDS`], [`STRIPPED_GONE`]): a
 //!   form chosen for the program in `emit`, or a lowering detail ([`rule`], [`idle_lds_reads`],
 //!   [`lowering`], [`stripped_gone`]: the lists' analyses are general, the lists say for which
 //!   programs they are on). The key is the hash a program is known by ([`hash`]): the first 16 hex digits of the BLAKE3 of
@@ -339,6 +339,14 @@ const BOUNDED_SCALAR_READS: &[u64] = include!("by_hash/bounded_scalar_reads.rs")
 /// what reading the texel before them breaks.
 const ROUNDED_POINT_SAMPLES: &[u64] = include!("by_hash/rounded_point_samples.rs");
 
+/// Programs of several console waves per group, on a host of 32-lane waves, whose LDS needs no
+/// barrier beyond the console's own explicit `s_barrier`s (`split_lds = false`), while keeping
+/// full 64-lane wave exchange across both 32-lane halves (unlike [`OWN_BARRIERS`], which runs
+/// each half-wave on its own under `LOCAL_WAVES`). Between every pair of console `s_barrier`s,
+/// every LDS phase is single-thread, disjoint writes-only, or reads-only, so splitting each
+/// 64-lane console wave into two 32-lane host waves introduces no intra-wave LDS hazard.
+const NO_SPLIT_LDS: &[u64] = include!("by_hash/no_split_lds.rs");
+
 /// The lowering details switched on for one program. The default switches nothing on.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Lowering {
@@ -362,6 +370,8 @@ pub(super) struct Lowering {
     pub bounded_scalar_reads: bool,
     /// [`ROUNDED_POINT_SAMPLES`].
     pub rounded_points: bool,
+    /// [`NO_SPLIT_LDS`].
+    pub no_split_lds: bool,
     /// Table view containing a scalar unsigned UAV: user-data index and table dword.
     pub uint_buffer: Option<(u8, u32)>,
 }
@@ -400,6 +410,7 @@ fn lowering_of(h: u64) -> Lowering {
         exchanged_adds: EXCHANGED_ADDS.contains(&h),
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
+        no_split_lds: NO_SPLIT_LDS.contains(&h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
         uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
             .then_some((4, 480)),
@@ -420,6 +431,7 @@ thread_local! {
             exchanged_adds: false,
             bounded_scalar_reads: false,
             rounded_points: false,
+            no_split_lds: false,
             uint_buffer: None,
         }) };
 }
@@ -655,7 +667,7 @@ fn rules_digest_with_scoped(
     if l != Lowering::default() {
         let Lowering {
             alike, halves, batch, counted, chosen_samplers, own_barriers, ordered_views, exchanged_adds,
-            bounded_scalar_reads, rounded_points, uint_buffer,
+            bounded_scalar_reads, rounded_points, no_split_lds, uint_buffer,
         } = l;
         push_tag!(4);
         for on in [alike, halves, batch, counted, chosen_samplers] {
@@ -684,6 +696,9 @@ fn rules_digest_with_scoped(
         // digests as a program on the other)
         if rounded_points {
             f.u64(10);
+        }
+        if no_split_lds {
+            f.u64(11);
         }
         any = true;
     }
@@ -813,6 +828,17 @@ mod tests {
         assert!(!lowering_of(0).rounded_points);
     }
 
+    #[test]
+    fn no_split_lds_reaches_the_lowering() {
+        assert_eq!(NO_SPLIT_LDS.len(), 4);
+        for &h in NO_SPLIT_LDS {
+            let l = lowering_of(h);
+            assert!(l.no_split_lds, "{h:016x}");
+            assert_eq!(l.own_barriers, None, "{h:016x} must keep 64-lane exchange, not own_barriers");
+        }
+        assert!(!lowering_of(0).no_split_lds);
+    }
+
     /// Each program once per table: of a hash [`TABLE`], [`WHOLE`] or [`OWN_BARRIERS`] names
     /// twice only the first entry would be read, and a list that names one twice holds a copy
     /// meant for another program. ([`CODE`] may hold several stretches of one program's code.)
@@ -820,7 +846,7 @@ mod tests {
     /// depend on the order.
     #[test]
     fn tables_name_each_program_once() {
-        let tables: [(&str, Vec<u64>); 14] = [
+        let tables: [(&str, Vec<u64>); 15] = [
             ("TABLE", TABLE.iter().map(|e| e.0).collect()),
             ("WHOLE", WHOLE.iter().map(|e| e.0).collect()),
             ("OWN_BARRIERS", OWN_BARRIERS.iter().map(|e| e.0).collect()),
@@ -834,6 +860,7 @@ mod tests {
             ("EXCHANGED_ADDS", EXCHANGED_ADDS.to_vec()),
             ("BOUNDED_SCALAR_READS", BOUNDED_SCALAR_READS.to_vec()),
             ("ROUNDED_POINT_SAMPLES", ROUNDED_POINT_SAMPLES.to_vec()),
+            ("NO_SPLIT_LDS", NO_SPLIT_LDS.to_vec()),
             ("STRIPPED_GONE", STRIPPED_GONE.to_vec()),
         ];
         for (name, table) in tables {
@@ -1136,6 +1163,7 @@ mod tests {
             .chain(ORDERED_VIEWS.iter().copied())
             .chain(EXCHANGED_ADDS.iter().copied())
             .chain(ROUNDED_POINT_SAMPLES.iter().copied())
+            .chain(NO_SPLIT_LDS.iter().copied())
             .chain(STRIPPED_GONE.iter().copied())
             .chain([0x9991e29feaa26e3e, 0x67353810417f6c19, 0x4e9b58cc637d9272])
             .chain(super::super::sites::table_hashes())
