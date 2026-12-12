@@ -228,7 +228,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -1203,26 +1203,118 @@ fn subresource(shape: &Shape, hosted: &Hosted, level: u32, slice: u32) -> Option
     (level - base < mips && slice < slices).then_some(slice * mips + level - base)
 }
 
+/// Cached result of `GetCopyableFootprints` for one subresource at base offset 0:
+/// `(footprint, rows, row_bytes, total_bytes)`.
+type SubresourceFootprint = (D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64);
+
+/// All fields of a host `D3D12_RESOURCE_DESC` plus the subresource index,
+/// uniquely determining `ID3D12Device::GetCopyableFootprints(..., sub, 1, 0, ...)`.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct FootprintKey {
+    dimension: i32,
+    alignment: u64,
+    width: u64,
+    height: u32,
+    depth_or_array_size: u16,
+    mip_levels: u16,
+    format: i32,
+    sample_count: u32,
+    sample_quality: u32,
+    layout: i32,
+    flags: i32,
+    sub: u32,
+}
+
+impl FootprintKey {
+    fn new(d: &D3D12_RESOURCE_DESC, sub: u32) -> Self {
+        let D3D12_RESOURCE_DESC {
+            Dimension,
+            Alignment,
+            Width,
+            Height,
+            DepthOrArraySize,
+            MipLevels,
+            Format,
+            SampleDesc,
+            Layout,
+            Flags,
+        } = *d;
+        Self {
+            dimension: Dimension.0,
+            alignment: Alignment,
+            width: Width,
+            height: Height,
+            depth_or_array_size: DepthOrArraySize,
+            mip_levels: MipLevels,
+            format: Format.0,
+            sample_count: SampleDesc.Count,
+            sample_quality: SampleDesc.Quality,
+            layout: Layout.0,
+            flags: Flags.0,
+            sub,
+        }
+    }
+}
+
+/// Process-wide cache of per-subresource copyable footprints. Leaf lock: never
+/// held across D3D12 COM calls or any other lock.
+static FOOTPRINTS: RwLock<Option<HashMap<FootprintKey, Option<SubresourceFootprint>>>> = RwLock::new(None);
+
+/// Look up `(d, sub)` in `cache`, invoking `query` outside the lock on a miss.
+/// `query` returns `None` if no host device is available yet (not cached), or
+/// `Some(result)` to cache and return.
+fn cached_footprint(
+    cache: &RwLock<Option<HashMap<FootprintKey, Option<SubresourceFootprint>>>>,
+    d: &D3D12_RESOURCE_DESC,
+    sub: u32,
+    query: impl FnOnce() -> Option<Option<SubresourceFootprint>>,
+) -> Option<SubresourceFootprint> {
+    let key = FootprintKey::new(d, sub);
+    if let Some(&cached) = cache.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&key)) {
+        return cached;
+    }
+    let value = query()?;
+    cache.write().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(key, value);
+    value
+}
+
 /// The footprint of subresource `sub` of a texture of description `d`, its
 /// rows, the bytes of a row with no padding, and its bytes.
-fn footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<(D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64, u64)> {
-    let host = crate::host::host()?;
-    let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-    let (mut rows, mut row_bytes, mut bytes) = (0u32, 0u64, 0u64);
-    // SAFETY: outputs for one subresource.
-    unsafe {
-        host.device.GetCopyableFootprints(
-            d,
-            sub,
-            1,
-            0,
-            Some(&mut footprint),
-            Some(&mut rows),
-            Some(&mut row_bytes),
-            Some(&mut bytes),
-        );
-    }
-    (bytes != u64::MAX && bytes > 0).then_some((footprint, rows, row_bytes, bytes))
+fn footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<SubresourceFootprint> {
+    cached_footprint(&FOOTPRINTS, d, sub, || {
+        let host = crate::host::host()?;
+        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let (mut rows, mut row_bytes, mut bytes) = (0u32, 0u64, 0u64);
+        // SAFETY: outputs for one subresource.
+        unsafe {
+            host.device.GetCopyableFootprints(
+                d,
+                sub,
+                1,
+                0,
+                Some(&mut footprint),
+                Some(&mut rows),
+                Some(&mut row_bytes),
+                Some(&mut bytes),
+            );
+        }
+        Some((bytes != u64::MAX && bytes > 0).then_some((footprint, rows, row_bytes, bytes)))
+    })
+}
+
+/// Detiles level 0 of `in_layout` into a tight CPU-readable image buffer.
+fn detile_cpu_level0(
+    layout: &larp_formats::texture::Layout,
+    r: &larp_formats::texture::Layout,
+    bytes: &[u8],
+    in_layout: u32,
+) -> Option<Vec<u8>> {
+    let m = layout.mips.first()?;
+    let row_bytes = m.width as usize * layout.desc.element_bytes as usize;
+    let mut image = vec![0u8; row_bytes * m.height as usize];
+    let slice_bytes = image.len();
+    r.detile(bytes, 0, in_layout, &mut image, row_bytes, slice_bytes).ok()?;
+    Some(image)
 }
 
 /// `layout` with the levels `pieces` names of slice `slice` placed where they
@@ -1333,6 +1425,30 @@ fn detile(
     if parts.is_empty() {
         return d;
     }
+    // Pre-create the D3D12 texture on this background storage/placement thread
+    // so `CreatePlacedResource`/`CreateHeap`/`GetResourceAllocationInfo` stay
+    // off the `Host::submit` critical path (`OnceLock` keeps this idempotent
+    // with `Host::mips_send` and `object_asked`). If creation fails (e.g. OOM),
+    // skip upload allocation and GPU detiling cleanly while still preserving
+    // any CPU-readable level-0 snapshot.
+    if hosted.texture(crate::texevents::Maker::Thread).is_none() {
+        if cpu {
+            let slices: BTreeSet<u32> = parts.iter().filter(|p| p.0 == 0).map(|p| p.1).collect();
+            for slice in slices {
+                let relocated_layout;
+                let (r, in_layout) = if whole {
+                    (layout, slice)
+                } else {
+                    relocated_layout = relocated(layout, slice, offset, len, &pieces, shift);
+                    (&relocated_layout, 0)
+                };
+                if let Some(image) = detile_cpu_level0(layout, r, bytes, in_layout) {
+                    d.cpu.push((slice, image));
+                }
+            }
+        }
+        return d;
+    }
     let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
         add(NO_UPLOAD, 1);
         return d;
@@ -1374,14 +1490,10 @@ fn detile(
             copies.push((sub, f));
         }
         // The title's CPU reads level 0: a plain image of it, tight rows.
-        if cpu && these.iter().any(|p| p.0 == 0) {
-            let m = &layout.mips[0];
-            let row_bytes = m.width as usize * layout.desc.element_bytes as usize;
-            let mut image = vec![0u8; row_bytes * m.height as usize];
-            let slice_bytes = image.len();
-            if r.detile(bytes, 0, in_layout, &mut image, row_bytes, slice_bytes).is_ok() {
-                d.cpu.push((slice, image));
-            }
+        if cpu && these.iter().any(|p| p.0 == 0)
+            && let Some(image) = detile_cpu_level0(layout, r, bytes, in_layout)
+        {
+            d.cpu.push((slice, image));
         }
     }
     if !copies.is_empty() {
@@ -1450,7 +1562,8 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
         .flat_map(|level| (0..slices).map(move |slice| (level, slice)))
         .filter(|p| !c.done.contains(p))
         .count();
-    if missing > 0 {
+    let unmade = hosted.unmade();
+    if missing > 0 && !unmade {
         premise(PLACE, || {
             format!(
                 "handle {handle:#x}: {missing} of the (level, slice) pieces of levels {}..{} it brings were in no read \
@@ -1464,23 +1577,29 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
         return;
     }
     // Whether it will hold every piece of its levels, and their hashes.
-    let mut whole = missing == 0;
+    let mut whole = missing == 0 && !unmade;
     let mut hashes = c.hashes;
     let mut ops = Vec::new();
     let kept: Vec<u32> = (c.first..layout.desc.mips).filter(|l| !(c.new.0..c.new.1).contains(l)).collect();
-    if !kept.is_empty() {
+    if !kept.is_empty() && !unmade {
         match &r.shown {
             Some((_, old_shape, old)) => {
                 whole &= r.shown_whole;
                 let mut subresources = Vec::new();
                 let mut lacking = 0;
-                let mut bytes = 0;
+                #[cfg(feature = "diagnostics")]
+                let mut bytes = 0u64;
+                #[cfg(not(feature = "diagnostics"))]
+                let bytes = 0u64;
                 for &level in &kept {
                     for slice in 0..slices {
                         match (subresource(old_shape, old, level, slice), subresource(&shape, &hosted, level, slice)) {
                             (Some(from), Some(to)) => {
                                 subresources.push((from, to));
-                                bytes += footprint(hosted.desc(), to).map_or(0, |f| f.3);
+                                #[cfg(feature = "diagnostics")]
+                                {
+                                    bytes += footprint(hosted.desc(), to).map_or(0, |f| f.3);
+                                }
                                 if let Some(&h) = r.shown_hashes.as_ref().and_then(|h| h.get(&(level, slice))) {
                                     hashes.insert((level, slice), h);
                                 }
@@ -1741,13 +1860,32 @@ impl Store {
     }
 }
 
+/// Minimum kept-mip ceiling when a card budget is reported (128 MiB).
+const KEPT_MIN: u64 = 128 << 20;
+/// Base ceiling on <= 12 GiB card targets (512 MiB).
+const KEPT_BASE_MAX: u64 = 512 << 20;
+/// Upper ceiling on high-VRAM GPUs (4 GiB).
+const KEPT_HIGH_MAX: u64 = 4096 << 20;
+/// Card target where the kept-mip ceiling begins ramping smoothly from
+/// [`KEPT_BASE_MAX`] up to `target / 8` at [`KEPT_RAMP_END`].
+const KEPT_RAMP_START: u64 = 12 << 30;
+const KEPT_RAMP_END: u64 = 16 << 30;
+
 /// An explicit launch limit takes precedence over the target-based ceiling,
 /// with a budget for the card's memory (`target`) or without one (then
 /// nothing is kept unless the limit asks for it).
+///
+/// On <= 12 GiB targets this stays conservative (`target / 24`, 128..=512 MiB).
+/// Above 12 GiB it ramps linearly to `target / 8` at 16 GiB (avoiding any
+/// eviction cliff when DXGI budgets fluctuate near 14–15 GiB) and scales as
+/// `(target / 8).clamp(128 MiB, 4096 MiB)` on high-VRAM cards; `Store::trim`
+/// still drops kept textures whenever `cardmem` headroom tightens.
 fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
     match (cap, target) {
         (Some(cap), _) => cap,
-        (None, Some(target)) => (target / 24).clamp(128 << 20, 512 << 20),
+        (None, Some(target)) if target <= KEPT_RAMP_START => (target / 24).clamp(KEPT_MIN, KEPT_BASE_MAX),
+        (None, Some(target)) if target < KEPT_RAMP_END => KEPT_BASE_MAX + (target - KEPT_RAMP_START) * 3 / 8,
+        (None, Some(target)) => (target / 8).clamp(KEPT_MIN, KEPT_HIGH_MAX),
         (None, None) => 0,
     }
 }
@@ -1771,15 +1909,58 @@ fn parse_kept_cap(value: Option<&str>) -> Option<u64> {
 
 #[cfg(test)]
 mod kept_cap_tests {
-    use super::{kept_limit, parse_kept_cap};
+    use super::{
+        FootprintKey, KEPT_BASE_MAX, KEPT_HIGH_MAX, KEPT_MIN, KEPT_RAMP_END, KEPT_RAMP_START, SubresourceFootprint,
+        cached_footprint, kept_limit, parse_kept_cap,
+    };
+    use std::collections::HashMap;
+    use std::sync::RwLock;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_BC7_UNORM, DXGI_SAMPLE_DESC};
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
-        assert_eq!(kept_limit(Some(0), None), 128 << 20);
+        assert_eq!(kept_limit(Some(0), None), KEPT_MIN);
         assert_eq!(kept_limit(Some(7680 << 20), None), 320 << 20);
-        assert_eq!(kept_limit(Some(u64::MAX), None), 512 << 20);
+        assert_eq!(kept_limit(Some(u64::MAX), None), KEPT_HIGH_MAX);
         assert_eq!(kept_limit(Some(7680 << 20), Some(0)), 0);
         assert_eq!(kept_limit(Some(7680 << 20), Some(1024 << 20)), 1024 << 20);
+    }
+
+    #[test]
+    fn kept_limit_scales_smoothly_across_8_16_24_32_gib_budgets() {
+        // 8 GiB and 12 GiB targets stay on the conservative target / 24 curve.
+        assert_eq!(kept_limit(Some(8 << 30), None), (8u64 << 30) / 24);
+        assert_eq!(kept_limit(Some(12 << 30), None), KEPT_BASE_MAX);
+        // 14-15 GiB targets (typical 16 GiB GPU DXGI targets) ramp smoothly above 512 MiB.
+        assert_eq!(kept_limit(Some(14 << 30), None), 1280 << 20);
+        assert_eq!(kept_limit(Some(15 << 30), None), 1664 << 20);
+        // 16 / 24 / 32 GiB targets scale as target / 8 up to the 4096 MiB cap.
+        assert_eq!(kept_limit(Some(16 << 30), None), 2048 << 20);
+        assert_eq!(kept_limit(Some(24 << 30), None), 3072 << 20);
+        assert_eq!(kept_limit(Some(32 << 30), None), 4096 << 20);
+        assert_eq!(kept_limit(Some(48 << 30), None), 4096 << 20);
+        // Explicit LARP_KEPT_MIPS_MB override always wins even on 32 GiB cards.
+        assert_eq!(kept_limit(Some(32 << 30), Some(512 << 20)), 512 << 20);
+        assert_eq!(kept_limit(Some(32 << 30), Some(0)), 0);
+        assert_eq!(kept_limit(Some(32 << 30), Some(8192 << 20)), 8192 << 20);
+    }
+
+    #[test]
+    fn kept_limit_is_continuous_and_monotonic_at_ramp_boundaries() {
+        let before_start = kept_limit(Some(KEPT_RAMP_START - 24), None);
+        let at_start = kept_limit(Some(KEPT_RAMP_START), None);
+        let after_start = kept_limit(Some(KEPT_RAMP_START + 8), None);
+        assert!(before_start <= at_start);
+        assert_eq!(at_start, KEPT_BASE_MAX);
+        assert_eq!(after_start, KEPT_BASE_MAX + 3);
+
+        let before_end = kept_limit(Some(KEPT_RAMP_END - 8), None);
+        let at_end = kept_limit(Some(KEPT_RAMP_END), None);
+        let after_end = kept_limit(Some(KEPT_RAMP_END + 8), None);
+        assert_eq!(before_end, (2048 << 20) - 3);
+        assert_eq!(at_end, 2048 << 20);
+        assert_eq!(after_end, (2048 << 20) + 1);
     }
 
     #[test]
@@ -1800,6 +1981,70 @@ mod kept_cap_tests {
         assert_eq!(parse_kept_cap(Some("0")), Some(0));
         // Never overflows.
         assert_eq!(parse_kept_cap(Some("18446744073709551615")), Some(1 << 40));
+    }
+
+    #[test]
+    fn cached_footprint_reuses_results_and_skips_caching_missing_host() {
+        let cache: RwLock<Option<HashMap<FootprintKey, Option<SubresourceFootprint>>>> = RwLock::new(None);
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 512,
+            Height: 512,
+            DepthOrArraySize: 1,
+            MipLevels: 10,
+            Format: DXGI_FORMAT_BC7_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let mut calls = 0u32;
+        // Missing host (`None`) is not cached.
+        let r0 = cached_footprint(&cache, &desc, 0, || {
+            calls += 1;
+            None
+        });
+        assert!(r0.is_none());
+        assert_eq!(calls, 1);
+
+        let sample = (
+            D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: DXGI_FORMAT_BC7_UNORM,
+                    Width: 512,
+                    Height: 512,
+                    Depth: 1,
+                    RowPitch: 2048,
+                },
+            },
+            128,
+            2048,
+            262_144,
+        );
+        // First real query populates the cache; second hits without invoking query.
+        let r1 = cached_footprint(&cache, &desc, 0, || {
+            calls += 1;
+            Some(Some(sample))
+        });
+        let r2 = cached_footprint(&cache, &desc, 0, || {
+            calls += 1;
+            Some(None)
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(r1.map(|f| f.3), Some(262_144));
+        assert_eq!(r2.map(|f| f.3), Some(262_144));
+
+        // Different subresource misses independently, and invalid subresource `Some(None)` IS cached.
+        let r3 = cached_footprint(&cache, &desc, 99, || {
+            calls += 1;
+            Some(None)
+        });
+        let r4 = cached_footprint(&cache, &desc, 99, || {
+            calls += 1;
+            Some(Some(sample))
+        });
+        assert!(r3.is_none());
+        assert!(r4.is_none());
+        assert_eq!(calls, 3);
     }
 }
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the
@@ -2035,26 +2280,32 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let mut ops = Vec::new();
     match (&shape, &hosted) {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
-            let mips = shape.layout().desc.mips;
-            let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
-            let layout = shape.layout();
-            let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
-            let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
-            if d.misplaced || missing > 0 {
-                premise(PLACE, || {
-                    format!(
-                        "loaded texture {texture:#x}: {missing} of its (level, slice) pieces are not in its {:#x} bytes \
-                         where the layout puts them (size {:#x}): not uploaded",
-                        l.size, layout.size
-                    )
-                });
+            // Pre-create the D3D12 texture on this placing thread so
+            // `Host::mips_send` and `object_asked` hit the initialized `OnceLock`.
+            // If creation fails (e.g. OOM), skip upload allocation and detiling
+            // cleanly without firing a layout mismatch premise.
+            if hosted.texture(crate::texevents::Maker::Thread).is_some() {
+                let mips = shape.layout().desc.mips;
+                let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
+                let layout = shape.layout();
+                let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
+                let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
+                if d.misplaced || missing > 0 {
+                    premise(PLACE, || {
+                        format!(
+                            "loaded texture {texture:#x}: {missing} of its (level, slice) pieces are not in its {:#x} bytes \
+                             where the layout puts them (size {:#x}): not uploaded",
+                            l.size, layout.size
+                        )
+                    });
+                }
+                if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
+                    && let Some(loading) = record.loaded.as_mut()
+                {
+                    loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
+                }
+                ops.extend(d.upload);
             }
-            if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
-                && let Some(loading) = record.loaded.as_mut()
-            {
-                loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
-            }
-            ops.extend(d.upload);
             ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
             record.shown = Some((0, shape.clone(), hosted.clone()));
         }
@@ -2503,7 +2754,6 @@ impl Plan {
 
 /// The [`Plan`] of title level `level` of `hosted` (of `shape`).
 fn plan(shape: &Shape, hosted: &Hosted, level: u32) -> Option<Plan> {
-    let host = crate::host::host()?;
     let d = hosted.desc();
     let three_d = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
     let slices = if three_d { 1 } else { u32::from(d.DepthOrArraySize).max(1) };
@@ -2512,16 +2762,10 @@ fn plan(shape: &Shape, hosted: &Hosted, level: u32) -> Option<Plan> {
     let (mut total, mut rows, mut row_bytes) = (0u64, 0u32, 0u64);
     for slice in 0..slices {
         let sub = subresource(shape, hosted, level, slice)?;
-        let mut f = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
-        let mut bytes = 0u64;
+        let (mut f, r, rb, bytes) = footprint(d, sub)?;
         total = total.next_multiple_of(PLACEMENT);
-        // SAFETY: outputs for one subresource.
-        unsafe {
-            host.device.GetCopyableFootprints(d, sub, 1, total, Some(&mut f), Some(&mut rows), Some(&mut row_bytes), Some(&mut bytes));
-        }
-        if bytes == u64::MAX || bytes == 0 {
-            return None;
-        }
+        f.Offset = total;
+        (rows, row_bytes) = (r, rb);
         total += bytes;
         parts.push((sub, f));
     }

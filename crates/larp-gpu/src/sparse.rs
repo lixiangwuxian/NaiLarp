@@ -79,6 +79,29 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
 
+/// Relaxed idle window for [`Class::Structures`] when the card has abundant VRAM
+/// headroom (> [`STRUCTURES_RELAX_HEADROOM`]), in microseconds (30 seconds).
+const STRUCTURES_RELAXED_IDLE_US: u64 = 30_000_000;
+
+/// Card memory headroom (`target - used`) strictly above which [`Class::Structures`]
+/// uses [`STRUCTURES_RELAXED_IDLE_US`] instead of [`IDLE_US`]: 8 GiB.
+const STRUCTURES_RELAX_HEADROOM: u64 = 8 << 30;
+
+/// How long an idle mapped chunk of `class` waits before unmapping given current
+/// card memory `figures`. Tight-VRAM GPUs (or unknown budget) stay at [`IDLE_US`]
+/// so memory is returned promptly; high-headroom GPUs relax [`Class::Structures`]
+/// to avoid `UpdateTileMappings` unmap churn and cross-queue stalls while driving.
+#[inline]
+fn idle_us_for(class: Class, figures: Option<crate::cardmem::Figures>) -> u64 {
+    if class == Class::Structures
+        && let Some(f) = figures
+        && f.target().saturating_sub(f.used) > STRUCTURES_RELAX_HEADROOM
+    {
+        return STRUCTURES_RELAXED_IDLE_US;
+    }
+    IDLE_US
+}
+
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(usize)]
@@ -159,21 +182,26 @@ struct Entry {
 }
 
 /// The buffers alive and the work for the next [`send`]: chunks taken (to be mapped), chunks
-/// whose last user went (by that time, oldest first; one used again since is passed over), and
+/// whose last user went (per class, oldest first; one used again since is passed over), and
 /// buffers ended with chunks mapped.
 struct Registry {
     buffers: BTreeMap<u64, Entry>,
     next: u64,
     to_map: BTreeSet<(u64, u32)>,
-    idle: VecDeque<(u64, u64, u32)>,
+    idle: [VecDeque<(u64, u64, u32)>; CLASSES],
     dead: Vec<u64>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Registry {}
 
-static SPARSE: Mutex<Registry> =
-    Mutex::new(Registry { buffers: BTreeMap::new(), next: 0, to_map: BTreeSet::new(), idle: VecDeque::new(), dead: Vec::new() });
+static SPARSE: Mutex<Registry> = Mutex::new(Registry {
+    buffers: BTreeMap::new(),
+    next: 0,
+    to_map: BTreeSet::new(),
+    idle: [const { VecDeque::new() }; CLASSES],
+    dead: Vec::new(),
+});
 
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
     SPARSE.lock().unwrap_or_else(|e| e.into_inner())
@@ -181,6 +209,11 @@ fn registry() -> std::sync::MutexGuard<'static, Registry> {
 
 /// Whether [`send`] has work: set under [`SPARSE`]'s lock, read without it.
 static PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Whether `idle[Class::Structures as usize]` is non-empty: set/cleared under
+/// [`SPARSE`]'s lock so [`send`] only queries `cardmem::figures()` (outside the
+/// lock) when `Structures` has idle chunks to evaluate.
+static STRUCTURES_IDLE: AtomicBool = AtomicBool::new(false);
 
 /// The device's tiled resources tier, asked once (-1: not yet).
 static TIER: AtomicI32 = AtomicI32::new(-1);
@@ -307,13 +340,51 @@ fn geometry_whole_fits(dedicated_vram: u64) -> bool {
     dedicated_vram >= GEOMETRY_WHOLE_VRAM
 }
 
+/// Dedicated VRAM threshold for committing ray tracing's positions pool whole:
+/// 20 GiB.
+///
+/// The positions pool defaults to 512 MiB (`LARP_RT_POSITIONS_MB`), so
+/// committing it whole on >= 20 GiB cards costs <= 2.5% of VRAM and eliminates
+/// its `UpdateTileMappings` graphics-queue stalls, while keeping 8–16 GB cards
+/// on sparse tile-mapped buffers.
+const POSITIONS_WHOLE_VRAM: u64 = 20 << 30;
+
+/// Maximum positions pool size eligible for automatic whole-buffer commit
+/// (1 GiB). Oversized explicit `LARP_RT_POSITIONS_MB` pools remain sparse.
+const POSITIONS_WHOLE_MAX_BYTES: u64 = 1 << 30;
+
+/// Minimum card budget (allowing OS/DXGI margin below 20 GiB and honouring
+/// `--card-budget`) required to commit the positions pool whole.
+const POSITIONS_WHOLE_BUDGET: u64 = 18 << 30;
+
+/// Whether an adapter with `dedicated_vram` bytes and current card memory
+/// `figures` has enough VRAM headroom to commit a [`Class::Positions`] pool of
+/// `size` bytes whole instead of tile-mapping it.
+#[inline]
+fn positions_whole_fits(dedicated_vram: u64, size: u64, figures: Option<crate::cardmem::Figures>) -> bool {
+    if dedicated_vram < POSITIONS_WHOLE_VRAM || size == 0 || size > POSITIONS_WHOLE_MAX_BYTES {
+        return false;
+    }
+    match figures {
+        Some(f) => {
+            f.budget >= POSITIONS_WHOLE_BUDGET
+                && f.used.saturating_add(size).saturating_add(f.reserve()) <= f.target()
+        }
+        None => true,
+    }
+}
+
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
-    /// ([`Class::tier`]), for streamed geometry on GPUs with at least 14 GiB dedicated VRAM, or
-    /// where it cannot be made (said once): the caller makes the buffer whole.
+    /// ([`Class::tier`]), for streamed geometry on GPUs with at least 14 GiB dedicated VRAM,
+    /// for ray tracing's positions pool on GPUs with at least 20 GiB dedicated VRAM and
+    /// headroom, or where it cannot be made (said once): the caller makes the buffer whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
+        if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
+            return None;
+        }
         // Streamed geometry on a card with >= 14 GiB dedicated VRAM: commit
         // whole in VRAM instead of tile-mapping. Each `UpdateTileMappings` on
         // the graphics queue stalls the copy queue (`Host::copies_behind_tiles`),
@@ -333,8 +404,23 @@ impl Sparse {
                 return None;
             }
         }
-        if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
-            return None;
+        // Ray tracing's positions pool (512 MiB default) on a card with >= 20 GiB
+        // dedicated VRAM and healthy budget headroom: commit whole in VRAM instead
+        // of tile-mapping to eliminate `UpdateTileMappings` graphics-queue stalls.
+        if class == Class::Positions {
+            let vram = host.adapter_memory();
+            if positions_whole_fits(vram, size, crate::cardmem::figures()) {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!(
+                        vram_mb = vram >> 20,
+                        size_mb = size >> 20,
+                        "ray tracing positions' pool: committed whole in VRAM, not tile-mapped \
+                         (dedicated VRAM >= 20 GiB)"
+                    );
+                });
+                return None;
+            }
         }
         let width = round_up_to_chunk(size, chunk)?;
         if width / chunk > u64::from(u32::MAX) {
@@ -477,6 +563,8 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
     let Registry { buffers, to_map, idle, .. } = r;
     let Some(entry) = buffers.get_mut(&id) else { return };
     let now = crate::host::now_us();
+    let class = entry.class;
+    let class_idle = &mut idle[class as usize];
     for c in first..=last {
         let Some(k) = entry.chunks.get_mut(&c) else { continue };
         k.users = k.users.saturating_sub(1);
@@ -485,12 +573,15 @@ fn release(r: &mut Registry, id: u64, first: u32, last: u32) {
         }
         if k.mapped {
             k.idle_at = Some(now);
-            idle.push_back((now, id, c));
+            class_idle.push_back((now, id, c));
+            if class == Class::Structures {
+                STRUCTURES_IDLE.store(true, Ordering::Release);
+            }
             PENDING.store(true, Ordering::Release);
         } else {
             entry.chunks.remove(&c);
             to_map.remove(&(id, c));
-            HELD[entry.class as usize].fetch_sub(entry.chunk, Ordering::Relaxed);
+            HELD[class as usize].fetch_sub(entry.chunk, Ordering::Relaxed);
         }
     }
 }
@@ -512,7 +603,17 @@ pub(crate) fn send(host: &crate::host::Host) {
     if !PENDING.load(Ordering::Acquire) {
         return;
     }
+    // Capture `now` before checking `STRUCTURES_IDLE` so any `Structures` chunk
+    // pushed concurrently after a `false` read has `at >= now` (cannot expire
+    // prematurely even across preemption). Query `cardmem::figures()` outside
+    // `SPARSE`'s lock to preserve lock ordering.
     let now = crate::host::now_us();
+    let figures = if STRUCTURES_IDLE.load(Ordering::Acquire) { crate::cardmem::figures() } else { None };
+    let idle_limits = [
+        idle_us_for(Class::Positions, figures),
+        idle_us_for(Class::Structures, figures),
+        idle_us_for(Class::Geometry, figures),
+    ];
     let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
     // Whether a chunk of the pieces' buffers is among those mapped (module comment).
     let mut geometry = false;
@@ -539,23 +640,26 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
-        while let Some(&(at, id, c)) = idle.front() {
-            if at + IDLE_US > now {
-                break;
+        for (class_idx, queue) in idle.iter_mut().enumerate() {
+            let limit = idle_limits[class_idx];
+            while let Some(&(at, id, c)) = queue.front() {
+                if now.saturating_sub(at) < limit {
+                    break;
+                }
+                queue.pop_front();
+                let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
+                if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
+                    continue;
+                }
+                let Some(k) = e.chunks.remove(&c) else { continue };
+                let tiles = (e.chunk / TILE) as u32;
+                unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
+                back.push(k.tiles);
+                let class = e.class as usize;
+                MAPPED[class].fetch_sub(1, Ordering::Relaxed);
+                UNMAPS[class].fetch_add(1, Ordering::Relaxed);
+                HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
             }
-            idle.pop_front();
-            let Some(e) = buffers.get_mut(&id).filter(|e| !e.dead) else { continue };
-            if !e.chunks.get(&c).is_some_and(|k| k.mapped && k.users == 0 && k.idle_at == Some(at)) {
-                continue;
-            }
-            let Some(k) = e.chunks.remove(&c) else { continue };
-            let tiles = (e.chunk / TILE) as u32;
-            unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
-            back.push(k.tiles);
-            let class = e.class as usize;
-            MAPPED[class].fetch_sub(1, Ordering::Relaxed);
-            UNMAPS[class].fetch_add(1, Ordering::Relaxed);
-            HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
         }
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
@@ -571,7 +675,8 @@ pub(crate) fn send(host: &crate::host::Host) {
             BUFFERS[class].fetch_sub(1, Ordering::Relaxed);
             ended.push(e.resource);
         }
-        PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
+        STRUCTURES_IDLE.store(!idle[Class::Structures as usize].is_empty(), Ordering::Release);
+        PENDING.store(!to_map.is_empty() || idle.iter().any(|q| !q.is_empty()) || !dead.is_empty(), Ordering::Release);
     }
     if !unmaps.is_empty() {
         host.tiles_send(true, |queue| update(queue, &mut unmaps));
@@ -663,7 +768,12 @@ pub(crate) fn counts(class: Class) -> Counts {
 
 #[cfg(test)]
 mod span_tests {
-    use super::{geometry_whole_fits, round_up_to_chunk, span_chunks};
+    use super::{
+        Class, IDLE_US, POSITIONS_WHOLE_MAX_BYTES, POSITIONS_WHOLE_VRAM, STRUCTURES_RELAX_HEADROOM,
+        STRUCTURES_RELAXED_IDLE_US, geometry_whole_fits, idle_us_for, positions_whole_fits, round_up_to_chunk,
+        span_chunks,
+    };
+    use crate::cardmem::Figures;
 
     #[test]
     fn geometry_whole_threshold_includes_16gb_cards_with_os_reserve_and_excludes_12gb() {
@@ -677,6 +787,66 @@ mod span_tests {
         assert!(geometry_whole_fits(16_064 << 20));
         assert!(geometry_whole_fits(16_338 << 20));
         assert!(geometry_whole_fits(24 << 30));
+    }
+
+    #[test]
+    fn positions_whole_threshold_requires_20gib_vram_bounded_size_and_budget_headroom() {
+        let pool = 512 << 20;
+        let roomy_24g = Some(Figures { budget: 23 << 30, system: 23 << 30, used: 8 << 30 });
+        let roomy_32g = Some(Figures { budget: 31 << 30, system: 31 << 30, used: 9 << 30 });
+        let roomy_20g = Some(Figures { budget: 19 << 30, system: 19 << 30, used: 7 << 30 });
+
+        // Unknown, 8 GB, 12 GB, 16 GB, and just below 20 GiB stay sparse.
+        assert!(!positions_whole_fits(0, pool, None));
+        assert!(!positions_whole_fits(8 << 30, pool, None));
+        assert!(!positions_whole_fits(12 << 30, pool, None));
+        assert!(!positions_whole_fits(16 << 30, pool, None));
+        assert!(!positions_whole_fits(POSITIONS_WHOLE_VRAM - 1, pool, roomy_20g));
+
+        // >= 20 GiB dedicated VRAM with default 512 MiB pool commits whole.
+        assert!(positions_whole_fits(POSITIONS_WHOLE_VRAM, pool, roomy_20g));
+        assert!(positions_whole_fits(24 << 30, pool, roomy_24g));
+        assert!(positions_whole_fits(32 << 30, pool, roomy_32g));
+        assert!(positions_whole_fits(24 << 30, pool, None));
+
+        // Zero or oversized (> 1 GiB explicit LARP_RT_POSITIONS_MB) pools stay sparse.
+        assert!(!positions_whole_fits(32 << 30, 0, roomy_32g));
+        assert!(positions_whole_fits(32 << 30, POSITIONS_WHOLE_MAX_BYTES, roomy_32g));
+        assert!(!positions_whole_fits(32 << 30, POSITIONS_WHOLE_MAX_BYTES + 1, roomy_32g));
+
+        // `--card-budget` capping below 18 GiB keeps the pool sparse even on a 32 GiB card.
+        let capped_16g = Some(Figures { budget: 16 << 30, system: 31 << 30, used: 6 << 30 });
+        assert!(!positions_whole_fits(32 << 30, pool, capped_16g));
+
+        // Tight headroom (used + pool + reserve > target) keeps the pool sparse.
+        let tight_24g = Some(Figures { budget: 23 << 30, system: 23 << 30, used: 21 << 30 });
+        assert!(!positions_whole_fits(24 << 30, pool, tight_24g));
+    }
+
+    #[test]
+    fn structures_idle_relaxes_only_above_8gib_headroom_and_keeps_other_classes_tight() {
+        // Unknown figures stay at the default 2s idle window.
+        assert_eq!(idle_us_for(Class::Structures, None), IDLE_US);
+
+        // Exact 8 GiB headroom boundary stays at 2s; 1 byte above relaxes to 30s.
+        let f = Figures { budget: 24 << 30, system: 24 << 30, used: 0 };
+        let target = f.target();
+        let at_boundary = Some(Figures { used: target - STRUCTURES_RELAX_HEADROOM, ..f });
+        let above_boundary = Some(Figures { used: target - STRUCTURES_RELAX_HEADROOM - 1, ..f });
+        let over_target = Some(Figures { used: target + (1 << 30), ..f });
+        assert_eq!(idle_us_for(Class::Structures, at_boundary), IDLE_US);
+        assert_eq!(idle_us_for(Class::Structures, above_boundary), STRUCTURES_RELAXED_IDLE_US);
+        assert_eq!(idle_us_for(Class::Structures, over_target), IDLE_US);
+
+        // Tight 12–16 GiB VRAM stays at 2s; roomy 24–32 GiB relaxes to 30s.
+        let tight_16g = Some(Figures { budget: 15 << 30, system: 15 << 30, used: 10 << 30 });
+        let roomy_32g = Some(Figures { budget: 31 << 30, system: 31 << 30, used: 9 << 30 });
+        assert_eq!(idle_us_for(Class::Structures, tight_16g), IDLE_US);
+        assert_eq!(idle_us_for(Class::Structures, roomy_32g), STRUCTURES_RELAXED_IDLE_US);
+
+        // Other classes never relax even with abundant headroom.
+        assert_eq!(idle_us_for(Class::Positions, roomy_32g), IDLE_US);
+        assert_eq!(idle_us_for(Class::Geometry, roomy_32g), IDLE_US);
     }
 
     #[test]
