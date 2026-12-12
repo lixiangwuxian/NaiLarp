@@ -487,16 +487,55 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
     out
 }
 
+/// Deduplicates items by `key`, preserving first-seen order.
+fn dedup_by_key<T, K: std::marker::Copy + Eq>(
+    items: impl IntoIterator<Item = T>,
+    mut key: impl FnMut(&T) -> K,
+) -> Vec<T> {
+    let mut keys = Vec::new();
+    let mut out = Vec::new();
+    for item in items {
+        let k = key(&item);
+        if !keys.contains(&k) {
+            keys.push(k);
+            out.push(item);
+        }
+    }
+    out
+}
+
 /// Records `copies` on `list`, behind what the submission's shaders wrote.
 pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
+    use windows::core::Interface;
     if copies.is_empty() {
         return;
     }
+    // Synchronize all prior GPU writes (shader UAVs, UAV clears, and copies) on
+    // only the touched shadow buffers before copying them out as `COPY_SOURCE`.
+    let targets = dedup_by_key(copies.iter().map(|c| &c.shadow.buffer), |b| b.as_raw() as usize);
+    let barriers: Vec<crate::barriers::Buffer> = targets
+        .into_iter()
+        .map(|buf| {
+            crate::barriers::Buffer::whole(
+                buf,
+                [
+                    crate::barriers::SYNC_ALL_SHADING
+                        | crate::barriers::SYNC_CLEAR_UNORDERED_ACCESS_VIEW
+                        | crate::barriers::SYNC_COPY,
+                    crate::barriers::SYNC_COPY,
+                ],
+                [
+                    crate::barriers::ACCESS_UNORDERED_ACCESS | crate::barriers::ACCESS_COPY_DEST,
+                    crate::barriers::ACCESS_COPY_SOURCE,
+                ],
+            )
+        })
+        .collect();
+    crate::barriers::record_buffers(list, &barriers);
     // SAFETY: an open list; the card buffers and read-back buffers are live
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
     unsafe {
-        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
         for c in copies {
             for &(from, to) in &c.ranges {
                 list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);
@@ -935,7 +974,7 @@ pub(super) fn report(frames: f64) {
 
 #[cfg(test)]
 mod content_hash_tests {
-    use super::content_hash;
+    use super::{content_hash, dedup_by_key};
 
     #[test]
     fn content_hash_distinguishes_two_bit_differential_pair_and_lengths() {
@@ -947,5 +986,11 @@ mod content_hash_tests {
         flipped[35] ^= 0x04;
         assert_ne!(content_hash(&base), content_hash(&flipped));
         assert_ne!(content_hash(&[0u8; 32]), content_hash(&[0u8; 64]));
+    }
+
+    #[test]
+    fn dedup_by_key_preserves_order_and_drops_duplicates() {
+        assert_eq!(dedup_by_key(std::iter::empty::<u32>(), |&x| x), Vec::<u32>::new());
+        assert_eq!(dedup_by_key([3u32, 1, 3, 2, 1, 4], |&x| x), vec![3, 1, 2, 4]);
     }
 }
