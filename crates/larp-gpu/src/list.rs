@@ -1362,6 +1362,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     }
     use windows::core::Interface;
     let same = std::sync::Arc::ptr_eq(&from, &to) || from.buffer.as_raw() == to.buffer.as_raw();
+    let enh = crate::barriers::is_enhanced_shadow(&from) && crate::barriers::is_enhanced_shadow(&to);
     let through = if same {
         // One buffer: through one of the list's own.
         let Some(through) = host.uav_buffer(crate::hostmem::Pool::Bind, len) else {
@@ -1372,7 +1373,9 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     } else {
         None
     };
-    if same {
+    if !enh {
+        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    } else if same {
         crate::barriers::wait_buffers(
             list,
             crate::barriers::Wait::CopyBefore,
@@ -1411,22 +1414,28 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 D3D12_RESOURCE_STATE_COPY_SOURCE,
             )]);
-            crate::barriers::wait_buffers(
-                list,
-                crate::barriers::Wait::CopyBetween,
-                &[crate::barriers::Buffer::whole(
-                    &to.buffer,
-                    [crate::barriers::SYNC_COPY, crate::barriers::SYNC_COPY],
-                    [crate::barriers::ACCESS_COPY_SOURCE, crate::barriers::ACCESS_COPY_DEST],
-                )],
-            );
+            if enh {
+                crate::barriers::wait_buffers(
+                    list,
+                    crate::barriers::Wait::CopyBetween,
+                    &[crate::barriers::Buffer::whole(
+                        &to.buffer,
+                        [crate::barriers::SYNC_COPY, crate::barriers::SYNC_COPY],
+                        [crate::barriers::ACCESS_COPY_SOURCE, crate::barriers::ACCESS_COPY_DEST],
+                    )],
+                );
+            } else {
+                crate::barriers::wait(list, crate::barriers::Wait::CopyBetween);
+            }
             list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
             list.keep(&through);
         } else {
             list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
         }
     }
-    if same {
+    if !enh {
+        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    } else if same {
         crate::barriers::wait_buffers(
             list,
             crate::barriers::Wait::CopyAfter,
@@ -1717,15 +1726,19 @@ fn owned_footprint_source(
         };
         Some(through)
     };
-    crate::barriers::wait_buffers(
-        list,
-        crate::barriers::Wait::CopyBefore,
-        &[crate::barriers::Buffer::whole(
-            &shadow.buffer,
-            [crate::barriers::SYNC_ALL, crate::barriers::SYNC_COPY],
-            [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COPY_SOURCE],
-        )],
-    );
+    if crate::barriers::is_enhanced_shadow(&shadow) {
+        crate::barriers::wait_buffers(
+            list,
+            crate::barriers::Wait::CopyBefore,
+            &[crate::barriers::Buffer::whole(
+                &shadow.buffer,
+                [crate::barriers::SYNC_ALL, crate::barriers::SYNC_COPY],
+                [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COPY_SOURCE],
+            )],
+        );
+    } else {
+        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    }
     let Some(through) = through else {
         return Some((shadow.buffer.clone(), at));
     };
@@ -1792,11 +1805,11 @@ fn read_back(
         #[cfg(feature = "diagnostics")]
         crate::regions::on_card(data as usize, 0, bytes as usize);
         title.offset = copy.offset(data as u64);
-        Some((copy.buffer.clone(), title))
+        Some((copy.buffer.clone(), title, crate::barriers::is_enhanced_shadow(&copy)))
     } else {
         None
     };
-    if let Some((buffer, placed)) = owned {
+    if let Some((buffer, placed, enh)) = owned {
         #[cfg(feature = "diagnostics")]
         if crate::texture::title_written(texture) {
             crate::texture::used(src.resource);
@@ -1808,15 +1821,19 @@ fn read_back(
         to.resource = buffer.as_raw().cast_const().cast();
         to.footprint = placed;
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
-        crate::barriers::wait_buffers(
-            list,
-            crate::barriers::Wait::CopyBefore,
-            &[crate::barriers::Buffer::whole(
-                &buffer,
-                [crate::barriers::SYNC_ALL, crate::barriers::SYNC_COPY],
-                [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COPY_DEST],
-            )],
-        );
+        if enh {
+            crate::barriers::wait_buffers(
+                list,
+                crate::barriers::Wait::CopyBefore,
+                &[crate::barriers::Buffer::whole(
+                    &buffer,
+                    [crate::barriers::SYNC_ALL, crate::barriers::SYNC_COPY],
+                    [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COPY_DEST],
+                )],
+            );
+        } else {
+            crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+        }
         // SAFETY: an open list; both locations in the host's layout, naming
         // a live texture and the live host copy, which the list keeps; the
         // footprint lies in the copy (checked above); the box is the
@@ -1825,15 +1842,19 @@ fn read_back(
             list.list
                 .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
         };
-        crate::barriers::wait_buffers(
-            list,
-            crate::barriers::Wait::CopyAfter,
-            &[crate::barriers::Buffer::whole(
-                &buffer,
-                [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
-                [crate::barriers::ACCESS_COPY_DEST, crate::barriers::ACCESS_COMMON],
-            )],
-        );
+        if enh {
+            crate::barriers::wait_buffers(
+                list,
+                crate::barriers::Wait::CopyAfter,
+                &[crate::barriers::Buffer::whole(
+                    &buffer,
+                    [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
+                    [crate::barriers::ACCESS_COPY_DEST, crate::barriers::ACCESS_COMMON],
+                )],
+            );
+        } else {
+            crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+        }
         return Ok(());
     }
     let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, size).ok_or("no read-back buffer")?;

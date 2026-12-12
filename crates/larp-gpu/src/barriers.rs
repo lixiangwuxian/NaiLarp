@@ -474,22 +474,52 @@ pub(crate) fn layout_sync_access(layout: u32) -> (u32, u32) {
     }
 }
 
+/// Whether `shadow.buffer` was created under the Enhanced Barriers model
+/// (`Host::owned_title_buffer` via `CreateCommittedResource3`/`CreatePlacedResource2`),
+/// as opposed to a legacy-created buffer (`Shadow::pieces`, `fed_copy`, `uploaded_copy`,
+/// `mirrored`) that may have been implicitly promoted and must not be named directly in
+/// an Enhanced `D3D12_BUFFER_BARRIER`.
+pub(crate) fn is_enhanced_shadow(shadow: &crate::shadow::Shadow) -> bool {
+    shadow.owned() && !shadow.pieces_buffer()
+}
+
 /// The two barriers that take the subresources `sub` of `texture` from
 /// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
 /// [`ACCESS_COPY_DEST`] or [`ACCESS_SHADER_RESOURCE`]) and back.
+///
+/// The entry barrier keeps its before-side conservative (`SYNC_ALL` /
+/// `ACCESS_COMMON`, or `SYNC_NONE` / `ACCESS_NO_ACCESS` for `LAYOUT_UNDEFINED`)
+/// so D3D12 Sequential Barriers containment holds behind preceding
+/// `title_transition()` or widened title barriers that ended with `SYNC_ALL` in
+/// the same `ExecuteCommandLists` scope. The exit barrier narrows its after-side
+/// to [`layout_sync_access`]`(layout)`.
 pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, access: u32) -> [Texture; 2] {
     use windows::core::Interface;
+    let resource = texture.as_raw();
+    let ([to_sync, back_sync], [to_access, back_access], [to_layout, back_layout]) = around_fields(layout, access);
+    [
+        Texture { sync: to_sync, access: to_access, layout: to_layout, resource, sub, flags: 0 },
+        Texture { sync: back_sync, access: back_access, layout: back_layout, resource, sub, flags: 0 },
+    ]
+}
+
+fn around_fields(layout: u32, access: u32) -> ([[u32; 2]; 2], [[u32; 2]; 2], [[u32; 2]; 2]) {
     let (to, used) = match access {
         ACCESS_COPY_DEST => (LAYOUT_COPY_DEST, SYNC_COPY),
         ACCESS_SHADER_RESOURCE => (LAYOUT_SHADER_RESOURCE, SYNC_ALL_SHADING),
         _ => (LAYOUT_COPY_SOURCE, SYNC_COPY),
     };
-    let resource = texture.as_raw();
-    let (sync, held) = layout_sync_access(layout);
-    [
-        Texture { sync: [sync, used], access: [held, access], layout: [layout, to], resource, sub, flags: 0 },
-        Texture { sync: [used, sync], access: [access, held], layout: [to, layout], resource, sub, flags: 0 },
-    ]
+    let (sync_back, held_back) = layout_sync_access(layout);
+    let (sync_in, held_in) = if layout == LAYOUT_UNDEFINED {
+        (SYNC_NONE, ACCESS_NO_ACCESS)
+    } else {
+        (SYNC_ALL, ACCESS_COMMON)
+    };
+    (
+        [[sync_in, used], [used, sync_back]],
+        [[held_in, access], [access, held_back]],
+        [[layout, to], [to, layout]],
+    )
 }
 
 /// Diagnostics (the pass recorder's and the capture's copies inside a
@@ -2158,8 +2188,9 @@ mod tests {
 
     #[test]
     fn around_brackets_symmetrically_with_narrowed_layout_sync_and_access() {
-        // Test the layout/sync/access symmetry directly via layout_sync_access + around math
-        // on all three supported target accesses.
+        // Verify `around_fields` preserves Sequential Barriers containment on entry
+        // (SYNC_ALL/ACCESS_COMMON for non-UNDEFINED, SYNC_NONE/ACCESS_NO_ACCESS for
+        // UNDEFINED) while narrowing the return transition via `layout_sync_access`.
         let targets = [
             (ACCESS_COPY_SOURCE, LAYOUT_COPY_SOURCE, SYNC_COPY),
             (ACCESS_COPY_DEST, LAYOUT_COPY_DEST, SYNC_COPY),
@@ -2188,21 +2219,25 @@ mod tests {
         ];
         for (access, to_layout, used_sync) in targets {
             for layout in layouts {
-                let (sync, held) = layout_sync_access(layout);
-                // Every layout except DIRECT_QUEUE_COMMON (18, which permits ClearUAV while
-                // D3D12Core rejects SYNC_CLEAR_UNORDERED_ACCESS_VIEW with ACCESS_COMMON) must narrow off SYNC_ALL.
+                let (sync_back, held_back) = layout_sync_access(layout);
+                // Every layout except DIRECT_QUEUE_COMMON (18) must narrow off SYNC_ALL on exit.
                 if layout != LAYOUT_DIRECT_QUEUE_COMMON {
-                    assert_ne!(sync, SYNC_ALL, "known layout {layout} still emitted SYNC_ALL");
+                    assert_ne!(sync_back, SYNC_ALL, "known layout {layout} still emitted SYNC_ALL");
                 }
-                // Verify forward and reverse transitions mirror cleanly.
-                let forward = ([sync, used_sync], [held, access], [layout, to_layout]);
-                let reverse = ([used_sync, sync], [access, held], [to_layout, layout]);
-                assert_eq!(forward.0[0], reverse.0[1]);
-                assert_eq!(forward.0[1], reverse.0[0]);
-                assert_eq!(forward.1[0], reverse.1[1]);
-                assert_eq!(forward.1[1], reverse.1[0]);
-                assert_eq!(forward.2[0], reverse.2[1]);
-                assert_eq!(forward.2[1], reverse.2[0]);
+                let ([to_sync, back_sync], [to_access, back_access], [to_lay, back_lay]) =
+                    around_fields(layout, access);
+                let (want_in_sync, want_in_access) = if layout == LAYOUT_UNDEFINED {
+                    (SYNC_NONE, ACCESS_NO_ACCESS)
+                } else {
+                    (SYNC_ALL, ACCESS_COMMON)
+                };
+                assert_eq!(to_sync, [want_in_sync, used_sync]);
+                assert_eq!(to_access, [want_in_access, access]);
+                assert_eq!(to_lay, [layout, to_layout]);
+                // Sequential Barriers: `back.SyncBefore` contains `to.SyncAfter`.
+                assert_eq!(back_sync, [used_sync, sync_back]);
+                assert_eq!(back_access, [access, held_back]);
+                assert_eq!(back_lay, [to_layout, layout]);
             }
         }
     }
@@ -2383,20 +2418,10 @@ mod tests {
                     ],
                 );
             });
-            check_case("buf readbacks UAV/Copy->CopySource", &mut |_, l7| {
+            check_case("buf readbacks All/Common->CopySource", &mut |_, l7| {
                 record_buffers_7(
                     l7,
-                    &[Buffer::whole(
-                        &enh_buf,
-                        [SYNC_ALL_SHADING | SYNC_CLEAR_UNORDERED_ACCESS_VIEW | SYNC_COPY, SYNC_COPY],
-                        [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_COPY_SOURCE],
-                    )],
-                );
-            });
-            check_case("buf give_sizes CopyDest->Common", &mut |_, l7| {
-                record_buffers_7(
-                    l7,
-                    &[Buffer::whole(&enh_buf, [SYNC_COPY, SYNC_ALL], [ACCESS_COPY_DEST, ACCESS_COMMON])],
+                    &[Buffer::whole(&enh_buf, [SYNC_ALL, SYNC_COPY], [ACCESS_COMMON, ACCESS_COPY_SOURCE])],
                 );
             });
             check_case("buf rt before/mid/after Enhanced barriers", &mut |_, l7| {
@@ -2404,51 +2429,22 @@ mod tests {
                     SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
                     D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32
                 );
+                let rt_sync = SYNC_COMPUTE_SHADING | SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
                 record_buffers_7(
                     l7,
-                    &[Buffer::whole(
-                        &enh_buf,
-                        [SYNC_ALL, SYNC_COMPUTE_SHADING | SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE],
-                        [ACCESS_COMMON, ACCESS_COMMON],
-                    )],
+                    &[Buffer::whole(&enh_buf, [SYNC_ALL, rt_sync], [ACCESS_COMMON, ACCESS_COMMON])],
                 );
                 record_buffers_7(
                     l7,
-                    &[Buffer::whole(
-                        &enh_buf,
-                        [
-                            SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
-                            SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
-                        ],
-                        [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
-                    )],
+                    &[Buffer::whole(&enh_buf, [rt_sync, rt_sync], [ACCESS_COMMON, ACCESS_COMMON])],
                 );
                 record_buffers_7(
                     l7,
-                    &[Buffer::whole(
-                        &enh_buf,
-                        [SYNC_COMPUTE_SHADING | SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE, SYNC_ALL],
-                        [ACCESS_COMMON, ACCESS_COMMON],
-                    )],
+                    &[Buffer::whole(&enh_buf, [rt_sync, SYNC_ALL], [ACCESS_COMMON, ACCESS_COMMON])],
                 );
-                record_buffers_7(
-                    l7,
-                    &[Buffer::whole(
-                        &enh_buf,
-                        [SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE, SYNC_ALL],
-                        [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
-                    )],
-                );
-                record_global_7(
-                    l7,
-                    [SYNC_ALL, SYNC_COMPUTE_SHADING | SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE],
-                    [ACCESS_COMMON, ACCESS_COMMON],
-                );
-                record_global_7(
-                    l7,
-                    [SYNC_COMPUTE_SHADING | SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE, SYNC_ALL],
-                    [ACCESS_COMMON, ACCESS_COMMON],
-                );
+                record_global_7(l7, [SYNC_ALL, rt_sync], [ACCESS_COMMON, ACCESS_COMMON]);
+                record_global_7(l7, [rt_sync, rt_sync], [ACCESS_COMMON, ACCESS_COMMON]);
+                record_global_7(l7, [rt_sync, SYNC_ALL], [ACCESS_COMMON, ACCESS_COMMON]);
             });
             drop(check_case);
 

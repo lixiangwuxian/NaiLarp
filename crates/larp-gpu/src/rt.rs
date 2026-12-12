@@ -606,6 +606,15 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
         crate::host::note_buffer(what, &made, size);
         return Some(made);
     }
+    committed_uav_buffer(size, state, what)
+}
+
+/// Allocates a standalone committed device-local `ALLOW_UNORDERED_ACCESS` buffer
+/// counted in `Pool::RayTracing`, bypassing 128 MiB `heaps::Card` suballocation
+/// so long-lived pooled scratch buffers never pin large card heaps.
+#[track_caller]
+fn committed_uav_buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option<ID3D12Resource> {
+    let host = host()?;
     crate::made::at(what, size);
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let desc = D3D12_RESOURCE_DESC {
@@ -2081,10 +2090,10 @@ struct Job {
     /// A build's in a reserved block: the span of its destination's bytes, and the bytes it was
     /// taken for ([`placed`]).
     span: Option<(Arc<Span>, u64)>,
-    /// A build's: its range of the title's scratch buffer, the host buffer, host address and
-    /// bytes ([`title_scratch`]). `None` for a rehydrate's: the title gives a rehydrate no
-    /// scratch, and the layer's own is used.
-    scratch: Option<(ID3D12Resource, u64, u64)>,
+    /// A build's: its range of the title's scratch buffer, the host buffer, host address,
+    /// bytes, and whether the shadow uses Enhanced Barriers ([`title_scratch`]). `None` for
+    /// a rehydrate's: the title gives a rehydrate no scratch, and the layer's own is used.
+    scratch: Option<(ID3D12Resource, u64, u64, bool)>,
     /// Where the title asks for the structure's compacted size (its post-build
     /// descriptions' destinations).
     posts: Vec<u64>,
@@ -2154,7 +2163,7 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
 /// reuse the buffer the title puts an unordered access barrier, as on the console. Refused,
 /// counted (the record at `dest` ends), when the description names no scratch, the address
 /// is in no memory the card owns, or its host address is not on 256 bytes.
-fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(ID3D12Resource, u64, u64)> {
+fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(ID3D12Resource, u64, u64, bool)> {
     let refuse = |why: usize| {
         C[why].fetch_add(1, Ordering::Relaxed);
         map().as_mut().and_then(|m| gone(m, dest));
@@ -2182,8 +2191,9 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(ID3D12Resource, u64
         return refuse(C_SCRATCH_UNALIGNED);
     }
     let res = copy.buffer.clone();
+    let enhanced = crate::barriers::is_enhanced_shadow(&copy);
     COPIES.with(|c| c.borrow_mut().push((copy, at, range)));
-    Some((res, gpu, range))
+    Some((res, gpu, range, enhanced))
 }
 
 /// The compacted-size asks of the 80-byte build description at `d`: its post-build
@@ -3116,6 +3126,19 @@ impl<T> UavPool<T> {
         Some((item, cap))
     }
 
+    fn take_any(&mut self, need: u64) -> Option<(T, u64)> {
+        let best = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, cap))| *cap >= need)
+            .min_by_key(|(_, (_, cap))| *cap)
+            .map(|(i, _)| i)?;
+        let (item, cap) = self.entries.swap_remove(best);
+        self.total_bytes -= cap;
+        Some((item, cap))
+    }
+
     fn give(&mut self, item: T, cap: u64) -> Option<T> {
         if cap <= RT_UAV_POOL_MAX_BYTES
             && self.entries.len() < RT_UAV_POOL_MAX_COUNT
@@ -3178,8 +3201,11 @@ fn take_uav_scratch(need: u64, what: &'static str) -> Option<PooledUav> {
         }
     }
     let capacity = uav_pool_alloc_size(need);
-    let resource = buffer(capacity, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, what)?;
-    Some(PooledUav { resource, capacity })
+    if let Some(resource) = committed_uav_buffer(capacity, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, what) {
+        return Some(PooledUav { resource, capacity });
+    }
+    let mut pool = UAV_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    pool.0.take_any(need).map(|(resource, capacity)| PooledUav { resource, capacity })
 }
 
 /// [`record`] on the host list `l`; whether a pass of ours ran.
@@ -3343,11 +3369,11 @@ fn record_jobs(
     }
     // The builds.
     let mut descs = Vec::new();
-    // Each build's scratch: the title's (buffer + host address) or a range of the layer's buffer
-    // (an offset in it, for a rehydrate).
-    // Each built structure's scratch position (Ok((title_buf, title_gpu)) or Err(layer_offset)),
-    // scratch byte size, and destination byte size, paired with `descs`.
-    let mut scratch_at: Vec<(Result<(ID3D12Resource, u64), u64>, u64, u64)> = Vec::new();
+    // Each build's scratch: the title's (buffer + host address + enhanced flag) or a range of
+    // the layer's buffer (an offset in it, for a rehydrate).
+    // Each built structure's scratch position (Ok((title_buf, title_gpu, enhanced)) or
+    // Err(layer_offset)), scratch byte size, and destination byte size, paired with `descs`.
+    let mut scratch_at: Vec<(Result<(ID3D12Resource, u64, bool), u64>, u64, u64)> = Vec::new();
     let mut scratch_len = 0u64;
     // The bottom levels' copies to write (job, range).
     let mut writes: Vec<(usize, Arc<Range>)> = Vec::new();
@@ -3448,12 +3474,12 @@ fn record_jobs(
             let scratch_pos = match &job.scratch {
                 // (an update the layer makes a full build needs the full build's scratch, more
                 // than the title gave it)
-                Some((_, _, range)) if need > *range => {
+                Some((_, _, range, _)) if need > *range => {
                     C[C_SCRATCH_SHORT].fetch_add(1, Ordering::Relaxed);
                     gone(m, job.dest);
                     continue;
                 }
-                Some((buf, at, _)) => Ok((buf.clone(), *at)),
+                Some((buf, at, _, enhanced)) => Ok((buf.clone(), *at, *enhanced)),
                 None => {
                     let offset = scratch_len;
                     scratch_len += need.max(1).next_multiple_of(256);
@@ -3626,29 +3652,39 @@ fn record_jobs(
     };
     // SAFETY: a live buffer.
     let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
-    // Synchronize title shadow buffers (`copies`: VB/IB/TF/instances/title-scratch,
-    // which include Enhanced-Barrier `owned_title_buffer`s) via Enhanced D3D12_BUFFER_BARRIERs
-    // (avoiding legacy/enhanced interop hazards), and synchronize legacy-created AS destination
-    // buffers, positions pool, and `post` via legacy barriers.
-    if !copies.is_empty() {
-        let sync = [
-            crate::barriers::SYNC_ALL,
-            crate::barriers::SYNC_COMPUTE_SHADING | crate::barriers::SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
-        ];
-        let access = [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COMMON];
-        match bounded_uav_targets(copies.iter().map(|(c, _, _)| &c.buffer), |r| r.as_raw() as usize) {
-            Some(targets) => {
-                let enh: Vec<crate::barriers::Buffer> =
-                    targets.into_iter().map(|buf| crate::barriers::Buffer::whole(buf, sync, access)).collect();
-                crate::barriers::record_buffers_7(&l.list7, &enh);
-            }
-            None => crate::barriers::record_global_7(&l.list7, sync, access),
+    // Synchronize Enhanced-Barrier title shadows (`owned_title_buffer` via
+    // `is_enhanced_shadow`) with Enhanced `D3D12_BUFFER_BARRIER`s using a consistent
+    // `CS | BUILD_RTAS` sync scope (satisfying D3D12 Sequential Barriers containment across
+    // pre/mid/post-build), and route legacy-created shadows (`pieces`, `fed`, `uploaded`,
+    // `mirrored`), AS destination buffers, positions pool, and `post` through legacy barriers.
+    let rt_sync =
+        crate::barriers::SYNC_COMPUTE_SHADING | crate::barriers::SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
+    let enh_before_targets = bounded_uav_targets(
+        copies
+            .iter()
+            .filter(|(c, _, _)| crate::barriers::is_enhanced_shadow(c))
+            .map(|(c, _, _)| &c.buffer),
+        |r| r.as_raw() as usize,
+    );
+    let enh_before_sync = [crate::barriers::SYNC_ALL, rt_sync];
+    let enh_access = [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COMMON];
+    match enh_before_targets {
+        Some(targets) if !targets.is_empty() => {
+            let enh: Vec<crate::barriers::Buffer> = targets
+                .into_iter()
+                .map(|buf| crate::barriers::Buffer::whole(buf, enh_before_sync, enh_access))
+                .collect();
+            crate::barriers::record_buffers_7(&l.list7, &enh);
         }
+        Some(_) => {}
+        None => crate::barriers::record_global_7(&l.list7, enh_before_sync, enh_access),
     }
     let before_legacy_targets = bounded_uav_targets(
-        descs
+        copies
             .iter()
-            .map(|(_, _, _, res)| res)
+            .filter(|(c, _, _)| !crate::barriers::is_enhanced_shadow(c))
+            .map(|(c, _, _)| &c.buffer)
+            .chain(descs.iter().map(|(_, _, _, res)| res))
             .chain((!writes.is_empty()).then_some(&ready.copies._pool)),
         |r| r.as_raw() as usize,
     );
@@ -3683,11 +3719,12 @@ fn record_jobs(
         let mut active_scratch: Vec<(u64, u64)> = Vec::new();
         let mut active_dest: Vec<(u64, u64)> = Vec::new();
         let mut active_legacy_resources: Vec<&ID3D12Resource> = Vec::new();
-        let mut active_title_scratch: Vec<&ID3D12Resource> = Vec::new();
+        let mut active_enhanced_scratch: Vec<&ID3D12Resource> = Vec::new();
         let mut active_has_blas = false;
         for ((desc, _, slot, dest_res), (at, need, dest_size)) in descs.iter_mut().zip(&scratch_at) {
-            let (title_scratch_res, layer_scratch_res, s_addr) = match at {
-                Ok((buf, title)) => (Some(buf), None, *title),
+            let (enh_scratch_res, legacy_scratch_res, s_addr) = match at {
+                Ok((buf, title, true)) => (Some(buf), None, *title),
+                Ok((buf, title, false)) => (None, Some(buf), *title),
                 Err(offset) => (None, scratch.as_ref(), base + *offset),
             };
             let s_range = (s_addr, s_addr.saturating_add(*need));
@@ -3713,36 +3750,29 @@ fn record_jobs(
                         None => l4.ResourceBarrier(&[uav_barrier()]),
                     }
                 }
-                if !active_title_scratch.is_empty() {
-                    let sync = [
-                        crate::barriers::SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
-                        crate::barriers::SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE,
-                    ];
-                    let access = [
-                        crate::barriers::ACCESS_UNORDERED_ACCESS,
-                        crate::barriers::ACCESS_UNORDERED_ACCESS,
-                    ];
-                    match bounded_uav_targets(active_title_scratch.iter().copied(), |r| r.as_raw() as usize) {
+                if !active_enhanced_scratch.is_empty() {
+                    let mid_sync = [rt_sync, rt_sync];
+                    match bounded_uav_targets(active_enhanced_scratch.iter().copied(), |r| r.as_raw() as usize) {
                         Some(targets) => {
                             let enh: Vec<crate::barriers::Buffer> = targets
                                 .into_iter()
-                                .map(|buf| crate::barriers::Buffer::whole(buf, sync, access))
+                                .map(|buf| crate::barriers::Buffer::whole(buf, mid_sync, enh_access))
                                 .collect();
                             crate::barriers::record_buffers_7(&l.list7, &enh);
                         }
-                        None => crate::barriers::record_global_7(&l.list7, sync, access),
+                        None => crate::barriers::record_global_7(&l.list7, mid_sync, enh_access),
                     }
                 }
                 active_legacy_resources.clear();
-                active_title_scratch.clear();
+                active_enhanced_scratch.clear();
                 active_has_blas = false;
             }
             active_legacy_resources.push(dest_res);
-            if let Some(s_res) = layer_scratch_res {
+            if let Some(s_res) = legacy_scratch_res {
                 active_legacy_resources.push(s_res);
             }
-            if let Some(t_res) = title_scratch_res {
-                active_title_scratch.push(t_res);
+            if let Some(t_res) = enh_scratch_res {
+                active_enhanced_scratch.push(t_res);
             }
             if !is_top {
                 active_has_blas = true;
@@ -3755,14 +3785,25 @@ fn record_jobs(
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
         // Single legacy post-build barrier batch covering every written destination AS buffer,
-        // positions pool (if written), transitioning `post` to COPY_SOURCE for `give_sizes`
-        // (eliminating the redundant second barrier call there), and restoring pooled UAV scratch
-        // buffers back to UNORDERED_ACCESS for reuse after GPU completion.
+        // legacy title scratch buffers, positions pool (if written), transitioning `post` to
+        // COPY_SOURCE for `give_sizes` (eliminating the redundant second barrier call there),
+        // and restoring pooled UAV scratch buffers back to UNORDERED_ACCESS for reuse.
+        let has_writes = !writes.is_empty();
         let after_legacy_targets = bounded_uav_targets(
             descs
                 .iter()
                 .map(|(_, _, _, res)| res)
-                .chain((!writes.is_empty()).then_some(&ready.copies._pool)),
+                .chain(scratch_at.iter().filter_map(|(at, _, _)| match at {
+                    Ok((buf, _, false)) => Some(buf),
+                    _ => None,
+                }))
+                .chain(
+                    copies
+                        .iter()
+                        .filter(|(c, _, _)| has_writes && !crate::barriers::is_enhanced_shadow(c))
+                        .map(|(c, _, _)| &c.buffer),
+                )
+                .chain(has_writes.then_some(&ready.copies._pool)),
             |r| r.as_raw() as usize,
         );
         let mut after: Vec<D3D12_RESOURCE_BARRIER> = match after_legacy_targets {
@@ -3784,36 +3825,27 @@ fn record_jobs(
             ));
         }
         l4.ResourceBarrier(&after);
-        // Enhanced post-build barriers for title scratch buffers (and `copies` read by
-        // `write_copies` CS when `!writes.is_empty()`), avoiding legacy/enhanced interop hazards.
-        let mut enh_after_sync_before = crate::barriers::SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
-        let has_writes = !writes.is_empty();
-        if has_writes {
-            enh_after_sync_before |= crate::barriers::SYNC_COMPUTE_SHADING;
-        }
-        let enh_after_iter = scratch_at
+        // Enhanced post-build barriers closing every Enhanced shadow opened in `before`
+        // (and any Enhanced title scratch) back to `SYNC_ALL` / `ACCESS_COMMON`.
+        let enh_after_iter = copies
             .iter()
-            .filter_map(|(at, _, _)| match at {
-                Ok((buf, _)) => Some(buf),
-                Err(_) => None,
-            })
-            .chain(copies.iter().filter(|_| has_writes).map(|(c, _, _)| &c.buffer));
-        let enh_after_sync = [enh_after_sync_before, crate::barriers::SYNC_ALL];
-        let enh_after_access = if has_writes {
-            [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COMMON]
-        } else {
-            [crate::barriers::ACCESS_UNORDERED_ACCESS, crate::barriers::ACCESS_COMMON]
-        };
+            .filter(|(c, _, _)| crate::barriers::is_enhanced_shadow(c))
+            .map(|(c, _, _)| &c.buffer)
+            .chain(scratch_at.iter().filter_map(|(at, _, _)| match at {
+                Ok((buf, _, true)) => Some(buf),
+                _ => None,
+            }));
+        let enh_after_sync = [rt_sync, crate::barriers::SYNC_ALL];
         match bounded_uav_targets(enh_after_iter, |r| r.as_raw() as usize) {
             Some(targets) if !targets.is_empty() => {
                 let enh: Vec<crate::barriers::Buffer> = targets
                     .into_iter()
-                    .map(|buf| crate::barriers::Buffer::whole(buf, enh_after_sync, enh_after_access))
+                    .map(|buf| crate::barriers::Buffer::whole(buf, enh_after_sync, enh_access))
                     .collect();
                 crate::barriers::record_buffers_7(&l.list7, &enh);
             }
             Some(_) => {}
-            None => crate::barriers::record_global_7(&l.list7, enh_after_sync, enh_after_access),
+            None => crate::barriers::record_global_7(&l.list7, enh_after_sync, enh_access),
         }
     }
     for pooled in pooled_uavs {
@@ -3909,45 +3941,17 @@ fn give_sizes(
         return;
     }
     let Some(post) = post else { return };
-    let targets = bounded_uav_targets(pending.iter().map(|(c, _, _)| &c.buffer), |b| b.as_raw() as usize);
-    match &targets {
-        Some(bufs) => {
-            let before: Vec<crate::barriers::Buffer> = bufs
-                .iter()
-                .map(|buf| {
-                    crate::barriers::Buffer::whole(
-                        buf,
-                        [crate::barriers::SYNC_ALL, crate::barriers::SYNC_COPY],
-                        [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COPY_DEST],
-                    )
-                })
-                .collect();
-            crate::barriers::wait_buffers(l, crate::barriers::Wait::CopyBefore, &before);
-        }
-        None => crate::barriers::wait(l, crate::barriers::Wait::CopyBefore),
-    }
+    // Every `give_sizes` destination is `!c.owned()` (legacy-created shadow); use global
+    // Enhanced `CopyBefore`/`CopyAfter` barriers rather than directly naming promoted
+    // legacy buffers in `D3D12_BUFFER_BARRIER`. Zero barriers emit when no copies run.
+    crate::barriers::wait(l, crate::barriers::Wait::CopyBefore);
     for (copy, dest, slot) in &pending {
         // SAFETY: an open list; both buffers live while the list holds them (the copy is
         // kept by its refresh, and `post` is kept above).
         unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(*dest), &post.resource, 8 * u64::from(*slot), 8) };
         C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
     }
-    match &targets {
-        Some(bufs) => {
-            let after: Vec<crate::barriers::Buffer> = bufs
-                .iter()
-                .map(|buf| {
-                    crate::barriers::Buffer::whole(
-                        buf,
-                        [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
-                        [crate::barriers::ACCESS_COPY_DEST, crate::barriers::ACCESS_COMMON],
-                    )
-                })
-                .collect();
-            crate::barriers::wait_buffers(l, crate::barriers::Wait::CopyAfter, &after);
-        }
-        None => crate::barriers::wait(l, crate::barriers::Wait::CopyAfter),
-    }
+    crate::barriers::wait(l, crate::barriers::Wait::CopyAfter);
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads
@@ -6319,8 +6323,11 @@ mod live_parts_tests {
         // Picks smallest buffer >= need within 4x ratio.
         assert_eq!(pool.take(100 << 10), Some((2, 128 << 10)));
         assert_eq!(pool.take(150 << 10), Some((3, 256 << 10)));
-        // Rejects oversized buffer (> 4x max(need, 64 KiB) = 256 KiB).
+        // Rejects oversized buffer (> 4x max(need, 64 KiB) = 256 KiB), while `take_any`
+        // still recovers it on committed-allocation failure.
         assert_eq!(pool.take(64 << 10), None);
+        assert_eq!(pool.take_any(64 << 10), Some((1, 512 << 10)));
+        assert_eq!(pool.give(1, 512 << 10), None);
         // Accepts 512 KiB buffer when need >= 128 KiB (4x = 512 KiB).
         assert_eq!(pool.take(128 << 10), Some((1, 512 << 10)));
         assert_eq!(pool.total_bytes, 0);

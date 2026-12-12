@@ -510,28 +510,31 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     if copies.is_empty() {
         return;
     }
-    // Synchronize all prior GPU writes (shader UAVs, UAV clears, and copies) on
-    // only the touched shadow buffers before copying them out as `COPY_SOURCE`.
-    let targets = dedup_by_key(copies.iter().map(|c| &c.shadow.buffer), |b| b.as_raw() as usize);
-    let barriers: Vec<crate::barriers::Buffer> = targets
-        .into_iter()
-        .map(|buf| {
-            crate::barriers::Buffer::whole(
-                buf,
-                [
-                    crate::barriers::SYNC_ALL_SHADING
-                        | crate::barriers::SYNC_CLEAR_UNORDERED_ACCESS_VIEW
-                        | crate::barriers::SYNC_COPY,
-                    crate::barriers::SYNC_COPY,
-                ],
-                [
-                    crate::barriers::ACCESS_UNORDERED_ACCESS | crate::barriers::ACCESS_COPY_DEST,
-                    crate::barriers::ACCESS_COPY_SOURCE,
-                ],
-            )
-        })
-        .collect();
-    crate::barriers::record_buffers(list, &barriers);
+    // Synchronize all prior GPU writes on only the touched Enhanced-Barrier
+    // shadow buffers before copying them out as `COPY_SOURCE`. Using
+    // `[SYNC_ALL, SYNC_COPY]` / `[ACCESS_COMMON, ACCESS_COPY_SOURCE]` satisfies
+    // D3D12 Sequential Barriers containment behind `copy_owned`/`read_back`
+    // (`SyncAfter = SYNC_ALL`) in the same `ExecuteCommandLists` scope.
+    if copies.iter().all(|c| crate::barriers::is_enhanced_shadow(&c.shadow)) {
+        let targets = dedup_by_key(copies.iter().map(|c| &c.shadow.buffer), |b| b.as_raw() as usize);
+        let barriers: Vec<crate::barriers::Buffer> = targets
+            .into_iter()
+            .map(|buf| {
+                crate::barriers::Buffer::whole(
+                    buf,
+                    [crate::barriers::SYNC_ALL, crate::barriers::SYNC_COPY],
+                    [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COPY_SOURCE],
+                )
+            })
+            .collect();
+        crate::barriers::record_buffers(list, &barriers);
+    } else if let Ok(list7) = list.cast::<windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList7>() {
+        crate::barriers::record_global_7(
+            &list7,
+            [crate::barriers::SYNC_ALL, crate::barriers::SYNC_COPY],
+            [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COPY_SOURCE],
+        );
+    }
     // SAFETY: an open list; the card buffers and read-back buffers are live
     // (the copies hold them); each range lies inside both (the read-back
     // buffer has the object's size, the card buffer at least that).
