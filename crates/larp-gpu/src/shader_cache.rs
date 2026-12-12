@@ -41,6 +41,15 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
+/// Syncs the host adapter's native 16-bit shader-op capability from
+/// [`crate::host::native_16bit_ops`] into `larp-shader` before translating or
+/// hashing the cache/manifest build key.
+pub(crate) fn sync_host_native_16bit() {
+    if let Some(supported) = crate::host::native_16bit_ops() {
+        larp_shader::emit::set_host_native_16bit(supported);
+    }
+}
+
 /// What identifies this translator: the BLAKE3 of its sources
 /// (`larp_shader::sources`: the rules by hash are not among them, each
 /// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
@@ -50,6 +59,7 @@ pub(crate) fn counts() -> (u64, u64) {
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
+        sync_host_native_16bit();
         let limit = larp_shader::emit::loop_limit();
         if limit != larp_shader::emit::DEFAULT_LOOP_LIMIT {
             tracing::info!(
@@ -77,6 +87,9 @@ fn build() -> &'static [u8; 32] {
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+        // And whether the host supports SM 6.2 native 16-bit shader ops (used
+        // for hardware `f16_bits` lowering on NVIDIA).
+        hash.update(&[u8::from(larp_shader::emit::host_native_16bit())]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
@@ -114,6 +127,7 @@ fn translation(
     id: &'static str,
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> Result<HostShader, String> {
+    sync_host_native_16bit();
     match CACHE.get() {
         Some(cache) => cached(
             cache,

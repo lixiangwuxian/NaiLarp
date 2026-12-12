@@ -147,6 +147,8 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
 }
 
 const TWO_PI: f32 = std::f32::consts::TAU;
+/// The function's first block, where it starts ([`Shader::entry`] until [`Lower::new`]).
+const FIRST_BLOCK: usize = 0;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
 
@@ -617,6 +619,28 @@ struct MeshAllocPlan {
     early_return_empty: bool,
 }
 
+/// How a console wave64 compute program maps its 64-lane waves onto host waves
+/// of 32 lanes (`Lower::wave_base`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Halves {
+    /// Not a split wave64 compute program.
+    None,
+    /// NVIDIA 1D host thread group (`[N, 1, 1]`): NVIDIA hardware assigns warps
+    /// linearly (`tid = 32*warp + lane`), so `wave_base = tid & !31` with no
+    /// LDS counter, no atomic, and no entry barrier.
+    Linear,
+    /// General fallback (non-NVIDIA or multi-dimensional host groups such as
+    /// `32x2x1`): each host wave claims the next 32 console threads from an LDS
+    /// counter at dword `slot` via a guarded `tid==0` init + `lane==0` atomic.
+    Counter(u32),
+}
+
+impl Halves {
+    fn is_split(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -772,9 +796,9 @@ struct Lower<'a> {
     wave64_ballots: HashMap<(Option<usize>, Bool, bool), (V, V)>,
     /// Nesting depth inside `begin_guarded` / `end_guarded` blocks.
     guard_depth: u32,
-    /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
-    /// handed to host waves (`wave_base`), and the base made in the entry block.
-    halves: Option<u32>,
+    /// How console wave64 waves map to host waves of 32 (`wave_base`), and the
+    /// cached base value made in the entry block.
+    halves: Halves,
     wave_base: Option<V>,
     /// Vertex and mesh outputs holding 16-bit values: row, whether two per
     /// dword, and the row packed after it.
@@ -4516,14 +4540,20 @@ thread_local! {
 /// Whether the host GPU is NVIDIA's; see [`set_host_nvidia`].
 static HOST_NVIDIA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether the host adapter supports SM 6.2 native 16-bit shader ops; see [`set_host_native_16bit`].
+static HOST_NATIVE_16BIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(test)]
 thread_local! {
     /// For tests on this thread: whether user-data rows add the host's zero
     /// ([`user_zero_wanted`]), whatever the host and the stage.
     pub(super) static TEST_USER_ZERO: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    /// For tests on this thread: whether the host is NVIDIA's for [`user_zero_wanted`], whatever
-    /// [`set_host_nvidia`] said (the stage still decides, as on a real host).
+    /// For tests on this thread: whether the host is NVIDIA's ([`host_nvidia`]), whatever
+    /// [`set_host_nvidia`] said.
     pub(super) static TEST_HOST_NVIDIA: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// For tests on this thread: whether the host supports native 16-bit shader ops
+    /// ([`host_native_16bit`]), whatever [`set_host_native_16bit`] said.
+    pub(super) static TEST_HOST_NATIVE_16BIT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether the host GPU is NVIDIA's: its graphics stages add the host's zero to their
@@ -4535,7 +4565,26 @@ pub fn set_host_nvidia(nvidia: bool) {
 
 /// Whether the host GPU is NVIDIA's ([`set_host_nvidia`]).
 pub fn host_nvidia() -> bool {
+    #[cfg(test)]
+    if let Some(nvidia) = TEST_HOST_NVIDIA.get() {
+        return nvidia;
+    }
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the host adapter supports SM 6.2 native 16-bit shader operations
+/// (`D3D12_FEATURE_DATA_D3D12_OPTIONS4::Native16BitShaderOpsSupported`).
+pub fn set_host_native_16bit(supported: bool) {
+    HOST_NATIVE_16BIT.store(supported, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the host adapter supports native 16-bit shader operations ([`set_host_native_16bit`]).
+pub fn host_native_16bit() -> bool {
+    #[cfg(test)]
+    if let Some(supported) = TEST_HOST_NATIVE_16BIT.get() {
+        return supported;
+    }
+    HOST_NATIVE_16BIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
@@ -4545,10 +4594,6 @@ fn user_zero_wanted(stage: HwStage) -> bool {
     #[cfg(test)]
     if let Some(wanted) = TEST_USER_ZERO.get() {
         return wanted;
-    }
-    #[cfg(test)]
-    if let Some(nvidia) = TEST_HOST_NVIDIA.get() {
-        return user_zero_for(nvidia, stage);
     }
     user_zero_for(host_nvidia(), stage)
 }
@@ -5019,8 +5064,8 @@ impl<'a> Lower<'a> {
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
         let mut exchange_extra: Option<u32> = None;
-        // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
-        let mut halves: Option<u32> = None;
+        // how console wave64 waves map to host waves of 32 (`wave_base`)
+        let mut halves = Halves::None;
         // by hash: the blocks every lane runs are those the whole console wave reaches together
         let mut alike: Option<super::alike::Alike> = None;
         let mut batch_slots: Option<(u32, u32)> = None;
@@ -5121,7 +5166,9 @@ impl<'a> Lower<'a> {
                             .enumerate()
                             .map(|(b, &a)| a && !tests.get(b).copied().unwrap_or(false))
                             .collect();
-                        if split && !own_barriers && !within(&once) {
+                        let no_split_lds =
+                            own_barriers || super::by_hash::current_lowering().no_split_lds;
+                        if split && !no_split_lds && !within(&once) {
                             let lane = half_lane(p, x.native);
                             if let Some(meet) = lds_meetings(p, x.st, &once, lane) {
                                 lds_meet = Some((once, meet));
@@ -5133,7 +5180,7 @@ impl<'a> Lower<'a> {
                                 lds_ok = true;
                             }
                         }
-                        if !lds_ok && !own_barriers {
+                        if !lds_ok && !no_split_lds {
                             // (the blocks whose LDS accesses not every lane runs: with the
                             // branches around them taken wave-wide they get their barriers)
                             for (b, blk) in p.blocks.iter().enumerate() {
@@ -5142,9 +5189,9 @@ impl<'a> Lower<'a> {
                                 }
                             }
                         }
-                        if lds_ok || own_barriers {
+                        if lds_ok || no_split_lds {
                             wave = 32;
-                            split_lds = s.lds_dwords > 0 && group > 32 && !own_barriers;
+                            split_lds = s.lds_dwords > 0 && group > 32 && !no_split_lds;
                             if split_lds {
                                 // (over the blocks the accesses' meetings were placed by: with
                                 // `lds_meet`, its own, which leave out the tests of loops each
@@ -5183,9 +5230,18 @@ impl<'a> Lower<'a> {
                 }
             }
             if wave == 32 && x.native.wave64 {
-                // console threads go to host waves in the order the waves take them (`wave_base`)
-                halves = Some(s.lds_dwords);
-                s.lds_dwords += 1;
+                // Match `Shader::host_threads()`: 1D groups and groups flattened to 1D
+                // (`cs.threads[0] % 32 != 0 && group % 32 == 0`, e.g. `8x8x1 -> 64x1x1`)
+                // run as linear 1D CTAs on NVIDIA where warp `k` owns threads `32k..32k+31`.
+                let will_be_1d = (cs.threads[1] == 1 && cs.threads[2] == 1)
+                    || (cs.threads[0] % 32 != 0 && group % 32 == 0);
+                if host_nvidia() && will_be_1d {
+                    halves = Halves::Linear;
+                } else {
+                    // console threads go to host waves in the order the waves take them (`wave_base`)
+                    halves = Halves::Counter(s.lds_dwords);
+                    s.lds_dwords += 1;
+                }
             }
             // a stripped form: one dword per host wave of a group, for the waves to say
             // together whether a lane is left at a branch the form left out (`gone`)
@@ -5210,6 +5266,12 @@ impl<'a> Lower<'a> {
             if console_lanes || one_wave && s.lds_dwords > 0 {
                 s.wave_size = Some(wave);
             }
+            debug_assert!(
+                halves != Halves::Linear
+                    || s.host_threads().is_some_and(|t| t[1] == 1 && t[2] == 1),
+                "Halves::Linear requires a 1D host thread group: {:?}",
+                s.host_threads()
+            );
         }
         let mut no_barrier = HashSet::new();
         let mut mesh_alloc = None;
@@ -5297,6 +5359,18 @@ impl<'a> Lower<'a> {
             Some((_, false, all)) if !LOCAL_WAVES.get() && MADE.get() => super::made::find(p, x.st, all),
             _ => Default::default(),
         };
+        // A console wave64 program using the LDS counter prologue branches before
+        // lowering starts: keep `FIRST_BLOCK` as a jump to `s.entry` so `wave_base`
+        // can insert the guarded prologue between them without moving any block id
+        // held by lowering.
+        let mut s = s;
+        if matches!(halves, Halves::Counter(_)) {
+            debug_assert_eq!(s.entry, FIRST_BLOCK);
+            let entry = s.m.new_block();
+            s.m.terminate(FIRST_BLOCK, Term::Br(entry));
+            s.entry = entry;
+        }
+        let cur = s.entry;
         Lower {
             s,
             x,
@@ -5305,7 +5379,7 @@ impl<'a> Lower<'a> {
             vals: HashMap::new(),
             floats: HashMap::new(),
             block: vec![None; p.blocks.len()],
-            cur: 0,
+            cur,
             bools: HashMap::new(),
             reordered: Reordered::new(&x.st.bools),
             lane_bits: HashMap::new(),
@@ -7568,6 +7642,24 @@ impl<'a> Lower<'a> {
     /// zero; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
+        // On NVIDIA adapters supporting SM 6.2 native 16-bit shader ops,
+        // `fptrunc float -> half` compiles to `F2F.F16.F32.RN` (IEEE RTNE)
+        // and `dx.op.legacyF32ToF16` compiles to `F2F.F16.F32.RZ` (RTZ).
+        // Non-NVIDIA hosts (AMD, WARP) and adapters without native 16-bit ops
+        // stay on the exact 32-bit integer path below.
+        if host_nvidia() && host_native_16bit() {
+            if rtz {
+                return self
+                    .s
+                    .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
+            }
+            let half_t = self.s.m.half();
+            let i16_t = self.s.m.int(16);
+            self.s.flags |= flags::LOW_PRECISION_PRESENT | flags::NATIVE_16BIT_OPS;
+            let h = self.s.m.cast(c, Cast::FpTrunc, f, half_t);
+            let bits16 = self.s.m.cast(c, Cast::Bitcast, h, i16_t);
+            return self.s.m.cast(c, Cast::ZExt, bits16, self.s.t.i32);
+        }
         let x = self.as_int(f);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));
@@ -7794,21 +7886,27 @@ impl<'a> Lower<'a> {
             return self.s.m.f32(0);
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
+        let nonneg_a = self.s.m.is_provably_nonneg_f32(a, 8);
+        let nonneg_b = self.s.m.is_provably_nonneg_f32(b, 8);
         // Both provably finite and non-negative: neither can be Inf/NaN/-0.0, so
         // plain `fmul` is 100% bit-exact everywhere and unlocks hardware FFMA.
-        if self.s.m.is_provably_finite_f32(a, 6)
-            && self.s.m.is_provably_finite_f32(b, 6)
-            && self.s.m.is_provably_nonneg_f32(a, 6)
-            && self.s.m.is_provably_nonneg_f32(b, 6)
+        if nonneg_a
+            && nonneg_b
+            && self.s.m.is_provably_finite_f32(a, 8)
+            && self.s.m.is_provably_finite_f32(b, 8)
         {
             return m;
         }
         // A factor that is never zero (a normal constant, or a value proven to lie away
         // from zero, which no host's compare flushes) needs no compare: with both such,
-        // the plain product is the legacy one.
+        // or one positive finite nonzero and the other non-negative (`a > 0, b >= +0.0`
+        // cannot produce `0*Inf`, `0*NaN`, or `-0.0`), the plain product is exact.
         let nonzero_a = self.s.m.is_provably_nonzero_finite_f32(a);
         let nonzero_b = self.s.m.is_provably_nonzero_finite_f32(b);
-        if nonzero_a && nonzero_b {
+        if (nonzero_a && nonzero_b)
+            || (nonzero_a && nonneg_a && nonneg_b)
+            || (nonzero_b && nonneg_b && nonneg_a)
+        {
             return m;
         }
         // NVIDIA host float fast-path (default ON on NVIDIA): with one never-zero
@@ -7976,42 +8074,99 @@ impl<'a> Lower<'a> {
     }
 
     /// A console wave64 program in host waves of 32: the first console thread of this host wave
-    /// (0, 32, 64, ...). A GPU need not give a host wave consecutive thread indices (NVIDIA's
-    /// 8 x 8 groups), so each wave takes the next 32 from an LDS counter instead: every thread
-    /// zeroes it, the group meets, each wave's first lane adds 32 and the wave takes what it
-    /// found. Branch-free, in the entry block, which every thread runs.
+    /// (0, 32, 64, ...).
+    /// - `Halves::Linear` (NVIDIA 1D host groups): warps own consecutive 32-thread slices
+    ///   (`tid & !31`), needing zero LDS, zero atomics, and zero entry barriers.
+    /// - `Halves::Counter(slot)` (non-NVIDIA or multi-dimensional host groups such as `32x2x1`):
+    ///   thread 0 of the group zeroes the LDS counter before the barrier, then only lane 0 of
+    ///   each wave executes `atomicrmw add 32` inside a `lane == 0` branch and merges via `phi`
+    ///   in the reconverged join block for `waveReadLaneFirst`.
     fn wave_base(&mut self) -> Option<V> {
-        let slot = self.halves?;
+        let slot = match self.halves {
+            Halves::None => return None,
+            Halves::Linear => {
+                if let Some(v) = self.wave_base {
+                    return Some(v);
+                }
+                let (e, i32t) = (self.s.entry, self.s.t.i32);
+                let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+                let mask = self.s.m.i32(!31u32);
+                let base = self.s.m.bin(e, Bin::And, flat, mask);
+                self.wave_base = Some(base);
+                return Some(base);
+            }
+            Halves::Counter(slot) => slot,
+        };
         if let Some(v) = self.wave_base {
             return Some(v);
         }
-        let (e, i32t) = (self.s.entry, self.s.t.i32);
+        // The prologue branches, so it cannot go in the block lowering emits into: a caller
+        // may hold that block's id (`self.cur`, or a local copy) across this call. For
+        // programs with `Halves::Counter`, `Lower::new` leaves `FIRST_BLOCK` as a jump to
+        // `self.s.entry`; the prologue goes between them, and no block anyone holds moves.
+        let (head, entry, i32t) = (FIRST_BLOCK, self.s.entry, self.s.t.i32);
+        debug_assert_ne!(head, entry, "Lower::new keeps a first block of its own with Halves::Counter");
+        let store_bb = self.s.m.new_block();
+        let sync_bb = self.s.m.new_block();
+        let atomic_bb = self.s.m.new_block();
+        let join_bb = self.s.m.new_block();
+        let _ = self.s.m.reroute(head, join_bb);
+
         let lds = self.s.lds();
         let k = self.s.m.i32(slot);
-        let ptr = self.s.m.element(e, lds, k);
         let zero = self.s.m.i32(0);
-        self.s.m.store(e, ptr, zero);
-        self.group_sync(e);
-        let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
-        let first = self.s.m.cmp(e, pred::EQ, lane, zero);
+
+        // Guard the LDS counter zeroing store to tid == 0 so all threads do not contend on it.
+        let tid = self.s.op(head, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+        let is_tid0 = self.s.m.cmp(head, pred::EQ, tid, zero);
+        self.s.m.terminate(head, Term::CondBr(is_tid0, store_bb, sync_bb));
+
+        let ptr = self.s.m.element(store_bb, lds, k);
+        self.s.m.store(store_bb, ptr, zero);
+        self.s.m.terminate(store_bb, Term::Br(sync_bb));
+
+        // Barrier in the uniform entry prologue (IR block 0), then branch on lane == 0 so only
+        // one lane per warp executes the LDS atomicrmw instead of 32-way warp serialization.
+        self.meets.push(0);
+        let mode = self.s.m.i32(MEETING_MODE);
+        let void = self.s.t.void;
+        self.s.op(sync_bb, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        let lane = self.s.op(sync_bb, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let first = self.s.m.cmp(sync_bb, pred::EQ, lane, zero);
+        self.s.m.terminate(sync_bb, Term::CondBr(first, atomic_bb, join_bb));
+
         let k32 = self.s.m.i32(32);
-        let add = self.s.m.select(e, first, k32, zero);
-        let ptr = self.s.m.element(e, lds, k);
-        let old = self.s.m.atomic(e, Rmw::Add, ptr, add);
-        let base = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
+        let ptr = self.s.m.element(atomic_bb, lds, k);
+        let old = self.s.m.atomic(atomic_bb, Rmw::Add, ptr, k32);
+        self.s.m.terminate(atomic_bb, Term::Br(join_bb));
+
+        let phi = self.s.m.phi(join_bb, i32t);
+        self.s.m.set_phi(phi, vec![(old, atomic_bb), (zero, sync_bb)]);
+        let base = self.s.op(join_bb, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[phi]);
+        // On to the block lowering emits into: `base` dominates all of it.
+        self.s.m.terminate(join_bb, Term::Br(entry));
+
         self.s.flags |= flags::WAVE_OPS;
         self.wave_base = Some(base);
         Some(base)
     }
 
-    /// The console thread index of this thread in the group: `wave_base` plus the host lane
-    /// (host waves of 32), else the wave's first thread index rounded down plus the lane.
+    /// The console thread index of this thread in the group: `flattenedThreadIdInGroup` for
+    /// `Halves::Linear`, `wave_base + lane` for `Halves::Counter`, else the wave's first
+    /// thread index rounded down plus the lane.
     fn console_thread(&mut self) -> V {
-        let (e, i32t) = (self.s.entry, self.s.t.i32);
-        let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        let i32t = self.s.t.i32;
+        if self.halves == Halves::Linear {
+            let e = self.s.entry;
+            return self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
+        }
         if let Some(base) = self.wave_base() {
+            let e = self.s.entry;
+            let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
             return self.s.m.bin(e, Bin::Add, base, lane);
         }
+        let e = self.s.entry;
+        let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let flat = self.s.op(e, "flattenedThreadIdInGroup.i32", Attr::ReadNone, i32t, 96, &[]);
         let first = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[flat]);
         let wave = self.s.wave_size.unwrap_or(32);
@@ -8034,7 +8189,9 @@ impl<'a> Lower<'a> {
         let _ = i32t;
         let k63 = self.s.m.i32(63);
         let cl = self.s.m.bin(e, Bin::And, f, k63);
-        self.s.flags |= flags::WAVE_OPS;
+        if self.halves != Halves::Linear {
+            self.s.flags |= flags::WAVE_OPS;
+        }
         self.clane = Some(cl);
         cl
     }
@@ -8222,7 +8379,7 @@ impl<'a> Lower<'a> {
     fn scc_some(&mut self, scc: Value) -> Result<V, Why> {
         let &m = self.x.st.scc_some.get(&scc).ok_or(LANE_MASK)?;
         // (not for a console wave cut into host waves that do not exchange)
-        if !self.console_lanes || self.local || self.exchange.is_none() && self.halves.is_some() {
+        if !self.console_lanes || self.local || self.exchange.is_none() && self.halves.is_split() {
             return Err(LANE_MASK);
         }
         let made = self.def_block.get(&scc).copied();
@@ -8253,7 +8410,7 @@ impl<'a> Lower<'a> {
     fn wave_wide(&mut self, b: usize, when: Bool) -> Result<V, Why> {
         const WHY: Why = "a wave-wide branch where not every lane runs";
         let any = self.x.st.wave_any.get(b).copied().flatten().ok_or("a wave-wide branch on a scalar condition")?;
-        if self.exchange.is_none() && self.halves.is_none() && self.console_lanes && self.mask_data == MaskData::Console {
+        if self.exchange.is_none() && !self.halves.is_split() && self.console_lanes && self.mask_data == MaskData::Console {
             // The host's waves are the console's: the wave's own answer. The lanes that are
             // elsewhere have no bit set, as on the console, so "some lane" needs no one but
             // the lanes here, and "every lane's bit is clear" is true of the others anyway.
@@ -8298,10 +8455,12 @@ impl<'a> Lower<'a> {
     /// wave cut into host waves of 32 (`halves`), a host wave's lanes are 32 of the console's
     /// (`console_thread`), not 0..31.
     fn lane_bit(&mut self, at: usize, lo: V, hi: Option<V>) -> V {
-        self.s.flags |= flags::WAVE_OPS;
+        if self.halves != Halves::Linear {
+            self.s.flags |= flags::WAVE_OPS;
+        }
         let lane = if self.exchange.is_some() {
             self.console_lane()
-        } else if self.halves.is_some() {
+        } else if self.halves.is_split() {
             let f = self.console_thread();
             let k63 = self.s.m.i32(63);
             self.s.m.bin(self.s.entry, Bin::And, f, k63)
@@ -8942,9 +9101,12 @@ impl<'a> Lower<'a> {
                 _ => self.s.m.bin(e, Bin::UDiv, f, xy),
             });
         }
-        if self.halves.is_some() {
+        if self.halves.is_split() {
             let f = self.console_thread();
-            self.s.flags |= flags::WAVE_OPS;
+            let e = self.s.entry;
+            if self.halves != Halves::Linear {
+                self.s.flags |= flags::WAVE_OPS;
+            }
             let (xk, yk, xy) = (self.s.m.i32(x), self.s.m.i32(y), self.s.m.i32(x * y));
             return Val::I32(match c {
                 0 => self.s.m.bin(e, Bin::URem, f, xk),
@@ -19906,5 +20068,383 @@ mod walked_tests {
         // no condition: new once, then every walk from that join is old
         assert!(walked.first(Value(1), &[]));
         assert!(!walked.first(Value(1), &[(0, false)]));
+    }
+}
+
+#[cfg(test)]
+mod wave_base_tests {
+    use crate::native::{
+        ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo, UsedResource,
+    };
+    use crate::{io, ir, resource, structure};
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+
+    const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+    }
+
+    const fn s_load_dwordx4(dst: u8, base: u8) -> [u32; 2] {
+        [
+            0x3D << 26 | 0x02 << 18 | (dst as u32) << 6 | (base as u32 >> 1),
+            125 << 25,
+        ]
+    }
+
+    const fn s_cmp_eq_u32(src0: u8, src1: u8) -> u32 {
+        0xBF00_0000 | 0x06 << 16 | (src1 as u32) << 8 | src0 as u32
+    }
+
+    const fn s_cbranch_scc0(rel_dwords: i16) -> u32 {
+        0xBF80_0000 | 0x04 << 16 | (rel_dwords as u16) as u32
+    }
+
+    const fn vop1(op: u16, vdst: u8, src0: u16) -> u32 {
+        0x7E00_0000 | (vdst as u32) << 17 | (op as u32) << 9 | (src0 as u32 & 0x1FF)
+    }
+
+    const fn vop3(op: u16, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+        [
+            0x35 << 26 | (op as u32 & 0x3FF) << 16 | vdst as u32,
+            (src2 as u32 & 0x1FF) << 18 | (src1 as u32 & 0x1FF) << 9 | (src0 as u32 & 0x1FF),
+        ]
+    }
+
+    const fn ds_swizzle_b32(vdst: u8, vaddr: u8, offset: u16) -> [u32; 2] {
+        [
+            0x36 << 26 | 0x35 << 18 | offset as u32,
+            (vdst as u32) << 24 | vaddr as u32,
+        ]
+    }
+
+    const fn buffer_store_dword(vdata: u8, srsrc: u8, byte_off: u16) -> [u32; 2] {
+        [
+            0x38 << 26 | 0x1C << 18 | (byte_off as u32 & 0xFFF),
+            0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8,
+        ]
+    }
+
+    fn lower_wave64_cs_with(
+        body: &[u32],
+        threads: [u32; 3],
+        rsrc2: u32,
+        host_wave32: bool,
+        host_nvidia: bool,
+    ) -> Vec<u8> {
+        let mut words = vec![s_mov_b32(5, 0x80)];
+        words.extend_from_slice(&s_load_dwordx4(8, 4));
+        words.extend_from_slice(body);
+        words.extend_from_slice(&buffer_store_dword(0, 8, 0));
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 8,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo { rsrc2, threads }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        let was_w32 = super::TEST_HOST_WAVE32.replace(Some(host_wave32));
+        let was_nv = super::TEST_HOST_NVIDIA.replace(Some(host_nvidia));
+        let lowered = super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower");
+        super::TEST_HOST_WAVE32.set(was_w32);
+        super::TEST_HOST_NVIDIA.set(was_nv);
+        let dxil = lowered.dxil;
+        if let Ok(mut v) = super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref(),
+        ) {
+            let mut copy = dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        dxil
+    }
+
+    fn lower_wave64_cs(body: &[u32], threads: [u32; 3], host_wave32: bool, host_nvidia: bool) -> Vec<u8> {
+        lower_wave64_cs_with(body, threads, 5 << 1, host_wave32, host_nvidia)
+    }
+
+    #[derive(Default, Debug)]
+    struct BitcodeStats {
+        blocks: usize,
+        total_insts: usize,
+        atomics: Vec<usize>,
+        stores: Vec<usize>,
+        selects: Vec<usize>,
+        phis: Vec<(usize, Vec<usize>)>,
+        cond_brs: Vec<(usize, usize, usize)>,
+        brs: Vec<(usize, usize)>,
+        wave_read_first: Vec<usize>,
+        barriers: Vec<usize>,
+        flat_tids: Vec<usize>,
+    }
+
+    fn inspect_bitcode(dxil: &[u8]) -> BitcodeStats {
+        let mut stats = BitcodeStats::default();
+        let mut globals = 0usize;
+        let mut types_ret_void: Vec<bool> = Vec::new();
+        let mut func_ret_void: Vec<bool> = Vec::new();
+        let mut names: Vec<String> = Vec::new();
+        let mut consts = 0usize;
+        let mut cur_bb = 0usize;
+        let mut inst_id = 0usize;
+        let mut base_initialized = false;
+
+        super::int_image_load_tests::dxil_records(dxil, |blk, code, ops| match blk {
+            Some(8) => match code {
+                7 => globals += 1,
+                8 => {
+                    let fty = ops[0] as usize;
+                    func_ret_void.push(types_ret_void.get(fty).copied().unwrap_or(false));
+                }
+                _ => {}
+            },
+            Some(17) => match code {
+                2 => types_ret_void.push(true),
+                3 | 4 | 7 | 8 | 10 | 11 | 18 | 20 => types_ret_void.push(false),
+                21 => {
+                    let ret_ty = ops.get(1).copied().unwrap_or(0) as usize;
+                    types_ret_void.push(types_ret_void.get(ret_ty).copied().unwrap_or(false));
+                }
+                _ => {}
+            },
+            Some(11) => {
+                if matches!(code, 3 | 4 | 6 | 7) {
+                    consts += 1;
+                }
+            }
+            Some(14) => {
+                if code == 1 && ops.len() > 1 {
+                    let s: String = ops[1..].iter().map(|&c| c as u8 as char).collect();
+                    names.push(s);
+                }
+            }
+            Some(12) => {
+                if !base_initialized {
+                    inst_id = globals + func_ret_void.len() + consts;
+                    base_initialized = true;
+                }
+                match code {
+                    1 => stats.blocks = ops[0] as usize,
+                    10 => {
+                        stats.total_insts += 1;
+                        cur_bb += 1;
+                    }
+                    11 => {
+                        stats.total_insts += 1;
+                        if ops.len() == 1 {
+                            stats.brs.push((cur_bb, ops[0] as usize));
+                        } else if ops.len() >= 3 {
+                            stats.cond_brs.push((cur_bb, ops[0] as usize, ops[1] as usize));
+                        }
+                        cur_bb += 1;
+                    }
+                    16 => {
+                        stats.total_insts += 1;
+                        let incoming: Vec<usize> =
+                            ops[1..].chunks_exact(2).map(|pair| pair[1] as usize).collect();
+                        stats.phis.push((cur_bb, incoming));
+                        inst_id += 1;
+                    }
+                    29 => {
+                        stats.total_insts += 1;
+                        stats.selects.push(cur_bb);
+                        inst_id += 1;
+                    }
+                    34 => {
+                        stats.total_insts += 1;
+                        let rel = ops[3] as usize;
+                        let abs_fn = inst_id - rel;
+                        let fn_idx = abs_fn - globals;
+                        let name = names.get(abs_fn).map(String::as_str).unwrap_or("");
+                        match name {
+                            "dx.op.waveReadLaneFirst.i32" => stats.wave_read_first.push(cur_bb),
+                            "dx.op.barrier" => stats.barriers.push(cur_bb),
+                            "dx.op.flattenedThreadIdInGroup.i32" => stats.flat_tids.push(cur_bb),
+                            _ => {}
+                        }
+                        if !func_ret_void.get(fn_idx).copied().unwrap_or(false) {
+                            inst_id += 1;
+                        }
+                    }
+                    38 => {
+                        stats.total_insts += 1;
+                        stats.atomics.push(cur_bb);
+                        inst_id += 1;
+                    }
+                    44 => {
+                        stats.total_insts += 1;
+                        stats.stores.push(cur_bb);
+                    }
+                    _ => {
+                        stats.total_insts += 1;
+                        inst_id += 1;
+                    }
+                }
+            }
+            _ => {}
+        });
+        stats
+    }
+
+    fn assert_wave_base_prologue(stats: &BitcodeStats) {
+        assert_eq!(stats.flat_tids, vec![0], "{stats:?}");
+        let &(_, store, sync) = stats.cond_brs.iter().find(|b| b.0 == 0).expect("block 0 branches on tid");
+        assert_eq!(stats.stores, vec![store], "{stats:?}");
+        assert!(stats.brs.contains(&(store, sync)), "{stats:?}");
+        assert_eq!(stats.barriers, vec![sync], "{stats:?}");
+        let &(_, atomic, join) = stats.cond_brs.iter().find(|b| b.0 == sync).expect("sync branches on lane");
+        assert_eq!(stats.atomics, vec![atomic], "{stats:?}");
+        assert!(stats.brs.contains(&(atomic, join)), "{stats:?}");
+        assert!(stats.phis.iter().any(|(bb, inc)| *bb == join && inc == &[atomic, sync]), "{stats:?}");
+        assert_eq!(stats.wave_read_first, vec![join], "{stats:?}");
+        let prologue = [0, store, sync, atomic];
+        assert!(
+            !stats.selects.iter().any(|bb| prologue.contains(bb)),
+            "wave_base must not emit select in prologue: {stats:?}"
+        );
+    }
+
+    #[test]
+    fn wave32_wave_base_guards_zero_store_and_atomicrmw_to_single_lane() {
+        let swizzle_body = ds_swizzle_b32(0, 0, 0x041F);
+        // Non-NVIDIA host: 1D (128,1,1) and 2D (8,8,1) both use Halves::Counter guarded prologue.
+        // (`simplify_cfg` merges `join_bb -> entry`, yielding 5 blocks total.)
+        let dxil_1d = lower_wave64_cs(&swizzle_body, [128, 1, 1], true, false);
+        let stats_1d = inspect_bitcode(&dxil_1d);
+        assert_eq!(stats_1d.blocks, 5, "{stats_1d:?}");
+        assert_wave_base_prologue(&stats_1d);
+
+        let dxil_2d = lower_wave64_cs_with(&swizzle_body, [8, 8, 1], 5 << 1 | 1 << 11, true, false);
+        let stats_2d = inspect_bitcode(&dxil_2d);
+        assert_eq!(stats_2d.blocks, 5, "{stats_2d:?}");
+        assert_wave_base_prologue(&stats_2d);
+    }
+
+    #[test]
+    fn wave32_nvidia_halves_linear_for_1d_and_flattened_2d_but_counter_for_32x2x1() {
+        let swizzle_body = ds_swizzle_b32(0, 0, 0x041F);
+        // NVIDIA 1D (128,1,1): Halves::Linear -> 1 block, 0 atomics, 0 LDS stores, 0 barriers!
+        let nv_1d = lower_wave64_cs(&swizzle_body, [128, 1, 1], true, true);
+        let st_1d = inspect_bitcode(&nv_1d);
+        assert_eq!(st_1d.blocks, 1, "NVIDIA 1D Halves::Linear must have 1 block: {st_1d:?}");
+        assert!(st_1d.atomics.is_empty(), "NVIDIA 1D Halves::Linear must have no atomics: {st_1d:?}");
+        assert!(st_1d.stores.is_empty(), "NVIDIA 1D Halves::Linear must have no LDS stores: {st_1d:?}");
+        assert!(st_1d.barriers.is_empty(), "NVIDIA 1D Halves::Linear must have no barriers: {st_1d:?}");
+
+        // NVIDIA flattened 2D (8,8,1) -> host_threads [64,1,1]: Halves::Linear!
+        let nv_8x8 = lower_wave64_cs_with(&swizzle_body, [8, 8, 1], 5 << 1 | 1 << 11, true, true);
+        let st_8x8 = inspect_bitcode(&nv_8x8);
+        assert_eq!(st_8x8.blocks, 1, "NVIDIA flattened 8x8x1 Halves::Linear must have 1 block: {st_8x8:?}");
+        assert!(st_8x8.atomics.is_empty() && st_8x8.stores.is_empty() && st_8x8.barriers.is_empty(), "{st_8x8:?}");
+
+        // NVIDIA non-flattened 2D (32,2,1) -> host_threads [32,2,1]: stays on guarded Halves::Counter!
+        let nv_32x2 = lower_wave64_cs_with(&swizzle_body, [32, 2, 1], 5 << 1 | 1 << 11, true, true);
+        let st_32x2 = inspect_bitcode(&nv_32x2);
+        assert!(
+            matches!(st_32x2.blocks, 5 | 6),
+            "NVIDIA 32x2x1 must stay on Halves::Counter prologue: {st_32x2:?}"
+        );
+        assert_wave_base_prologue(&st_32x2);
+
+        // `lane_bit` under NVIDIA Halves::Linear emits no wave ops:
+        // must not set stale `flags::WAVE_OPS` (even when `LARP_SHADER_OPT=0`).
+        let lane_bit_body = [
+            0xBE80_0000 | (126 << 16) | (0x04 << 8) | 0x81, // s_mov_b64 exec, 1
+            vop1(0x001, 0, 0x81),                           // v_mov_b32 v0, 1
+            0xBE80_0000 | (126 << 16) | (0x04 << 8) | 0xC1, // s_mov_b64 exec, -1
+        ];
+        let nv_lbit = lower_wave64_cs(&lane_bit_body, [64, 1, 1], true, true);
+        let st_lbit = inspect_bitcode(&nv_lbit);
+        assert!(st_lbit.wave_read_first.is_empty() && st_lbit.atomics.is_empty(), "{st_lbit:?}");
+    }
+
+    #[test]
+    fn wave32_wave_base_late_trigger_and_guarded_entry_phi_retarget_cleanly() {
+        let mut late_body = vec![s_cmp_eq_u32(0, 128), s_cbranch_scc0(2)];
+        late_body.extend_from_slice(&vop3(0x365, 0, 193, 128, 128));
+        let dxil_late = lower_wave64_cs(&late_body, [128, 1, 1], true, false);
+        let stats_late = inspect_bitcode(&dxil_late);
+        assert_eq!(stats_late.blocks, 7, "{stats_late:?}");
+        assert_wave_base_prologue(&stats_late);
+
+        const VCC_LO: u32 = 106;
+        const EXEC_LO: u32 = 126;
+        let mut guarded_late_body = vec![
+            vop1(0x001, 0, 1),
+            vop1(0x001, 1, 2),
+            0x7C00_0000 | 0xC2 << 17 | 1 << 9 | 128,
+            0xBE80_0000 | 12 << 16 | 0x24 << 8 | VCC_LO,
+            0x38 << 26 | 0x32 << 18 | 1 << 14,
+            0x80 << 24 | (8 >> 2) << 16,
+            0x8000_0000 | 0x11 << 23 | EXEC_LO << 16 | 12 << 8 | EXEC_LO,
+            s_cmp_eq_u32(0, 128),
+            s_cbranch_scc0(2),
+        ];
+        guarded_late_body.extend_from_slice(&vop3(0x365, 0, 193, 128, 128));
+        let dxil_guarded = lower_wave64_cs(&guarded_late_body, [128, 1, 1], true, false);
+        let stats_guarded = inspect_bitcode(&dxil_guarded);
+        assert_wave_base_prologue(&stats_guarded);
+    }
+
+    #[test]
+    fn wave32_wave_base_started_by_a_lane_op_in_the_first_block() {
+        let mut body = vop3(0x365, 0, 193, 128, 128).to_vec();
+        body.extend_from_slice(&vop3(0x366, 0, 193, 256, 128));
+        let dxil = lower_wave64_cs(&body, [128, 1, 1], true, false);
+        let stats = inspect_bitcode(&dxil);
+        assert_wave_base_prologue(&stats);
+    }
+
+    #[test]
+    fn wave64_host_dxil_unchanged_by_wave_base_and_linear_halves() {
+        let swizzle_body = ds_swizzle_b32(0, 0, 0x041F);
+        let w64_nv = lower_wave64_cs(&swizzle_body, [128, 1, 1], false, true);
+        let w64_amd = lower_wave64_cs(&swizzle_body, [128, 1, 1], false, false);
+        assert_eq!(w64_nv, w64_amd, "Wave64 host must not depend on NVIDIA linear halves");
+        let stats_entry = inspect_bitcode(&w64_amd);
+        assert!(stats_entry.atomics.is_empty() && stats_entry.stores.is_empty() && stats_entry.barriers.is_empty());
     }
 }
