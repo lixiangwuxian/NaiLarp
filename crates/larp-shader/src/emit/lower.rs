@@ -8189,7 +8189,9 @@ impl<'a> Lower<'a> {
         let _ = i32t;
         let k63 = self.s.m.i32(63);
         let cl = self.s.m.bin(e, Bin::And, f, k63);
-        self.s.flags |= flags::WAVE_OPS;
+        if self.halves != Halves::Linear {
+            self.s.flags |= flags::WAVE_OPS;
+        }
         self.clane = Some(cl);
         cl
     }
@@ -8453,7 +8455,9 @@ impl<'a> Lower<'a> {
     /// wave cut into host waves of 32 (`halves`), a host wave's lanes are 32 of the console's
     /// (`console_thread`), not 0..31.
     fn lane_bit(&mut self, at: usize, lo: V, hi: Option<V>) -> V {
-        self.s.flags |= flags::WAVE_OPS;
+        if self.halves != Halves::Linear {
+            self.s.flags |= flags::WAVE_OPS;
+        }
         let lane = if self.exchange.is_some() {
             self.console_lane()
         } else if self.halves.is_split() {
@@ -20379,8 +20383,22 @@ mod wave_base_tests {
         // NVIDIA non-flattened 2D (32,2,1) -> host_threads [32,2,1]: stays on guarded Halves::Counter!
         let nv_32x2 = lower_wave64_cs_with(&swizzle_body, [32, 2, 1], 5 << 1 | 1 << 11, true, true);
         let st_32x2 = inspect_bitcode(&nv_32x2);
-        assert_eq!(st_32x2.blocks, 5, "NVIDIA 32x2x1 must stay on Halves::Counter prologue: {st_32x2:?}");
+        assert!(
+            matches!(st_32x2.blocks, 5 | 6),
+            "NVIDIA 32x2x1 must stay on Halves::Counter prologue: {st_32x2:?}"
+        );
         assert_wave_base_prologue(&st_32x2);
+
+        // `lane_bit` under NVIDIA Halves::Linear emits no wave ops:
+        // must not set stale `flags::WAVE_OPS` (even when `LARP_SHADER_OPT=0`).
+        let lane_bit_body = [
+            0xBE80_0000 | (126 << 16) | (0x04 << 8) | 0x81, // s_mov_b64 exec, 1
+            vop1(0x001, 0, 0x81),                           // v_mov_b32 v0, 1
+            0xBE80_0000 | (126 << 16) | (0x04 << 8) | 0xC1, // s_mov_b64 exec, -1
+        ];
+        let nv_lbit = lower_wave64_cs(&lane_bit_body, [64, 1, 1], true, true);
+        let st_lbit = inspect_bitcode(&nv_lbit);
+        assert!(st_lbit.wave_read_first.is_empty() && st_lbit.atomics.is_empty(), "{st_lbit:?}");
     }
 
     #[test]

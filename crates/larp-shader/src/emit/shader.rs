@@ -863,19 +863,19 @@ impl Shader {
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
-            let used = self.m.usage();
-            for (flag, used) in [
-                (flags::WAVE_OPS, used.wave_ops),
-                (flags::INT64, used.int64),
-                (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
-                (flags::RESOURCE_HEAP, used.heap_views),
-                (flags::SAMPLER_HEAP, used.heap_samplers),
-                (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
-                (flags::LOW_PRECISION_PRESENT | flags::NATIVE_16BIT_OPS, used.native_16bit),
-            ] {
-                if !used {
-                    self.flags &= !flag;
-                }
+        }
+        let used = self.m.usage();
+        for (flag, used) in [
+            (flags::WAVE_OPS, used.wave_ops),
+            (flags::INT64, used.int64),
+            (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
+            (flags::RESOURCE_HEAP, used.heap_views),
+            (flags::SAMPLER_HEAP, used.heap_samplers),
+            (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
+            (flags::LOW_PRECISION_PRESENT | flags::NATIVE_16BIT_OPS, used.native_16bit),
+        ] {
+            if !used {
+                self.flags &= !flag;
             }
         }
         let mut resources = None;

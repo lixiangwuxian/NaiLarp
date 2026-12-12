@@ -7050,6 +7050,14 @@ mod tests {
         assert!(!k.m.is_provably_nonneg_f32(exp_unk, 6));
         assert!(!k.m.is_provably_finite_f32(log_sat, 6));
         assert!(!k.m.is_provably_finite_f32(rsq_unk, 6));
+        // Positive subnormal addend in FMad MUST clamp to 0.0 for GPU FTZ safety.
+        let f_zero = k.m.f32(0.0f32.to_bits());
+        let f_one = k.m.f32(1.0f32.to_bits());
+        let f_subnorm = k.m.f32(0x0040_0000); // 2^-127 (positive subnormal)
+        let fma_subnorm = k.m.call(k.b, ter_f32, vec![op46, f_zero, f_one, f_subnorm]);
+        let mut vis = Vec::new();
+        assert_eq!(k.m.min_val_f32(fma_subnorm, 6, &mut vis), Some(0.0));
+        assert!(!k.m.is_provably_nonzero_finite_f32(fma_subnorm));
 
         // 2. Zero-sign-insensitive `legacy_mul` (signed finite -> saturate) eliminates select+cmps;
         //    half-finite `legacy_mul(finite, unk)` -> saturate drops partner cmp (2 -> 1);

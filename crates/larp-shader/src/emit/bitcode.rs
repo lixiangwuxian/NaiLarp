@@ -1048,7 +1048,8 @@ impl Module {
                                 && self.max_abs_f32(args[2], next, &mut vb).is_some()
                         };
                         if prod_ok {
-                            return Some(lc);
+                            // Clamp subnormals to 0.0 for GPU FTZ safety (matching Mul/Rsqrt).
+                            return Some(if lc < 1e-35 { 0.0 } else { lc });
                         }
                     }
                     None
@@ -1460,25 +1461,6 @@ impl Module {
                     }
                     let bound = sum * ROUND_SLACK;
                     (bound.is_finite() && bound <= MAX_ARITH_BOUND).then_some(bound)
-                } else if name == "dx.op.tertiary.f32"
-                    && args.len() == 4
-                    && self.int_value(args[0]) == Some(46)
-                {
-                    let la = self.min_val_f32(args[1], next, visiting)?;
-                    let lb = self.min_val_f32(args[2], next, visiting)?;
-                    let lc = self.min_val_f32(args[3], next, visiting)?;
-                    if la >= 0.0 && lb >= 0.0 && lc >= 0.0 {
-                        let prod_ok = (la >= 1e-30 && lb >= 1e-30) || {
-                            let mut va = Vec::new();
-                            let mut vb = Vec::new();
-                            self.max_abs_f32(args[1], next, &mut va).is_some()
-                                && self.max_abs_f32(args[2], next, &mut vb).is_some()
-                        };
-                        if prod_ok {
-                            return Some(lc);
-                        }
-                    }
-                    None
                 } else if is_f32 && self.is_sample_cmp_call(v) {
                     Some(1.0)
                 } else {
