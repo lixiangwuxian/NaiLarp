@@ -3804,8 +3804,9 @@ pub(crate) fn take() -> Option<Drained> {
             Poll::Empty => return None,
             Poll::Ready(pending, mirrors, unbind) => break (pending, mirrors, unbind),
             Poll::Unread(unread) => {
-                // Help from the back so we don't collide with workers pulling from the front.
-                for late in unread.iter().rev() {
+                // Preserve FIFO read order so layer-write reuploads (`own_write`)
+                // never read a newer entry before its store and an older entry after.
+                for late in &unread {
                     try_read_waiting(late);
                 }
                 // Wait for any in-progress worker reads and pick up anything left `Waiting` by `BOUND`.

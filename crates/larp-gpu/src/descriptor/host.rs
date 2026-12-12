@@ -391,8 +391,17 @@ impl DynamicSlots {
             {
                 return Some(first);
             }
+            // Revalidate under `multi_lock` before caching exhaustion so a
+            // transient multi-word partial claim that is about to roll back
+            // cannot poison `too_long`.
+            let _guard = self.multi_lock.lock().unwrap_or_else(|e| e.into_inner());
             if self.release_epoch.load(Acquire) != epoch {
                 continue;
+            }
+            if n == 1
+                && let Some(first) = self.take_in_single_word(1)
+            {
+                return Some(first);
             }
             let epoch_hi = (epoch & 0xFFFF_FFFF) << 32;
             let mut cur = self.too_long.load(Relaxed);
@@ -453,9 +462,15 @@ impl DynamicSlots {
             let mut cur = self.taken[w].load(Relaxed);
             loop {
                 if cur & mask != 0 {
-                    for rw in first_w..w {
-                        let rmask = range_mask_for_word(rw, first, end);
-                        self.taken[rw].fetch_and(!rmask, Release);
+                    if w > first_w {
+                        for rw in first_w..w {
+                            let rmask = range_mask_for_word(rw, first, end);
+                            self.taken[rw].fetch_and(!rmask, Release);
+                        }
+                        // Advance `release_epoch` so any concurrent thread
+                        // that observed temporary exhaustion retries instead
+                        // of caching `too_long`.
+                        self.release_epoch.fetch_add(1, Release);
                     }
                     return false;
                 }
@@ -503,6 +518,7 @@ impl DynamicSlots {
                         if self.try_claim_range(run_start, n) {
                             return Some(run_start);
                         }
+                        w = ((run_start / 64) as usize).max(seg_start);
                         run_len = 0;
                         continue;
                     }
@@ -528,6 +544,7 @@ impl DynamicSlots {
                     if self.try_claim_range(run_start, n) {
                         return Some(run_start);
                     }
+                    w = ((run_start / 64) as usize).max(seg_start);
                     run_len = 0;
                     continue;
                 }
@@ -1071,8 +1088,17 @@ impl HostHeap {
             made: (0..count as usize)
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
                 .collect(),
+            // Conservatively mark new view slots with `NULL_KIND_TEXEVENT` so
+            // descriptor-heap address reuse drains any stale `texevents` state
+            // on the slot's first non-event reconciliation, then clears the bit.
             null_kind: (0..count as usize)
-                .map(|_| std::sync::atomic::AtomicU8::new(if sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }))
+                .map(|_| {
+                    std::sync::atomic::AtomicU8::new(if sampler {
+                        NULL_KIND_OTHER
+                    } else {
+                        NULL_KIND_DEFAULT_SRV | NULL_KIND_TEXEVENT
+                    })
+                })
                 .collect(),
             kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
             // (A view heap's first dynamic slot is the heap view's for good:

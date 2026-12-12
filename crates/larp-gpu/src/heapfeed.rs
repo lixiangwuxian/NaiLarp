@@ -693,10 +693,11 @@ impl Feed {
                 false
             }
         };
-        // Keep gap bridging disabled while `cards_own` is empty (before the first
-        // frame-heap flip registers GPU-written heaps 4 & 5) or when LARP_HEAP_CHECK=1
-        // is active, so CPU-side gap reads can never overwrite GPU-owned ranges.
-        let max_gap = if self.cards_own.is_empty() || check_active { 0 } else { COALESCE_GAP };
+        // Coalesce touching and overlapping writes only (`max_gap = 0`): never
+        // bridge across unannounced CPU bytes, which may hold a newer generation
+        // than an earlier queued direct snapshot covering that gap.
+        let _ = check_active;
+        let max_gap = 0;
         let mut writes = std::mem::take(&mut self.pending_small);
         let mut blocks = std::mem::take(&mut self.coalesced_blocks);
         coalesce_spans_into(

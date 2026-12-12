@@ -170,8 +170,8 @@ mod tests {
                 let _setting = super::Setting::new(0x1000 + i);
                 let seen_stamp = s_stamp.load(Ordering::Relaxed);
                 s_setter_zero.store(u64::from(seen_stamp == 0), Ordering::Relaxed);
-                drop(_setting);
                 s_end.wait();
+                drop(_setting);
             }
         });
 

@@ -241,14 +241,18 @@ impl CpuViewPool {
         let (chunk, in_chunk) = ViewSlotAllocator::coords(slot);
         if chunk >= self.heaps.len() {
             // SAFETY: plain non-shader-visible CPU descriptor heap creation on our device.
-            let heap = unsafe {
+            let Ok(heap) = (unsafe {
                 device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: self.kind,
                     NumDescriptors: CPU_VIEW_CHUNK,
                     ..Default::default()
                 })
-            }
-            .ok()?;
+            }) else {
+                // Roll back the reserved slot so failed heap creation never
+                // leaks capacity or desyncs chunk indices from `self.heaps`.
+                self.slots.free(&[slot]);
+                return None;
+            };
             // SAFETY: plain query on a live descriptor heap.
             let base = unsafe { heap.GetCPUDescriptorHandleForHeapStart() }.ptr;
             self.heaps.push((heap, base));
@@ -5975,107 +5979,6 @@ impl ClosedSummary {
     }
 }
 
-/// Checks whether consecutive ready `Held::Run` batches on the same queue can
-/// be coalesced into a single `Host::submit` without introducing any GPU-write
-/// -> CPU-step hazard, `ends_at_write` latency, or extra `setup` sync wait.
-pub(crate) struct CoalesceTracker {
-    extensible: bool,
-    has_setup: bool,
-    written: Vec<(usize, usize)>,
-    by_copy: Vec<(usize, usize, usize)>,
-}
-
-impl CoalesceTracker {
-    pub(crate) fn start(lists: &[crate::list::Detached], order: &[usize]) -> Self {
-        let runs: Vec<&HostList> = order.iter().map(|&idx| lists[idx].host()).collect();
-        Self::start_lists(&runs)
-    }
-
-    fn start_lists(runs: &[&HostList]) -> Self {
-        let mut tracker = CoalesceTracker {
-            extensible: true,
-            has_setup: false,
-            written: Vec::new(),
-            by_copy: Vec::new(),
-        };
-        tracker.record_lists(runs);
-        tracker
-    }
-
-    pub(crate) fn can_extend(&self) -> bool {
-        self.extensible
-    }
-
-    /// Returns `true` and updates accumulated write state if `(lists, order)`
-    /// can safely merge behind the current batch; returns `false` without
-    /// modifying state if merging could hazard or stall the earlier batch.
-    pub(crate) fn try_absorb(&mut self, lists: &[crate::list::Detached], order: &[usize]) -> bool {
-        let runs: Vec<&HostList> = order.iter().map(|&idx| lists[idx].host()).collect();
-        self.try_absorb_lists(&runs)
-    }
-
-    fn try_absorb_lists(&mut self, runs: &[&HostList]) -> bool {
-        if !self.extensible {
-            return false;
-        }
-        for &list in runs {
-            if list.repeat().syncs && !self.has_setup {
-                return false;
-            }
-            let bits = list.summary_bits.load(Ordering::Acquire);
-            if bits & SUMMARY_CLOSED == 0 || bits & SUMMARY_HAS_RUN != 0 {
-                return false;
-            }
-            if !self.written.is_empty() && bits & SUMMARY_HAS_PLAN_CANDIDATE != 0 {
-                let Some(summary) = list.closed_summary() else {
-                    return false;
-                };
-                if summary.may_touch(&self.written, &self.by_copy)
-                    && blocked_by_plan_items(&self.written, &self.by_copy, &summary.plan_items, false).is_some()
-                {
-                    return false;
-                }
-            }
-        }
-        self.record_lists(runs);
-        true
-    }
-
-    fn record_lists(&mut self, runs: &[&HostList]) {
-        let mut added_writes = false;
-        let mut raw_written = Vec::new();
-        let mut raw_by_copy = Vec::new();
-        for &list in runs {
-            self.has_setup |= list.repeat().syncs;
-            let bits = list.summary_bits.load(Ordering::Acquire);
-            if bits & SUMMARY_CLOSED == 0
-                || list.ends_at_write()
-                || bits & (SUMMARY_HAS_RUN | SUMMARY_HAS_BACKS) != 0
-            {
-                self.extensible = false;
-            }
-            if self.extensible
-                && bits & SUMMARY_HAS_GPU_WRITE != 0
-                && let Some(summary) = list.closed_summary()
-            {
-                for (ptr, ranges) in &summary.touch_writes {
-                    for &(a, b) in ranges {
-                        if a < b {
-                            raw_written.push((a, b));
-                            raw_by_copy.push((*ptr, a, b));
-                            added_writes = true;
-                        }
-                    }
-                }
-            }
-        }
-        if added_writes && self.extensible {
-            join_ranges(&mut self.written, raw_written);
-            join_copy_ranges(&mut self.by_copy, raw_by_copy);
-        }
-    }
-}
-
 /// The most bytes of capacity one container of a list's ([`Deferred`],
 /// `crate::draw::State`) keeps across the list's reset; one that grew
 /// past it is let go and starts empty, as every one did before. A list's
@@ -8068,7 +7971,7 @@ fn late_blocked_with_summaries(
 
 /// [`blocked_by_steps`] over pre-classified [`PlanItem`]s from [`ClosedSummary`].
 /// When `check_planned` is `true`, skips steps currently planned for the card
-/// in TLS `PLANNED`; when `false` (used by [`CoalesceTracker`]), checks raw
+/// in TLS `PLANNED`; when `false` (used in unit tests), checks raw
 /// read/write hazards ignoring `PLANNED`.
 fn blocked_by_plan_items(
     written: &[(usize, usize)],
@@ -22076,83 +21979,6 @@ pub(crate) mod pix_test_support {
         );
         // Empty written range never blocks even with Step::Run.
         assert_eq!(blocked_by_with_summaries(&[], &[], &runs_both, &sum_both, false), None);
-    }
-
-    #[test]
-    fn coalesce_tracker_enforces_hazards_setup_and_ends_at_write() {
-        let make_closed = || {
-            let (l, _log) = mock_host_list();
-            l.defer_host(|| {});
-            l.close();
-            l
-        };
-
-        // 1. Clean closed lists coalesce freely.
-        let (a, b) = (make_closed(), make_closed());
-        let mut tracker = CoalesceTracker::start_lists(&[&a]);
-        assert!(tracker.can_extend());
-        assert!(tracker.try_absorb_lists(&[&b]));
-        assert!(tracker.can_extend());
-
-        // 2. Unclosed list cannot extend or be absorbed.
-        let (unclosed, _lu) = mock_host_list();
-        assert!(!CoalesceTracker::start_lists(&[&unclosed]).can_extend());
-        assert!(!tracker.try_absorb_lists(&[&unclosed]));
-
-        // 3. `ends_at_write` in Run1 prevents extending; in Run2 absorbs once then stops extending.
-        let (end_list, _le) = mock_host_list();
-        end_list.end_at_write();
-        end_list.close();
-        assert!(!CoalesceTracker::start_lists(&[&end_list]).can_extend());
-        let mut t2 = CoalesceTracker::start_lists(&[&a]);
-        assert!(t2.try_absorb_lists(&[&end_list]));
-        assert!(!t2.can_extend());
-        assert!(!t2.try_absorb_lists(&[&b]));
-
-        // 4. `repeat.syncs` (setup) in Run2 is rejected when Run1 had no setup, allowed if Run1 did.
-        let setup_list = make_closed();
-        setup_list.mark(Repeat { syncs: true, again: false, worked: false });
-        let mut t_no_setup = CoalesceTracker::start_lists(&[&a]);
-        assert!(!t_no_setup.try_absorb_lists(&[&setup_list]));
-        let mut t_with_setup = CoalesceTracker::start_lists(&[&setup_list]);
-        assert!(t_with_setup.try_absorb_lists(&[&make_closed()]));
-        let setup_list2 = make_closed();
-        setup_list2.mark(Repeat { syncs: true, again: false, worked: false });
-        assert!(t_with_setup.try_absorb_lists(&[&setup_list2]));
-
-        // 5. `Step::Run` is rejected for coalescing.
-        let (run_step, _lr) = mock_host_list();
-        run_step.defer(|| {});
-        run_step.close();
-        assert!(!CoalesceTracker::start_lists(&[&run_step]).can_extend());
-        let mut t_clean = CoalesceTracker::start_lists(&[&a]);
-        assert!(!t_clean.try_absorb_lists(&[&run_step]));
-
-        // 6. GPU-write -> CPU-step hazard detection: overlapping Copy/Fill/HostRead rejected,
-        //    disjoint Fill allowed.
-        let mut t_writes = CoalesceTracker::start_lists(&[&a]);
-        join_ranges(&mut t_writes.written, [(0x4000, 0x4200)]);
-        join_copy_ranges(&mut t_writes.by_copy, [(0xAAA0, 0x4000, 0x4200)]);
-
-        let (hit_copy, _lc) = mock_host_list();
-        hit_copy.defer_copy(0x8000 as *mut u8, 0x4100 as *const u8, 0x40, StepFrom::CopyRegion);
-        hit_copy.close();
-        assert!(!t_writes.try_absorb_lists(&[&hit_copy]));
-
-        let (hit_fill, _lf) = mock_host_list();
-        hit_fill.defer_fill(0x9000 as *mut u8, 0x4180 as *const u8, 0x100, StepFrom::FillUpload);
-        hit_fill.close();
-        assert!(!t_writes.try_absorb_lists(&[&hit_fill]));
-
-        let (hit_host_read, _lhr) = mock_host_list();
-        hit_host_read.defer_host_read(0x4000 as *const u8, 0x10, || {});
-        hit_host_read.close();
-        assert!(!t_writes.try_absorb_lists(&[&hit_host_read]));
-
-        let (disjoint_fill, _ld) = mock_host_list();
-        disjoint_fill.defer_fill(0x9000 as *mut u8, 0x6000 as *const u8, 0x80, StepFrom::FillUpload);
-        disjoint_fill.close();
-        assert!(t_writes.try_absorb_lists(&[&disjoint_fill]));
     }
 }
 

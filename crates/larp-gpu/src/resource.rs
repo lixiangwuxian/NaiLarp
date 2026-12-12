@@ -1766,8 +1766,15 @@ fn hosted_ref<'a>(this: This, make: bool) -> Option<&'a Made> {
     if let Some(made) = r.host.made.get() {
         return Some(made);
     }
-    if !make || r.host.refused.load(Relaxed) {
+    if r.host.refused.load(Relaxed) {
         return None;
+    }
+    if !make {
+        // Synchronize non-creating misses with an in-flight `hosted_init` so a
+        // concurrent write-lock Unmap cannot observe `None` while the creator
+        // already checked `evented || locked` and is about to publish `made`.
+        let _guard = r.host.making.lock().unwrap_or_else(|e| e.into_inner());
+        return r.host.made.get();
     }
     hosted_init(this, r)
 }
@@ -1844,10 +1851,12 @@ fn hosted_init<'a>(this: This, r: &'a Resource) -> Option<&'a Made> {
     if r.host.evented.load(Relaxed) || r.host.locked.load(Relaxed) {
         crate::texevents::object_made(this, &host);
     }
-    let _ = r.host.made.set((host, twin));
-    // Slots the title wrote with views of it while it had no host copy
-    // are made before the next submission runs.
-    crate::descriptor::texture_made(this as usize);
+    // Publish `made` and enqueue `MADE_LATE` indivisibly under `MADE_LATE`'s
+    // mutex so no recording thread can observe the published host copy and
+    // submit before `make_waiting()` drains the notification.
+    crate::descriptor::publish_texture_made(this as usize, || {
+        let _ = r.host.made.set((host, twin));
+    });
     r.host.made.get()
 }
 
@@ -2286,6 +2295,7 @@ impl HostTexture {
         }));
         // SAFETY: `raw` starts with a valid COM vtable implementing `IUnknown`.
         let texture = unsafe { ID3D12Resource::from_raw(raw.cast()) };
+        HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         std::sync::Arc::new(HostTexture {
             texture,
             layouts: std::sync::Mutex::new(Layouts::new(layout)),
@@ -3181,7 +3191,7 @@ pub(crate) struct AtAddress {
 pub(crate) fn textures_at(address: u64) -> Vec<AtAddress> {
     let at = |this: This, placed: bool| {
         let r = resource(this);
-        let host = r.host.made.get().map(|(h, _)| h.clone());
+        let host = hosted_ref(this, false).map(|(h, _)| h.clone());
         AtAddress { resource: this, placed, desc: r.desc, host }
     };
     // Kept for the run ([`PLACED_TEXTURES`]).

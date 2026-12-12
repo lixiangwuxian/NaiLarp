@@ -1183,6 +1183,15 @@ pub(crate) fn texture_made(resource: usize) {
         .push(resource);
 }
 
+/// Runs `publish` and records `resource` in `MADE_LATE` while holding
+/// `MADE_LATE`'s mutex, so no `make_waiting()` drain can overtake a
+/// newly-published host texture copy.
+pub(crate) fn publish_texture_made(resource: usize, publish: impl FnOnce()) {
+    let mut made = MADE_LATE.lock().unwrap_or_else(|e| e.into_inner());
+    publish();
+    made.push(resource);
+}
+
 /// The slot at `handle` was written with a view of texture `resource`,
 /// which has no host copy: it waits for one.
 fn wait_for(resource: usize, handle: u64) {
@@ -1283,32 +1292,10 @@ pub(super) fn write_words(handle: u64, i: u32, generation: u32, carried: Option<
 }
 
 /// Writes a self-contained `CONSTANT` record `[VIEW_TAG, i, generation]` at
-/// `handle` (not 0). On `x86_64` with AVX and a 16-byte-aligned slot, issues
-/// one atomic 16-byte store (`[VIEW_TAG, i, generation, 0]`) without touching
-/// [`STRIPE`] or bytes `16..32`:
-/// - `read_words::<3>` loads bytes `0..16` as one 16-byte aligned access, so
-///   it observes either the whole previous record or the whole `CONSTANT` record.
-/// - `staged_record` (`read_record::<8>`) ignores bytes `16..32` whenever
-///   `generation >> KIND_SHIFT == CONSTANT`; leaving bytes `16..32` untouched
-///   guarantees that a concurrent `staged_record` which loaded an older
-///   non-`CONSTANT` record's bytes `0..16` before this store still reads that
-///   older record's intact bytes `16..32`.
-/// - Any later non-`CONSTANT` write to bytes `16..32` goes through [`writing`],
-///   bumping [`STRIPE`] and forcing concurrent `read_record::<8>` readers to retry.
+/// `handle` (not 0), synchronized through [`writing`] so concurrent
+/// `read_record` readers never observe unsynchronized non-atomic writes.
 pub(super) fn write_constant_words(handle: u64, i: u32, generation: u32) {
     debug_assert_eq!(generation >> KIND_SHIFT, CONSTANT);
-    #[cfg(target_arch = "x86_64")]
-    if handle.is_multiple_of(16) && std::is_x86_feature_detected!("avx") {
-        // SAFETY: `handle` is a 16-byte-aligned 32-byte view slot; on x86_64
-        // with AVX, aligned 16-byte volatile stores are single-copy atomic
-        // against `read_words`'s aligned 16-byte volatile loads, and x86_64
-        // TSO plus the Release compiler fence order prior stores before it.
-        let four: core::arch::x86_64::__m128i =
-            unsafe { std::mem::transmute([VIEW_TAG, i, generation, 0u32]) };
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::Release);
-        unsafe { (handle as *mut core::arch::x86_64::__m128i).write_volatile(four) };
-        return;
-    }
     write_words(handle, i, generation, Some([0; 5]));
 }
 
@@ -2293,6 +2280,7 @@ mod tests {
         super::write_words(handle, pi, pg, Some(carried));
 
         let start = std::sync::Barrier::new(4);
+        let readers_started = std::sync::atomic::AtomicUsize::new(0);
         let done = AtomicBool::new(false);
         std::thread::scope(|scope| {
             let readers: Vec<_> = (0..3)
@@ -2300,7 +2288,7 @@ mod tests {
                     scope.spawn(|| {
                         start.wait();
                         let mut reads = 0u64;
-                        while !done.load(Ordering::Relaxed) {
+                        loop {
                             let v = super::view(handle);
                             assert!(
                                 v == Some(super::View::Constant(cbv_a.0, cbv_a.1))
@@ -2312,7 +2300,13 @@ mod tests {
                                 assert_eq!((rec.i, rec.generation), (pi, pg), "torn staged_record key");
                                 assert_eq!(rec.carried, carried, "torn staged_record carried words");
                             }
+                            if reads == 0 {
+                                readers_started.fetch_add(1, Ordering::Release);
+                            }
                             reads += 1;
+                            if done.load(Ordering::Acquire) {
+                                break;
+                            }
                         }
                         reads
                     })
@@ -2327,7 +2321,10 @@ mod tests {
                     _ => super::write_words(handle, pi, pg, Some(carried)),
                 }
             }
-            done.store(true, Ordering::Relaxed);
+            while readers_started.load(Ordering::Acquire) < 3 {
+                std::thread::yield_now();
+            }
+            done.store(true, Ordering::Release);
             for r in readers {
                 assert!(r.join().unwrap() > 0);
             }
