@@ -560,9 +560,15 @@ struct Feed {
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
     cards_own: Vec<(usize, usize)>,
-    /// Scratch buffer holding the sorted union of `cards_own` and already-queued
-    /// destination ranges whenever `flush_pending` bridges gaps with non-empty `queued`.
+    /// Scratch buffer holding the sorted union of `cards_own`, already-queued
+    /// destination ranges, and any `early_sent` ranges drained earlier in this
+    /// submission whenever `flush_pending` or `drain_for_send` bridges gaps.
     skip_buf: Vec<(usize, usize)>,
+    /// Destination `(at, len)` ranges already drained onto `copy_queue` by
+    /// `take_for_send_early` during the active submission; excluded from gap
+    /// bridging until the submission's tail drain completes so unannounced CPU
+    /// mutations over early-sent bytes cannot overwrite them on `copy_queue`.
+    early_sent: Vec<(u64, u64)>,
     /// Set when `drain_for_send` drains `self.queued` while leaving un-flushed
     /// writes in `pending_small` after staging OOM; disables gap bridging until
     /// the retained writes flush cleanly so earlier drained snapshots stay intact.
@@ -592,6 +598,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
     skip_buf: Vec::new(),
+    early_sent: Vec::new(),
     forbid_gap_until_drained: false,
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
@@ -639,6 +646,10 @@ static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the active submission has early-drained destination ranges in
+/// `Feed::early_sent` awaiting tail-drain cleanup.
+static HAS_EARLY_SENT: AtomicBool = AtomicBool::new(false);
 
 /// Since the last frame line: per [`Event`], copies queued and their bytes;
 /// then ranges refused (in the card's own memory) and their bytes; ranges
@@ -937,17 +948,18 @@ impl Feed {
         let max_gap = effective_max_gap(self.cards_own.is_empty(), check_active, self.forbid_gap_until_drained);
         let mut writes = std::mem::take(&mut self.pending_small);
         let mut blocks = std::mem::take(&mut self.coalesced_blocks);
-        let skip: &[(usize, usize)] = if max_gap > 0 && !self.queued.is_empty() {
-            merge_skip_ranges(
-                &self.cards_own,
-                heap_start,
-                self.queued.iter().map(|q| (q.at, q.len)),
-                &mut self.skip_buf,
-            );
-            &self.skip_buf
-        } else {
-            &self.cards_own
-        };
+        let skip: &[(usize, usize)] =
+            if max_gap > 0 && (!self.queued.is_empty() || !self.early_sent.is_empty()) {
+                merge_skip_ranges(
+                    &self.cards_own,
+                    heap_start,
+                    self.queued.iter().map(|q| (q.at, q.len)).chain(self.early_sent.iter().copied()),
+                    &mut self.skip_buf,
+                );
+                &self.skip_buf
+            } else {
+                &self.cards_own
+            };
         coalesce_spans_into(
             &mut writes,
             heap_start,
@@ -2484,12 +2496,18 @@ struct DetachedPending {
 /// Drains `pending_small` into `queued` (allocating upload memory unlocked if
 /// needed) and returns `(queued, card_buffer)` for submission `number`.
 ///
+/// When `is_early` is `true` (called from `Host::early_copy_kick` at the start
+/// of `Host::submit`), every drained destination `(at, len)` is recorded in
+/// `Feed::early_sent` so intermediate capacity flushes and the tail drain
+/// never bridge gaps across early-sent bytes. When `is_early` is `false` (the
+/// tail drain), `Feed::early_sent` is cleared once the drain finishes.
+///
 /// On the common path (all coalesced blocks cut from existing staging arenas),
 /// `pending_small`, `scratch`, pre-snapshotted bridged gaps, and cut `Piece`s
 /// are detached under `FEED` and materialized into write-combined upload memory
 /// *after* releasing `FEED` so concurrent title/recording threads never stall
 /// on WC memcpys during `Host::submit`.
-fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+fn drain_for_send(number: u64, is_early: bool) -> Option<(Vec<Queued>, ID3D12Resource)> {
     thread_local! {
         static DRAIN_TLS: std::cell::RefCell<DrainScratch> = std::cell::RefCell::new(DrainScratch::default());
     }
@@ -2508,8 +2526,19 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
             if !guard.queued.is_empty() {
                 let queued = std::mem::take(&mut guard.queued);
                 take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
+                if is_early {
+                    guard.early_sent.extend(queued.iter().map(|q| (q.at, q.len)));
+                    HAS_EARLY_SENT.store(true, Ordering::Release);
+                }
                 out_queued = queued;
                 card_buffer = guard.heap.as_ref().map(|h| h.shadow.buffer.clone());
+            }
+            if !is_early && !guard.early_sent.is_empty() {
+                guard.early_sent.clear();
+                if guard.early_sent.capacity() > 65536 {
+                    guard.early_sent.shrink_to(65536);
+                }
+                HAS_EARLY_SENT.store(false, Ordering::Release);
             }
             drop(guard);
             count(HELD_US, held.elapsed().as_micros() as u64);
@@ -2520,6 +2549,10 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
             guard.reset_pending_bounds();
             guard.scratch.clear();
             QUEUED.store(false, Ordering::Release);
+            if !is_early && !guard.early_sent.is_empty() {
+                guard.early_sent.clear();
+                HAS_EARLY_SENT.store(false, Ordering::Release);
+            }
             drop(guard);
             count(HELD_US, held.elapsed().as_micros() as u64);
             break;
@@ -2537,13 +2570,19 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
         let max_gap = effective_max_gap(guard.cards_own.is_empty(), check_active, guard.forbid_gap_until_drained);
         let mut writes = std::mem::take(&mut guard.pending_small);
         let mut blocks = std::mem::take(&mut guard.coalesced_blocks);
-        let skip: &[(usize, usize)] = if max_gap > 0 && !guard.queued.is_empty() {
-            let Feed { cards_own, queued, skip_buf, .. } = &mut *guard;
-            merge_skip_ranges(cards_own, heap_start, queued.iter().map(|q| (q.at, q.len)), skip_buf);
-            skip_buf.as_slice()
-        } else {
-            guard.cards_own.as_slice()
-        };
+        let skip: &[(usize, usize)] =
+            if max_gap > 0 && (!guard.queued.is_empty() || !guard.early_sent.is_empty()) {
+                let Feed { cards_own, queued, early_sent, skip_buf, .. } = &mut *guard;
+                merge_skip_ranges(
+                    cards_own,
+                    heap_start,
+                    queued.iter().map(|q| (q.at, q.len)).chain(early_sent.iter().copied()),
+                    skip_buf,
+                );
+                skip_buf.as_slice()
+            } else {
+                guard.cards_own.as_slice()
+            };
         coalesce_spans_into(
             &mut writes,
             heap_start,
@@ -2598,7 +2637,7 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
             let mut guard = feed();
             let held = std::time::Instant::now();
             if !guard.pending_small.is_empty() {
-                if !guard.queued.is_empty() {
+                if !guard.queued.is_empty() || !guard.early_sent.is_empty() {
                     guard.forbid_gap_until_drained = true;
                 }
                 let Feed { pending_small, scratch, .. } = &mut *guard;
@@ -2608,8 +2647,19 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
             if !guard.queued.is_empty() {
                 let queued = std::mem::take(&mut guard.queued);
                 take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
+                if is_early {
+                    guard.early_sent.extend(queued.iter().map(|q| (q.at, q.len)));
+                    HAS_EARLY_SENT.store(true, Ordering::Release);
+                }
                 out_queued = queued;
                 card_buffer = guard.heap.as_ref().map(|h| h.shadow.buffer.clone());
+            }
+            if !is_early && !guard.early_sent.is_empty() {
+                guard.early_sent.clear();
+                if guard.early_sent.capacity() > 65536 {
+                    guard.early_sent.shrink_to(65536);
+                }
+                HAS_EARLY_SENT.store(false, Ordering::Release);
             }
             drop(guard);
             count(HELD_US, held.elapsed().as_micros() as u64);
@@ -2627,6 +2677,19 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
         take_queued_pieces(&prior_queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
         for piece in &pieces {
             guard.staging.taken(piece.arena, number);
+        }
+        if is_early {
+            guard.early_sent.extend(prior_queued.iter().map(|q| (q.at, q.len)));
+            guard.early_sent.extend(blocks.iter().map(|b| (b.start, b.end - b.start)));
+            if !guard.early_sent.is_empty() {
+                HAS_EARLY_SENT.store(true, Ordering::Release);
+            }
+        } else if !guard.early_sent.is_empty() {
+            guard.early_sent.clear();
+            if guard.early_sent.capacity() > 65536 {
+                guard.early_sent.shrink_to(65536);
+            }
+            HAS_EARLY_SENT.store(false, Ordering::Release);
         }
         card_buffer = guard.heap.as_ref().map(|h| h.shadow.buffer.clone());
         out_queued = prior_queued;
@@ -2708,10 +2771,29 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     }
 }
 
-/// Drains queued fed-heap copies for submission `number` so `Host::submit`
-/// can batch them with disjoint `small_send` copies in one `copy_send` call.
+/// Whether the active submission has early-drained ranges awaiting tail-drain cleanup.
+#[inline]
+pub(crate) fn has_early_sent() -> bool {
+    HAS_EARLY_SENT.load(Ordering::Acquire)
+}
+
+/// Early-drains queued fed-heap copies at the start of `Host::submit`
+/// (`Host::early_copy_kick`) and records their destination spans in
+/// `Feed::early_sent` so later gap-bridging flushes in the same submission
+/// cannot bridge across them.
+pub(crate) fn take_for_send_early(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    let (queued, buffer) = drain_for_send(number, true)?;
+    if crate::cardzones::times() {
+        lie(&queued);
+    }
+    Some((queued, buffer))
+}
+
+/// Drains queued fed-heap copies for submission `number` (tail pass) so
+/// `Host::submit` can batch them with disjoint `small_send` copies in one
+/// `copy_send` call, clearing any `early_sent` exclusions from `early_copy_kick`.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = drain_for_send(number)?;
+    let (queued, buffer) = drain_for_send(number, false)?;
     if crate::cardzones::times() {
         lie(&queued);
     }
@@ -2723,7 +2805,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let Some((queued, buffer)) = drain_for_send(number) else { return };
+    let Some((queued, buffer)) = drain_for_send(number, false) else { return };
     if crate::cardzones::times() {
         lie(&queued);
     }
@@ -3326,6 +3408,56 @@ mod coalesce_tests {
         assert_eq!(&out1[8..16], &[0x77; 8]);
         assert_eq!(&out1[16..32], &[0x66; 16]);
         assert_eq!(&out1[32..48], &[0x55; 16]);
+    }
+
+    #[test]
+    fn early_sent_blocks_late_gap_bridging_until_tail_clears_it() {
+        let heap_start = 0xB000_0000usize;
+        let cards_own = vec![(heap_start + 0x10_0000, heap_start + 0x10_0100)];
+        // Early kick drained `[128, 144)` onto `copy_queue` and emptied `queued`.
+        let early_sent: Vec<(u64, u64)> = vec![(128, 16)];
+        let mut skip_buf = Vec::new();
+        merge_skip_ranges(&cards_own, heap_start, early_sent.iter().copied(), &mut skip_buf);
+
+        // Late writes `[112, 128)` and `[144, 160)` straddle early-sent `[128, 144)` -> MUST NOT bridge,
+        // while disjoint writes `[4096, 4112)` and `[4184, 4200)` (gap 72 B <= 2048 B) DO bridge.
+        let mut late = vec![
+            SmallWrite { at: 112, scratch_off: 0, len: 16 },
+            SmallWrite { at: 144, scratch_off: 16, len: 16 },
+            SmallWrite { at: 4096, scratch_off: 32, len: 16 },
+            SmallWrite { at: 4184, scratch_off: 48, len: 16 },
+        ];
+        let mut blocks = Vec::new();
+        coalesce_spans_into(
+            &mut late,
+            heap_start,
+            &skip_buf,
+            COALESCE_GAP,
+            MAX_SPAN_BYTES,
+            MAX_BRIDGED_GAP_BYTES,
+            &mut blocks,
+        );
+        assert_eq!(blocks.len(), 3, "early_sent [128, 144) must prevent bridging [112, 128) + [144, 160)");
+        assert_eq!((blocks[0].start, blocks[0].end), (112, 128));
+        assert_eq!((blocks[1].start, blocks[1].end), (144, 160));
+        assert_eq!((blocks[2].start, blocks[2].end), (4096, 4200));
+
+        // Once the tail drain clears `early_sent`, the same writes coalesce normally.
+        let mut after_tail = vec![
+            SmallWrite { at: 112, scratch_off: 0, len: 16 },
+            SmallWrite { at: 144, scratch_off: 16, len: 16 },
+        ];
+        coalesce_spans_into(
+            &mut after_tail,
+            heap_start,
+            &cards_own,
+            COALESCE_GAP,
+            MAX_SPAN_BYTES,
+            MAX_BRIDGED_GAP_BYTES,
+            &mut blocks,
+        );
+        assert_eq!(blocks.len(), 1);
+        assert_eq!((blocks[0].start, blocks[0].end), (112, 160));
     }
 }
 

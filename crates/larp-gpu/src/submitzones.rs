@@ -13,7 +13,7 @@
 //! A reader of the trace finds the frames by "the title's present".
 
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Instant;
 use larp_tracy::Zone;
 
@@ -112,8 +112,10 @@ const NAMES: [&str; PLACES] = [
 ];
 
 /// Per [`Place`] since the last report: total exclusive nanoseconds, calls, and
-/// longest single call's exclusive nanoseconds.
-static STATS: [[AtomicU64; 3]; PLACES] = [const { [const { AtomicU64::new(0) }; 3] }; PLACES];
+/// longest single call's exclusive nanoseconds. Protected by a mutex (only
+/// touched when `LARP_CARD_TIMES=1`) so updates and report drains are atomic
+/// across all three fields.
+static STATS: Mutex<[[u64; 3]; PLACES]> = Mutex::new([[0; 3]; PLACES]);
 
 #[derive(Clone, Copy)]
 struct ActiveTimer {
@@ -143,10 +145,11 @@ thread_local! {
 
 #[inline]
 fn record_exclusive(place: Place, ns: u64) {
-    let slot = &STATS[place as usize];
-    slot[0].fetch_add(ns, Ordering::Relaxed);
-    slot[1].fetch_add(1, Ordering::Relaxed);
-    slot[2].fetch_max(ns, Ordering::Relaxed);
+    let mut stats = STATS.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = &mut stats[place as usize];
+    slot[0] = slot[0].saturating_add(ns);
+    slot[1] = slot[1].saturating_add(1);
+    slot[2] = slot[2].max(ns);
 }
 
 #[inline]
@@ -363,9 +366,12 @@ fn to_slow(place: Place, timed: bool) {
 /// when no calls were recorded since the last report.
 fn format_report(frames: f64) -> Option<String> {
     let frames = frames.max(1.0);
+    let snap = {
+        let mut stats = STATS.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *stats, [[0; 3]; PLACES])
+    };
     let mut parts: Vec<String> = Vec::new();
-    for (slot, name) in STATS.iter().zip(NAMES) {
-        let [ns, calls, max_ns] = slot.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
+    for ([ns, calls, max_ns], name) in snap.into_iter().zip(NAMES) {
         if calls > 0 {
             parts.push(format!(
                 "{name} {:.3} ({:.1}, {:.2})",
@@ -415,13 +421,13 @@ pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
     use std::time::Duration;
 
     static SERIAL: Mutex<()> = Mutex::new(());
 
     fn drain_stats() -> [[u64; 3]; PLACES] {
-        std::array::from_fn(|i| STATS[i].each_ref().map(|c| c.swap(0, Ordering::Relaxed)))
+        let mut stats = STATS.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *stats, [[0; 3]; PLACES])
     }
 
     #[test]

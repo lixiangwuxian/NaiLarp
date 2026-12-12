@@ -441,7 +441,9 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
 }
 
 /// Before `list`, a list of the layer's own that [`layer`] began, is
-/// closed: [`close`] for it.
+/// closed: [`close`] for it. Ahead layer lists are batched in `PENDING_AHEAD`
+/// and stamped together right before `ExecuteCommandLists` via
+/// [`ahead_sending`].
 pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
     if !on() {
         return;
@@ -450,12 +452,26 @@ pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
     LAYERS.with(|layers| {
         if let Some(layer) = layers.borrow_mut().iter_mut().rev().find(|x| x.list == at && x.zones.marks().closed == 0) {
             close_on(list, &layer.zones);
-            // (A send ahead goes to its queue right after its close.)
-            if layer.ahead
-                && times()
-                && let Some(host) = crate::host::host()
-            {
-                layer.sent = Sending::now(host, crate::queues::GRAPHICS);
+        }
+    });
+}
+
+/// Before a batched `ExecuteCommandLists` of ahead layer lists goes to the
+/// graphics queue (`Host::flush_ahead_exec_only`): stamps every closed,
+/// unstamped ahead layer on this thread with one shared [`Sending`] so
+/// `LARP_CARD_TIMES` attributes queue delay to the real submission time and
+/// groups all lists in the batch under one submission id.
+pub(crate) fn ahead_sending(host: &crate::host::Host) {
+    if !times() {
+        return;
+    }
+    LAYERS.with(|layers| {
+        let mut layers = layers.borrow_mut();
+        let mut sent: Option<Sending> = None;
+        for layer in layers.iter_mut() {
+            if layer.ahead && layer.sent.submission == 0 && layer.zones.marks().closed != 0 {
+                let s = *sent.get_or_insert_with(|| Sending::now(host, crate::queues::GRAPHICS));
+                layer.sent = s;
             }
         }
     });
