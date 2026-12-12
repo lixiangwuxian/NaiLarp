@@ -470,7 +470,7 @@ impl DynamicSlots {
                         // Advance `release_epoch` so any concurrent thread
                         // that observed temporary exhaustion retries instead
                         // of caching `too_long`.
-                        self.release_epoch.fetch_add(1, Release);
+                        self.bump_release_epoch();
                     }
                     return false;
                 }
@@ -554,6 +554,15 @@ impl DynamicSlots {
         None
     }
 
+    #[inline]
+    fn bump_release_epoch(&self) {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        let next_epoch = self.release_epoch.fetch_add(1, Release) + 1;
+        if next_epoch & 0xFFFF_FFFF == 0 {
+            self.too_long.store(u64::from(u32::MAX), Relaxed);
+        }
+    }
+
     /// Marks the taken slots in `at..at + n` (from `base` on in `kept`) free
     /// and returns `(freed_count, old_resources)`. Each slot's `kept` entry is
     /// emptied BEFORE its taken bit is cleared with `Release`, so no new taker
@@ -594,10 +603,7 @@ impl DynamicSlots {
         }
         if count > 0 {
             self.free.fetch_add(count as i32, Release);
-            let next_epoch = self.release_epoch.fetch_add(1, Release) + 1;
-            if next_epoch & 0xFFFF_FFFF == 0 {
-                self.too_long.store(u64::from(u32::MAX), Relaxed);
-            }
+            self.bump_release_epoch();
         }
         (count, old)
     }

@@ -3804,10 +3804,20 @@ pub(crate) fn take() -> Option<Drained> {
             Poll::Empty => return None,
             Poll::Ready(pending, mirrors, unbind) => break (pending, mirrors, unbind),
             Poll::Unread(unread) => {
-                // Preserve FIFO read order so layer-write reuploads (`own_write`)
-                // never read a newer entry before its store and an older entry after.
+                // Preserve strict per-texture FIFO read order: if an earlier
+                // entry for the same `HostTexture` is already `Reading` on a
+                // detile worker, do not read a later `Waiting` entry for that
+                // texture ahead of it (e.g. a layer-write reupload).
+                let mut blocked_hosted: Vec<usize> = Vec::new();
                 for late in &unread {
+                    let key = Arc::as_ptr(&late.hosted) as usize;
+                    if blocked_hosted.contains(&key) {
+                        continue;
+                    }
                     try_read_waiting(late);
+                    if matches!(*late.state(), Bytes::Waiting | Bytes::Reading) {
+                        blocked_hosted.push(key);
+                    }
                 }
                 // Wait for any in-progress worker reads and pick up anything left `Waiting` by `BOUND`.
                 for late in &unread {

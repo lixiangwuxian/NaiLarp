@@ -2279,6 +2279,21 @@ mod tests {
         // Seed with placed record so readers always observe a valid record.
         super::write_words(handle, pi, pg, Some(carried));
 
+        struct SignalOnDrop<'a>(&'a std::sync::atomic::AtomicUsize, bool);
+        impl SignalOnDrop<'_> {
+            fn mark(&mut self) {
+                if !self.1 {
+                    self.1 = true;
+                    self.0.fetch_add(1, Ordering::Release);
+                }
+            }
+        }
+        impl Drop for SignalOnDrop<'_> {
+            fn drop(&mut self) {
+                self.mark();
+            }
+        }
+
         let start = std::sync::Barrier::new(4);
         let readers_started = std::sync::atomic::AtomicUsize::new(0);
         let done = AtomicBool::new(false);
@@ -2286,6 +2301,7 @@ mod tests {
             let readers: Vec<_> = (0..3)
                 .map(|_| {
                     scope.spawn(|| {
+                        let mut signaled = SignalOnDrop(&readers_started, false);
                         start.wait();
                         let mut reads = 0u64;
                         loop {
@@ -2300,9 +2316,7 @@ mod tests {
                                 assert_eq!((rec.i, rec.generation), (pi, pg), "torn staged_record key");
                                 assert_eq!(rec.carried, carried, "torn staged_record carried words");
                             }
-                            if reads == 0 {
-                                readers_started.fetch_add(1, Ordering::Release);
-                            }
+                            signaled.mark();
                             reads += 1;
                             if done.load(Ordering::Acquire) {
                                 break;
