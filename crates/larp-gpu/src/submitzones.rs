@@ -12,21 +12,24 @@
 //! began.
 //! A reader of the trace finds the frames by "the title's present".
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::sync::Mutex;
+use std::time::Instant;
 use larp_tracy::Zone;
 
 /// A place or stage that has a zone.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
 pub(crate) enum Place {
     // `Host::submit`, stage by stage.
+    /// The sweep, with the settle made for it.
+    Sweep = 0,
     /// Waiting for the submission lock.
     Lock,
     /// `plan_card_order`.
     Plan,
     /// `late_blocked` and the settle or wait it asks for.
     Blocked,
-    /// The sweep, with the settle made for it.
-    Sweep,
     /// `make_waiting`, `shadow::preparing`.
     Begin,
     /// The one write-watch asking, its rechecks and the settles they ask for.
@@ -42,7 +45,11 @@ pub(crate) enum Place {
     PiecesSend,
     TextureSend,
     SmallSend,
+    /// `sparse::send`: reserved-buffer tile mappings.
+    Sparse,
     CardBefore,
+    /// `Touch::of` and cross-queue flight ordering.
+    Touch,
     /// The host's `ExecuteCommandLists` of the lists, its `Signal`, the
     /// card clock's signal.
     Execute,
@@ -72,6 +79,51 @@ pub(crate) enum Place {
     FrameWait,
 }
 
+const PLACES: usize = 28;
+const NAMES: [&str; PLACES] = [
+    "Sweep",
+    "Lock",
+    "Plan",
+    "Blocked",
+    "Begin",
+    "AskOnce",
+    "Steps",
+    "Preludes",
+    "Flush",
+    "Snapshots",
+    "PiecesSend",
+    "TextureSend",
+    "SmallSend",
+    "Sparse",
+    "CardBefore",
+    "Touch",
+    "Execute",
+    "After",
+    "Sync",
+    "Queue",
+    "Join",
+    "Most",
+    "Land",
+    "Release",
+    "Present",
+    "Signal",
+    "Wait",
+    "FrameWait",
+];
+
+/// Per [`Place`] since the last report: total exclusive nanoseconds, calls, and
+/// longest single call's exclusive nanoseconds. Protected by a mutex (only
+/// touched when `LARP_CARD_TIMES=1`) so updates and report drains are atomic
+/// across all three fields.
+static STATS: Mutex<[[u64; 3]; PLACES]> = Mutex::new([[0; 3]; PLACES]);
+
+#[derive(Clone, Copy)]
+struct ActiveTimer {
+    place: Place,
+    started: Instant,
+    accum_ns: u64,
+}
+
 /// A wait or host call inside a place ([`within`]).
 #[derive(Clone, Copy)]
 pub(crate) enum Kind {
@@ -87,6 +139,48 @@ pub(crate) enum Kind {
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
+    /// Active exclusive timer for `LARP_CARD_TIMES=1`.
+    static TIMER: Cell<Option<ActiveTimer>> = const { Cell::new(None) };
+}
+
+#[inline]
+fn record_exclusive(place: Place, ns: u64) {
+    let mut stats = STATS.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = &mut stats[place as usize];
+    slot[0] = slot[0].saturating_add(ns);
+    slot[1] = slot[1].saturating_add(1);
+    slot[2] = slot[2].max(ns);
+}
+
+#[inline]
+fn commit_timer(t: ActiveTimer, now: Instant) {
+    let total_ns = t
+        .accum_ns
+        .saturating_add(now.saturating_duration_since(t.started).as_nanos() as u64);
+    record_exclusive(t.place, total_ns);
+}
+
+#[inline]
+fn pause_timer(now: Instant) -> Option<(Place, u64)> {
+    TIMER.with(|cell| {
+        cell.take().map(|t| {
+            let accum_ns = t
+                .accum_ns
+                .saturating_add(now.saturating_duration_since(t.started).as_nanos() as u64);
+            (t.place, accum_ns)
+        })
+    })
+}
+
+#[inline]
+fn resume_timer(prev: Option<(Place, u64)>, now: Instant) {
+    TIMER.with(|cell| {
+        cell.set(prev.map(|(place, accum_ns)| ActiveTimer {
+            place,
+            started: now,
+            accum_ns,
+        }));
+    });
 }
 
 fn of(place: Place) -> Zone {
@@ -108,7 +202,9 @@ fn of(place: Place) -> Zone {
         Place::PiecesSend => at!("submit: pieces_send"),
         Place::TextureSend => at!("submit: texture_send"),
         Place::SmallSend => at!("submit: small_send"),
+        Place::Sparse => at!("submit: sparse"),
         Place::CardBefore => at!("submit: card_before"),
+        Place::Touch => at!("submit: touch"),
         Place::Execute => at!("submit: execute and signal"),
         Place::After => at!("submit: after the send"),
         Place::Sync => at!("submit: waited-for submission"),
@@ -129,50 +225,178 @@ fn of(place: Place) -> Zone {
 pub(crate) struct Opened {
     zone: Option<Zone>,
     outer: Option<Zone>,
+    prev_timer: Option<(Place, u64)>,
+    timed: bool,
 }
 
 /// In `place` until the guard goes.
+#[inline]
 pub(crate) fn enter(place: Place) -> Opened {
-    if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+    let timed = crate::cardzones::times();
+    if !larp_tracy::ON && !timed {
+        return Opened { zone: None, outer: None, prev_timer: None, timed: false };
     }
-    let zone = of(place);
-    let outer = STAGE.with(|s| s.take());
-    Opened { zone: Some(zone), outer }
+    enter_slow(place, timed)
 }
 
-/// `Host::submit` until the guard goes: its first stage is the lock.
+#[cold]
+#[inline(never)]
+fn enter_slow(place: Place, timed: bool) -> Opened {
+    let (zone, outer) = if larp_tracy::ON {
+        let zone = of(place);
+        let outer = STAGE.with(|s| s.take());
+        (Some(zone), outer)
+    } else {
+        (None, None)
+    };
+    let prev_timer = if timed {
+        let now = Instant::now();
+        let prev = pause_timer(now);
+        TIMER.with(|cell| {
+            cell.set(Some(ActiveTimer {
+                place,
+                started: now,
+                accum_ns: 0,
+            }))
+        });
+        prev
+    } else {
+        None
+    };
+    Opened { zone, outer, prev_timer, timed }
+}
+
+/// `Host::submit` until the guard goes: its first stage is the sweep or lock.
+#[inline]
 pub(crate) fn submission() -> Opened {
-    if !larp_tracy::ON {
-        return Opened { zone: None, outer: None };
+    let timed = crate::cardzones::times();
+    if !larp_tracy::ON && !timed {
+        return Opened { zone: None, outer: None, prev_timer: None, timed: false };
     }
-    let zone = larp_tracy::zone!("submission");
-    let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
-    Opened { zone: Some(zone), outer }
+    submission_slow(timed)
+}
+
+#[cold]
+#[inline(never)]
+fn submission_slow(timed: bool) -> Opened {
+    let (zone, outer) = if larp_tracy::ON {
+        let zone = larp_tracy::zone!("submission");
+        let outer = STAGE.with(|s| s.replace(Some(of(Place::Lock))));
+        (Some(zone), outer)
+    } else {
+        (None, None)
+    };
+    let prev_timer = if timed {
+        // `Host::submit` transitions immediately via `to(Place::Sweep)` on the
+        // next line; leave `TIMER` empty until the first `to(...)` so `Lock` is
+        // not credited with a synthetic 0-ns call.
+        pause_timer(Instant::now())
+    } else {
+        None
+    };
+    Opened { zone, outer, prev_timer, timed }
 }
 
 impl Drop for Opened {
+    #[inline]
     fn drop(&mut self) {
-        if !larp_tracy::ON {
+        if !larp_tracy::ON && !self.timed {
             return;
         }
-        // Its last stage, then itself, then the stage it interrupted
-        // goes on: zones end in the order they began.
-        drop(STAGE.with(|s| s.take()));
-        drop(self.zone.take());
-        let outer = self.outer.take();
-        STAGE.with(|s| *s.borrow_mut() = outer);
+        self.drop_slow();
+    }
+}
+
+impl Opened {
+    #[cold]
+    #[inline(never)]
+    fn drop_slow(&mut self) {
+        if self.timed {
+            let now = Instant::now();
+            if let Some(cur) = TIMER.with(|cell| cell.take()) {
+                commit_timer(cur, now);
+            }
+            resume_timer(self.prev_timer.take(), now);
+        }
+        if larp_tracy::ON {
+            // Its last stage, then itself, then the stage it interrupted
+            // goes on: zones end in the order they began.
+            drop(STAGE.with(|s| s.take()));
+            drop(self.zone.take());
+            let outer = self.outer.take();
+            STAGE.with(|s| *s.borrow_mut() = outer);
+        }
     }
 }
 
 /// The next stage of a submission (or the next part of a place).
+#[inline]
 pub(crate) fn to(place: Place) {
-    if !larp_tracy::ON {
+    let timed = crate::cardzones::times();
+    if !larp_tracy::ON && !timed {
         return;
     }
-    drop(STAGE.with(|s| s.take()));
-    let next = of(place);
-    STAGE.with(|s| *s.borrow_mut() = Some(next));
+    to_slow(place, timed);
+}
+
+#[cold]
+#[inline(never)]
+fn to_slow(place: Place, timed: bool) {
+    if timed {
+        let now = Instant::now();
+        if let Some(cur) = TIMER.with(|cell| cell.take()) {
+            commit_timer(cur, now);
+        }
+        TIMER.with(|cell| {
+            cell.set(Some(ActiveTimer {
+                place,
+                started: now,
+                accum_ns: 0,
+            }))
+        });
+    }
+    if larp_tracy::ON {
+        drop(STAGE.with(|s| s.take()));
+        let next = of(place);
+        STAGE.with(|s| *s.borrow_mut() = Some(next));
+    }
+}
+
+/// Formats and clears all recorded per-stage exclusive times, returning `None`
+/// when no calls were recorded since the last report.
+fn format_report(frames: f64) -> Option<String> {
+    let frames = frames.max(1.0);
+    let snap = {
+        let mut stats = STATS.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *stats, [[0; 3]; PLACES])
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for ([ns, calls, max_ns], name) in snap.into_iter().zip(NAMES) {
+        if calls > 0 {
+            parts.push(format!(
+                "{name} {:.3} ({:.1}, {:.2})",
+                ns as f64 / 1e6 / frames,
+                calls as f64 / frames,
+                max_ns as f64 / 1e6,
+            ));
+        }
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "submit stages (LARP_CARD_TIMES), per frame over {frames:.0} frames (ms/frame, calls/frame, max ms): {}",
+        parts.join("; "),
+    ))
+}
+
+/// Logs the exclusive per-stage submit timing breakdown when `LARP_CARD_TIMES`
+/// is enabled (called from `cardzones::report`). Skips logging when no stages
+/// ran so host-uncreated tests remain untouched.
+pub(crate) fn report(frames: f64) {
+    if let Some(line) = format_report(frames) {
+        tracing::info!("{line}");
+    }
 }
 
 /// A wait or host call, a zone until it goes.
@@ -192,4 +416,101 @@ pub(crate) fn within(kind: Kind) -> Zone {
 pub(crate) fn host<R>(f: impl FnOnce() -> R) -> R {
     let _host = within(Kind::Host);
     f()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn drain_stats() -> [[u64; 3]; PLACES] {
+        let mut stats = STATS.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::replace(&mut *stats, [[0; 3]; PLACES])
+    }
+
+    #[test]
+    fn empty_report_is_skipped() {
+        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = drain_stats();
+        assert!(format_report(60.0).is_none());
+    }
+
+    #[test]
+    fn exclusive_nesting_pauses_outer_and_formats_report() {
+        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = drain_stats();
+
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_micros(100);
+        let t2 = t1 + Duration::from_micros(300);
+        let t3 = t2 + Duration::from_micros(500);
+        let t4 = t3 + Duration::from_micros(200);
+        let t5 = t4 + Duration::from_micros(400);
+
+        // Simulate Queue (100us) -> submission: Sparse (300us) -> nested Land (500us)
+        // -> Sparse resumes (200us) -> Touch (400us) -> Queue resumes (0us) -> end.
+        TIMER.with(|c| {
+            c.set(Some(ActiveTimer {
+                place: Place::Queue,
+                started: t0,
+                accum_ns: 0,
+            }))
+        });
+        let prev_queue = pause_timer(t1);
+        TIMER.with(|c| {
+            c.set(Some(ActiveTimer {
+                place: Place::Sparse,
+                started: t1,
+                accum_ns: 0,
+            }))
+        });
+        let prev_sparse = pause_timer(t2);
+        TIMER.with(|c| {
+            c.set(Some(ActiveTimer {
+                place: Place::Land,
+                started: t2,
+                accum_ns: 0,
+            }))
+        });
+        if let Some(cur) = TIMER.with(|c| c.take()) {
+            commit_timer(cur, t3);
+        }
+        resume_timer(prev_sparse, t3);
+        if let Some(cur) = TIMER.with(|c| c.take()) {
+            commit_timer(cur, t4);
+        }
+        TIMER.with(|c| {
+            c.set(Some(ActiveTimer {
+                place: Place::Touch,
+                started: t4,
+                accum_ns: 0,
+            }))
+        });
+        if let Some(cur) = TIMER.with(|c| c.take()) {
+            commit_timer(cur, t5);
+        }
+        resume_timer(prev_queue, t5);
+        if let Some(cur) = TIMER.with(|c| c.take()) {
+            commit_timer(cur, t5);
+        }
+
+        let got = drain_stats();
+        assert_eq!(got[Place::Queue as usize], [100_000, 1, 100_000]);
+        assert_eq!(got[Place::Sparse as usize], [500_000, 1, 500_000]);
+        assert_eq!(got[Place::Land as usize], [500_000, 1, 500_000]);
+        assert_eq!(got[Place::Touch as usize], [400_000, 1, 400_000]);
+
+        // Re-record deterministic values to check exact canonical log formatting.
+        record_exclusive(Place::Sparse, 2_000_000);
+        record_exclusive(Place::Touch, 1_500_000);
+        let line = format_report(10.0).expect("non-empty report");
+        assert_eq!(
+            line,
+            "submit stages (LARP_CARD_TIMES), per frame over 10 frames (ms/frame, calls/frame, max ms): \
+             Sparse 0.200 (0.1, 2.00); Touch 0.150 (0.1, 1.50)"
+        );
+        assert!(format_report(10.0).is_none());
+    }
 }
