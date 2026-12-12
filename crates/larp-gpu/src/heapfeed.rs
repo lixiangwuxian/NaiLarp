@@ -307,6 +307,18 @@ fn merge_skip_ranges(
     out.truncate(write + 1);
 }
 
+/// Returns the maximum bridgeable gap in bytes for [`Feed::flush_pending`].
+/// Disabled before `cards_own` is populated, under `LARP_HEAP_CHECK=1`, or
+/// while retained writes are retrying after an OOM drain of `self.queued`.
+#[inline]
+fn effective_max_gap(cards_own_empty: bool, check_active: bool, forbid_gap_until_drained: bool) -> u64 {
+    if cards_own_empty || check_active || forbid_gap_until_drained {
+        0
+    } else {
+        COALESCE_GAP
+    }
+}
+
 /// Returns whether `[from, to)` intersects any sorted, disjoint range in `skip`.
 fn intersects_sorted(from: usize, to: usize, skip: &[(usize, usize)]) -> bool {
     let idx = skip.partition_point(|&(_, end)| end <= from);
@@ -551,6 +563,10 @@ struct Feed {
     /// Scratch buffer holding the sorted union of `cards_own` and already-queued
     /// destination ranges whenever `flush_pending` bridges gaps with non-empty `queued`.
     skip_buf: Vec<(usize, usize)>,
+    /// Set when `drain_for_send` drains `self.queued` while leaving un-flushed
+    /// writes in `pending_small` after staging OOM; disables gap bridging until
+    /// the retained writes flush cleanly so earlier drained snapshots stay intact.
+    forbid_gap_until_drained: bool,
     /// The heap's named parts ([`regions`]), for the check's report.
     #[cfg(feature = "diagnostics")]
     regions: Vec<Region>,
@@ -576,6 +592,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
     skip_buf: Vec::new(),
+    forbid_gap_until_drained: false,
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -741,7 +758,7 @@ impl Feed {
         // When `self.queued` already contains earlier direct/flushed snapshots,
         // merge their destination ranges into `skip_buf` so gap bridging never
         // reads newer live CPU bytes over an earlier queued snapshot.
-        let max_gap = if self.cards_own.is_empty() || check_active { 0 } else { COALESCE_GAP };
+        let max_gap = effective_max_gap(self.cards_own.is_empty(), check_active, self.forbid_gap_until_drained);
         let mut writes = std::mem::take(&mut self.pending_small);
         let mut blocks = std::mem::take(&mut self.coalesced_blocks);
         let skip: &[(usize, usize)] = if max_gap > 0 && !self.queued.is_empty() {
@@ -842,6 +859,7 @@ impl Feed {
             self.block_buf.clear();
             self.block_buf.shrink_to(65536);
         }
+        self.forbid_gap_until_drained = false;
         Ok(())
     }
 
@@ -2329,6 +2347,9 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
         let mut guard = feed();
         let held = std::time::Instant::now();
         if !guard.pending_small.is_empty() {
+            if !guard.queued.is_empty() {
+                guard.forbid_gap_until_drained = true;
+            }
             let Feed { pending_small, scratch, .. } = &mut *guard;
             compact_pending_writes(pending_small, scratch);
         }
@@ -2842,6 +2863,29 @@ mod coalesce_tests {
         assert_eq!((blocks[0].start, blocks[0].end), (0, 8192));
         assert_eq!((blocks[1].start, blocks[1].end), (8448, 16_640));
         assert_eq!((blocks[2].start, blocks[2].end), (32_768, 41_216));
+
+        // After an OOM drain empties `queued` while retaining pending writes
+        // `[1024, 1040)` and `[1296, 1312)`, `forbid_gap_until_drained` forces
+        // `effective_max_gap == 0` so `[1040, 1296)` cannot bridge over the
+        // drained `[0, 16640)` snapshot on retry.
+        assert_eq!(effective_max_gap(false, false, false), COALESCE_GAP);
+        assert_eq!(effective_max_gap(false, false, true), 0);
+        let mut retained = vec![
+            SmallWrite { at: 1024, scratch_off: 0, len: 16 },
+            SmallWrite { at: 1296, scratch_off: 16, len: 16 },
+        ];
+        coalesce_spans_into(
+            &mut retained,
+            heap_start,
+            &cards_own,
+            effective_max_gap(false, false, true),
+            MAX_SPAN_BYTES,
+            MAX_BRIDGED_GAP_BYTES,
+            &mut blocks,
+        );
+        assert_eq!(blocks.len(), 2);
+        assert_eq!((blocks[0].start, blocks[0].end), (1024, 1040));
+        assert_eq!((blocks[1].start, blocks[1].end), (1296, 1312));
     }
 }
 
