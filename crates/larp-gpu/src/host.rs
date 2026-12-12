@@ -10950,13 +10950,22 @@ impl Host {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     crate::cardzones::layer(list, false, "layer: compare of card copies");
-                    // What the submission's shaders wrote to the compared copies, first.
-                    record_uav_to_buffer_barriers(
-                        list,
-                        plan.ranges.iter().filter(|r| r.compared).map(|r| &r.shadow.buffer),
-                        D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-                        D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+                    // What the submission's shaders wrote to the compared copies
+                    // and what `dirty` hashed into `before` (both legacy `uav_buffer`s).
+                    let pre_befores: Vec<ID3D12Resource> = plan
+                        .ranges
+                        .iter()
+                        .filter(|r| r.compared)
+                        .filter_map(|r| r.shadow.card_sides().and_then(|(_, b, _)| b))
+                        .collect();
+                    let pre = dedup_uav_barriers(
+                        plan.ranges
+                            .iter()
+                            .filter(|r| r.compared)
+                            .map(|r| &r.shadow.buffer)
+                            .chain(pre_befores.iter()),
                     );
+                    list.ResourceBarrier(&pre);
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
@@ -14593,24 +14602,35 @@ impl HostList {
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
-            // What shaders of this list wrote to `shadow.buffer` (Enhanced
-            // Barriers model), first, using a targeted Enhanced buffer barrier;
-            // keep legacy `transition` strictly on our legacy `uav_buffer` `buffer`.
-            let shadow_barrier = uav_to_buffer_barrier(
-                &shadow.buffer,
-                D3D12_BARRIER_SYNC_COPY,
-                D3D12_BARRIER_ACCESS_COPY_SOURCE,
-            );
-            let group = D3D12_BARRIER_GROUP {
-                Type: D3D12_BARRIER_TYPE_BUFFER,
-                NumBarriers: 1,
-                Anonymous: D3D12_BARRIER_GROUP_0 {
-                    pBufferBarriers: &shadow_barrier,
-                },
-            };
-            self.list7.Barrier(&[group]);
-            if *readable {
-                self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            // What shaders of this list wrote to `shadow.buffer`, first:
+            // `owned_title_buffer` uses the Enhanced Barriers model (`list7.Barrier`),
+            // while legacy `!owned()` buffers (`pieces`, `mirrored`, `fed`, `uploaded`)
+            // stay on legacy `ResourceBarrier` (combined with legacy `buffer`'s
+            // transition when `*readable`).
+            if shadow.owned() {
+                let shadow_barrier = uav_to_buffer_barrier(
+                    &shadow.buffer,
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                );
+                let group = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_BUFFER,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 {
+                        pBufferBarriers: &shadow_barrier,
+                    },
+                };
+                self.list7.Barrier(&[group]);
+                if *readable {
+                    self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                }
+            } else if *readable {
+                self.list.ResourceBarrier(&[
+                    transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST),
+                    uav_barrier_for(&shadow.buffer),
+                ]);
+            } else {
+                self.list.ResourceBarrier(&[uav_barrier_for(&shadow.buffer)]);
             }
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
@@ -21024,17 +21044,38 @@ fn uav_barrier_for(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
     }
 }
 
-const SHADOW_WRITE_SYNC_BEFORE: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC(
-    D3D12_BARRIER_SYNC_ALL_SHADING.0
-        | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
-        | D3D12_BARRIER_SYNC_COPY.0,
-);
-const SHADOW_WRITE_ACCESS_BEFORE: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS(
-    D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0,
-);
+/// Builds deduplicated targeted legacy UAV barriers for legacy-created
+/// `uav_buffer`s, falling back to a single NULL UAV barrier if the set is empty
+/// or exceeds `MAX_TARGETED_UAV_BARRIERS`.
+fn dedup_uav_barriers<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resource>) -> Vec<D3D12_RESOURCE_BARRIER> {
+    let mut seen: Vec<usize> = Vec::new();
+    let mut out: Vec<D3D12_RESOURCE_BARRIER> = Vec::new();
+    for res in resources {
+        let raw = res.as_raw() as usize;
+        if seen.contains(&raw) {
+            continue;
+        }
+        if seen.len() == MAX_TARGETED_UAV_BARRIERS {
+            return vec![uav_barrier_null()];
+        }
+        seen.push(raw);
+        out.push(uav_barrier_for(res));
+    }
+    if out.is_empty() {
+        out.push(uav_barrier_null());
+    }
+    out
+}
 
-/// Targeted Enhanced Barrier synchronizing prior shader UAV writes, UAV clears,
-/// and copy writes on `resource` before `sync_after` / `access_after`
+/// Conservative before-scope for Enhanced `D3D12_BUFFER_BARRIER`s on
+/// `owned_title_buffer` resources: `SYNC_ALL` / `ACCESS_COMMON` satisfies
+/// D3D12 Sequential Barriers containment even behind `Wait::CopyAfter` or
+/// title `SYNC_ALL` barriers in the same `ExecuteCommandLists` scope.
+const SHADOW_WRITE_SYNC_BEFORE: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC_ALL;
+const SHADOW_WRITE_ACCESS_BEFORE: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS_COMMON;
+
+/// Targeted Enhanced Barrier synchronizing all prior writes on an Enhanced
+/// `owned_title_buffer` `resource` before `sync_after` / `access_after`
 /// (borrowed pointer; never released).
 fn uav_to_buffer_barrier(
     resource: &ID3D12Resource,
@@ -21077,8 +21118,8 @@ fn dedup_buffer_barriers<'a>(
     (!out.is_empty()).then_some(out)
 }
 
-/// Records targeted Enhanced `D3D12_BUFFER_BARRIER`s for `resources`
-/// (`ALL_SHADING / UNORDERED_ACCESS -> sync_after / access_after`), falling back
+/// Records targeted Enhanced `D3D12_BUFFER_BARRIER`s for Enhanced `owned_title_buffer`
+/// `resources` (`SYNC_ALL / ACCESS_COMMON -> sync_after / access_after`), falling back
 /// to an Enhanced `D3D12_GLOBAL_BARRIER` when `resources` is empty or exceeds
 /// `MAX_TARGETED_UAV_BARRIERS`, or a legacy NULL UAV barrier if `list` does not
 /// expose `ID3D12GraphicsCommandList7`.
@@ -22675,10 +22716,11 @@ pub(crate) mod pix_test_support {
 
     #[test]
     fn skippable_after_steps_guards_barriers_queries_and_preserves_untouched() {
+        let expect_skippable = !(cfg!(feature = "diagnostics") && timing_on());
         let (mut host_list, _log) = mock_host_list();
         assert!(!host_list.is_title());
         assert!(host_list.untouched());
-        assert!(host_list.skippable_after_steps());
+        assert_eq!(host_list.skippable_after_steps(), expect_skippable);
 
         host_list.mark_title();
         assert!(host_list.is_title());
@@ -22690,7 +22732,7 @@ pub(crate) mod pix_test_support {
         assert!(!host_list.skippable_after_steps());
 
         host_list.clear();
-        assert!(host_list.skippable_after_steps());
+        assert_eq!(host_list.skippable_after_steps(), expect_skippable);
 
         // Occlusion query activity guards `skippable_after_steps()` without altering
         // `untouched()`, and clears on query reset.
@@ -22699,11 +22741,12 @@ pub(crate) mod pix_test_support {
         assert!(!host_list.skippable_after_steps());
 
         crate::query::reset(&host_list);
-        assert!(host_list.skippable_after_steps());
+        assert_eq!(host_list.skippable_after_steps(), expect_skippable);
     }
 
     #[test]
     fn closed_summary_tracks_bounds_flags_and_post_close_defer_write() {
+        let expect_skippable = !(cfg!(feature = "diagnostics") && timing_on());
         // 1. Empty closed list produces no ClosedSummary allocation and skips deferred locks.
         let (empty, _log) = mock_host_list();
         assert_eq!(empty.summary_bits.load(Ordering::Acquire), 0);
@@ -22712,7 +22755,7 @@ pub(crate) mod pix_test_support {
         assert_ne!(bits & SUMMARY_CLOSED, 0);
         assert_eq!(bits & SUMMARY_HAD_DEFERRED, 0);
         assert!(empty.closed_summary().is_none());
-        assert!(empty.skippable_after_steps());
+        assert_eq!(empty.skippable_after_steps(), expect_skippable);
         assert!(!empty.ends_at_write());
         assert!(empty.wrote().is_empty());
         assert!(empty.readback_writes().is_empty());
@@ -23282,10 +23325,12 @@ mod recording_overhead_tests {
 
     #[test]
     fn skippable_after_steps_skips_cpu_deferred_only_and_guards_gpu_work() {
-        use super::{SUMMARY_HAD_DEFERRED, SUMMARY_HAS_GPU_DEFERRED, StepFrom};
+        use super::{SUMMARY_HAD_DEFERRED, SUMMARY_HAS_GPU_DEFERRED, StepFrom, timing_on};
+        let expect_skippable = !(cfg!(feature = "diagnostics") && timing_on());
         // 1. CPU-deferred-only list (`defer_copy`, `defer_host`, `defer`, `defer_write`):
         //    `untouched()` stays false and `run_deferred()` stays true, yet
-        //    `skippable_after_steps()` returns true (both closed and unclosed).
+        //    `skippable_after_steps()` returns true (both closed and unclosed)
+        //    unless diagnostics GPU timing (`LARP_GPU_TIMING=1`) is enabled.
         let (cpu_only, _log1) = mock_host_list();
         let mut dst = [0u8; 16];
         let src = [0xABu8; 16];
@@ -23295,15 +23340,15 @@ mod recording_overhead_tests {
         let mut write_word = 0u64;
         cpu_only.defer_write(&raw mut write_word as *mut u8, crate::queue::Written::Value(9), 8);
         assert!(!cpu_only.untouched());
-        assert!(cpu_only.skippable_after_steps());
+        assert_eq!(cpu_only.skippable_after_steps(), expect_skippable);
         cpu_only.close();
         let bits = cpu_only.summary_bits.load(Ordering::Acquire);
         assert_ne!(bits & SUMMARY_HAD_DEFERRED, 0);
         assert_eq!(bits & SUMMARY_HAS_GPU_DEFERRED, 0);
-        assert!(cpu_only.skippable_after_steps());
+        assert_eq!(cpu_only.skippable_after_steps(), expect_skippable);
         // Post-close `defer_write` also keeps the list skippable on GPU while preserving writes.
         cpu_only.defer_write(&raw mut write_word as *mut u8, crate::queue::Written::Value(11), 8);
-        assert!(cpu_only.skippable_after_steps());
+        assert_eq!(cpu_only.skippable_after_steps(), expect_skippable);
 
         // 2. GPU-bearing deferred work (`Step::Fill`, `keep`, `has_gpu_cmd`, `hudless`)
         //    must NEVER be skipped.
@@ -23325,7 +23370,7 @@ mod recording_overhead_tests {
         with_gpu_cmd.has_gpu_cmd.store(true, Ordering::Relaxed);
         assert!(!with_gpu_cmd.skippable_after_steps());
         with_gpu_cmd.clear();
-        assert!(with_gpu_cmd.skippable_after_steps());
+        assert_eq!(with_gpu_cmd.skippable_after_steps(), expect_skippable);
 
         let (with_hudless, _log5) = mock_host_list();
         with_hudless.mark_hudless(42);
@@ -23348,11 +23393,14 @@ mod recording_overhead_tests {
     fn dedup_buffer_barriers_targets_unique_resources_and_falls_back_cleanly() {
         use super::{
             MAX_TARGETED_UAV_BARRIERS, SHADOW_WRITE_ACCESS_BEFORE, SHADOW_WRITE_SYNC_BEFORE,
-            dedup_buffer_barriers,
+            dedup_buffer_barriers, dedup_uav_barriers,
         };
         use windows::core::Interface;
 
-        // Empty input returns `None` so callers fall back to a global barrier.
+        assert_eq!(SHADOW_WRITE_SYNC_BEFORE, D3D12_BARRIER_SYNC_ALL);
+        assert_eq!(SHADOW_WRITE_ACCESS_BEFORE, D3D12_BARRIER_ACCESS_COMMON);
+
+        // 1. Enhanced `dedup_buffer_barriers`: empty -> None, dedup preserves order, overflow -> None.
         assert!(
             dedup_buffer_barriers(
                 std::iter::empty(),
@@ -23362,28 +23410,26 @@ mod recording_overhead_tests {
             .is_none()
         );
 
-        // Duplicates collapse to unique targeted Enhanced buffer barriers in order.
         let tex_a = crate::resource::HostTexture::mock_for_test(0);
         let tex_b = crate::resource::HostTexture::mock_for_test(0);
         let deduped = dedup_buffer_barriers(
             [&tex_a.texture, &tex_b.texture, &tex_a.texture, &tex_b.texture],
-            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_ACCESS_COPY_SOURCE,
         )
         .expect("unique targeted buffer barriers");
         assert_eq!(deduped.len(), 2);
         for (b, expected_ptr) in deduped.iter().zip([tex_a.texture.as_raw(), tex_b.texture.as_raw()]) {
-            assert_eq!(b.SyncBefore, SHADOW_WRITE_SYNC_BEFORE);
-            assert_eq!(b.SyncAfter, D3D12_BARRIER_SYNC_COMPUTE_SHADING);
-            assert_eq!(b.AccessBefore, SHADOW_WRITE_ACCESS_BEFORE);
-            assert_eq!(b.AccessAfter, D3D12_BARRIER_ACCESS_SHADER_RESOURCE);
+            assert_eq!(b.SyncBefore, D3D12_BARRIER_SYNC_ALL);
+            assert_eq!(b.SyncAfter, D3D12_BARRIER_SYNC_COPY);
+            assert_eq!(b.AccessBefore, D3D12_BARRIER_ACCESS_COMMON);
+            assert_eq!(b.AccessAfter, D3D12_BARRIER_ACCESS_COPY_SOURCE);
             assert_eq!(b.Offset, 0);
             assert_eq!(b.Size, u64::MAX);
             let got_ptr = b.pResource.as_ref().map_or(std::ptr::null_mut(), |r| r.as_raw());
             assert_eq!(got_ptr, expected_ptr);
         }
 
-        // Exceeding MAX_TARGETED_UAV_BARRIERS returns `None` (global barrier fallback).
         let many: Vec<_> = (0..=MAX_TARGETED_UAV_BARRIERS)
             .map(|_| crate::resource::HostTexture::mock_for_test(0))
             .collect();
@@ -23395,5 +23441,24 @@ mod recording_overhead_tests {
             )
             .is_none()
         );
+
+        // 2. Legacy `dedup_uav_barriers`: empty -> NULL UAV, dedup preserves order, overflow -> NULL UAV.
+        let uav_ptr = |b: &D3D12_RESOURCE_BARRIER| -> *mut core::ffi::c_void {
+            assert_eq!(b.Type, D3D12_RESOURCE_BARRIER_TYPE_UAV);
+            // SAFETY: `Type == UAV`.
+            unsafe { b.Anonymous.UAV.pResource.as_ref().map_or(std::ptr::null_mut(), |r| r.as_raw()) }
+        };
+        let empty = dedup_uav_barriers(std::iter::empty());
+        assert_eq!(empty.len(), 1);
+        assert!(uav_ptr(&empty[0]).is_null());
+
+        let legacy = dedup_uav_barriers([&tex_a.texture, &tex_b.texture, &tex_a.texture]);
+        assert_eq!(legacy.len(), 2);
+        assert_eq!(uav_ptr(&legacy[0]), tex_a.texture.as_raw());
+        assert_eq!(uav_ptr(&legacy[1]), tex_b.texture.as_raw());
+
+        let overflow = dedup_uav_barriers(many.iter().map(|t| &t.texture));
+        assert_eq!(overflow.len(), 1);
+        assert!(uav_ptr(&overflow[0]).is_null());
     }
 }
