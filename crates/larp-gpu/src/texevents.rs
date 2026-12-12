@@ -1017,7 +1017,12 @@ impl<T: Send + 'static> DetilePool<T> {
             let shared = pool.clone();
             let name = format!("{name_prefix}-{i}");
             let spawn = std::thread::Builder::new().name(name).spawn(move || {
-                crate::host::frame_thread();
+                // On multi-CCD hosts, offload bulk texture detiling to the secondary
+                // L3 cache domain so driving bursts do not thrash the primary CCD's
+                // cache; on single-L3 hosts (e.g. hybrid P+E) keep frame-thread placement.
+                if !larp_core::topology::bind_background_thread() {
+                    crate::host::frame_thread();
+                }
                 loop {
                     let item = {
                         let mut g = shared.state.lock().unwrap_or_else(|e| e.into_inner());

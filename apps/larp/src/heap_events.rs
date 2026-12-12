@@ -7,9 +7,7 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
-#[cfg(not(all(windows, target_arch = "x86_64")))]
-use std::sync::atomic::fence;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, compiler_fence};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
 use larp_game::hooks::{Function, HeapEvents, ViewItems};
@@ -144,14 +142,17 @@ mod tests {
         }
     }
 
+    static SETTING_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
-    fn asymmetric_setting_barrier_orders_stamp_and_setting_across_threads() {
+    fn seq_cst_setting_barrier_orders_stamp_and_setting_across_threads() {
         use std::sync::{
             Arc, Barrier,
             atomic::{AtomicU64, Ordering},
         };
 
-        const ITERS: usize = 2_000;
+        let _guard = SETTING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const ITERS: usize = 20_000;
         let stamp = Arc::new(AtomicU64::new(0));
         let start = Arc::new(Barrier::new(2));
         let end = Arc::new(Barrier::new(2));
@@ -179,9 +180,8 @@ mod tests {
             stamp.store(0, Ordering::SeqCst);
             start.wait();
             stamp.store(1, Ordering::Relaxed);
-            super::bind_setting_barrier();
-            let seen_setting = super::SETTING.load(Ordering::Relaxed);
-            binder_saw_zero.store(u64::from(seen_setting == 0), Ordering::Relaxed);
+            let saw_setting = super::bind_sees_setting();
+            binder_saw_zero.store(u64::from(!saw_setting), Ordering::Relaxed);
             end.wait();
             if binder_saw_zero.load(Ordering::Relaxed) != 0
                 && setter_saw_zero.load(Ordering::Relaxed) != 0
@@ -193,8 +193,47 @@ mod tests {
         assert_eq!(
             both_zero.load(Ordering::Relaxed),
             0,
-            "asymmetric barrier must forbid binder seeing SETTING==0 while setter sees stamp==0"
+            "SeqCst Dekker barrier must forbid binder seeing SETTING==0 while setter sees stamp==0"
         );
+        assert_eq!(super::SETTING.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn setters_done_waits_only_for_matching_material() {
+        use std::sync::{
+            Arc, Barrier,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let _guard = SETTING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const MAT_A: usize = 0xDEAD_BEE0;
+        const MAT_B: usize = 0xDEAD_BEE8;
+
+        let setting = super::Setting::new(MAT_A);
+        assert!(super::bind_sees_setting());
+        // Non-matching material returns immediately without waiting for MAT_A.
+        super::setters_done(MAT_B);
+
+        let announced = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(Barrier::new(2));
+        let b_announced = Arc::clone(&announced);
+        let b_entered = Arc::clone(&entered);
+
+        let binder = std::thread::spawn(move || {
+            b_entered.wait();
+            super::setters_done(MAT_A);
+            b_announced.load(Ordering::Acquire)
+        });
+
+        entered.wait();
+        announced.store(true, Ordering::Release);
+        drop(setting);
+
+        assert!(
+            binder.join().unwrap(),
+            "setters_done(MAT_A) must not return before Setting(MAT_A) finishes and drops"
+        );
+        assert!(!super::bind_sees_setting());
     }
 
     #[test]
@@ -1028,53 +1067,28 @@ static SETTING: AtomicUsize = AtomicUsize::new(0);
 /// before its function to after its announcement.
 struct Setting(usize);
 
-#[cfg(all(windows, target_arch = "x86_64"))]
-#[link(name = "kernel32")]
-unsafe extern "system" {
-    fn FlushProcessWriteBuffers();
-}
-
-/// Asymmetric Dekker barrier, hot reader half ([`material_binding`]): prevents
-/// compiler reordering between the title's stamp stores and the load of
-/// [`SETTING`]. On Windows x86-64 hardware visibility is enforced by
-/// [`FlushProcessWriteBuffers`] on the rare setter side ([`Setting::new`]);
-/// other targets fall back to a full `SeqCst` fence.
+/// Reader half of the local `SeqCst` Dekker barrier in [`material_binding`]:
+/// orders the title's stamp stores before loading [`SETTING`] without
+/// triggering process-wide kernel IPIs.
 #[inline]
-fn bind_setting_barrier() {
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    {
-        compiler_fence(Ordering::SeqCst);
-    }
-    #[cfg(not(all(windows, target_arch = "x86_64")))]
-    {
-        fence(Ordering::SeqCst);
-    }
-}
-
-/// Asymmetric Dekker barrier, rare writer half ([`Setting::new`]): after
-/// publishing the setter in [`SETTERS`] and incrementing [`SETTING`], flushes
-/// all processors' store buffers before the setter tests any handle's stamp.
-#[inline]
-fn setter_publish_barrier() {
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    // SAFETY: Win32 process-wide memory barrier; takes no arguments.
-    unsafe {
-        FlushProcessWriteBuffers();
-    }
+fn bind_sees_setting() -> bool {
+    fence(Ordering::SeqCst);
+    SETTING.load(Ordering::Relaxed) != 0
 }
 
 impl Setting {
-    /// Entered before the title's function: the count's increment is a
-    /// locked instruction, and [`setter_publish_barrier`] flushes every
-    /// processor's store buffer so any earlier stamp store is visible to the
-    /// setter's stamp test and any later bind sees [`SETTING`] != 0.
+    /// Entered before the title's function: the count's increment and the
+    /// local `SeqCst` fence publish the setter before any store or load of
+    /// the function (the handle's store, the stamp's test), pairing with
+    /// [`bind_sees_setting`] as a symmetric `SeqCst` Dekker barrier without
+    /// cross-CPU kernel IPIs.
     fn new(material: usize) -> Self {
         {
             let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
             materials.push(material);
             SETTING.fetch_add(1, Ordering::SeqCst);
         }
-        setter_publish_barrier();
+        fence(Ordering::SeqCst);
         Setting(material)
     }
 }
@@ -1248,15 +1262,15 @@ extern "system" fn material_textures_rebuilt(material: usize) -> u64 {
 /// it) is final; then the function, which reads the handles again, binds
 /// and stamps them all; then, while a setter of the material is in flight,
 /// the wait for its announcement ([`setters_done`]). The function's stamps
-/// and the load of [`SETTING`] are ordered asymmetrically via
-/// [`bind_setting_barrier`] and [`setter_publish_barrier`]: a setter
-/// that the load does not see had not completed its publish barrier when
-/// the stamps were stored, so its stamp test finds them and it writes a
-/// new instance this bind did not name; one that published a handle this
-/// bind read had entered before (the title's stores and loads keep their
-/// order on x86-64, and the entry is a locked instruction). Once per draw:
-/// a load per named handle when there is nothing to copy, a compiler
-/// barrier on Windows x86-64, and a relaxed load of the count.
+/// and the load of [`SETTING`] are kept in order by a full `SeqCst` fence
+/// ([`bind_sees_setting`], paired with [`Setting::new`]): a setter that the
+/// load does not see had not entered when the stamps were stored, so its
+/// stamp test finds them and it writes a new instance this bind did not
+/// name; one that published a handle this bind read had entered before
+/// (the title's stores and loads keep their order on x86-64, and the entry
+/// is a locked instruction plus `SeqCst` fence). Once per draw: a load per
+/// named handle when there is nothing to copy, the local fence, and a load
+/// of the count.
 extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(MATERIAL_BIND) };
@@ -1292,8 +1306,7 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
         }
     }
     let result = original(material, ctx, descriptor);
-    bind_setting_barrier();
-    if SETTING.load(Ordering::Relaxed) != 0 {
+    if bind_sees_setting() {
         setters_done(material);
     }
     result

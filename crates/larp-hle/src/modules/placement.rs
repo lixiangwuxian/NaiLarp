@@ -11,25 +11,32 @@
 //!
 //! `LARP_CORES` says what is done:
 //! - `fast`, the default: the threads that run the title are bound to the
-//!   host's better cores ([`better`]), with the layer's threads that do a
-//!   frame's work beside them, and the title's masks are not passed on: the
-//!   host's scheduler spreads those threads over those cores. Every other
-//!   thread runs on all the processors the process was started with, so
-//!   that compiles and writes do not take processors from the title's
-//!   threads while the others idle: the layer's pipeline workers, its
-//!   writers and watchers, the emulated console units (storage, XMA), and
-//!   the host libraries' threads (the host D3D12's, the card driver's, the
-//!   host's thread pool). The process itself is not bound: a thread's mask
-//!   must lie inside its process's. A new thread starts with its process's
-//!   mask, not its creator's (on Windows; Wine's server does the same), so
-//!   each thread is bound by itself, before it runs anything of its own:
+//!   host's better cores (primary L3 cache domain / fastest core class), with
+//!   the layer's threads that do a frame's work beside them, and the title's
+//!   masks are not passed on: the host's scheduler spreads those threads over
+//!   those cores. On multi-CCD / multi-L3 hosts, bulk background streaming and
+//!   texture detiling workers (`dstorage`, `texevents`) are offloaded to the
+//!   secondary L3 cache domain ([`background_thread`], shared via
+//!   `larp_core::topology`) so they do not thrash the primary CCD's cache or
+//!   SMT siblings. Every other thread runs on all the processors the process
+//!   was started with, so that compiles and writes do not take processors from
+//!   the title's threads while the others idle: the layer's pipeline workers,
+//!   its writers and watchers, XMA, and the host libraries' threads (the host
+//!   D3D12's, the card driver's, the host's thread pool). The process itself
+//!   is not bound: a thread's mask must lie inside its process's. A new thread
+//!   starts with its process's mask, not its creator's (on Windows; Wine's
+//!   server does the same), so each thread is bound by itself, before it runs
+//!   anything of its own:
 //!   - the title's main thread first thing (`spawn_main`'s start, [`title_thread`]);
 //!   - every thread a title image creates: the title's `CreateThread` is
 //!     this module's, which creates it suspended and binds it ([`CreateThread`]);
 //!   - the layer's threads that run title code (the task queues' workers,
 //!     delayed deliveries and completions, input callbacks, suspend
 //!     routines) as each starts ([`title_thread`]);
-//!   - the layer's frame threads as each starts (`larp_gpu::on_frame_thread`).
+//!   - the layer's frame threads as each starts (`larp_gpu::on_frame_thread`);
+//!   - bulk background streaming/detile workers onto the secondary L3 domain
+//!     on multi-CCD hosts ([`background_thread`] /
+//!     `larp_core::topology::bind_background_thread`).
 //!
 //!   A mask a title image gives a thread with `SetThreadAffinityMask` (the
 //!   video library's, for its own threads: one console processor) is not
@@ -60,6 +67,10 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Mutex, OnceLock};
 
+use larp_core::topology::{
+    CONSOLE_PROCESSORS, CoresMode as Mode, NoCores, classed_cores, listed,
+};
+
 use crate::modules::files::host;
 use crate::{HleModule, hle_export};
 
@@ -70,22 +81,6 @@ pub struct GroupAffinity {
     mask: usize,
     group: u16,
     reserved: [u16; 3],
-}
-
-/// Processors the console gives a title, numbered from 0.
-const CONSOLE_PROCESSORS: usize = 14;
-
-/// Why the host has no core for each console processor.
-#[derive(Clone, Copy)]
-enum NoCores {
-    /// The host would not describe its cores.
-    NotTold,
-    /// Its processors are in more than one group: a thread's mask names
-    /// processors of one group only.
-    Groups,
-    /// It has this many cores of its fastest kind, fewer than the console
-    /// has processors.
-    Few(usize),
 }
 
 /// The host's cores of its fastest kind in the host's order, as the mask of
@@ -116,156 +111,21 @@ fn cores() -> &'static Result<[u64; CONSOLE_PROCESSORS], NoCores> {
     })
 }
 
-/// `RelationProcessorCore`.
-const CORE: u32 = 0;
-/// `RelationCache`.
-const CACHE: u32 = 2;
-
-/// The host's description of itself by `relation`
-/// (`GetLogicalProcessorInformationEx`): of each entry, its bytes.
-fn described(relation: u32) -> Option<Vec<Vec<u8>>> {
-    let describe = host!("kernel32.dll", "GetLogicalProcessorInformationEx": extern "system" fn(u32, *mut u8, *mut u32) -> i32);
-    let mut len = 0u32;
-    describe(relation, std::ptr::null_mut(), &mut len);
-    // (In 8-byte words: the entries hold 8-byte masks.)
-    let mut words = vec![0u64; (len as usize).div_ceil(8)];
-    if len == 0 || describe(relation, words.as_mut_ptr().cast(), &mut len) == 0 {
-        return None;
-    }
-    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).take(len as usize).collect();
-    let mut entries = Vec::new();
-    let mut at = 0;
-    while at + 8 <= bytes.len() {
-        let size = word(&bytes, at + 4, 4) as usize;
-        if size < 8 || at + size > bytes.len() {
-            return None;
-        }
-        if word(&bytes, at, 4) as u32 == relation {
-            entries.push(bytes[at..at + size].to_vec());
-        }
-        at += size;
-    }
-    Some(entries)
-}
-
-/// The `n` bytes of `bytes` at `at` as a number.
-fn word(bytes: &[u8], at: usize, n: usize) -> u64 {
-    bytes[at..at + n].iter().rev().fold(0u64, |v, &b| v << 8 | u64::from(b))
-}
-
-/// The host's cores: of each, its efficiency class and its processors.
-fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
-    /// A `SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX` of a core with one group:
-    /// relationship and size, flags, efficiency class, 20 reserved bytes,
-    /// the group count at 30, the group's mask at 32 and its number at 40.
-    const ENTRY: usize = 48;
-    let mut found = Vec::new();
-    for entry in described(CORE).ok_or(NoCores::NotTold)? {
-        if entry.len() < ENTRY {
-            return Err(NoCores::NotTold);
-        }
-        if word(&entry, 30, 2) != 1 || word(&entry, 40, 2) != 0 {
-            return Err(NoCores::Groups);
-        }
-        found.push((entry[9], word(&entry, 32, 8)));
-    }
-    Ok(found)
-}
-
-/// The processors under the largest L3 cache(s), restricted to the fastest core class.
-///
-/// On symmetric multi-CCD CPUs, equally sized L3 domains would otherwise be
-/// unioned and disable `fast` placement. Pick the lowest-numbered domain only
-/// when it can provide all console processors; otherwise preserve the union.
-fn largest_cache_mask(caches: &[(u64, u64)], fast: u64) -> u64 {
-    let largest = caches
-        .iter()
-        .filter(|(_, mask)| *mask & fast != 0)
-        .map(|(size, _)| *size)
-        .max();
-    let Some(largest) = largest else {
-        return 0;
-    };
-    let mut masks: Vec<u64> = caches
-        .iter()
-        .filter(|(size, mask)| *size == largest && *mask & fast != 0)
-        .map(|(_, mask)| *mask & fast)
-        .collect();
-    masks.sort_unstable();
-    masks.dedup();
-    masks.sort_unstable_by_key(|mask| mask.trailing_zeros());
-    if masks.len() > 1
-        && let Some(mask) = masks
-            .iter()
-            .copied()
-            .find(|mask| mask.count_ones() >= CONSOLE_PROCESSORS as u32)
-    {
-        return mask;
-    }
-    masks.into_iter().fold(0, |all, mask| all | mask)
-}
-
-/// The host's better cores, as a mask of their processors: of its cores of
-/// the fastest class, those under the largest third-level cache where cache
-/// sizes differ, or one sufficiently large domain when equal-sized L3 caches
-/// span multiple CCDs; otherwise all of that class. `None` where the host
-/// does not describe its cores or has several processor groups.
-fn better() -> Option<u64> {
-    /// A cache's entry: its level at 8, its size at 12, its processors'
-    /// mask at 40 and their group at 48.
-    const ENTRY: usize = 56;
-    let cores = classed_cores().ok()?;
-    let fastest = cores.iter().map(|core| core.0).max()?;
-    let fast = cores.iter().filter(|core| core.0 == fastest).fold(0, |all, core| all | core.1);
-    // (size, the processors under it) of each third-level cache over them.
-    let caches: Vec<(u64, u64)> = described(CACHE)
-        .unwrap_or_default()
-        .iter()
-        .filter(|entry| entry.len() >= ENTRY && entry[8] == 3 && word(entry, 48, 2) == 0)
-        .map(|entry| (word(entry, 12, 4), word(entry, 40, 8)))
-        .filter(|cache| cache.1 & fast != 0)
-        .collect();
-    let under = largest_cache_mask(&caches, fast);
-    Some(if under & fast != 0 { under & fast } else { fast })
-}
-
-/// What `LARP_CORES` asks for (the module's text).
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Mode {
-    Fast,
-    Title,
-    Free,
-}
-
-/// The mode, read when first asked ([`start`]).
+/// The `LARP_CORES` mode, read once and shared with `larp_core::topology`.
 fn mode() -> Mode {
-    static MODE: OnceLock<Mode> = OnceLock::new();
-    *MODE.get_or_init(|| {
-        let mode = parse_mode(std::env::var_os("LARP_CORES").as_deref());
-        if mode == Mode::Free {
-            tracing::info!("thread placement: LARP_CORES=free; nothing is bound");
-        }
-        mode
-    })
-}
-
-/// `LARP_CORES` (`fast`, `title` or `free`), as [`larp_core::switch::word`]
-/// reads it: anything else is [`Mode::Fast`].
-fn parse_mode(value: Option<&std::ffi::OsStr>) -> Mode {
-    match larp_core::switch::word_in("LARP_CORES", value, &["fast", "title", "free"]) {
-        Some("title") => Mode::Title,
-        Some("free") => Mode::Free,
-        _ => Mode::Fast,
-    }
+    larp_core::topology::cores_mode()
 }
 
 /// Reads the mode and, in [`Mode::Fast`], which processors threads are
 /// bound to, and has the layer's frame threads bound as they start. Called
 /// once, before any title code runs.
 pub fn start() {
-    if bound_to().is_some() {
+    let masks = larp_core::topology::masks();
+    if masks.primary.is_some() {
         larp_gpu::on_frame_thread(frame_thread);
-        #[cfg(feature = "diagnostics")]
+    }
+    #[cfg(feature = "diagnostics")]
+    if masks.primary.is_some() || masks.background.is_some() {
         larp_gpu::on_report(report);
     }
 }
@@ -275,39 +135,7 @@ pub fn start() {
 /// within the process's processors, where they are fewer than those;
 /// otherwise none, and nothing is bound.
 fn bound_to() -> Option<usize> {
-    static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
-}
-
-fn chosen() -> Option<usize> {
-    let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
-    let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
-    let (mut allowed, mut system) = (0usize, 0usize);
-    if get(process, &mut allowed, &mut system) == 0 {
-        tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
-        return None;
-    }
-    let Some(better) = better() else {
-        tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
-        return None;
-    };
-    // (Inside what the process was started with.)
-    let wanted = better & allowed as u64;
-    if wanted == 0 || wanted == allowed as u64 {
-        tracing::info!(
-            processors = listed(allowed as u64),
-            "thread placement: the host's cores are all alike to the process; nothing is bound"
-        );
-        return None;
-    }
-    tracing::info!(
-        bound = listed(wanted),
-        free = listed(allowed as u64),
-        "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
-         as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, the host \
-         libraries' threads) runs on all of the process's processors"
-    );
-    Some(wanted as usize)
+    larp_core::topology::masks().primary
 }
 
 /// Whose a bound thread is.
@@ -353,22 +181,37 @@ fn frame_thread() {
     bind(current_thread(), Side::Layer);
 }
 
+/// Binds the calling bulk background worker thread (e.g. DirectStorage
+/// decompression) to the secondary L3 cache domain on multi-CCD hosts,
+/// keeping bulk streaming off the primary CCD's cache. No-op on single-CCD
+/// hosts or when `LARP_CORES` disables fast placement.
+pub fn background_thread() {
+    larp_core::topology::bind_background_thread();
+}
+
 /// The report's line, when threads were bound since the last one.
 #[cfg(feature = "diagnostics")]
 fn report() {
-    static SAID: Mutex<[u64; 3]> = Mutex::new([0; 3]);
-    let now: [u64; 3] = std::array::from_fn(|i| BOUND_THREADS[i].load(Relaxed));
+    static SAID: Mutex<[u64; 4]> = Mutex::new([0; 4]);
+    let (bg_bound, bg_refused) = larp_core::topology::background_counts();
+    let now = [
+        BOUND_THREADS[0].load(Relaxed),
+        BOUND_THREADS[1].load(Relaxed),
+        bg_bound,
+        BOUND_THREADS[2].load(Relaxed) + bg_refused,
+    ];
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if *said == now {
         return;
     }
     *said = now;
     tracing::debug!(
-        "thread placement: bound to the better cores so far: {} title threads, {} of the layer's frame threads; \
-         {} binds refused",
+        "thread placement: bound so far: {} title threads, {} frame threads (primary), \
+         {} background workers (secondary CCD); {} binds refused",
         now[0],
         now[1],
-        now[2]
+        now[2],
+        now[3]
     );
 }
 
@@ -456,24 +299,6 @@ fn host_cores() -> Result<[u64; CONSOLE_PROCESSORS], NoCores> {
         return Err(NoCores::Few(masks.len()));
     }
     Ok(std::array::from_fn(|k| masks[k]))
-}
-
-/// The processors of `mask` as text: "8-12", "0-7, 13".
-fn listed(mask: u64) -> String {
-    let mut out: Vec<String> = Vec::new();
-    let mut n = 0;
-    while n < 64 {
-        if mask >> n & 1 == 0 {
-            n += 1;
-            continue;
-        }
-        let first = n;
-        while n < 64 && mask >> n & 1 == 1 {
-            n += 1;
-        }
-        out.push(if n - 1 == first { format!("{first}") } else { format!("{first}-{}", n - 1) });
-    }
-    out.join(", ")
 }
 
 /// What the layer does with a mask the title places a thread with, in
@@ -573,10 +398,8 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        CONSOLE_PROCESSORS, CREATE_SUSPENDED, Mode, largest_cache_mask, parse_mode,
-        resume_created_thread,
-    };
+    use super::{CONSOLE_PROCESSORS, CREATE_SUSPENDED, Mode, resume_created_thread};
+    use larp_core::topology::{largest_cache_mask, parse_cores_mode as parse_mode};
     use std::ffi::c_void;
     use std::ffi::OsStr;
 

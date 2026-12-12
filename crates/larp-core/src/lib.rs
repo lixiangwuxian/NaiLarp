@@ -5,6 +5,7 @@
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
 //! * [`runinfo`]: facts about the run that the log's summaries repeat.
+//! * [`topology`]: host CPU topology and primary/secondary-CCD affinity masks.
 
 pub mod config;
 pub mod i18n;
@@ -13,6 +14,7 @@ pub mod pad;
 pub mod policy;
 pub mod runinfo;
 pub mod switch;
+pub mod topology;
 
 pub use config::Config;
 pub use policy::{PolicyError, ensure_outside_repo};
