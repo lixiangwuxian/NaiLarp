@@ -14603,11 +14603,12 @@ impl HostList {
         // them (checked above).
         unsafe {
             // What shaders of this list wrote to `shadow.buffer`, first:
-            // `owned_title_buffer` uses the Enhanced Barriers model (`list7.Barrier`),
-            // while legacy `!owned()` buffers (`pieces`, `mirrored`, `fed`, `uploaded`)
-            // stay on legacy `ResourceBarrier` (combined with legacy `buffer`'s
-            // transition when `*readable`).
-            if shadow.owned() {
+            // `owned_title_buffer` (`shadow.owned() && !shadow.pieces_buffer()`)
+            // uses the Enhanced Barriers model (`list7.Barrier`), while legacy
+            // buffers (`pieces`, `mirrored`, `fed`, `uploaded`) stay on legacy
+            // `ResourceBarrier` (combined with legacy `buffer`'s transition when
+            // `*readable`).
+            if shadow.owned() && !shadow.pieces_buffer() {
                 let shadow_barrier = uav_to_buffer_barrier(
                     &shadow.buffer,
                     D3D12_BARRIER_SYNC_COPY,
