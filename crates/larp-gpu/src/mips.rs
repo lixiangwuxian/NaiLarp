@@ -1587,7 +1587,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
     if !kept.is_empty() {
         match &r.shown {
             Some((_, old_shape, old)) => {
-                whole &= r.shown_whole && !old.unmade();
+                whole &= r.shown_whole && old.made().is_some();
                 let mut subresources = Vec::new();
                 let mut lacking = 0;
                 #[cfg(feature = "diagnostics")]
