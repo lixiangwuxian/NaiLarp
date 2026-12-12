@@ -4458,9 +4458,13 @@ impl State {
             count.fetch_add(n, Ordering::Relaxed);
         }
         // Whether the device was there before the pass: a view that removes
-        // it is named below.
+        // it is named below (diagnostics only, avoids GetDeviceRemovedReason COM
+        // calls on the hot recording pass).
+        #[cfg(feature = "diagnostics")]
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        #[cfg(feature = "diagnostics")]
         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+        #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
         for (n, &index) in slots.iter().enumerate() {
             // For a slot of the sweep's share: whether the title wrote it
             // since the pass began, and the counts now. Taken before the
@@ -4472,7 +4476,8 @@ impl State {
             let view = handle.and_then(|handle| host.mirror(index, handle, true));
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
-                    // Every 64 views while the device lives (a cheap query).
+                    // Every 64 views while the device lives (diagnostics).
+                    #[cfg(feature = "diagnostics")]
                     if alive
                         && n % 64 == 63
                         && let Some(why) = crate::descriptor::host::device_removed()

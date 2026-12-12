@@ -567,7 +567,7 @@ impl DynamicSlots {
     /// and returns `(freed_count, old_resources)`. Each slot's `kept` entry is
     /// emptied BEFORE its taken bit is cleared with `Release`, so no new taker
     /// can claim the slot and store a new resource before the old one is taken.
-    fn give_back<T>(&self, kept: &[Mutex<Option<T>>], base: u32, at: u32, n: u32) -> (u32, Vec<T>) {
+    fn give_back<T>(&self, kept: &[KeptSlot<T>], base: u32, at: u32, n: u32) -> (u32, Vec<T>) {
         use std::sync::atomic::Ordering::{Acquire, Release};
         if n == 0 || at >= self.dynamic {
             return (0, Vec::new());
@@ -593,7 +593,7 @@ impl DynamicSlots {
                 let slot = (w as u32) * 64 + b;
                 let index = (base as usize).saturating_add(slot as usize);
                 if let Some(k) = kept.get(index)
-                    && let Some(resource) = k.lock().unwrap_or_else(|e| e.into_inner()).take()
+                    && let Some(resource) = k.take()
                 {
                     old.push(resource);
                 }
@@ -606,6 +606,64 @@ impl DynamicSlots {
             self.bump_release_epoch();
         }
         (count, old)
+    }
+}
+
+/// Per-slot kept resource with an atomic occupancy mirror (`has`) updated
+/// inside the slot mutex with `Release` and checked lock-free with `Acquire`
+/// so returning slots (`slotfree::send` -> `HostHeap::keeps`) and empty
+/// dynamic-slot releases skip locking `slot`.
+struct KeptSlot<T> {
+    has: std::sync::atomic::AtomicBool,
+    slot: Mutex<Option<T>>,
+}
+
+impl<T> KeptSlot<T> {
+    fn new(value: Option<T>) -> Self {
+        Self {
+            has: std::sync::atomic::AtomicBool::new(value.is_some()),
+            slot: Mutex::new(value),
+        }
+    }
+
+    #[inline]
+    fn is_some(&self) -> bool {
+        self.has.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<T>> {
+        self.slot.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn replace(&self, value: Option<T>) -> Option<T> {
+        let has = value.is_some();
+        let mut guard = self.lock();
+        let old = std::mem::replace(&mut *guard, value);
+        self.has.store(has, std::sync::atomic::Ordering::Release);
+        old
+    }
+
+    fn take(&self) -> Option<T> {
+        if !self.is_some() {
+            return None;
+        }
+        let mut guard = self.lock();
+        let old = guard.take();
+        self.has.store(false, std::sync::atomic::Ordering::Release);
+        old
+    }
+}
+
+impl KeptSlot<ID3D12Resource> {
+    fn replace_if_different(&self, resource: &ID3D12Resource) -> Option<ID3D12Resource> {
+        use windows::core::Interface;
+        let mut guard = self.lock();
+        if guard.as_ref().is_some_and(|k| k.as_raw() == resource.as_raw()) {
+            return None;
+        }
+        let old = guard.replace(resource.clone());
+        self.has.store(true, std::sync::atomic::Ordering::Release);
+        old
     }
 }
 
@@ -642,7 +700,7 @@ pub(crate) struct HostHeap {
     /// index heaps directly, so a slot the title has not rewritten since it
     /// released the resource may still be read, and a freed host resource
     /// read there is a GPU page fault (the console reads stale memory).
-    kept: Vec<Mutex<Option<ID3D12Resource>>>,
+    kept: Vec<KeptSlot<ID3D12Resource>>,
     /// Lock-free bitmap allocator for dynamic slots `[0, dynamic)`.
     dynamic_slots: DynamicSlots,
     /// View heaps: the bytes per element of the buffer view at each title
@@ -714,6 +772,7 @@ pub(crate) static REFUSED_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomi
 /// Whether the host device is gone, and why (the first time it is asked
 /// after that): for passes that make many views, to name the one that did
 /// it.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn device_removed() -> Option<String> {
     let host = host()?;
     // SAFETY: a plain query.
@@ -1106,7 +1165,7 @@ impl HostHeap {
                     })
                 })
                 .collect(),
-            kept: (0..slots_end).map(|_| Mutex::new(None)).collect(),
+            kept: (0..slots_end).map(|_| KeptSlot::new(None)).collect(),
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
@@ -1753,7 +1812,7 @@ impl HostHeap {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let shows = self.kept.get(index as usize).is_some_and(|k| {
-            k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| kept.as_raw() == texture.as_raw())
+            k.is_some() && k.lock().as_ref().is_some_and(|kept| kept.as_raw() == texture.as_raw())
         });
         if !shows {
             return false;
@@ -1773,8 +1832,10 @@ impl HostHeap {
     }
 
     /// Whether title slot `index` holds a host resource for what it shows.
+    /// Lock-free atomic fast path (`Acquire` paired with `Release` updates inside
+    /// `KeptSlot::slot`).
     pub(crate) fn keeps(&self, index: u32) -> bool {
-        self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())
+        self.kept.get(index as usize).is_some_and(KeptSlot::is_some)
     }
 
     /// Runs `f`, a write of a slot's record, under the lock every making
@@ -2021,7 +2082,7 @@ impl HostHeap {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
         }
         if let Some(slot) = self.kept.get(index as usize) {
-            let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), resource);
+            let old = slot.replace(resource);
             // A running submission may still read the old resource through
             // this slot.
             if let Some(old) = old {
@@ -2036,16 +2097,10 @@ impl HostHeap {
     /// retired for each is a count all recording threads write, and with a
     /// submission running a lock they share and an allocation.
     fn keep_shown(&self, index: u32, resource: &ID3D12Resource) {
-        use windows::core::Interface;
         #[cfg(feature = "diagnostics")]
         crate::host::shown_after_let_go(resource, index, "kept by the slot");
         if let Some(slot) = self.kept.get(index as usize) {
-            let mut kept = slot.lock().unwrap_or_else(|e| e.into_inner());
-            if kept.as_ref().is_some_and(|k| k.as_raw() == resource.as_raw()) {
-                return;
-            }
-            let old = kept.replace(resource.clone());
-            drop(kept);
+            let old = slot.replace_if_different(resource);
             // As in `keep`.
             if let Some(old) = old {
                 crate::host::retire(old);
@@ -2434,8 +2489,7 @@ impl HostHeap {
                         None => "a view that has ended".to_string(),
                     };
                     let showed = crate::slotfree::nulled(handle, buffer, what, || {
-                        let kept =
-                            self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some());
+                        let kept = self.kept.get(index as usize).is_some_and(KeptSlot::is_some);
                         let from = match view_at(was as u32, (was >> 32) as u32) {
                             _ if was == REMADE_AWAY => "a record that named another texture since".to_string(),
                             Some(View::Placed(buffer, resource, desc)) => {
@@ -2462,10 +2516,7 @@ impl HostHeap {
                     });
                     // The texture the slot lets go of with this null
                     // (`crate::host::let_go_at_null`).
-                    let kept = self
-                        .kept
-                        .get(index as usize)
-                        .and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).clone());
+                    let kept = self.kept.get(index as usize).and_then(|k| k.lock().clone());
                     if let (Some(showed), Some(texture)) = (showed, kept) {
                         crate::host::let_go_at_null(&texture, index, handle, &showed, || {
                             use windows::core::Interface;
@@ -2473,7 +2524,8 @@ impl HostHeap {
                             let mut n = 0;
                             for (i, k) in self.kept.iter().enumerate() {
                                 if i != index as usize
-                                    && k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|k| k.as_raw() == texture.as_raw())
+                                    && k.is_some()
+                                    && k.lock().as_ref().is_some_and(|k| k.as_raw() == texture.as_raw())
                                 {
                                     n += 1;
                                     if first.len() < 8 {
@@ -2695,7 +2747,7 @@ impl HostHeap {
     /// that is brought up to date for it).
     #[cfg(feature = "diagnostics")]
     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
-        let kept = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = self.kept.get(index as usize)?.lock();
         let shown = kept.as_ref()?;
         Some(windows::core::Interface::as_raw(shown) == windows::core::Interface::as_raw(buffer))
     }
@@ -2757,7 +2809,7 @@ impl HostHeap {
         let kept = self
             .kept
             .get(index as usize)
-            .and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| windows::core::Interface::as_raw(r) as usize))
+            .and_then(|k| k.lock().as_ref().map(|r| windows::core::Interface::as_raw(r) as usize))
             .unwrap_or(0);
         let title = handle.filter(|&h| h != 0).map_or(0, |h| {
             let [tag, i, generation] = super::read_record::<3>(h);
@@ -2805,7 +2857,7 @@ impl HostHeap {
                 .get(index as usize)
                 .map_or(0, |a| a.load(std::sync::atomic::Ordering::Relaxed))
         };
-        let kept = self.kept.get(index as usize).and_then(|k| k.lock().unwrap_or_else(|e| e.into_inner()).clone());
+        let kept = self.kept.get(index as usize).and_then(|k| k.lock().clone());
         let mut text = String::new();
         match &kept {
             None => text.push_str("NULL (holds no resource: reads zeros)"),
@@ -5942,7 +5994,7 @@ mod tests {
         use std::sync::{Arc, Barrier};
         const ROUNDS: usize = 20_000;
         let slots = Arc::new(DynamicSlots::new(1, 0));
-        let kept: Arc<Vec<Mutex<Option<usize>>>> = Arc::new(vec![Mutex::new(None)]);
+        let kept: Arc<Vec<KeptSlot<usize>>> = Arc::new(vec![KeptSlot::new(None)]);
         let barrier = Arc::new(Barrier::new(2));
         let releaser = {
             let (slots, kept, barrier) = (Arc::clone(&slots), Arc::clone(&kept), Arc::clone(&barrier));
@@ -5953,7 +6005,8 @@ mod tests {
                     if round == 0 {
                         assert_eq!(slots.take(1), Some(0));
                     }
-                    *kept[0].lock().unwrap() = Some(2 * round);
+                    kept[0].replace(Some(2 * round));
+                    assert!(kept[0].is_some());
                     barrier.wait();
                     let (count, old) = slots.give_back(&kept, 0, 0, 1);
                     assert_eq!(count, 1);
@@ -5975,10 +6028,11 @@ mod tests {
                 }
                 std::hint::spin_loop();
             }
-            let old = kept[0].lock().unwrap().replace(2 * round + 1);
+            let old = kept[0].replace(Some(2 * round + 1));
             assert_ne!(old, Some(2 * round + 1));
+            assert!(kept[0].is_some());
             barrier.wait();
-            if *kept[0].lock().unwrap() != Some(2 * round + 1) {
+            if *kept[0].lock() != Some(2 * round + 1) || !kept[0].is_some() {
                 lost += 1;
             }
             barrier.wait();
@@ -6001,16 +6055,20 @@ mod tests {
         assert_eq!(slots.take(1), Some(1));
         assert_eq!(slots.take(1), Some(2));
         assert_eq!(slots.take(1), Some(3));
-        let empty_kept: Vec<Mutex<Option<u32>>> = Vec::new();
+        let empty_kept: Vec<KeptSlot<u32>> = Vec::new();
         assert_eq!(slots.give_back(&empty_kept, 0, 1, 1), (1, Vec::new()));
 
-        let kept: Vec<Mutex<Option<u32>>> = (0..6).map(|i| Mutex::new(Some(i))).collect();
+        let kept: Vec<KeptSlot<u32>> = (0..6).map(|i| KeptSlot::new(Some(i))).collect();
         let (count, old) = slots.give_back(&kept, 2, 0, 3);
         assert_eq!((count, old), (2, vec![2, 4]));
-        assert_eq!(*kept[3].lock().unwrap(), Some(3), "a free slot keeps what it had");
+        assert!(!kept[2].is_some());
+        assert!(!kept[4].is_some());
+        assert!(kept[3].is_some());
+        assert_eq!(*kept[3].lock(), Some(3), "a free slot keeps what it had");
         assert_eq!(slots.free_count(), 3);
         let (count, old) = slots.give_back(&kept, 2, 3, u32::MAX);
         assert_eq!((count, old), (1, vec![5]));
+        assert!(!kept[5].is_some());
         assert_eq!(slots.free_count(), 4);
         let (count, old) = slots.give_back(&kept, 2, 9, 1);
         assert_eq!((count, old), (0, Vec::new()));
@@ -6103,7 +6161,7 @@ mod tests {
         const FIXED: u32 = 2;
         let slots = DynamicSlots::new(TOTAL, FIXED);
         let owners: Vec<AtomicU8> = (0..TOTAL).map(|_| AtomicU8::new(0)).collect();
-        let empty_kept: Vec<Mutex<Option<u32>>> = Vec::new();
+        let empty_kept: Vec<KeptSlot<u32>> = Vec::new();
 
         // Cross-word allocation > 64 (like `memory.rs`'s 1024-slot run).
         let big = slots.take(130).expect("130-slot cross-word run");
@@ -6151,7 +6209,7 @@ mod tests {
     #[test]
     fn dynamic_slots_too_long_recovers_after_release() {
         let slots = DynamicSlots::new(64, 0);
-        let empty_kept: Vec<Mutex<Option<u32>>> = Vec::new();
+        let empty_kept: Vec<KeptSlot<u32>> = Vec::new();
         // Fragment into alternating 8-taken, 8-free blocks so no 16-slot run exists.
         let mut held = Vec::new();
         for _ in 0..8 {
@@ -6452,5 +6510,50 @@ mod tests {
         // Only dropping the final handle releases the backing buffer.
         drop(stage_side);
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn kept_slot_atomic_has_matches_mutex_under_concurrency() {
+        use std::sync::{Arc, Barrier};
+        let slot = Arc::new(KeptSlot::new(None::<u64>));
+        assert!(!slot.is_some());
+        assert_eq!(slot.take(), None);
+
+        // Concurrent writers racing `replace(Some)` / `replace(None)` / `take()`
+        // must never leave `has` disagreeing with `*slot.lock()` after quiescence.
+        const ROUNDS: usize = 5_000;
+        let barrier = Arc::new(Barrier::new(3));
+        std::thread::scope(|s| {
+            for tid in 0..2u64 {
+                let slot = Arc::clone(&slot);
+                let barrier = Arc::clone(&barrier);
+                s.spawn(move || {
+                    for r in 0..ROUNDS {
+                        barrier.wait();
+                        let v = (tid << 32) | r as u64;
+                        if (r + tid as usize) % 2 == 0 {
+                            let _ = slot.replace(Some(v));
+                        } else {
+                            let _ = slot.replace(None);
+                        }
+                        barrier.wait();
+                        barrier.wait();
+                    }
+                });
+            }
+            for _ in 0..ROUNDS {
+                barrier.wait();
+                barrier.wait();
+                // Quiescent check: atomic `is_some()` must strictly equal `lock().is_some()`.
+                let atomic_has = slot.is_some();
+                let locked_has = slot.lock().is_some();
+                assert_eq!(atomic_has, locked_has, "KeptSlot atomic mirror diverged from mutex state");
+                if atomic_has {
+                    assert!(slot.take().is_some());
+                    assert!(!slot.is_some());
+                }
+                barrier.wait();
+            }
+        });
     }
 }

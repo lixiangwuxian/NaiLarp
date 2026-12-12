@@ -530,11 +530,22 @@ fn retire_all(ended: impl IntoIterator<Item = Ended>) {
     let_go(ready);
 }
 
+/// Whether `ready` should be offloaded to the async reaper thread instead of
+/// dropping inline on the recording/submitting thread. Offloads bursts of
+/// `>= REAPED_FROM` items OR any `Ended::Set` holding `>= REAPED_SET_SLOTS_FROM`
+/// slots (whose `Drop` runs per-slot `null_for` + `write_shift` + `heap.free`).
+fn should_reap_async(ready: &[Ended]) -> bool {
+    ready.len() >= REAPED_FROM
+        || ready
+            .iter()
+            .any(|e| matches!(e, Ended::Set(inner) if inner.slots.len() >= REAPED_SET_SLOTS_FROM))
+}
+
 /// Lets go the ended views and sets no live list can find any more: a
-/// burst (a sweep's, #889: 65,537 waited at once) on the releasing thread,
-/// not on the thread that records or submits.
+/// burst (a sweep's, #889: 65,537 waited at once) or a non-trivial frame set
+/// on the releasing thread, not on the thread that records or submits.
 fn let_go(ready: Vec<Ended>) {
-    if ready.len() >= REAPED_FROM {
+    if should_reap_async(&ready) {
         crate::host::reap_now(0, ready);
     } else {
         drop(ready);
@@ -543,6 +554,9 @@ fn let_go(ready: Vec<Ended>) {
 
 /// From this many at once the ended are released by the reaper ([`let_go`]).
 const REAPED_FROM: usize = 32;
+
+/// Minimum slot count in a single `Ended::Set` that triggers async reaping.
+const REAPED_SET_SLOTS_FROM: usize = 16;
 
 /// Ended views and sets waiting past which [`retire`] says so once.
 const WAITING_MOST: usize = 1 << 16;
@@ -3206,5 +3220,27 @@ mod tests {
         );
         assert_eq!(retired.len(), 1);
         assert!(table.made(0).unwrap().kept.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn should_reap_async_triggers_on_large_frame_set_or_item_burst() {
+        let make_set = |n: usize| {
+            Ended::Set(SetInner {
+                slots: (0..n as u32).collect(),
+                resources: Vec::new(),
+                framed: Vec::new(),
+            })
+        };
+
+        assert!(!should_reap_async(&[]));
+        // Small set (< 16 slots) stays inline.
+        let small = vec![make_set(15)];
+        assert!(!should_reap_async(&small));
+        // Single set with >= 16 slots offloads to async reaper even when ready.len() == 1.
+        let big = vec![make_set(16)];
+        assert!(should_reap_async(&big));
+        // Burst of >= 32 small sets offloads to async reaper.
+        let burst: Vec<Ended> = (0..REAPED_FROM).map(|_| make_set(1)).collect();
+        assert!(should_reap_async(&burst));
     }
 }
