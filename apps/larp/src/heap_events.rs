@@ -201,8 +201,9 @@ mod tests {
     #[test]
     fn setters_done_waits_only_for_matching_material() {
         use std::sync::{
-            Arc, Barrier,
+            Arc,
             atomic::{AtomicBool, Ordering},
+            mpsc,
         };
 
         let _guard = SETTING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -211,21 +212,34 @@ mod tests {
 
         let setting = super::Setting::new(MAT_A);
         assert!(super::bind_sees_setting());
-        // Non-matching material returns immediately without waiting for MAT_A.
-        super::setters_done(MAT_B);
-
-        let announced = Arc::new(AtomicBool::new(false));
-        let entered = Arc::new(Barrier::new(2));
-        let b_announced = Arc::clone(&announced);
-        let b_entered = Arc::clone(&entered);
-
-        let binder = std::thread::spawn(move || {
-            b_entered.wait();
-            super::setters_done(MAT_A);
-            b_announced.load(Ordering::Acquire)
+        // Non-matching material returns immediately without entering the wait path.
+        super::setters_done_with(MAT_B, || {
+            panic!("setters_done(MAT_B) must not enter the wait path while only MAT_A is in flight");
         });
 
-        entered.wait();
+        let announced = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let b_announced = Arc::clone(&announced);
+        let b_done = Arc::clone(&done);
+
+        let binder = std::thread::spawn(move || {
+            super::setters_done_with(MAT_A, move || {
+                waiting_tx.send(()).unwrap();
+            });
+            let saw = b_announced.load(Ordering::Acquire);
+            b_done.store(true, Ordering::Release);
+            saw
+        });
+
+        // Wait until `binder` has matched `MAT_A` under `SETTERS.materials` and entered the wait path.
+        waiting_rx
+            .recv()
+            .expect("setters_done(MAT_A) must enter the wait path while Setting(MAT_A) is active");
+        assert!(
+            !done.load(Ordering::Acquire),
+            "setters_done(MAT_A) must stay blocked until Setting(MAT_A) drops"
+        );
         announced.store(true, Ordering::Release);
         drop(setting);
 
@@ -233,6 +247,7 @@ mod tests {
             binder.join().unwrap(),
             "setters_done(MAT_A) must not return before Setting(MAT_A) finishes and drops"
         );
+        assert!(done.load(Ordering::Acquire));
         assert!(!super::bind_sees_setting());
     }
 
@@ -1109,12 +1124,18 @@ impl Drop for Setting {
 /// At the end of a bind of `material`, with a setter in flight somewhere:
 /// waits until no setter of `material` is (its announcement is queued).
 fn setters_done(material: usize) {
+    setters_done_with(material, || {});
+}
+
+#[inline]
+fn setters_done_with(material: usize, on_wait: impl FnOnce()) {
     seen(BIND_WHILE_SETTING, 1);
     let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
     if !materials.contains(&material) {
         return;
     }
     seen(BIND_WAITED, 1);
+    on_wait();
     while materials.contains(&material) {
         materials = SETTERS.done.wait(materials).unwrap_or_else(PoisonError::into_inner);
     }

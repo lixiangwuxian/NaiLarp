@@ -188,7 +188,7 @@ pub fn select_masks(
 mod os {
     use std::ffi::c_void;
 
-    use super::{NoCores, listed};
+    use super::NoCores;
 
     /// `RelationProcessorCore`.
     const CORE: u32 = 0;
@@ -298,24 +298,11 @@ mod os {
         (ok != 0).then_some(allowed as u64)
     }
 
-    /// Binds the calling thread to `mask`; logs once if refused.
-    pub(super) fn bind_current_thread(
-        mask: usize,
-        bound_counter: &std::sync::atomic::AtomicU64,
-        refused_counter: &std::sync::atomic::AtomicU64,
-    ) {
+    /// Sets the calling thread's affinity to `mask`; returns `true` if Windows accepted it.
+    pub(super) fn set_current_thread_affinity(mask: usize) -> bool {
         // SAFETY: `GetCurrentThread()` returns a valid pseudo-handle and `mask`
         // is a non-empty subset of the process affinity mask.
-        let prev = unsafe { SetThreadAffinityMask(GetCurrentThread(), mask) };
-        if prev != 0 {
-            bound_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        } else if refused_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
-            tracing::warn!(
-                error = %std::io::Error::last_os_error(),
-                background = listed(mask as u64),
-                "thread placement: the host refused to bind a background thread; it runs on all of the process's processors"
-            );
-        }
+        unsafe { SetThreadAffinityMask(GetCurrentThread(), mask) != 0 }
     }
 }
 
@@ -335,11 +322,8 @@ mod os {
         None
     }
 
-    pub(super) fn bind_current_thread(
-        _mask: usize,
-        _bound_counter: &std::sync::atomic::AtomicU64,
-        _refused_counter: &std::sync::atomic::AtomicU64,
-    ) {
+    pub(super) fn set_current_thread_affinity(_mask: usize) -> bool {
+        false
     }
 }
 
@@ -404,19 +388,47 @@ pub fn masks() -> PlacementMasks {
 /// Background threads bound to the secondary L3 domain, and binds the host refused.
 static BACKGROUND_THREADS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Applies `mask` via `set_affinity`, updating counters and logging once on refusal.
+fn bind_mask_with(
+    mask: usize,
+    bound_counter: &AtomicU64,
+    refused_counter: &AtomicU64,
+    set_affinity: impl FnOnce(usize) -> bool,
+) -> bool {
+    if set_affinity(mask) {
+        bound_counter.fetch_add(1, Relaxed);
+        true
+    } else {
+        if refused_counter.fetch_add(1, Relaxed) == 0 {
+            tracing::warn!(
+                error = %std::io::Error::last_os_error(),
+                background = listed(mask as u64),
+                "thread placement: the host refused to bind a background thread; it runs on all of the process's processors"
+            );
+        }
+        false
+    }
+}
+
 /// Binds the calling background worker thread (storage decompression, texture
 /// detiling) to the secondary CCD / non-primary L3 cache domain on multi-CCD
 /// hosts.
 ///
-/// Returns `true` when secondary-CCD offload is active for this process so
-/// callers know not to fall back to primary-CCD placement, and `false` on
-/// single-CCD / single-L3 hosts or when `LARP_CORES` disables fast placement.
+/// Returns `true` only when a secondary-CCD affinity mask was actually applied
+/// to the calling thread, and `false` otherwise (single-CCD / single-L3 hosts,
+/// `LARP_CORES` disabling fast placement, non-Windows targets, or when the OS
+/// refuses `SetThreadAffinityMask`, allowing callers like `texevents` to fall
+/// back cleanly to frame-thread placement).
 pub fn bind_background_thread() -> bool {
     let Some(mask) = masks().background else {
         return false;
     };
-    os::bind_current_thread(mask, &BACKGROUND_THREADS[0], &BACKGROUND_THREADS[1]);
-    true
+    bind_mask_with(
+        mask,
+        &BACKGROUND_THREADS[0],
+        &BACKGROUND_THREADS[1],
+        os::set_current_thread_affinity,
+    )
 }
 
 /// `(bound, refused)` counts for secondary-CCD background thread bindings.
@@ -663,6 +675,32 @@ mod tests {
         assert_eq!(listed(0xFFFF_0000), "16-31");
         assert_eq!(listed(0x20FF), "0-7, 13");
         assert_eq!(listed(0), "");
+    }
+
+    #[test]
+    fn bind_mask_with_reports_success_and_refusal_and_updates_counters() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+        let bound = AtomicU64::new(0);
+        let refused = AtomicU64::new(0);
+
+        let mut seen_mask = 0usize;
+        assert!(super::bind_mask_with(0xFFFF_0000, &bound, &refused, |m| {
+            seen_mask = m;
+            true
+        }));
+        assert_eq!(seen_mask, 0xFFFF_0000);
+        assert_eq!(bound.load(Relaxed), 1);
+        assert_eq!(refused.load(Relaxed), 0);
+
+        // Refused bind must return false so callers can fall back cleanly.
+        assert!(!super::bind_mask_with(0xFFFF_0000, &bound, &refused, |_| false));
+        assert_eq!(bound.load(Relaxed), 1);
+        assert_eq!(refused.load(Relaxed), 1);
+
+        assert!(!super::bind_mask_with(0xFFFF_0000, &bound, &refused, |_| false));
+        assert_eq!(bound.load(Relaxed), 1);
+        assert_eq!(refused.load(Relaxed), 2);
     }
 
     #[test]
