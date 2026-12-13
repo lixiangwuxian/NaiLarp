@@ -1028,7 +1028,10 @@ impl Module {
     /// rejecting signaling-NaN integer bit patterns into `f32`.
     fn const_bitcast(&mut self, v: V, from: Ty, to: Ty) -> Option<V> {
         let V::Const(c) = v else { return None };
-        let to_float = matches!(self.types.get(to.0 as usize)?, TypeDef::Float);
+        let to_ty = self.types.get(to.0 as usize)?;
+        let from_ty = self.types.get(from.0 as usize)?;
+        let to_float = matches!(to_ty, TypeDef::Float);
+        let to_half = matches!(to_ty, TypeDef::Half);
         match self.consts.get(c as usize)?.1 {
             Const::Int(bits) if to_float && self.int_bits(from) == Some(32) => {
                 let b32 = bits as u32;
@@ -1037,8 +1040,18 @@ impl Module {
                 }
                 Some(self.f32(b32))
             }
-            Const::Float(bits) if self.int_bits(to) == Some(32) => {
+            Const::Int(bits) if to_half && self.int_bits(from) == Some(16) => {
+                let b16 = (bits as u32) as u16;
+                if (b16 & 0x7e00) == 0x7c00 && (b16 & 0x01ff) != 0 {
+                    return None;
+                }
+                Some(self.f16(b16))
+            }
+            Const::Float(bits) if *from_ty == TypeDef::Float && self.int_bits(to) == Some(32) => {
                 Some(self.int_const(to, i64::from(bits as i32)))
+            }
+            Const::Float(bits) if *from_ty == TypeDef::Half && self.int_bits(to) == Some(16) => {
+                Some(self.int_const(to, i64::from(bits as i16)))
             }
             Const::Undef => Some(self.undef(to)),
             _ => None,
@@ -2033,6 +2046,77 @@ impl Module {
                             && self.type_of(z) == ty
                         {
                             return Some(z);
+                        }
+                        // Truncate to i16 peels off masked/packed high-half bits:
+                        // - `trunc(and(y, 0xffff)) -> trunc(y)`
+                        // - `trunc(or(shl(hi, 16), lo)) -> trunc(lo)`
+                        // - `trunc(lshr(or(shl(hi, 16), lo), 16)) -> trunc(hi)` when `lo <= 0xffff`
+                        if op == Cast::Trunc && to == 16 && self.int_bits(from) == Some(32) {
+                            let peel = match x {
+                                V::Inst(xi) => match self.insts[xi as usize].op {
+                                    Op::Bin(Bin::And, a, b) => {
+                                        if self.int_k(b).is_some_and(|(_, k)| (k as u32) & 0xFFFF == 0xFFFF) {
+                                            Some(a)
+                                        } else if self.int_k(a).is_some_and(|(_, k)| (k as u32) & 0xFFFF == 0xFFFF) {
+                                            Some(b)
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    Op::Bin(Bin::Or, a, b) => {
+                                        let is_shl16_or_more = |v: V| -> bool {
+                                            let V::Inst(si) = v else { return false };
+                                            matches!(
+                                                self.insts[si as usize].op,
+                                                Op::Bin(Bin::Shl, _, s)
+                                                    if self.int_k(s).is_some_and(|(_, k)| k >= 16 && k < 32)
+                                            )
+                                        };
+                                        if is_shl16_or_more(a) {
+                                            Some(b)
+                                        } else if is_shl16_or_more(b) {
+                                            Some(a)
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    Op::Bin(Bin::LShr, y, s)
+                                        if self.int_k(s) == Some((32, 16)) =>
+                                    {
+                                        if let V::Inst(yi) = y
+                                            && let Op::Bin(Bin::Or, a, b) = self.insts[yi as usize].op
+                                        {
+                                            let shl16 = |v: V| -> Option<V> {
+                                                let V::Inst(si) = v else { return None };
+                                                match self.insts[si as usize].op {
+                                                    Op::Bin(Bin::Shl, src, sh)
+                                                        if self.int_k(sh) == Some((32, 16)) =>
+                                                    {
+                                                        Some(src)
+                                                    }
+                                                    _ => None,
+                                                }
+                                            };
+                                            if let Some(hi) = shl16(a) && self.known_u32_max(b, 6) <= 0xFFFF {
+                                                Some(hi)
+                                            } else if let Some(hi) = shl16(b) && self.known_u32_max(a, 6) <= 0xFFFF {
+                                                Some(hi)
+                                            } else {
+                                                None
+                                            }
+                                        } else {
+                                            None
+                                        }
+                                    }
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            if let Some(src) = peel {
+                                self.insts[i as usize].op = Op::Cast(Cast::Trunc, src);
+                                *changed = true;
+                                return self.simplify(i, changed);
+                            }
                         }
                         None
                     }
@@ -5641,6 +5725,7 @@ impl Module {
                     || name.starts_with("dx.op.cbufferLoadLegacy.")
                     || name.starts_with("dx.op.bufferLoad.")
                     || name.starts_with("dx.op.loadInput.")
+                    || name.starts_with("dx.op.attributeAtVertex.")
                     || name.starts_with("dx.op.sample")
                     || name.starts_with("dx.op.textureLoad.")
                     || name.starts_with("dx.op.textureGather")
@@ -5722,23 +5807,34 @@ impl Module {
                         false
                     }
                     Op::Cast(Cast::ZExt, x) if !high_word => {
-                        // `zext i16 (bitcast half (fptrunc float %f to half) to i16) to i32`
+                        // `zext i16 (bitcast half (loadInput.f16 / attributeAtVertex.f16) to i16) to i32`
+                        // or `zext i16 (bitcast half (fptrunc float %f to half) to i16) to i32`.
                         if let V::Inst(j) = *x
                             && let Op::Cast(Cast::Bitcast, h_val) = m.insts[j as usize].op
                             && let V::Inst(k) = h_val
-                            && let Op::Cast(Cast::FpTrunc, f_val) = m.insts[k as usize].op
-                            && m.types[m.type_of(f_val).0 as usize] == TypeDef::Float
                         {
-                            let mut vis_lo = Vec::new();
-                            let mut vis_hi = Vec::new();
-                            let bounded = m
-                                .min_val_f32(f_val, 6, &mut vis_lo)
-                                .is_some_and(|lo| lo >= -65504.0)
-                                && m.max_val_f32(f_val, 6, &mut vis_hi)
-                                    .is_some_and(|hi| hi <= 65504.0);
-                            if bounded {
-                                deps.push(f_val);
-                                return true;
+                            match &m.insts[k as usize].op {
+                                Op::Call(f, _)
+                                    if is_dxil_resource_load(m.funcs[*f as usize].name.as_str()) =>
+                                {
+                                    return true;
+                                }
+                                Op::Cast(Cast::FpTrunc, f_val)
+                                    if m.types[m.type_of(*f_val).0 as usize] == TypeDef::Float =>
+                                {
+                                    let mut vis_lo = Vec::new();
+                                    let mut vis_hi = Vec::new();
+                                    let bounded = m
+                                        .min_val_f32(*f_val, 6, &mut vis_lo)
+                                        .is_some_and(|lo| lo >= -65504.0)
+                                        && m.max_val_f32(*f_val, 6, &mut vis_hi)
+                                            .is_some_and(|hi| hi <= 65504.0);
+                                    if bounded {
+                                        deps.push(*f_val);
+                                        return true;
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                         false
@@ -6322,6 +6418,20 @@ impl Module {
                     };
                     match &self.insts[u as usize].op {
                         Op::Cast(Cast::SiToFp | Cast::UiToFp, _) if is_f32 => {}
+                        Op::Cast(Cast::FpExt, x) if is_f32 => {
+                            let ok = match *x {
+                                V::Inst(hi) => match &self.insts[hi as usize].op {
+                                    Op::Call(f, _) => {
+                                        is_dxil_resource_load(self.funcs[*f as usize].name.as_str())
+                                    }
+                                    _ => false,
+                                },
+                                _ => false,
+                            };
+                            if !ok {
+                                seed = true;
+                            }
+                        }
                         Op::Cast(Cast::Bitcast, x) => track_edge(*x),
                         Op::Bin(Bin::Add | Bin::Sub | Bin::Mul, a, b) if is_f32 => {
                             track_edge(*a);
@@ -7946,25 +8056,33 @@ impl Module {
             if sites.is_empty() {
                 continue;
             }
-            // Pair with a single-use entry-block `bitcast` if present.
-            if sites.len() == 1
-                && sites[0].0 == 0
-                && sites[0].2 != u32::MAX
-                && matches!(
-                    self.insts[sites[0].2 as usize].op,
-                    Op::Cast(Cast::Bitcast, V::Inst(s)) if s == id
-                )
-            {
-                let bc = sites[0].2;
-                if !use_sites[bc as usize].is_empty() {
-                    is_sunk[id as usize] = true;
-                    is_sunk[bc as usize] = true;
-                    groups.push(vec![id, bc]);
-                    continue;
+            // Pair with up to 2 single-use entry-block pure cast wrappers
+            // (`bitcast`, `fpext`, `zext`), e.g. `loadInput.f16 -> bitcast i16 -> zext i32`
+            // or `loadInput.f16 -> fpext f32 -> bitcast i32`.
+            let mut chain = vec![id];
+            let mut cur = id;
+            for _ in 0..2 {
+                let csites = &use_sites[cur as usize];
+                if csites.len() == 1
+                    && csites[0].0 == 0
+                    && csites[0].2 != u32::MAX
+                    && matches!(
+                        self.insts[csites[0].2 as usize].op,
+                        Op::Cast(Cast::Bitcast | Cast::FpExt | Cast::ZExt, V::Inst(s)) if s == cur
+                    )
+                    && !use_sites[csites[0].2 as usize].is_empty()
+                {
+                    let next = csites[0].2;
+                    chain.push(next);
+                    cur = next;
+                } else {
+                    break;
                 }
             }
-            is_sunk[id as usize] = true;
-            groups.push(vec![id]);
+            for &cid in &chain {
+                is_sunk[cid as usize] = true;
+            }
+            groups.push(chain);
         }
         if groups.is_empty() {
             return false;

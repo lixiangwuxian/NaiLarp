@@ -6763,8 +6763,30 @@ impl<'a> Lower<'a> {
         self.load_any_input(id, col)
     }
 
-    /// An input element's channel as declared (16-bit ones as 32-bit floats).
+    /// A native `f16` input element's channel, loaded directly via `loadInput.f16`.
+    fn load_half_input(&mut self, id: usize, col: u8) -> V {
+        self.s.inputs[id].usage |= 1 << col;
+        self.s.flags |= flags::LOW_PRECISION_PRESENT | flags::NATIVE_16BIT_OPS;
+        let entry = self.s.entry;
+        let f16t = self.s.m.half();
+        let args = [
+            self.s.m.i32(id as u32),
+            self.s.m.i32(0),
+            self.s.m.i8(col),
+            self.s.m.undef(self.s.t.i32),
+        ];
+        self.s
+            .op(entry, "loadInput.f16", Attr::ReadNone, f16t, 4, &args)
+    }
+
+    /// An input element's channel as declared (native `f16` widened to f32 bits).
     fn load_any_input(&mut self, id: usize, col: u8) -> Val {
+        if self.s.inputs[id].comp == 8 {
+            let h = self.load_half_input(id, col);
+            let entry = self.s.entry;
+            let f = self.s.m.cast(entry, Cast::FpExt, h, self.s.t.f32);
+            return Val::I32(self.s.m.cast(entry, Cast::Bitcast, f, self.s.t.i32));
+        }
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
         let (int, bit) = (e.comp != 9, e.comp == 1);
@@ -16657,14 +16679,17 @@ impl<'a> Lower<'a> {
             }
             Some((pack2, packs)) => {
                 // 16-bit values: one in the low half of each dword, or two
-                // per dword (`packed_half`); the host's are 32-bit floats.
-                let half = |l: &mut Self, h: u8| -> Result<Option<V>, Why> {
-                    let src = if pack2 {
+                // per dword (`packed_half`); native SM 6.2 `f16` when
+                // `host_native_16bit()`, or widened `f32` fallback otherwise.
+                let half_src = |l: &Self, h: u8| -> Option<(u8, u8)> {
+                    if pack2 {
                         packed_half(&l.s.inputs, &packs, attribute.row, h)
                     } else {
                         h.is_multiple_of(2).then_some((attribute.row, h / 2))
-                    };
-                    match src {
+                    }
+                };
+                let half = |l: &mut Self, h: u8| -> Result<Option<V>, Why> {
+                    match half_src(l, h) {
                         Some((row, ch)) => total(l, row, ch).map(Some),
                         None => Ok(None),
                     }
@@ -16680,19 +16705,28 @@ impl<'a> Lower<'a> {
                     // omod, then clamp, before the one rounding to 16 bits (as
                     // `valu16_op` does); op_sel[3] picks the destination half and
                     // the other half is kept.
-                    let mut f = half(self, h)?.ok_or("a packed input half no element holds")?;
                     let Fields::Valu(v) = &inst.fields else {
                         unreachable!()
                     };
-                    if v.omod != 0 {
-                        let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(v.omod)];
-                        let k = self.s.m.f32(factor.to_bits());
-                        f = self.s.m.bin(c, Bin::Mul, f, k);
-                    }
-                    if v.clamp {
-                        f = self.unary(7, f);
-                    }
-                    let lo = to_f16(self, f);
+                    let (row, ch) = half_src(self, h).ok_or("a packed input half no element holds")?;
+                    let lo = if add.is_none()
+                        && v.omod == 0
+                        && !v.clamp
+                        && let Some(direct) = self.eval_channel_f16_bits(row, ch, eval)?
+                    {
+                        direct
+                    } else {
+                        let mut f = total(self, row, ch)?;
+                        if v.omod != 0 {
+                            let factor = [1.0f32, 2.0, 4.0, 0.5][usize::from(v.omod)];
+                            let k = self.s.m.f32(factor.to_bits());
+                            f = self.s.m.bin(c, Bin::Mul, f, k);
+                        }
+                        if v.clamp {
+                            f = self.unary(7, f);
+                        }
+                        to_f16(self, f)
+                    };
                     if v.opsel >> 3 & 1 == 0 {
                         // The low half: the shared write below, keeping the
                         // emitted bytes (and so drivers' caches) as before.
@@ -16705,14 +16739,21 @@ impl<'a> Lower<'a> {
                     // The whole dword of a flat input: both halves.
                     let h = 2 * attribute.channel;
                     let z = self.s.m.i32(0);
-                    let lo = match half(self, h)? {
-                        Some(f) => to_f16(self, f),
-                        None => z,
+                    let load_flat_half = |l: &mut Self, idx: u8| -> Result<V, Why> {
+                        match half_src(l, idx) {
+                            Some((row, ch)) => {
+                                if let Some(direct) = l.eval_channel_f16_bits(row, ch, eval)? {
+                                    Ok(direct)
+                                } else {
+                                    let f = total(l, row, ch)?;
+                                    Ok(to_f16(l, f))
+                                }
+                            }
+                            None => Ok(z),
+                        }
                     };
-                    let hi = match half(self, h + 1)? {
-                        Some(f) => to_f16(self, f),
-                        None => z,
-                    };
+                    let lo = load_flat_half(self, h)?;
+                    let hi = load_flat_half(self, h + 1)?;
                     let k16 = self.s.m.i32(16);
                     let hi = self.s.m.bin(c, Bin::Shl, hi, k16);
                     self.s.m.bin(c, Bin::Or, lo, hi)
@@ -16748,6 +16789,31 @@ impl<'a> Lower<'a> {
             }
             Interp::Vertex { .. } => false,
         })
+    }
+
+    /// Direct native `f16` bits (`zext i16 (bitcast half (loadInput.f16 ...) to i16) to i32`)
+    /// when `eval` is a hardware interpolation mode and the target element is declared `comp == 8`,
+    /// avoiding an unnecessary `fpext -> f16_narrow` round-trip.
+    fn eval_channel_f16_bits(&mut self, row: u8, ch: u8, eval: Eval) -> Result<Option<V>, Why> {
+        let Eval::Mode(mode) = eval else {
+            return Ok(None);
+        };
+        let (id, col) = self
+            .find_input(row, ch)
+            .ok_or("an input the signature lacks")?;
+        if self.s.inputs[id].comp != 8 {
+            return Ok(None);
+        }
+        let e = &mut self.s.inputs[id];
+        if e.interp != mode && e.usage != 0 {
+            return Err("one input interpolated two ways");
+        }
+        e.interp = mode;
+        let h = self.load_half_input(id, col);
+        let entry = self.s.entry;
+        let i16t = self.s.m.int(16);
+        let b16 = self.s.m.cast(entry, Cast::Bitcast, h, i16t);
+        Ok(Some(self.s.m.cast(entry, Cast::ZExt, b16, self.s.t.i32)))
     }
 
     /// Channel `ch` of input row `row` evaluated as `eval` says, as raw bits.
@@ -16791,12 +16857,7 @@ impl<'a> Lower<'a> {
     fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
-        let int = e.comp != 9;
-        let (ty, suffix) = if int {
-            (self.s.t.i32, ".i32")
-        } else {
-            (self.s.t.f32, ".f32")
-        };
+        let comp = e.comp;
         self.s.flags |= flags::BARYCENTRICS;
         let entry = self.s.entry;
         let args = [
@@ -16805,6 +16866,20 @@ impl<'a> Lower<'a> {
             self.s.m.i8(col),
             self.s.m.i8(k),
         ];
+        if comp == 8 {
+            self.s.flags |= flags::LOW_PRECISION_PRESENT | flags::NATIVE_16BIT_OPS;
+            let f16t = self.s.m.half();
+            let v = self
+                .s
+                .op(entry, "attributeAtVertex.f16", Attr::ReadNone, f16t, 137, &args);
+            return self.s.m.cast(entry, Cast::FpExt, v, self.s.t.f32);
+        }
+        let int = comp != 9;
+        let (ty, suffix) = if int {
+            (self.s.t.i32, ".i32")
+        } else {
+            (self.s.t.f32, ".f32")
+        };
         let v = self.s.op(
             entry,
             &format!("attributeAtVertex{suffix}"),
@@ -18655,32 +18730,49 @@ impl<'a> Lower<'a> {
         };
         for (id, col, value, half) in stores {
             let mut x = self.i32_of(value)?;
-            if let Some(high) = half {
-                // An f16 half, declared a 32-bit float on the host.
+            let el_comp = elements(self, primitive)[id].comp;
+            let (suffix, x) = if el_comp == 8 {
+                // Native SM 6.2 `f16` output: pass the packed 16-bit half bits
+                // straight through without `legacyF16ToF32`.
                 let c = self.cur;
-                if high {
+                if half == Some(true) {
                     let k16 = self.s.m.i32(16);
                     x = self.s.m.bin(c, Bin::LShr, x, k16);
                 }
-                let f32t = self.s.t.f32;
-                let f = self
-                    .s
-                    .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
-                x = self.as_int(f);
-            }
+                let i16t = self.s.m.int(16);
+                let f16t = self.s.m.half();
+                let t16 = self.s.m.cast(c, Cast::Trunc, x, i16t);
+                let h16 = self.s.m.cast(c, Cast::Bitcast, t16, f16t);
+                self.s.flags |= flags::LOW_PRECISION_PRESENT | flags::NATIVE_16BIT_OPS;
+                (".f16", h16)
+            } else {
+                if let Some(high) = half {
+                    // Legacy non-f16 fallback: unpack f16 half to f32.
+                    let c = self.cur;
+                    if high {
+                        let k16 = self.s.m.i32(16);
+                        x = self.s.m.bin(c, Bin::LShr, x, k16);
+                    }
+                    let f32t = self.s.t.f32;
+                    let f = self
+                        .s
+                        .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
+                    x = self.as_int(f);
+                }
+                match el_comp {
+                    9 if half.is_some() => (".f32", self.as_float(x)),
+                    9 => {
+                        let f = match self.floats.get(&value) {
+                            Some(&f) => f,
+                            None => self.as_float(x),
+                        };
+                        (".f32", f)
+                    }
+                    _ => (".i32", x),
+                }
+            };
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
-            let (suffix, x) = match el.comp {
-                9 if half.is_some() => (".f32", self.as_float(x)),
-                9 => {
-                    let f = match self.floats.get(&value) {
-                        Some(&f) => f,
-                        None => self.as_float(x),
-                    };
-                    (".f32", f)
-                }
-                _ => (".i32", x),
-            };
             let mut args = vec![
                 self.s.m.i32(id as u32),
                 self.s.m.i32(0),

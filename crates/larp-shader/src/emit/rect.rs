@@ -51,7 +51,7 @@ pub fn rect_list_gs(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError
     let sig = |dxil: &[u8], fourcc| -> Result<Vec<SigElement>, ShaderError> {
         let c = Container::parse(dxil)?;
         match c.part(fourcc) {
-            Some(part) => super::signature(part.data),
+            Some(part) => super::signature(part.data, true),
             None => Ok(Vec::new()),
         }
     };
@@ -81,7 +81,7 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
         // outputs; a geometry shader's inputs carry the same modes.
         e.interp = match (e.kind, e.comp) {
             (3, _) => 4,
-            (0 | 6 | 7, 9) => 2,
+            (0 | 6 | 7, 8 | 9) => 2,
             (0, _) => 1,
             _ => 0,
         };
@@ -175,7 +175,10 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
     // What the six emitted vertices carry: [element][column][vertex].
     let mut emitted: Vec<Vec<[V; 6]>> = Vec::new();
     for (id, columns) in corners.iter().enumerate() {
-        let float = s.inputs[id].comp == 9;
+        let comp = s.inputs[id].comp;
+        let is_f16 = comp == 8;
+        let float = comp == 9 || is_f16;
+        let f16_ty = is_f16.then(|| s.m.half());
         let mut out = Vec::new();
         for &[p0, p1, p2] in columns {
             // The fourth vertex: `a + b - corner`. Integers (flat), and
@@ -187,8 +190,17 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
                     .into_iter()
                     .enumerate()
                 {
-                    let sum = s.m.bin(b, Bin::Add, a, c);
-                    let opposite = s.m.bin(b, Bin::Sub, sum, at);
+                    let opposite = if let Some(ht) = f16_ty {
+                        let fa = s.m.cast(b, super::bitcode::Cast::FpExt, a, s.t.f32);
+                        let fc = s.m.cast(b, super::bitcode::Cast::FpExt, c, s.t.f32);
+                        let fat = s.m.cast(b, super::bitcode::Cast::FpExt, at, s.t.f32);
+                        let sum = s.m.bin(b, Bin::Add, fa, fc);
+                        let diff = s.m.bin(b, Bin::Sub, sum, fat);
+                        s.m.cast(b, super::bitcode::Cast::FpTrunc, diff, ht)
+                    } else {
+                        let sum = s.m.bin(b, Bin::Add, a, c);
+                        s.m.bin(b, Bin::Sub, sum, at)
+                    };
                     fourth = s.m.select(b, corner[k], opposite, fourth);
                 }
             }
@@ -212,10 +224,10 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
     let stream = s.m.i8(0);
     for vertex in 0..VERTICES as usize {
         for (id, columns) in emitted.iter().enumerate() {
-            let name = if s.outputs[id].comp == 9 {
-                "storeOutput.f32"
-            } else {
-                "storeOutput.i32"
+            let name = match s.outputs[id].comp {
+                8 => "storeOutput.f16",
+                9 => "storeOutput.f32",
+                _ => "storeOutput.i32",
             };
             for (col, values) in columns.iter().enumerate() {
                 let args = [
@@ -243,10 +255,10 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
 
 /// Column `col` of input `id` at vertex `vertex` of the triangle.
 fn load(s: &mut Shader, id: usize, col: u8, vertex: u32) -> V {
-    let (name, ty) = if s.inputs[id].comp == 9 {
-        ("loadInput.f32", s.t.f32)
-    } else {
-        ("loadInput.i32", s.t.i32)
+    let (name, ty) = match s.inputs[id].comp {
+        8 => ("loadInput.f16", s.m.half()),
+        9 => ("loadInput.f32", s.t.f32),
+        _ => ("loadInput.i32", s.t.i32),
     };
     let args = [
         s.m.i32(id as u32),

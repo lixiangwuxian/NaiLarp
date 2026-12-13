@@ -25,7 +25,7 @@ pub(crate) static GPU_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(()
 fn sig(dxil: &[u8], fourcc: FourCC) -> Result<Vec<SigElement>, String> {
     let c = Container::parse(dxil).map_err(|e| e.to_string())?;
     match c.part(fourcc) {
-        Some(p) => super::signature(p.data).map_err(|e| e.to_string()),
+        Some(p) => super::signature(p.data, true).map_err(|e| e.to_string()),
         None => Ok(Vec::new()),
     }
 }
@@ -552,10 +552,10 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
     let b = s.entry;
     for (id, e) in outputs.iter().enumerate() {
         for col in 0..e.cols {
-            let (suffix, zero) = if e.comp == 9 {
-                (".f32", s.m.f32(0))
-            } else {
-                (".i32", s.m.i32(0))
+            let (suffix, zero) = match e.comp {
+                8 => (".f16", s.m.f16(0)),
+                9 => (".f32", s.m.f32(0)),
+                _ => (".i32", s.m.i32(0)),
             };
             let args = [s.m.i32(id as u32), s.m.i32(0), s.m.i8(col), zero];
             s.op(

@@ -5017,4 +5017,386 @@ mod gpu {
         }
         assert!(ran > 0, "at least one D3D12 adapter (hardware or WARP) must run");
     }
+
+    #[test]
+    fn p6b_native_f16_ms_ps_attributes_validate_link_and_render_on_gpu() {
+        use crate::dxbc::{Container, FourCC};
+        use crate::emit::bitcode::{Attr, Cast, Term};
+        use crate::emit::container::SigElement;
+        use crate::emit::shader::{Mesh, Shader};
+
+        // 1. Build a native SM 6.2 `f16` Mesh Shader (`SV_Position` f32 + `TEXCOORD0` half4).
+        let mut ms = Shader::new(false);
+        ms.threads = Some([3, 1, 1]);
+        ms.mesh = Some(Mesh {
+            max_vertices: 3,
+            max_primitives: 1,
+            topology: 2, // triangle
+        });
+        ms.outputs = vec![
+            SigElement {
+                name: "SV_Position".into(),
+                index: 0,
+                kind: 3,
+                comp: 9,
+                interp: 4,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0b1111,
+                half: false,
+            },
+            SigElement {
+                name: "TEXCOORD".into(),
+                index: 0,
+                kind: 0,
+                comp: 8,
+                interp: 2,
+                row: Some(1),
+                col: 0,
+                cols: 4,
+                usage: 0b1111,
+                half: true,
+            },
+        ];
+        let b0 = ms.entry;
+        let b_prim = ms.m.new_block();
+        let b_done = ms.m.new_block();
+        let (c0, c1, c2, c3) = (ms.m.i32(0), ms.m.i32(1), ms.m.i32(2), ms.m.i32(3));
+        ms.op(b0, "setMeshOutputCounts", Attr::NoUnwind, ms.t.void, 168, &[c3, c1]);
+        let tid = ms.op(b0, "flattenedThreadIdInGroup.i32", Attr::ReadNone, ms.t.i32, 96, &[]);
+        // Full-screen triangle vertices: 0=(-1,-1), 1=(3,-1), 2=(-1,3).
+        let is1 = ms.m.cmp(b0, crate::emit::bitcode::pred::EQ, tid, c1);
+        let is2 = ms.m.cmp(b0, crate::emit::bitcode::pred::EQ, tid, c2);
+        let fm1 = ms.m.f32((-1.0f32).to_bits());
+        let f3 = ms.m.f32(3.0f32.to_bits());
+        let f0 = ms.m.f32(0.0f32.to_bits());
+        let f1 = ms.m.f32(1.0f32.to_bits());
+        let px = ms.m.select(b0, is1, f3, fm1);
+        let py = ms.m.select(b0, is2, f3, fm1);
+        for (col, val) in [(0u8, px), (1, py), (2, f0), (3, f1)] {
+            let col_v = ms.m.i8(col);
+            ms.op(b0, "storeVertexOutput.f32", Attr::NoUnwind, ms.t.void, 171, &[c0, c0, col_v, val, tid]);
+        }
+        // Native f16 attribute bits: (0.25=0x3400, -0.5=0xB800, 1.5=0x3E00, 3.75=0x4380).
+        let f16_bits: [u16; 4] = [0x3400, 0xB800, 0x3E00, 0x4380];
+        let i16t = ms.m.int(16);
+        let f16t = ms.m.half();
+        for (col, &bits) in f16_bits.iter().enumerate() {
+            let w32 = ms.m.i32(u32::from(bits));
+            let t16 = ms.m.cast(b0, Cast::Trunc, w32, i16t);
+            let h16 = ms.m.cast(b0, Cast::Bitcast, t16, f16t);
+            let col_v = ms.m.i8(col as u8);
+            ms.op(b0, "storeVertexOutput.f16", Attr::NoUnwind, ms.t.void, 171, &[c1, c0, col_v, h16, tid]);
+        }
+        let is0 = ms.m.cmp(b0, crate::emit::bitcode::pred::EQ, tid, c0);
+        ms.m.terminate(b0, Term::CondBr(is0, b_prim, b_done));
+        ms.op(b_prim, "emitIndices", Attr::NoUnwind, ms.t.void, 169, &[c0, c0, c1, c2]);
+        ms.m.terminate(b_prim, Term::Br(b_done));
+        ms.m.terminate(b_done, Term::Ret);
+        let ms_dxil = ms.finish();
+        validate_dxil(&ms_dxil, "p6b f16 ms");
+
+        // Verify OSG1 has D3D_REGISTER_COMPONENT_FLOAT16 (6) with minPrec == 0, and
+        // `signature(_, false)` falls back cleanly to comp == 9 (`f32`).
+        let ms_c = Container::parse(&ms_dxil).expect("parse ms container");
+        let osg_part = ms_c.part(FourCC::OSG1).expect("OSG1");
+        let sig_f16 = crate::emit::signature(osg_part.data, true).expect("sig f16");
+        let sig_nof16 = crate::emit::signature(osg_part.data, false).expect("sig no_f16");
+        assert_eq!(sig_f16[1].comp, 8, "native_f16=true must preserve comp=8");
+        assert_eq!(sig_nof16[1].comp, 9, "native_f16=false must fall back to comp=9");
+
+        // 2. Build matching native `f16` Pixel Shader (`loadInput.f16` -> `fpext` -> `SV_Target0`).
+        let mut ps = Shader::new(true);
+        ps.inputs = vec![
+            SigElement {
+                name: "SV_Position".into(),
+                index: 0,
+                kind: 3,
+                comp: 9,
+                interp: 4,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0,
+                half: false,
+            },
+            SigElement {
+                name: "TEXCOORD".into(),
+                index: 0,
+                kind: 0,
+                comp: 8,
+                interp: 2,
+                row: Some(1),
+                col: 0,
+                cols: 4,
+                usage: 0b1111,
+                half: true,
+            },
+        ];
+        ps.outputs = vec![SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0b1111,
+            half: false,
+        }];
+        let pb = ps.entry;
+        let ps_c0 = ps.m.i32(0);
+        let ps_c1 = ps.m.i32(1);
+        let ps_undef = ps.m.undef(ps.t.i32);
+        let ps_f16t = ps.m.half();
+        for col in 0..4u8 {
+            let col_v = ps.m.i8(col);
+            let h = ps.op(pb, "loadInput.f16", Attr::ReadNone, ps_f16t, 4, &[ps_c1, ps_c0, col_v, ps_undef]);
+            let f = ps.m.cast(pb, Cast::FpExt, h, ps.t.f32);
+            ps.op(pb, "storeOutput.f32", Attr::NoUnwind, ps.t.void, 5, &[ps_c0, ps_c0, col_v, f]);
+        }
+        ps.m.terminate(pb, Term::Ret);
+        let ps_dxil = ps.finish();
+        validate_dxil(&ps_dxil, "p6b f16 ps");
+
+        // 3. Unused `fp16` PS input (`usage == 0`, no 16-bit ops) must validate with SFI0 == 0.
+        let mut unused_ps = Shader::new(true);
+        unused_ps.inputs = vec![
+            SigElement {
+                name: "SV_Position".into(),
+                index: 0,
+                kind: 3,
+                comp: 9,
+                interp: 4,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0b1111,
+                half: false,
+            },
+            SigElement {
+                name: "TEXCOORD".into(),
+                index: 0,
+                kind: 0,
+                comp: 8,
+                interp: 2,
+                row: Some(1),
+                col: 0,
+                cols: 4,
+                usage: 0,
+                half: true,
+            },
+        ];
+        unused_ps.outputs = vec![SigElement {
+            name: "SV_Target".into(),
+            index: 0,
+            kind: 16,
+            comp: 9,
+            interp: 0,
+            row: Some(0),
+            col: 0,
+            cols: 4,
+            usage: 0b1111,
+            half: false,
+        }];
+        let ub = unused_ps.entry;
+        let uc0 = unused_ps.m.i32(0);
+        let uundef = unused_ps.m.undef(unused_ps.t.i32);
+        for col in 0..4u8 {
+            let col_v = unused_ps.m.i8(col);
+            let f = unused_ps.op(ub, "loadInput.f32", Attr::ReadNone, unused_ps.t.f32, 4, &[uc0, uc0, col_v, uundef]);
+            unused_ps.op(ub, "storeOutput.f32", Attr::NoUnwind, unused_ps.t.void, 5, &[uc0, uc0, col_v, f]);
+        }
+        unused_ps.m.terminate(ub, Term::Ret);
+        let unused_dxil = unused_ps.finish();
+        validate_dxil(&unused_dxil, "p6b unused f16 sig ps");
+        let uc = Container::parse(&unused_dxil).expect("parse unused ps");
+        let sfi0 = u64::from_le_bytes(uc.part(FourCC::SFI0).expect("SFI0").data[..8].try_into().unwrap());
+        assert_eq!(sfi0 & 0x4_0000, 0, "unused f16 sig without 16-bit ops must not set SFI0 NATIVE_16BIT_OPS");
+
+        // 4. `rect_list_gs` on a native `f16` VS -> PS pair must validate cleanly.
+        let mut vs = Shader::new(false);
+        vs.outputs = ms_c.part(FourCC::OSG1).map(|p| crate::emit::signature(p.data, true).unwrap()).unwrap();
+        vs.outputs[0].interp = 4;
+        vs.outputs[0].usage = 0b1111;
+        vs.outputs[1].interp = 2;
+        vs.outputs[1].usage = 0b1111;
+        let vb = vs.entry;
+        let (vc0, vc1) = (vs.m.i32(0), vs.m.i32(1));
+        let vf0 = vs.m.f32(0);
+        let vh0 = vs.m.f16(0x3C00);
+        for col in 0..4u8 {
+            let cv = vs.m.i8(col);
+            vs.op(vb, "storeOutput.f32", Attr::NoUnwind, vs.t.void, 5, &[vc0, vc0, cv, vf0]);
+            vs.op(vb, "storeOutput.f16", Attr::NoUnwind, vs.t.void, 5, &[vc1, vc0, cv, vh0]);
+        }
+        vs.m.terminate(vb, Term::Ret);
+        let vs_dxil = vs.finish();
+        validate_dxil(&vs_dxil, "p6b f16 vs");
+        let gs_dxil = crate::emit::rect_list_gs(&vs_dxil, Some(&ps_dxil)).expect("rect_list_gs f16");
+        validate_dxil(&gs_dxil, "p6b f16 rect_list_gs");
+
+        // 5. Execute real `DispatchMesh(1, 1, 1)` on hardware RTX 5090 D + WARP and verify pixel output!
+        let empty_hs = |stage: HwStage, dxil: Vec<u8>| HostShader {
+            stage,
+            dxil,
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            slot_views: Vec::new(),
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+        };
+        let ms_hs = empty_hs(HwStage::Ms, ms_dxil);
+        let ps_hs = empty_hs(HwStage::Ps, ps_dxil);
+
+        let render_on = |host: &Host| -> Result<[f32; 4], String> {
+            let (root, pso) = host.mesh_pipeline(&ms_hs, &ps_hs)?;
+            let device = &host.device;
+            unsafe {
+                let queue: ID3D12CommandQueue = device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        ..Default::default()
+                    })
+                    .map_err(|e| e.to_string())?;
+                let alloc: ID3D12CommandAllocator = device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                    .map_err(|e| e.to_string())?;
+                let list: ID3D12GraphicsCommandList6 = device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                    .map_err(|e| e.to_string())?;
+
+                let mut rt: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: 4,
+                            Height: 4,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+                            Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        None,
+                        &mut rt,
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rt = rt.expect("render target");
+                let rtv_heap: ID3D12DescriptorHeap = device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                        NumDescriptors: 1,
+                        ..Default::default()
+                    })
+                    .map_err(|e| e.to_string())?;
+                let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+                device.CreateRenderTargetView(&rt, None, rtv);
+
+                let back = buffer(device, 256 * 4, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+
+                list.ClearRenderTargetView(rtv, &[0.0, 0.0, 0.0, 0.0], None);
+                list.OMSetRenderTargets(1, Some(&rtv), false, None);
+                list.RSSetViewports(&[D3D12_VIEWPORT {
+                    TopLeftX: 0.0,
+                    TopLeftY: 0.0,
+                    Width: 4.0,
+                    Height: 4.0,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                }]);
+                list.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
+                    left: 0,
+                    top: 0,
+                    right: 4,
+                    bottom: 4,
+                }]);
+                list.SetGraphicsRootSignature(&root);
+                list.SetPipelineState(&pso);
+                list.DispatchMesh(1, 1, 1);
+                list.ResourceBarrier(&[transition(
+                    &rt,
+                    D3D12_RESOURCE_STATE_RENDER_TARGET,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(back.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                Width: 4,
+                                Height: 4,
+                                Depth: 1,
+                                RowPitch: 256,
+                            },
+                        },
+                    },
+                };
+                let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(rt.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+                std::mem::ManuallyDrop::into_inner(dst_loc.pResource);
+                std::mem::ManuallyDrop::into_inner(src_loc.pResource);
+                list.Close().map_err(|e| e.to_string())?;
+                let cmd: ID3D12CommandList = list.cast().map_err(|e| e.to_string())?;
+                queue.ExecuteCommandLists(&[Some(cmd)]);
+                let fence: ID3D12Fence =
+                    device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| e.to_string())?;
+                queue.Signal(&fence, 1).map_err(|e| e.to_string())?;
+                let start = std::time::Instant::now();
+                while fence.GetCompletedValue() < 1 {
+                    if let Err(e) = device.GetDeviceRemovedReason() {
+                        return Err(format!("device removed: {e}"));
+                    }
+                    if start.elapsed().as_secs() > 60 {
+                        return Err("mesh dispatch timeout".to_owned());
+                    }
+                    std::thread::yield_now();
+                }
+                let mut p = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+                let mut out = [0.0f32; 4];
+                std::ptr::copy_nonoverlapping(p.cast::<f32>(), out.as_mut_ptr(), 4);
+                back.Unmap(0, None);
+                Ok(out)
+            }
+        };
+
+        let expected = [0.25f32, -0.5, 1.5, 3.75];
+        let mut ran = 0;
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(h) = device(warp) else { continue };
+            let got = render_on(&h).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(
+                got, expected,
+                "{label}: native f16 MS->PS DispatchMesh render mismatch"
+            );
+            ran += 1;
+        }
+        assert!(ran > 0, "at least one D3D12 adapter (hardware or WARP) must run");
+    }
 }

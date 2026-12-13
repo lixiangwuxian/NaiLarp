@@ -171,6 +171,7 @@ pub(crate) enum Cast {
     UiToFp = 5,
     SiToFp = 6,
     FpTrunc = 7,
+    FpExt = 8,
     Bitcast = 11,
 }
 
@@ -404,6 +405,10 @@ impl Module {
         let t = self.int(1);
         self.int_const(t, -i64::from(v))
     }
+    pub fn f16(&mut self, bits: u16) -> V {
+        let t = self.half();
+        self.constant(t, Const::Float(u32::from(bits)))
+    }
     pub fn f32(&mut self, bits: u32) -> V {
         let t = self.float();
         self.constant(t, Const::Float(bits))
@@ -439,13 +444,10 @@ impl Module {
         loop {
             match v {
                 V::Const(i) => {
+                    let ty = &self.types[self.consts[i as usize].0.0 as usize];
                     return match self.consts[i as usize].1 {
-                        Const::Float(bits) => Some(f32::from_bits(bits)),
-                        Const::Int(bits)
-                            if matches!(self.types[self.consts[i as usize].0.0 as usize], TypeDef::Int(32)) =>
-                        {
-                            Some(f32::from_bits(bits as u32))
-                        }
+                        Const::Float(bits) if *ty == TypeDef::Float => Some(f32::from_bits(bits)),
+                        Const::Int(bits) if *ty == TypeDef::Int(32) => Some(f32::from_bits(bits as u32)),
                         _ => None,
                     };
                 }
@@ -655,6 +657,9 @@ impl Module {
                 {
                     // Countbits (31): popcount of a 32-bit integer is in 0..=32.
                     32
+                } else if name == "dx.op.legacyF32ToF16" && args.len() == 2 {
+                    // LegacyF32ToF16 returns a 16-bit half zero-extended to i32.
+                    0xFFFF
                 } else {
                     type_max
                 }
