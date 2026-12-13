@@ -34,6 +34,18 @@ const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 const IDLE_MS: u64 = 5_000;
+/// Longer spare-arena retention when the host has abundant free physical RAM
+/// (`>= 16 GiB`), avoiding dropping 16 MiB upload arenas every 5 s and
+/// re-incurring 4,096 soft faults on the next upload burst.
+const HIGH_RAM_IDLE_MS: u64 = 30_000;
+
+fn idle_timeout_ms(abundant_ram: bool) -> u64 {
+    if abundant_ram { HIGH_RAM_IDLE_MS } else { IDLE_MS }
+}
+
+fn current_idle_ms() -> u64 {
+    idle_timeout_ms(crate::wcdemand::abundant_physical_ram())
+}
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -71,8 +83,8 @@ impl Usage {
         self.waiting == 0 && self.sent_in <= finished
     }
 
-    fn expired(&mut self, finished: u64, now: u64) -> bool {
-        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
+    fn expired(&mut self, finished: u64, now: u64, idle_ms: u64) -> bool {
+        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= idle_ms
     }
 }
 
@@ -204,9 +216,10 @@ impl Staging {
     /// arena ready for the next cut. The caller drops the returned buffers
     /// outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
+        let idle_ms = current_idle_ms();
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
+            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now, idle_ms)) {
                 released.push(slot.take().unwrap().buffer);
             }
         }
@@ -291,15 +304,31 @@ mod tests {
     #[test]
     fn a_spare_waits_for_every_piece_and_its_last_submission() {
         let mut usage = Usage { waiting: 1, sent_in: 12, idle_since: None };
-        assert!(!usage.expired(12, 0));
-        assert!(!usage.expired(12, IDLE_MS));
+        assert!(!usage.expired(12, 0, IDLE_MS));
+        assert!(!usage.expired(12, IDLE_MS, IDLE_MS));
         usage.waiting = 0;
         usage.sent_in = 14;
-        assert!(!usage.expired(13, 2 * IDLE_MS));
+        assert!(!usage.expired(13, 2 * IDLE_MS, IDLE_MS));
         let idle_since = 3 * IDLE_MS;
-        assert!(!usage.expired(14, idle_since));
-        assert!(!usage.expired(14, idle_since + IDLE_MS - 1));
-        assert!(usage.expired(14, idle_since + IDLE_MS));
+        assert!(!usage.expired(14, idle_since, IDLE_MS));
+        assert!(!usage.expired(14, idle_since + IDLE_MS - 1, IDLE_MS));
+        assert!(usage.expired(14, idle_since + IDLE_MS, IDLE_MS));
+    }
+
+    #[test]
+    fn idle_timeout_extends_to_30s_only_with_abundant_physical_ram() {
+        let gib = |n: u64| n << 30;
+        assert_eq!(idle_timeout_ms(crate::wcdemand::has_abundant_physical_ram(None)), IDLE_MS);
+        assert_eq!(idle_timeout_ms(crate::wcdemand::has_abundant_physical_ram(Some(gib(8)))), IDLE_MS);
+        assert_eq!(idle_timeout_ms(crate::wcdemand::has_abundant_physical_ram(Some(gib(16) - 1))), IDLE_MS);
+        assert_eq!(idle_timeout_ms(crate::wcdemand::has_abundant_physical_ram(Some(gib(16)))), HIGH_RAM_IDLE_MS);
+        assert_eq!(idle_timeout_ms(crate::wcdemand::has_abundant_physical_ram(Some(gib(48)))), HIGH_RAM_IDLE_MS);
+
+        let mut usage = Usage { waiting: 0, sent_in: 1, idle_since: None };
+        assert!(!usage.expired(1, 10_000, HIGH_RAM_IDLE_MS));
+        assert!(!usage.expired(1, 10_000 + IDLE_MS, HIGH_RAM_IDLE_MS));
+        assert!(!usage.expired(1, 10_000 + HIGH_RAM_IDLE_MS - 1, HIGH_RAM_IDLE_MS));
+        assert!(usage.expired(1, 10_000 + HIGH_RAM_IDLE_MS, HIGH_RAM_IDLE_MS));
     }
 
     #[test]
@@ -371,11 +400,12 @@ mod tests {
         assert_eq!(first.arena, Some(0));
         assert_eq!(active.arena, Some(1));
 
-        assert!(staging.trim(7, IDLE_MS).is_empty());
+        let idle = current_idle_ms();
+        assert!(staging.trim(7, idle).is_empty());
         staging.taken(first.arena, 8);
-        assert!(staging.trim(7, IDLE_MS * 2).is_empty());
-        assert!(staging.trim(8, IDLE_MS * 3).is_empty());
-        let released = staging.trim(8, IDLE_MS * 4);
+        assert!(staging.trim(7, idle * 2).is_empty());
+        assert!(staging.trim(8, idle * 3).is_empty());
+        let released = staging.trim(8, idle * 4);
         assert_eq!(released.as_slice(), &[first.buffer]);
         assert!(staging.arenas[0].is_none());
         staging.taken(active.arena, 9);

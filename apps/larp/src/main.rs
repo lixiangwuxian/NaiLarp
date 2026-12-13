@@ -231,7 +231,52 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
     }
 }
 
+/// Host total physical RAM threshold (30 GiB, matching 32 GB+ systems after
+/// BIOS/hardware reservation) above which mimalloc keeps freed blocks warm
+/// longer before purging them back to the OS.
+const MIMALLOC_LONG_PURGE_TOTAL_PHYS: u64 = 30 << 30;
+
+fn should_extend_mimalloc_purge_delay(total_phys: u64) -> bool {
+    total_phys >= MIMALLOC_LONG_PURGE_TOTAL_PHYS
+}
+
+/// Raises mimalloc's default purge delay from 1000 ms to 10000 ms on 32 GiB+
+/// hosts unless the user explicitly configured `MIMALLOC_PURGE_DELAY`, cutting
+/// once-per-second decommit/re-fault bursts on transient Rust allocations.
+fn configure_allocator() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+        /// `mi_option_purge_delay` in bundled `libmimalloc-sys` v3 (and v2).
+        const MI_OPTION_PURGE_DELAY: core::ffi::c_int = 15;
+        const MIMALLOC_LONG_PURGE_DELAY_MS: core::ffi::c_long = 10_000;
+
+        unsafe extern "C" {
+            fn mi_option_get(option: core::ffi::c_int) -> core::ffi::c_long;
+            fn mi_option_set_default(option: core::ffi::c_int, value: core::ffi::c_long);
+        }
+
+        // SAFETY: plain POD structure populated by `GlobalMemoryStatusEx`.
+        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: `dwLength` is initialized to the exact struct size.
+        if unsafe { GlobalMemoryStatusEx(&mut m) } != 0
+            && should_extend_mimalloc_purge_delay(m.ullTotalPhys)
+        {
+            // SAFETY: `libmimalloc-sys` is statically linked via `mimalloc::MiMalloc`.
+            // Reading the option first initializes it from `MIMALLOC_PURGE_DELAY` if
+            // present, and `mi_option_set_default` updates it only while defaulted.
+            unsafe {
+                let _ = mi_option_get(MI_OPTION_PURGE_DELAY);
+                mi_option_set_default(MI_OPTION_PURGE_DELAY, MIMALLOC_LONG_PURGE_DELAY_MS);
+            }
+        }
+    }
+}
+
 fn main() -> Result<()> {
+    configure_allocator();
     agility::choose();
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
@@ -422,6 +467,16 @@ mod tests {
     #[test]
     fn config_does_not_guess_save_paths_without_a_title_id() {
         assert!(title_profile_paths(std::path::Path::new("data"), "<Game/>").is_none());
+    }
+
+    #[test]
+    fn mimalloc_long_purge_delay_applies_only_on_32_gib_plus_hosts() {
+        let gib = |n: u64| n << 30;
+        assert!(!super::should_extend_mimalloc_purge_delay(gib(16)));
+        assert!(!super::should_extend_mimalloc_purge_delay(gib(24)));
+        assert!(!super::should_extend_mimalloc_purge_delay(gib(30) - 1));
+        assert!(super::should_extend_mimalloc_purge_delay(gib(30)));
+        assert!(super::should_extend_mimalloc_purge_delay(gib(64)));
     }
 }
 
