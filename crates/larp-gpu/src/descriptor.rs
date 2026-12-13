@@ -318,35 +318,41 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
 }
 
 /// Gives back all dynamic slot ranges in `ranges`, acquiring `SHADER_HEAPS`
-/// read lock once for the entire batch and caching the last resolved host heap
-/// across consecutive ranges of the same heap.
+/// read lock once for the entire batch, caching the last resolved host heap
+/// across consecutive ranges of the same heap, and retiring all displaced kept
+/// resources in one [`crate::host::retire_batch`] call after releasing the
+/// `SHADER_HEAPS` read lock.
 pub(crate) fn release_dynamic_batch(ranges: &[(usize, u32, u32)]) {
     if ranges.is_empty() {
         return;
     }
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let mut last: Option<(usize, &host::HostHeap)> = None;
-    for &(heap, first, n) in ranges {
-        let host = match last {
-            Some((h, host)) if h == heap => Some(host),
-            _ => {
-                let found = if heaps.iter().any(|&(_, _, h)| h == heap) {
-                    // SAFETY: registered heaps are live (removed when dropped
-                    // under `SHADER_HEAPS.write()`).
-                    unsafe { &*(heap as *const Heap) }.host.get().and_then(Option::as_ref)
-                } else {
-                    None
-                };
-                if let Some(host) = found {
-                    last = Some((heap, host));
+    let mut retired = Vec::new();
+    {
+        let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+        let mut last: Option<(usize, &host::HostHeap)> = None;
+        for &(heap, first, n) in ranges {
+            let host = match last {
+                Some((h, host)) if h == heap => Some(host),
+                _ => {
+                    let found = if heaps.iter().any(|&(_, _, h)| h == heap) {
+                        // SAFETY: registered heaps are live (removed when dropped
+                        // under `SHADER_HEAPS.write()`).
+                        unsafe { &*(heap as *const Heap) }.host.get().and_then(Option::as_ref)
+                    } else {
+                        None
+                    };
+                    if let Some(host) = found {
+                        last = Some((heap, host));
+                    }
+                    found
                 }
-                found
+            };
+            if let Some(host) = host {
+                host.release_into(first, n, &mut retired);
             }
-        };
-        if let Some(host) = host {
-            host.release(first, n);
         }
     }
+    crate::host::retire_batch(retired);
 }
 
 impl Drop for Heap {

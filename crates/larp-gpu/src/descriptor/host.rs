@@ -1991,14 +1991,19 @@ impl HostHeap {
     /// returned).
     ///
     /// [`dynamic`]: HostHeap::dynamic
-    pub(crate) fn release(&self, first: u32, n: u32) {
+    /// Gives back `[first, first + n)` dynamic slots and appends any replaced
+    /// kept resources into `retired` so callers can batch-retire outside locks.
+    pub(crate) fn release_into(
+        &self,
+        first: u32,
+        n: u32,
+        retired: &mut Vec<ID3D12Resource>,
+    ) {
         let Some(at) = first.checked_sub(self.dynamic_base) else {
             return;
         };
         let (_, old) = self.dynamic_slots.give_back(&self.kept, self.dynamic_base, at, n);
-        for old in old {
-            crate::host::retire(old);
-        }
+        retired.extend(old);
     }
 
     /// Why slot `index` reads nothing although made from a placed texture
