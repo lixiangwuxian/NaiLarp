@@ -186,7 +186,7 @@ pub struct Region {
 /// A copy queued: `len` bytes from `offset` of upload buffer `buffer` (cut
 /// from arena `arena`, `crate::staging::Piece`), to offset `at` of the card
 /// buffer.
-pub(crate) struct Queued {
+pub struct Queued {
     pub(crate) buffer: ID3D12Resource,
     pub(crate) offset: u64,
     pub(crate) arena: Option<usize>,
@@ -267,6 +267,7 @@ struct CoalescedBlock {
     first: usize,
     count: usize,
     has_overlap: bool,
+    has_gap: bool,
 }
 
 /// Merges `cards_own` with already-queued copy destinations (`extra` `(at, len)`
@@ -385,6 +386,7 @@ fn coalesce_spans_into(
                         bridged_gap_total += gap;
                         last.end = w_end;
                         last.count += 1;
+                        last.has_gap = true;
                         true
                     } else {
                         false
@@ -397,7 +399,14 @@ fn coalesce_spans_into(
             false
         };
         if !merged {
-            out.push(CoalescedBlock { start: w.at, end: w_end, first: idx, count: 1, has_overlap: false });
+            out.push(CoalescedBlock {
+                start: w.at,
+                end: w_end,
+                first: idx,
+                count: 1,
+                has_overlap: false,
+                has_gap: false,
+            });
         }
     }
     // Split any oversized overlap chain into strictly disjoint `<= max_span`
@@ -419,6 +428,7 @@ fn coalesce_spans_into(
                         first: b.first,
                         count: b.count,
                         has_overlap: b.has_overlap,
+                        has_gap: b.has_gap,
                     });
                     cur = next;
                 }
@@ -682,16 +692,18 @@ impl Drop for DeferredSmall {
 }
 
 /// Deferred direct copy into a reserved staging [`Piece`].
-/// Keeps `_buffer` alive during the copy and decrements `_guard` on completion.
+/// Lifetime of the backing upload buffer(s) and `InFlightGuard` is held once
+/// per batch on [`PendingCopies`] instead of cloning COM resources and taking
+/// `SeqCst` atomics per range.
+#[derive(Clone, Copy)]
 struct DeferredLarge {
     from: usize,
     dst: *mut u8,
     len: usize,
-    _buffer: ID3D12Resource,
-    _guard: InFlightGuard,
 }
 
 impl DeferredLarge {
+    #[inline]
     fn execute(self) {
         take(self.from, self.dst, self.len);
     }
@@ -699,16 +711,7 @@ impl DeferredLarge {
 
 enum PendingCopy {
     Small(DeferredSmall),
-    Large(DeferredLarge),
-}
-
-impl PendingCopy {
-    fn execute(self) {
-        match self {
-            PendingCopy::Small(c) => c.execute(),
-            PendingCopy::Large(c) => c.execute(),
-        }
-    }
+    Large(DeferredLarge, ID3D12Resource),
 }
 
 /// Outcome of reserving a range in [`Feed::queue`].
@@ -722,37 +725,87 @@ enum QueueOutcome {
 }
 
 /// Stack-first list of unlocked copies reserved during one `FEED` critical section.
+/// Holds at most ONE [`InFlightGuard`] and deduplicated [`ID3D12Resource`] refs
+/// for all `DeferredLarge` copies in the batch, eliminating per-range COM
+/// AddRef/Release and per-range `SeqCst` `InFlight::end()` overhead.
 struct PendingCopies {
-    inline: [Option<PendingCopy>; OUTSIDE_INLINE],
-    inline_len: usize,
-    spilled: Vec<PendingCopy>,
+    inline_small: [Option<DeferredSmall>; OUTSIDE_INLINE],
+    inline_small_len: usize,
+    spilled_small: Vec<DeferredSmall>,
+    inline_large: [DeferredLarge; OUTSIDE_INLINE],
+    inline_large_len: usize,
+    spilled_large: Vec<DeferredLarge>,
+    large_buffers: Vec<ID3D12Resource>,
+    large_guard: Option<InFlightGuard>,
 }
 
 impl PendingCopies {
     #[inline]
     fn new() -> Self {
-        Self { inline: [const { None }; OUTSIDE_INLINE], inline_len: 0, spilled: Vec::new() }
+        Self {
+            inline_small: [const { None }; OUTSIDE_INLINE],
+            inline_small_len: 0,
+            spilled_small: Vec::new(),
+            inline_large: [DeferredLarge { from: 0, dst: std::ptr::null_mut(), len: 0 }; OUTSIDE_INLINE],
+            inline_large_len: 0,
+            spilled_large: Vec::new(),
+            large_buffers: Vec::new(),
+            large_guard: None,
+        }
     }
 
     #[inline]
-    fn push(&mut self, copy: PendingCopy) {
-        if self.inline_len < OUTSIDE_INLINE {
-            self.inline[self.inline_len] = Some(copy);
-            self.inline_len += 1;
+    fn push_small(&mut self, copy: DeferredSmall) {
+        if self.inline_small_len < OUTSIDE_INLINE {
+            self.inline_small[self.inline_small_len] = Some(copy);
+            self.inline_small_len += 1;
         } else {
-            self.spilled.push(copy);
+            self.spilled_small.push(copy);
+        }
+    }
+
+    #[inline]
+    fn push_large(&mut self, copy: DeferredLarge, buffer: ID3D12Resource, feed: &mut Feed) {
+        if self.large_guard.is_none() {
+            self.large_guard = Some(InFlightGuard::new(feed.large_in_flight_group()));
+        }
+        if self.large_buffers.last() != Some(&buffer) {
+            self.large_buffers.push(buffer);
+        }
+        if self.inline_large_len < OUTSIDE_INLINE {
+            self.inline_large[self.inline_large_len] = copy;
+            self.inline_large_len += 1;
+        } else {
+            self.spilled_large.push(copy);
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, copy: PendingCopy, feed: &mut Feed) {
+        match copy {
+            PendingCopy::Small(c) => self.push_small(c),
+            PendingCopy::Large(c, buf) => self.push_large(c, buf, feed),
         }
     }
 
     fn execute_all(mut self) {
-        for slot in &mut self.inline[..self.inline_len] {
+        for slot in &mut self.inline_small[..self.inline_small_len] {
             if let Some(copy) = slot.take() {
                 copy.execute();
             }
         }
-        for copy in self.spilled.drain(..) {
+        for copy in self.spilled_small.drain(..) {
             copy.execute();
         }
+        for copy in self.inline_large[..self.inline_large_len].iter().copied() {
+            copy.execute();
+        }
+        for copy in self.spilled_large.drain(..) {
+            copy.execute();
+        }
+        // Release `large_guard` and deduplicated COM refs strictly AFTER all copies complete.
+        drop(self.large_guard.take());
+        self.large_buffers.clear();
     }
 }
 
@@ -956,6 +1009,11 @@ fn snapshot_blocks_gaps(
 ) {
     gap_scratch.clear();
     for block in blocks {
+        // If no gap was bridged while building this block, `[start, end)` is
+        // 100% covered by `group` (including split sub-windows).
+        if !block.has_gap {
+            continue;
+        }
         let group = &writes[block.first..block.first + block.count];
         if !block.has_overlap {
             let mut cursor = block.start;
@@ -1016,6 +1074,17 @@ unsafe fn materialize_block_from_gaps(
 ) {
     let block_len = (block.end - block.start) as usize;
     if !block.has_overlap {
+        if !block.has_gap {
+            for w in group.iter() {
+                let dst_off = (w.at - block.start) as usize;
+                let len = w.len as usize;
+                // SAFETY: caller guarantees `dst` has `block_len` writable bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(scratch.as_ptr().add(w.scratch_off as usize), dst.add(dst_off), len);
+                }
+            }
+            return;
+        }
         let mut cursor = block.start;
         for w in group.iter() {
             if w.at > cursor {
@@ -1072,6 +1141,17 @@ unsafe fn materialize_block_live(
 ) {
     let block_len = (block.end - block.start) as usize;
     if !block.has_overlap {
+        if !block.has_gap {
+            for w in group.iter() {
+                let dst_off = (w.at - block.start) as usize;
+                let len = w.len as usize;
+                // SAFETY: caller guarantees `dst` has `block_len` writable bytes.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(scratch.as_ptr().add(w.scratch_off as usize), dst.add(dst_off), len);
+                }
+            }
+            return;
+        }
         let mut cursor = block.start;
         for w in group.iter() {
             if w.at > cursor {
@@ -1388,14 +1468,10 @@ impl Feed {
         }
         let keep_buffer = buffer.clone();
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
-        let guard = InFlightGuard::new(self.large_in_flight_group());
-        QueueOutcome::Done(Some(PendingCopy::Large(DeferredLarge {
-            from,
-            dst: data,
-            len: byte_len,
-            _buffer: keep_buffer,
-            _guard: guard,
-        })))
+        QueueOutcome::Done(Some(PendingCopy::Large(
+            DeferredLarge { from, dst: data, len: byte_len },
+            keep_buffer,
+        )))
     }
 }
 
@@ -1430,11 +1506,11 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             feed.model = Some(vec![0; end - start]);
         }
         match feed.queue(start, start, end, &mut made) {
-            QueueOutcome::Done(copy) => {
-                if let Some(copy) = copy {
-                    copy.execute();
-                }
-            }
+            QueueOutcome::Done(copy) => match copy {
+                Some(PendingCopy::Small(c)) => c.execute(),
+                Some(PendingCopy::Large(c, _keep_buffer)) => c.execute(),
+                None => {}
+            },
             QueueOutcome::NeedWait(slab) => {
                 #[cfg(feature = "diagnostics")]
                 {
@@ -1750,7 +1826,7 @@ pub fn try_written_batch(ranges: &[(usize, usize)], event: Event) -> bool {
                     match feed.queue(heap_start, a, b, &mut made) {
                         QueueOutcome::Done(opt_copy) => {
                             if let Some(copy) = opt_copy {
-                                copies.push(copy);
+                                copies.push(copy, &mut feed);
                             }
                             kept += b - a;
                             count(2 * event as usize, 1);
@@ -2874,7 +2950,8 @@ fn take_queued_pieces<T>(
     }
 }
 
-/// Reusable buffers for unlocked WC-staging materialization on the submit thread.
+/// Reusable buffers for unlocked WC-staging materialization across submit
+/// Phase A ([`detach_for_send`]) and `larp-emit` ([`DetachedSend::materialize`]).
 #[derive(Default)]
 struct DrainScratch {
     writes: Vec<SmallWrite>,
@@ -2882,6 +2959,26 @@ struct DrainScratch {
     blocks: Vec<CoalescedBlock>,
     gap_scratch: Vec<u8>,
     block_buf: Vec<u8>,
+}
+
+/// Bounded 2-slot recycler for [`DrainScratch`] so Phase A (submit thread) and
+/// Phase B (`larp-emit`) recycle buffers across threads without reallocating.
+const DRAIN_POOL_CAP: usize = 2;
+static DRAIN_POOL: Mutex<Vec<DrainScratch>> = Mutex::new(Vec::new());
+
+fn take_drain_scratch() -> DrainScratch {
+    DRAIN_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop()
+        .unwrap_or_default()
+}
+
+fn return_drain_scratch(scratch: DrainScratch) {
+    let mut pool = DRAIN_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.len() < DRAIN_POOL_CAP {
+        pool.push(scratch);
+    }
 }
 
 /// A batch of coalesced small writes and pre-cut staging pieces detached from
@@ -2895,25 +2992,127 @@ struct DetachedPending {
     pieces: Vec<Piece>,
 }
 
-/// Drains `pending_small` into `queued` (allocating upload memory unlocked if
-/// needed) and returns `(queued, card_buffer)` for submission `number`.
-///
-/// When `is_early` is `true` (called from `Host::early_copy_kick` at the start
-/// of `Host::submit`), every drained destination `(at, len)` is recorded in
-/// `Feed::early_sent` so intermediate capacity flushes and the tail drain
-/// never bridge gaps across early-sent bytes. When `is_early` is `false` (the
-/// tail drain), `Feed::early_sent` is cleared once the drain finishes.
-///
-/// On the common path (all coalesced blocks cut from existing staging arenas),
-/// `pending_small`, `scratch`, pre-snapshotted bridged gaps, and cut `Piece`s
-/// are detached under `FEED` and materialized into write-combined upload memory
-/// *after* releasing `FEED` so concurrent title/recording threads never stall
-/// on WC memcpys during `Host::submit`.
-fn drain_for_send(number: u64, is_early: bool) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    thread_local! {
-        static DRAIN_TLS: std::cell::RefCell<DrainScratch> = std::cell::RefCell::new(DrainScratch::default());
+/// Fed-heap copy payload detached from `FEED` on the submit thread (Phase A)
+/// so write-combined upload staging materialization and `wait_large` can run
+/// off-thread (e.g. on `larp-emit` in Phase B) via [`DetachedSend::materialize`].
+pub struct DetachedSend {
+    detached: Option<DetachedPending>,
+    out_queued: Vec<Queued>,
+    card_buffer: Option<ID3D12Resource>,
+    wait_large: Option<Arc<InFlight>>,
+    block_buf: Vec<u8>,
+}
+
+// SAFETY: `DetachedPending::pieces` holds mapped upload staging pointers
+// (`Piece::data`) exclusively cut for this submission from arenas pinned by
+// `staging.taken(..., submission)` until the submission lands, and
+// `DetachedPending::slab` was detached from `FEED` before creating `DetachedSend`.
+unsafe impl Send for DetachedSend {}
+
+impl DetachedSend {
+    /// Completes unlocked slab waits, materializes coalesced blocks into
+    /// write-combined upload staging memory, waits on any in-flight direct
+    /// large copies, recycles scratch buffers into `DRAIN_POOL`, and returns
+    /// `(queued, card_buffer)` ready for `copy_queue` recording.
+    pub fn materialize(mut self) -> Option<(Vec<Queued>, ID3D12Resource)> {
+        if let Some(mut batch) = self.detached.take() {
+            // Wait unlocked for all small-write copies into the detached slab to
+            // finish before reading their bytes into WC staging memory.
+            if let Some(slab) = &batch.slab {
+                slab.in_flight.wait_zero();
+            }
+            // SAFETY: `batch.slab.in_flight == 0` above and `batch.slab` was
+            // detached from `FEED`, so no writers can touch it.
+            let scratch_slice = batch
+                .slab
+                .as_ref()
+                .map_or(&[][..], |s| unsafe { s.as_slice(batch.scratch_used) });
+            let mut gap_cursor = 0usize;
+            self.out_queued.reserve(batch.blocks.len());
+            for (block, piece) in batch.blocks.iter().zip(batch.pieces.into_iter()) {
+                let group = &mut batch.writes[block.first..block.first + block.count];
+                // SAFETY: `piece.data` is an exclusively cut staging slice of
+                // `block.end - block.start` bytes in an arena pinned by `sent_in >= number`.
+                unsafe {
+                    materialize_block_from_gaps(
+                        block,
+                        group,
+                        scratch_slice,
+                        &batch.gap_scratch,
+                        &mut gap_cursor,
+                        &mut self.block_buf,
+                        piece.data,
+                    );
+                }
+                append_queued(
+                    &mut self.out_queued,
+                    piece.buffer,
+                    piece.offset,
+                    piece.arena,
+                    block.start,
+                    block.end - block.start,
+                );
+            }
+            debug_assert_eq!(gap_cursor, batch.gap_scratch.len());
+
+            // Recycle buffer capacities and the drained slab into `DRAIN_POOL`.
+            batch.writes.clear();
+            if batch.writes.capacity() > 65536 {
+                batch.writes.shrink_to(65536);
+            }
+            batch.blocks.clear();
+            if batch.blocks.capacity() > 65536 {
+                batch.blocks.shrink_to(65536);
+            }
+            batch.gap_scratch.clear();
+            if batch.gap_scratch.capacity() > MAX_BRIDGED_GAP_BYTES as usize {
+                batch.gap_scratch.shrink_to(65536);
+            }
+            if self.block_buf.capacity() > MAX_SPAN_BYTES as usize {
+                self.block_buf.clear();
+                self.block_buf.shrink_to(65536);
+            }
+            return_drain_scratch(DrainScratch {
+                writes: batch.writes,
+                slab: batch.slab,
+                blocks: batch.blocks,
+                gap_scratch: batch.gap_scratch,
+                block_buf: std::mem::take(&mut self.block_buf),
+            });
+        } else if self.block_buf.capacity() > 0 {
+            let mut block_buf = std::mem::take(&mut self.block_buf);
+            if block_buf.capacity() > MAX_SPAN_BYTES as usize {
+                block_buf.clear();
+                block_buf.shrink_to(65536);
+            }
+            return_drain_scratch(DrainScratch {
+                block_buf,
+                ..DrainScratch::default()
+            });
+        }
+
+        // Wait unlocked for all direct (>16 KiB) copies reserved before this drain
+        // to finish writing their staging pieces before `Host::submit` executes
+        // CopyBufferRegion on them.
+        if let Some(group) = self.wait_large.take() {
+            group.wait_zero();
+        }
+
+        if self.out_queued.is_empty() {
+            None
+        } else {
+            self.card_buffer.take().map(|buf| (std::mem::take(&mut self.out_queued), buf))
+        }
     }
-    let mut tls = DRAIN_TLS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+}
+
+/// Detaches queued fed-heap copies and pending small writes from `FEED` for
+/// submission `number` (under `FEED`, coalescing spans, snapshotting bridged
+/// gaps, marking `staging.taken`, and swapping in clean scratch buffers).
+/// Call [`DetachedSend::materialize`] (either immediately or on `larp-emit`)
+/// to wait on unlocked copies and materialize write-combined staging memory.
+fn detach_for_send_inner(number: u64, is_early: bool) -> Option<DetachedSend> {
+    let mut scratch = take_drain_scratch();
     let mut made: Option<Made> = None;
     let mut pieces: Vec<Piece> = Vec::new();
     let mut detached: Option<DetachedPending> = None;
@@ -3089,7 +3288,7 @@ fn drain_for_send(number: u64, is_early: bool) -> Option<(Vec<Queued>, ID3D12Res
         // keeps their arenas pinned until the submission lands), swap in clean empty
         // buffers for concurrent announcers, and release `FEED` before waiting on
         // unlocked copies and copying to WC memory.
-        snapshot_blocks_gaps(&blocks, &writes, &mut tls.gap_scratch, |gap_at, dst| {
+        snapshot_blocks_gaps(&blocks, &writes, &mut scratch.gap_scratch, |gap_at, dst| {
             take(heap_start + gap_at as usize, dst.as_mut_ptr(), dst.len());
         });
         let prior_queued = std::mem::take(&mut guard.queued);
@@ -3113,11 +3312,11 @@ fn drain_for_send(number: u64, is_early: bool) -> Option<(Vec<Queued>, ID3D12Res
         card_buffer = guard.heap.as_ref().map(|h| h.shadow.buffer.clone());
         out_queued = prior_queued;
         wait_large = guard.detach_large_in_flight();
-        let detached_slab = std::mem::replace(&mut guard.scratch_slab, tls.slab.take());
+        let detached_slab = std::mem::replace(&mut guard.scratch_slab, scratch.slab.take());
         let detached_scratch_used = std::mem::replace(&mut guard.scratch_used, 0);
-        guard.pending_small = std::mem::take(&mut tls.writes);
+        guard.pending_small = std::mem::take(&mut scratch.writes);
         guard.reset_pending_bounds();
-        guard.coalesced_blocks = std::mem::take(&mut tls.blocks);
+        guard.coalesced_blocks = std::mem::take(&mut scratch.blocks);
         guard.forbid_gap_until_drained = false;
         QUEUED.store(false, Ordering::Release);
         drop(guard);
@@ -3127,7 +3326,7 @@ fn drain_for_send(number: u64, is_early: bool) -> Option<(Vec<Queued>, ID3D12Res
             slab: detached_slab,
             scratch_used: detached_scratch_used,
             blocks,
-            gap_scratch: std::mem::take(&mut tls.gap_scratch),
+            gap_scratch: std::mem::take(&mut scratch.gap_scratch),
             pieces,
         });
         break;
@@ -3135,76 +3334,43 @@ fn drain_for_send(number: u64, is_early: bool) -> Option<(Vec<Queued>, ID3D12Res
 
     drop(made);
 
-    if let Some(mut batch) = detached {
-        // Wait unlocked for all small-write copies into the detached slab to
-        // finish before reading their bytes into WC staging memory.
-        if let Some(slab) = &batch.slab {
-            slab.in_flight.wait_zero();
-        }
-        // SAFETY: `batch.slab.in_flight == 0` above and `batch.slab` was
-        // detached from `FEED`, so no writers can touch it.
-        let scratch_slice = batch
-            .slab
-            .as_ref()
-            .map_or(&[][..], |s| unsafe { s.as_slice(batch.scratch_used) });
-        let mut gap_cursor = 0usize;
-        out_queued.reserve(batch.blocks.len());
-        for (block, piece) in batch.blocks.iter().zip(batch.pieces.into_iter()) {
-            let group = &mut batch.writes[block.first..block.first + block.count];
-            // SAFETY: `piece.data` is an exclusively cut staging slice of
-            // `block.end - block.start` bytes in an arena pinned by `sent_in >= number`.
-            unsafe {
-                materialize_block_from_gaps(
-                    block,
-                    group,
-                    scratch_slice,
-                    &batch.gap_scratch,
-                    &mut gap_cursor,
-                    &mut tls.block_buf,
-                    piece.data,
-                );
-            }
-            append_queued(&mut out_queued, piece.buffer, piece.offset, piece.arena, block.start, block.end - block.start);
-        }
-        debug_assert_eq!(gap_cursor, batch.gap_scratch.len());
-
-        // Recycle buffer capacities and the drained slab into TLS.
-        batch.writes.clear();
-        if batch.writes.capacity() > 65536 {
-            batch.writes.shrink_to(65536);
-        }
-        batch.blocks.clear();
-        if batch.blocks.capacity() > 65536 {
-            batch.blocks.shrink_to(65536);
-        }
-        batch.gap_scratch.clear();
-        if batch.gap_scratch.capacity() > MAX_BRIDGED_GAP_BYTES as usize {
-            batch.gap_scratch.shrink_to(65536);
-        }
-        if tls.block_buf.capacity() > MAX_SPAN_BYTES as usize {
-            tls.block_buf.clear();
-            tls.block_buf.shrink_to(65536);
-        }
-        tls.writes = batch.writes;
-        tls.slab = batch.slab;
-        tls.blocks = batch.blocks;
-        tls.gap_scratch = batch.gap_scratch;
+    if detached.is_none() && out_queued.is_empty() {
+        return_drain_scratch(scratch);
+        return None;
     }
 
-    DRAIN_TLS.with(|c| *c.borrow_mut() = tls);
-
-    // Wait unlocked for all direct (>16 KiB) copies reserved before this drain
-    // to finish writing their staging pieces before `Host::submit` executes
-    // CopyBufferRegion on them.
-    if let Some(group) = wait_large {
-        group.wait_zero();
+    let block_buf = std::mem::take(&mut scratch.block_buf);
+    if detached.is_none() {
+        // `scratch` still owns its recycled `writes`/`slab`/`blocks`/`gap_scratch`.
+        return_drain_scratch(scratch);
     }
 
-    if out_queued.is_empty() {
-        None
-    } else {
-        card_buffer.map(|buf| (out_queued, buf))
-    }
+    Some(DetachedSend {
+        detached,
+        out_queued,
+        card_buffer,
+        wait_large,
+        block_buf,
+    })
+}
+
+/// Detaches queued fed-heap copies for `submission` (tail pass) so the caller
+/// can offload write-combined staging materialization and `wait_large` onto a
+/// worker thread (such as `larp-emit`) via [`DetachedSend::materialize`].
+pub fn detach_for_send(submission: u64) -> Option<DetachedSend> {
+    detach_for_send_inner(submission, false)
+}
+
+/// Early-pass variant of [`detach_for_send`] for `Host::early_copy_kick`.
+#[allow(dead_code)]
+pub(crate) fn detach_for_send_early(submission: u64) -> Option<DetachedSend> {
+    detach_for_send_inner(submission, true)
+}
+
+/// Drains `pending_small` into `queued` and materializes into upload staging,
+/// returning `(queued, card_buffer)` for submission `number`.
+fn drain_for_send(number: u64, is_early: bool) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    detach_for_send_inner(number, is_early).and_then(DetachedSend::materialize)
 }
 
 /// Whether the active submission has early-drained ranges awaiting tail-drain cleanup.
@@ -4397,25 +4563,126 @@ mod tests {
         //    releasing slab.in_flight back to zero.
         let count = OUTSIDE_INLINE + 4;
         let src: Vec<u8> = (0..count * 32).map(|i| (i & 0xFF) as u8).collect();
-        let slab = Arc::new(ScratchSlab::new(count * 32));
+        let slab = ScratchSlab::new(count * 32);
         let mut copies = PendingCopies::new();
         for i in 0..count {
             let off = i * 32;
-            copies.push(PendingCopy::Small(DeferredSmall::new(
+            copies.push_small(DeferredSmall::new(
                 src.as_ptr() as usize + off,
                 off,
                 32,
                 Arc::clone(&slab),
-            )));
+            ));
         }
         assert!(slab.in_flight.active());
-        assert_eq!(copies.inline_len, OUTSIDE_INLINE);
-        assert_eq!(copies.spilled.len(), 4);
+        assert_eq!(copies.inline_small_len, OUTSIDE_INLINE);
+        assert_eq!(copies.spilled_small.len(), 4);
         copies.execute_all();
         assert!(!slab.in_flight.active());
         // SAFETY: all in-flight copies completed and we own `slab` exclusively.
         let copied = unsafe { slab.as_slice(count * 32) };
         assert_eq!(copied, src.as_slice());
+    }
+
+    #[test]
+    fn coalesced_block_has_gap_skips_gap_scans_and_matches_full_materialization() {
+        let mut scratch = Vec::new();
+        scratch.extend_from_slice(&[0x11; 32]);
+        scratch.extend_from_slice(&[0x22; 32]);
+        scratch.extend_from_slice(&[0x33; 16]);
+        let mut writes = vec![
+            SmallWrite { at: 0, scratch_off: 0, len: 32 },
+            SmallWrite { at: 32, scratch_off: 32, len: 32 }, // touching -> no gap
+            SmallWrite { at: 128, scratch_off: 64, len: 16 }, // 64 B gap -> bridged
+        ];
+        let mut blocks = Vec::new();
+        coalesce_spans_into(&mut writes, 0, &[], 0, MAX_SPAN_BYTES, 0, &mut blocks);
+        assert_eq!(blocks.len(), 2);
+        assert!(!blocks[0].has_gap);
+        assert!(!blocks[1].has_gap);
+        // Zero-gap blocks must not invoke `read_gap` at all.
+        let mut gap_scratch = Vec::new();
+        snapshot_blocks_gaps(&blocks, &writes, &mut gap_scratch, |_, _| {
+            panic!("zero-gap block must skip read_gap");
+        });
+        assert!(gap_scratch.is_empty());
+
+        let mut out = vec![0u8; 64];
+        let mut gap_cursor = 0usize;
+        let mut block_buf = Vec::new();
+        let group = &mut writes[blocks[0].first..blocks[0].first + blocks[0].count];
+        unsafe {
+            materialize_block_from_gaps(
+                &blocks[0],
+                group,
+                &scratch,
+                &gap_scratch,
+                &mut gap_cursor,
+                &mut block_buf,
+                out.as_mut_ptr(),
+            );
+        }
+        assert_eq!(&out[0..32], &[0x11; 32]);
+        assert_eq!(&out[32..64], &[0x22; 32]);
+
+        // Now allow gap bridging -> single block with `has_gap == true`.
+        let mut gapped = vec![
+            SmallWrite { at: 0, scratch_off: 0, len: 32 },
+            SmallWrite { at: 128, scratch_off: 64, len: 16 },
+        ];
+        coalesce_spans_into(&mut gapped, 0, &[], COALESCE_GAP, MAX_SPAN_BYTES, MAX_BRIDGED_GAP_BYTES, &mut blocks);
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks[0].has_gap);
+        let mut gap_calls = 0usize;
+        snapshot_blocks_gaps(&blocks, &gapped, &mut gap_scratch, |_at, dst| {
+            gap_calls += 1;
+            dst.fill(0x55);
+        });
+        assert_eq!(gap_calls, 1);
+        assert_eq!(gap_scratch.len(), 96);
+    }
+
+    #[test]
+    fn detached_send_is_send_and_cross_thread_materialize_waits_and_recycles() {
+        fn assert_send<T: Send>() {}
+        assert_send::<DetachedSend>();
+        assert_eq!(size_of::<SmallWrite>(), 16);
+        assert_eq!(size_of::<CoalescedBlock>(), 40);
+
+        // Verify empty `detach_for_send` returns `None` cleanly without panicking.
+        // (Does not mutate any live feed when uninitialized.)
+        assert!(detach_for_send(1).is_none());
+
+        // Stress cross-thread `DrainScratch` pool recycling + `DetachedSend::materialize`
+        // waiting on `wait_large` and returning empty cleanly when no card_buffer is attached.
+        let large_group = Arc::new(InFlight::new());
+        let large_guard = InFlightGuard::new(Arc::clone(&large_group));
+        let done = Arc::new(AtomicBool::new(false));
+        let done_worker = Arc::clone(&done);
+        let detached = DetachedSend {
+            detached: None,
+            out_queued: Vec::new(),
+            card_buffer: None,
+            wait_large: Some(Arc::clone(&large_group)),
+            block_buf: Vec::with_capacity(4096),
+        };
+        let worker = std::thread::spawn(move || {
+            let res = detached.materialize();
+            assert!(res.is_none());
+            done_worker.store(true, Ordering::Release);
+        });
+        // Give worker time to block on `wait_large.wait_zero()`.
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        assert!(!done.load(Ordering::Acquire), "materialize must wait for wait_large before returning");
+        drop(large_guard);
+        worker.join().unwrap();
+        assert!(done.load(Ordering::Acquire));
+
+        // Verify `DRAIN_POOL` bounds capacity to `DRAIN_POOL_CAP`.
+        for _ in 0..8 {
+            return_drain_scratch(DrainScratch::default());
+        }
+        assert!(DRAIN_POOL.lock().unwrap().len() <= DRAIN_POOL_CAP);
     }
 
     #[test]

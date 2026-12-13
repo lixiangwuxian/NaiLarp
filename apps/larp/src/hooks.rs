@@ -2878,42 +2878,37 @@ pub fn mip_counts(blake3_hex: &str, base: usize) {
 static WRITEBACK: AtomicUsize = AtomicUsize::new(0);
 static VIDEO_FIELDS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
 
-/// In place of `tex_bink_writeback_frame_planes(player)`: the function
-/// itself (it only writes cache lines back), then, as it decides, the
-/// present planes of the set just decoded are told to the texture events
-/// (`larp_gpu::texevents::video_written`) with their window-A pointers,
-/// or why it did nothing. Wrapped: one argument in rcx, nothing read above
-/// its return address; the other argument registers are passed on as they
-/// come and `rax` is passed back.
-extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u64 {
+/// In place of `tex_bink_writeback_frame_planes(player)`: the title's function
+/// (`0x532_F140`) only runs 64-byte `clwb` loops over the active plane buffers
+/// (console cache-coherency maintenance, unnecessary on coherent PC memory;
+/// its sole caller `0x2ef35d` ignores `rax`). Instead of calling `original`,
+/// notify texture events (`larp_gpu::texevents::video_written`) directly with
+/// the present planes of the set just decoded, matching [`chunks_placed`].
+extern "system" fn planes_written_back(player: u64, _b: u64, _c: u64, _d: u64) -> u64 {
     use larp_hle::texevents::VideoSkip;
-    // SAFETY: the function as it was.
-    let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
-        unsafe { std::mem::transmute(WRITEBACK.load(Ordering::Acquire)) };
-    let result = original(player, b, c, d);
     let field = |i: usize| VIDEO_FIELDS[i].load(Ordering::Relaxed);
     let [no_textures_at, state_at, playing, set_at, sets_at, set_stride, plane_stride, sets, planes] =
         std::array::from_fn(field);
     let p = player as *const u8;
     if p.is_null() {
-        return result;
+        return 0;
     }
     // SAFETY: the player the title passed, alive through its own call; the
     // offsets are the build's (`VideoPlanes`).
     let (no_textures, state) = unsafe { (p.add(no_textures_at).read(), p.add(state_at).read()) };
     if no_textures != 0 {
         larp_hle::texevents::video_skipped(VideoSkip::NoTextures);
-        return result;
+        return 0;
     }
     if usize::from(state) != playing {
         larp_hle::texevents::video_skipped(VideoSkip::NotPlaying);
-        return result;
+        return 0;
     }
     // SAFETY: as above.
     let set = unsafe { p.add(set_at).cast::<u32>().read_unaligned() };
     if set as usize >= sets {
         larp_hle::texevents::video_skipped(VideoSkip::SetIndex);
-        return result;
+        return 0;
     }
     let mut present = Vec::with_capacity(planes);
     for plane in 0..planes {
@@ -2927,7 +2922,7 @@ extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u
         }
     }
     larp_hle::texevents::video_written(pager_windows(), player as usize, set, &present);
-    result
+    0
 }
 
 /// Detours the video player's write-back of a decoded frame's planes in

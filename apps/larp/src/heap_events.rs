@@ -124,24 +124,49 @@ fn unpack_mark(raw: u64) -> (u32, u32) {
 struct Pool {
     base: usize,
     page: usize,
+    /// `Some(page.trailing_zeros())` when `page` is a power of two (the common
+    /// 64 KiB pool), replacing two 64-bit integer divisions in [`Pool::mark`]
+    /// with a bitmask and shift.
+    page_shift: Option<u32>,
     marks: Box<[AtomicU64]>,
 }
 
 impl Pool {
+    fn new(base: usize, page: usize, count: usize) -> Self {
+        let marks = (0..count).map(|_| AtomicU64::new(pack_mark(0, MARK_UNSET))).collect();
+        let page_shift = page.is_power_of_two().then(|| page.trailing_zeros());
+        Self { base, page, page_shift, marks }
+    }
+
     /// The packed `(generation, offset)` word of the page at `memory`, if it is
     /// a page of the pool.
+    #[inline]
     fn mark(&self, memory: usize) -> Option<&AtomicU64> {
         let offset = memory.wrapping_sub(self.base);
-        if offset % self.page != 0 {
-            return None;
-        }
-        self.marks.get(offset / self.page)
+        let idx = if let Some(shift) = self.page_shift {
+            if offset & (self.page - 1) != 0 {
+                return None;
+            }
+            offset >> shift
+        } else {
+            if offset % self.page != 0 {
+                return None;
+            }
+            offset / self.page
+        };
+        self.marks.get(idx)
     }
 
     /// Sets the page's cursor offset to `off` within the current generation,
-    /// returning `(generation, previous_offset)`.
+    /// returning `(generation, previous_offset)`. Avoids an atomic write when
+    /// the stored offset already equals `off`.
     fn swap_offset(&self, memory: usize, off: u32) -> Option<(u32, u32)> {
         let slot = self.mark(memory)?;
+        let cur = slot.load(Ordering::Acquire);
+        let (epoch, prev_off) = unpack_mark(cur);
+        if prev_off == off {
+            return Some((epoch, prev_off));
+        }
         let prev = slot
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |raw| {
                 let (epoch, _) = unpack_mark(raw);
@@ -167,11 +192,10 @@ impl Pool {
 
 #[cfg(test)]
 mod tests {
-    use super::{AtomicU64, MARK_UNSET, Ordering, Pool, pack_mark, unpack_mark};
+    use super::{MARK_UNSET, Ordering, Pool, unpack_mark};
 
     fn test_pool(base: usize, page: usize, count: usize) -> Pool {
-        let marks = (0..count).map(|_| AtomicU64::new(pack_mark(0, MARK_UNSET))).collect();
-        Pool { base, page, marks }
+        Pool::new(base, page, count)
     }
 
     #[test]
@@ -578,6 +602,113 @@ mod tests {
         assert_eq!(super::OVERFLOW_COUNT.load(Ordering::SeqCst), 0);
         assert_eq!(super::WAITERS.load(Ordering::SeqCst), 0);
     }
+
+    #[test]
+    fn pool_mark_handles_power_of_two_and_non_power_of_two_pages_and_idempotent_swap() {
+        // Power-of-two 64 KiB page (fast shift/mask path).
+        let pow2 = test_pool(0x100_0000, 0x1_0000, 4);
+        assert_eq!(pow2.page_shift, Some(16));
+        assert_eq!(pow2.swap_offset(0x102_0000, 0x2000), Some((0, MARK_UNSET)));
+        // Repeating the same offset returns the existing `(epoch, off)` without mutating.
+        assert_eq!(pow2.swap_offset(0x102_0000, 0x2000), Some((0, 0x2000)));
+        assert!(pow2.mark(0x102_0001).is_none());
+        assert!(pow2.mark(0x104_0000).is_none());
+
+        // Non-power-of-two page size falls back cleanly to exact division/modulo.
+        let non_pow2 = test_pool(0x200_0000, 300, 3);
+        assert_eq!(non_pow2.page_shift, None);
+        assert_eq!(non_pow2.swap_offset(0x200_0000 + 600, 120), Some((0, MARK_UNSET)));
+        assert_eq!(non_pow2.swap_offset(0x200_0000 + 600, 120), Some((0, 120)));
+        assert!(non_pow2.mark(0x200_0000 + 601).is_none());
+        assert!(non_pow2.mark(0x200_0000 + 900).is_none());
+    }
+
+    #[test]
+    fn batched_transient_release_and_retire_coalesce_adjacent_pages_and_respect_oom() {
+        use super::{
+            Event, collect_retire_left_page, collect_retire_page, commit_retire_batch,
+            release_page_span, submit_coalesced_spans,
+        };
+
+        let pool = test_pool(0x300_0000, 0x1_0000, 6);
+
+        // 1. Batched release coalesces adjacent whole pages [0, 1) and [1, 2) into one 128 KiB span,
+        //    while keeping non-adjacent kicked page 4 ([0x304_0000..0x304_4000)) separate.
+        pool.swap_offset(0x304_0000, 0x4000).unwrap();
+        let mut rel = Vec::new();
+        for addr in [0x301_0000, 0x304_0000, 0x300_0000] {
+            if let Some(span) = release_page_span(Some(&pool), addr, 0x1_0000) {
+                rel.push(span);
+            }
+        }
+        let mut sent = Vec::new();
+        assert!(submit_coalesced_spans(&mut rel, Event::TransientRelease, |batch, ev| {
+            sent.push((ev, batch.to_vec()));
+            true
+        }));
+        assert_eq!(
+            sent,
+            vec![(
+                Event::TransientRelease,
+                vec![(0x300_0000, 0x2_0000), (0x304_0000, 0x4000)],
+            )]
+        );
+        assert!(rel.is_empty());
+
+        // 2. Batched retire coalesces adjacent pages 2 & 3 (with page 3 via `held.left`),
+        //    leaves marks untouched on OOM (`false`), then lowers both marks to 0 on success (`true`).
+        let (gen3, _) = pool.swap_offset(0x303_0000, 0x8000).unwrap();
+        let mut ret_ranges = Vec::new();
+        let mut ret_marks = Vec::new();
+        collect_retire_page(Some(&pool), 0x302_0000, 0x1_0000, &mut ret_ranges, &mut ret_marks);
+        collect_retire_left_page(Some(&pool), 0x303_0000, 0x303_8000, gen3, &mut ret_ranges, &mut ret_marks);
+
+        let mut ret_sent = Vec::new();
+        commit_retire_batch(Some(&pool), &mut ret_ranges, &mut ret_marks, |batch, ev| {
+            ret_sent.push((ev, batch.to_vec()));
+            false // simulate staging OOM
+        });
+        assert_eq!(
+            ret_sent,
+            vec![(Event::TransientRetired, vec![(0x302_0000, 0x1_8000)])]
+        );
+        // Marks must remain unchanged after OOM so release/retry re-uploads them.
+        assert_eq!(unpack_mark(pool.mark(0x302_0000).unwrap().load(Ordering::Acquire)), (0, MARK_UNSET));
+        assert_eq!(unpack_mark(pool.mark(0x303_0000).unwrap().load(Ordering::Acquire)), (gen3, 0x8000));
+
+        // Retry succeeds -> both marks drop to 0 so subsequent release skips duplicate upload.
+        collect_retire_page(Some(&pool), 0x302_0000, 0x1_0000, &mut ret_ranges, &mut ret_marks);
+        collect_retire_left_page(Some(&pool), 0x303_0000, 0x303_8000, gen3, &mut ret_ranges, &mut ret_marks);
+        commit_retire_batch(Some(&pool), &mut ret_ranges, &mut ret_marks, |_, _| true);
+        assert_eq!(unpack_mark(pool.mark(0x302_0000).unwrap().load(Ordering::Acquire)), (0, 0));
+        assert_eq!(unpack_mark(pool.mark(0x303_0000).unwrap().load(Ordering::Acquire)), (gen3, 0));
+        assert!(release_page_span(Some(&pool), 0x302_0000, 0x1_0000).is_none());
+        assert!(release_page_span(Some(&pool), 0x303_0000, 0x1_0000).is_none());
+    }
+
+    #[test]
+    fn drawpacket_tls_accumulator_batches_writebacks_and_handles_nesting() {
+        use super::{drawpacket_enter, drawpacket_leave_with, drawpacket_try_accumulate};
+
+        // Outside a drawpacket scope, accumulation returns false so caller submits immediately.
+        assert!(!drawpacket_try_accumulate(0x1000, 64));
+
+        let mut flushed = Vec::new();
+        drawpacket_enter();
+        assert!(drawpacket_try_accumulate(0x1000, 64));
+        assert!(drawpacket_try_accumulate(0x2000, 128));
+        // Nested scope does not flush prematurely; all ranges flush together at outer exit.
+        drawpacket_enter();
+        assert!(drawpacket_try_accumulate(0x3000, 92));
+        drawpacket_leave_with(|batch| flushed.push(batch.to_vec()));
+        assert!(flushed.is_empty());
+
+        drawpacket_leave_with(|batch| flushed.push(batch.to_vec()));
+        assert_eq!(flushed, vec![vec![(0x1000, 64), (0x2000, 128), (0x3000, 92)]]);
+
+        // Back outside scope -> returns false again.
+        assert!(!drawpacket_try_accumulate(0x4000, 32));
+    }
 }
 
 /// The detours' own state: how far each frame heap's write-back job went
@@ -626,24 +757,91 @@ impl Marks {
         if base == 0 || page == 0 || count == 0 {
             return None;
         }
-        let marks = (0..count).map(|_| AtomicU64::new(pack_mark(0, MARK_UNSET))).collect();
-        let _ = self.pool.set(Pool { base, page, marks });
+        let _ = self.pool.set(Pool::new(base, page, count));
         self.pool.get()
     }
 }
 
-/// In place of `xmem_cache_writeback_range(address, len)`: the range is
-/// final; a range from the current base of a heap the job writes back is
-/// the job's (no other writer starts there), and its end is that heap's
-/// mark. Then the function.
+/// Per-thread accumulator active during [`drawpacket_built`]: collects every
+/// `written_back` range plus the final 92-byte draw record and flushes them in
+/// one `heapfeed::written_batch` call at exit, eliminating 5-way DrawPacket
+/// `FEED` mutex contention.
+struct DrawPacketBatch {
+    depth: u32,
+    ranges: Vec<(usize, usize)>,
+}
+
+thread_local! {
+    static DRAWPACKET_BATCH: RefCell<DrawPacketBatch> = const {
+        RefCell::new(DrawPacketBatch { depth: 0, ranges: Vec::new() })
+    };
+}
+
+#[inline]
+fn drawpacket_enter() {
+    DRAWPACKET_BATCH.with_borrow_mut(|b| {
+        b.depth += 1;
+    });
+}
+
+/// If this thread is inside [`drawpacket_built`], appends `(address, len)` to
+/// the per-thread batch and returns `true`; otherwise returns `false`.
+#[inline]
+fn drawpacket_try_accumulate(address: usize, len: usize) -> bool {
+    DRAWPACKET_BATCH.with_borrow_mut(|b| {
+        if b.depth == 0 {
+            return false;
+        }
+        b.ranges.push((address, len));
+        true
+    })
+}
+
+#[inline]
+fn drawpacket_leave_with(flush: impl FnOnce(&[(usize, usize)])) {
+    DRAWPACKET_BATCH.with_borrow_mut(|b| {
+        debug_assert!(b.depth > 0);
+        b.depth -= 1;
+        if b.depth == 0 && !b.ranges.is_empty() {
+            flush(&b.ranges);
+            b.ranges.clear();
+            if b.ranges.capacity() > 256 {
+                b.ranges.shrink_to(256);
+            }
+        }
+    });
+}
+
+struct DrawPacketScope;
+
+impl DrawPacketScope {
+    #[inline]
+    fn enter() -> Self {
+        drawpacket_enter();
+        Self
+    }
+}
+
+impl Drop for DrawPacketScope {
+    #[inline]
+    fn drop(&mut self) {
+        drawpacket_leave_with(|ranges| heapfeed::written_batch(ranges, Event::WriteBack));
+    }
+}
+
+/// In place of `xmem_cache_writeback_range(address, len)` (`0x4E4_B670`):
+/// the title's function only runs a 64-byte `clwb` writeback loop and returns
+/// `address + len - 1` (console cache maintenance, unnecessary on coherent PC
+/// memory). Announce the range to `heapfeed` (or defer into the active
+/// `drawpacket_built` TLS batch), update frame-heap writeback marks, and
+/// return `address.wrapping_add(len).wrapping_sub(1)` without calling `original`.
 extern "system" fn written_back(address: usize, len: usize) -> u64 {
-    // SAFETY: the function as it was.
-    let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
+    let ret = address.wrapping_add(len).wrapping_sub(1) as u64;
     if !heapfeed::on() {
-        return original(address, len);
+        return ret;
     }
     if let Some((t, image)) = TABLE.get() {
-        if len > 0 {
+        if len > 0 && !drawpacket_try_accumulate(address, len) {
             heapfeed::written(address, len, Event::WriteBack);
         }
         let f = &t.frame_heaps;
@@ -655,7 +853,7 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
             }
         }
     }
-    original(address, len)
+    ret
 }
 
 /// In place of `frameheap_flip()`: before the function, the bottom-up
@@ -699,6 +897,8 @@ const FRAME_HEAP_BUFFERS: [[&str; 3]; 6] = [
 /// laid out.
 unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
     let f = &t.frame_heaps;
+    let mut flip_batch = [(0usize, 0usize); 3];
+    let mut flip_len = 0usize;
     for (i, &heap) in f.written_back.iter().enumerate() {
         // SAFETY: by the contract, eight bytes per heap each; the state's
         // low dword is the bottom cursor.
@@ -711,8 +911,12 @@ unsafe fn flip_ranges(t: &HeapEvents, image: usize) {
         let start = MARKS.job_end(i, base).unwrap_or(base);
         let end = base + (state as u32) as usize;
         if base != 0 && end > start {
-            heapfeed::written(start, end - start, Event::Flip);
+            flip_batch[flip_len] = (start, end - start);
+            flip_len += 1;
         }
+    }
+    if flip_len != 0 {
+        heapfeed::written_batch(&flip_batch[..flip_len], Event::Flip);
     }
     let mut cards = Vec::with_capacity(f.cards.len() * f.buffer_slots);
     for &heap in &f.cards {
@@ -840,15 +1044,53 @@ unsafe fn walk_pages(
     }
 }
 
+thread_local! {
+    /// Reusable per-thread scratch buffers for coalescing transient page
+    /// releases and retirements before submitting in one `heapfeed` batch.
+    static RELEASE_RANGES: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
+    static RETIRE_RANGES: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
+    static RETIRE_MARKS: RefCell<Vec<(usize, u64, u32)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Coalesces `[start, end)` spans in `ranges` into contiguous `(start, len)`
+/// ranges and submits them in a single `send` call.
+fn submit_coalesced_spans(
+    ranges: &mut Vec<(usize, usize)>,
+    event: Event,
+    send: impl FnOnce(&[(usize, usize)], Event) -> bool,
+) -> bool {
+    if ranges.is_empty() {
+        return true;
+    }
+    coalesce_ranges(ranges);
+    for r in ranges.iter_mut() {
+        r.1 -= r.0;
+    }
+    let ok = send(ranges.as_slice(), event);
+    ranges.clear();
+    ok
+}
+
 /// The pages on the freed chains of a batch's entries are final: each goes
 /// up whole, or below its mark if it was kicked (the bytes above went up
-/// at the kicks), and its mark is forgotten.
+/// at the kicks), and its mark is forgotten. Adjacent freed pages are
+/// coalesced into one `heapfeed::try_written_batch` call.
 ///
 /// # Safety
 /// As [`walk_freed`].
 unsafe fn release_freed(t: &HeapEvents, image: usize, batch: usize) {
-    // SAFETY: by the contract.
-    unsafe { walk_freed(t, image, batch, release_page) };
+    RELEASE_RANGES.with_borrow_mut(|ranges| {
+        ranges.clear();
+        // SAFETY: by the contract.
+        unsafe {
+            walk_freed(t, image, batch, |pool, memory, page| {
+                if let Some((start, end)) = release_page_span(pool, memory, page) {
+                    ranges.push((start, end));
+                }
+            });
+        }
+        submit_coalesced_spans(ranges, Event::TransientRelease, heapfeed::try_written_batch);
+    });
 }
 
 /// What a keep-enqueue's context holds at its nested enqueue: its kept
@@ -942,31 +1184,142 @@ impl FreedSet {
 /// As [`walk_freed`].
 unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) {
     let tp = &t.transient;
-    let mut freed = FreedSet::new();
-    // SAFETY: by the contract.
-    unsafe {
-        walk_freed(t, image, batch, |pool, memory, page| {
-            freed.push(memory);
-            release_page(pool, memory, page);
-        });
-        freed.finish_inserts();
-        walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |pool, memory, page| {
-            if memory != 0 && memory != held.kept && !freed.contains(memory) {
-                retire_page_with(pool, memory, page, heapfeed::try_written);
+    let pool = MARKS.pool(t, image);
+    // SAFETY: by the contract, the title's global.
+    let page = pool.map_or_else(|| unsafe { global::<u32>(image + tp.page_size) } as usize, |p| p.page);
+    if batch != 0 && page != 0 {
+        let most = pool.map_or(WALK_GUARD, |p| p.marks.len());
+        let mut freed = FreedSet::new();
+        let mut taken_inline = [0usize; 32];
+        let mut taken_inline_len = 0usize;
+        let mut taken_overflow: Vec<usize> = Vec::new();
+        let mut stopped = false;
+
+        // Pass 1: walk entries ONCE, collecting freed pages (for batched
+        // TransientRelease) and recording non-zero `entry_taken_at` heads so
+        // pass 2 skips entries with empty taken chains completely.
+        RELEASE_RANGES.with_borrow_mut(|release_ranges| {
+            release_ranges.clear();
+            let (mut entries, mut pages) = (0usize, 0usize);
+            // SAFETY: by the contract: the batch's entries and their freed page
+            // chains, each ending at 0, every link read only when not 0.
+            unsafe {
+                let mut entry: usize = load(batch + tp.batch_entries_at);
+                while entry != 0 {
+                    entries += 1;
+                    if entries > WALK_GUARD {
+                        seen(WALK_STOPPED, 1);
+                        stopped = true;
+                        break;
+                    }
+                    let mut record: usize = load(entry + tp.entry_freed_at);
+                    while record != 0 {
+                        pages += 1;
+                        if pages > most {
+                            seen(WALK_STOPPED, 1);
+                            stopped = true;
+                            break;
+                        }
+                        let memory: usize = load(record + tp.page_memory_at);
+                        freed.push(memory);
+                        if let Some((start, end)) = release_page_span(pool, memory, page) {
+                            release_ranges.push((start, end));
+                        }
+                        record = load(record + tp.page_next_at);
+                    }
+                    if stopped {
+                        break;
+                    }
+                    let taken_head: usize = load(entry + tp.entry_taken_at);
+                    if taken_head != 0 {
+                        if taken_inline_len < taken_inline.len() {
+                            taken_inline[taken_inline_len] = taken_head;
+                            taken_inline_len += 1;
+                        } else {
+                            taken_overflow.push(taken_head);
+                        }
+                    }
+                    entry = load(entry + tp.entry_next_at);
+                }
             }
+            submit_coalesced_spans(release_ranges, Event::TransientRelease, heapfeed::try_written_batch);
         });
+
+        // Pass 2: walk only non-zero taken chains (plus `held.left`), batching
+        // and coalescing all retired pages into a single `try_written_batch`
+        // call and lowering their marks only when the batch succeeds.
+        if taken_inline_len != 0 || !taken_overflow.is_empty() || held.left.is_some() {
+            freed.finish_inserts();
+            RETIRE_RANGES.with_borrow_mut(|retire_ranges| {
+                RETIRE_MARKS.with_borrow_mut(|retire_marks| {
+                    retire_ranges.clear();
+                    retire_marks.clear();
+                    let mut pages = 0usize;
+                    let mut walk_taken = |mut record: usize| -> bool {
+                        while record != 0 {
+                            pages += 1;
+                            if pages > most {
+                                seen(WALK_STOPPED, 1);
+                                return false;
+                            }
+                            // SAFETY: by the contract: `record` is a page record on the taken chain.
+                            let memory: usize = unsafe { load(record + tp.page_memory_at) };
+                            if memory != 0 && memory != held.kept && !freed.contains(memory) {
+                                collect_retire_page(pool, memory, page, retire_ranges, retire_marks);
+                            }
+                            // SAFETY: by the contract: `page_next_taken_at` link.
+                            record = unsafe { load(record + tp.page_next_taken_at) };
+                        }
+                        true
+                    };
+                    let mut ok = true;
+                    for &head in &taken_inline[..taken_inline_len] {
+                        if !walk_taken(head) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        for &head in &taken_overflow {
+                            if !walk_taken(head) {
+                                break;
+                            }
+                        }
+                    }
+                    // The page kept at the keep-enqueue before, left since and not
+                    // released with this batch (its generation and cursor still match).
+                    if let Some((memory, cursor, epoch)) = held.left {
+                        collect_retire_left_page(pool, memory, cursor, epoch, retire_ranges, retire_marks);
+                    }
+                    commit_retire_batch(pool, retire_ranges, retire_marks, heapfeed::try_written_batch);
+                });
+            });
+        }
+        return;
     }
-    // The page kept at the keep-enqueue before, left since and not released
-    // with this batch (its generation and cursor still match).
+    // Even if `batch == 0`, handle `held.left` if present.
     if let Some((memory, cursor, epoch)) = held.left {
-        retire_left_page_with(MARKS.pool(t, image), memory, cursor, epoch, heapfeed::try_written);
+        RETIRE_RANGES.with_borrow_mut(|retire_ranges| {
+            RETIRE_MARKS.with_borrow_mut(|retire_marks| {
+                retire_ranges.clear();
+                retire_marks.clear();
+                collect_retire_left_page(pool, memory, cursor, epoch, retire_ranges, retire_marks);
+                commit_retire_batch(pool, retire_ranges, retire_marks, heapfeed::try_written_batch);
+            });
+        });
     }
 }
 
-/// One retired page at `memory`, `page` bytes: sends `[memory, top)` once and
-/// lowers its mark offset to `0` (only when `send` succeeds) so [`release_page`]
-/// skips re-uploading the same retired page when its slot refs later drop.
-fn retire_page_with(pool: Option<&Pool>, memory: usize, page: usize, send: impl FnOnce(usize, usize, Event) -> bool) {
+/// Computes the unsent `[memory, top)` span of a retired page and records its
+/// `(memory, observed_raw, epoch)` CAS target in `marks` for lowering after
+/// the batched upload succeeds.
+fn collect_retire_page(
+    pool: Option<&Pool>,
+    memory: usize,
+    page: usize,
+    ranges: &mut Vec<(usize, usize)>,
+    marks: &mut Vec<(usize, u64, u32)>,
+) {
     if memory == 0 {
         return;
     }
@@ -981,17 +1334,79 @@ fn retire_page_with(pool: Option<&Pool>, memory: usize, page: usize, send: impl 
             end
         }
     };
-    if top > memory && send(memory, top - memory, Event::TransientRetired) {
-        if let (Some(slot), Some(raw)) = (slot, observed) {
+    if top > memory {
+        ranges.push((memory, top));
+        if let Some(raw) = observed {
             let (epoch, _) = unpack_mark(raw);
-            let _ = slot.compare_exchange(raw, pack_mark(epoch, 0), Ordering::AcqRel, Ordering::Acquire);
+            marks.push((memory, raw, epoch));
         }
     }
+}
+
+/// Computes the unsent `[memory, cursor)` span of a left kept page whose
+/// `(saved_gen, cursor - memory)` still matches its pool slot.
+fn collect_retire_left_page(
+    pool: Option<&Pool>,
+    memory: usize,
+    cursor: usize,
+    saved_gen: u32,
+    ranges: &mut Vec<(usize, usize)>,
+    marks: &mut Vec<(usize, u64, u32)>,
+) {
+    if cursor <= memory {
+        return;
+    }
+    let Ok(off) = u32::try_from(cursor - memory) else {
+        return;
+    };
+    let expected = pack_mark(saved_gen, off);
+    let Some(slot) = pool.and_then(|p| p.mark(memory)) else {
+        return;
+    };
+    if slot.load(Ordering::Acquire) == expected {
+        ranges.push((memory, cursor));
+        marks.push((memory, expected, saved_gen));
+    }
+}
+
+/// Coalesces and submits `ranges` via `send`; lowers each recorded page mark
+/// to offset `0` ONLY when `send` succeeds (preserving OOM retry semantics).
+fn commit_retire_batch(
+    pool: Option<&Pool>,
+    ranges: &mut Vec<(usize, usize)>,
+    marks: &mut Vec<(usize, u64, u32)>,
+    send: impl FnOnce(&[(usize, usize)], Event) -> bool,
+) {
+    if submit_coalesced_spans(ranges, Event::TransientRetired, send)
+        && let Some(pool) = pool
+    {
+        for &(memory, expected, epoch) in marks.iter() {
+            if let Some(slot) = pool.mark(memory) {
+                let _ = slot.compare_exchange(expected, pack_mark(epoch, 0), Ordering::AcqRel, Ordering::Acquire);
+            }
+        }
+    }
+    marks.clear();
+}
+
+/// One retired page at `memory`, `page` bytes: sends `[memory, top)` once and
+/// lowers its mark offset to `0` (only when `send` succeeds) so [`release_page_span`]
+/// skips re-uploading the same retired page when its slot refs later drop.
+#[cfg(test)]
+fn retire_page_with(pool: Option<&Pool>, memory: usize, page: usize, send: impl FnOnce(usize, usize, Event) -> bool) {
+    let mut ranges = Vec::new();
+    let mut marks = Vec::new();
+    collect_retire_page(pool, memory, page, &mut ranges, &mut marks);
+    commit_retire_batch(pool, &mut ranges, &mut marks, |batch, event| {
+        debug_assert_eq!(batch.len(), 1);
+        send(batch[0].0, batch[0].1, event)
+    });
 }
 
 /// A page kept at the previous keep-enqueue (`(gen, cursor - memory)`), since
 /// retired and not yet released: sends `[memory, cursor)` once and lowers its
 /// mark offset to `0` (only when `send` succeeds) without ABA across lifetimes.
+#[cfg(test)]
 fn retire_left_page_with(
     pool: Option<&Pool>,
     memory: usize,
@@ -999,30 +1414,21 @@ fn retire_left_page_with(
     saved_gen: u32,
     send: impl FnOnce(usize, usize, Event) -> bool,
 ) {
-    if cursor <= memory {
-        return;
-    }
-    let Some(off) = u32::try_from(cursor - memory).ok() else {
-        return;
-    };
-    let expected = pack_mark(saved_gen, off);
-    let Some(slot) = pool.and_then(|p| p.mark(memory)) else {
-        return;
-    };
-    if slot.load(Ordering::Acquire) == expected && send(memory, cursor - memory, Event::TransientRetired) {
-        let _ = slot.compare_exchange(expected, pack_mark(saved_gen, 0), Ordering::AcqRel, Ordering::Acquire);
-    }
+    let mut ranges = Vec::new();
+    let mut marks = Vec::new();
+    collect_retire_left_page(pool, memory, cursor, saved_gen, &mut ranges, &mut marks);
+    commit_retire_batch(pool, &mut ranges, &mut marks, |batch, event| {
+        debug_assert_eq!(batch.len(), 1);
+        send(batch[0].0, batch[0].1, event)
+    });
 }
 
-/// One released page at `memory`, `page` bytes.
-fn release_page(pool: Option<&Pool>, memory: usize, page: usize) {
-    release_page_with(pool, memory, page, heapfeed::written);
-}
-
-fn release_page_with(pool: Option<&Pool>, memory: usize, page: usize, send: impl FnOnce(usize, usize, Event)) {
+/// Resets the released page's mark and returns its remaining unsent
+/// `[memory, top)` span, or `None` if already fully uploaded.
+fn release_page_span(pool: Option<&Pool>, memory: usize, page: usize) -> Option<(usize, usize)> {
     if memory == 0 {
         seen(OUTSIDE, 1);
-        return;
+        return None;
     }
     let end = memory + page;
     let prev_off = match pool.and_then(|p| p.release_reset(memory)) {
@@ -1040,8 +1446,13 @@ fn release_page_with(pool: Option<&Pool>, memory: usize, page: usize, send: impl
             end
         }
     };
-    if top > memory {
-        send(memory, top - memory, Event::TransientRelease);
+    (top > memory).then_some((memory, top))
+}
+
+#[cfg(test)]
+fn release_page_with(pool: Option<&Pool>, memory: usize, page: usize, send: impl FnOnce(usize, usize, Event)) {
+    if let Some((start, end)) = release_page_span(pool, memory, page) {
+        send(start, end - start, Event::TransientRelease);
     }
 }
 
@@ -1407,22 +1818,6 @@ unsafe fn block_written(t: &HeapEvents, of: &Instances, k: usize) {
     }
 }
 
-/// The texture-index table's instance is final.
-///
-/// # Safety
-/// `of` was read by [`instances`] with handles.
-unsafe fn table_written(t: &HeapEvents, of: &Instances) {
-    if of.slots == 0 {
-        return;
-    }
-    // SAFETY: by the contract: with slots, the handles are n + 1 and the
-    // table's is H[n].
-    let ptr: usize = unsafe { load(handle(t, of, of.blocks)) };
-    if ptr != 0 {
-        heapfeed::written(ptr, t.materials.table_slot * of.slots, Event::Material);
-    }
-}
-
 /// The setters of a material's instances in flight, which can be inside
 /// their function while another thread binds that material
 /// (`gbuf_material_set_cb_param_q`, `gbuf_material_set_texture_index_q`,
@@ -1612,6 +2007,46 @@ fn setters_done_with(material: usize, on_wait: impl FnOnce()) {
     }
 }
 
+/// Stack-backed batch collector for material instance ranges (`<= 16` ranges
+/// stay on the stack with zero heap allocation).
+struct MaterialBatch {
+    inline: [(usize, usize); 16],
+    len: usize,
+    spilled: Vec<(usize, usize)>,
+}
+
+impl MaterialBatch {
+    #[inline]
+    fn new() -> Self {
+        Self { inline: [(0, 0); 16], len: 0, spilled: Vec::new() }
+    }
+
+    #[inline]
+    fn push(&mut self, ptr: usize, size: usize) {
+        if ptr == 0 || size == 0 {
+            return;
+        }
+        if self.spilled.is_empty() && self.len < self.inline.len() {
+            self.inline[self.len] = (ptr, size);
+            self.len += 1;
+        } else {
+            if self.spilled.is_empty() {
+                self.spilled.extend_from_slice(&self.inline[..self.len]);
+                self.len = 0;
+            }
+            self.spilled.push((ptr, size));
+        }
+    }
+
+    #[inline]
+    fn flush(&self) {
+        let slice = if self.spilled.is_empty() { &self.inline[..self.len] } else { self.spilled.as_slice() };
+        if !slice.is_empty() {
+            heapfeed::written_batch(slice, Event::Material);
+        }
+    }
+}
+
 /// The instances of the material at `material`, as its writer left them.
 fn material_written(material: usize, blocks: bool, table: bool) {
     let Some((t, _)) = TABLE.get() else {
@@ -1623,14 +2058,22 @@ fn material_written(material: usize, blocks: bool, table: bool) {
         let Some(of) = instances(t, material).filter(|of| of.handles != 0) else {
             return;
         };
-        if blocks {
-            for k in 0..of.blocks {
-                block_written(t, &of, k);
+        let mut batch = MaterialBatch::new();
+        if blocks && of.blocks != 0 {
+            let sizes: usize = load(of.shader + t.materials.block_sizes_at);
+            if sizes != 0 {
+                for k in 0..of.blocks {
+                    let size = usize::from(load::<u16>(sizes + size_of::<u16>() * k));
+                    let ptr: usize = load(handle(t, &of, k));
+                    batch.push(ptr, size);
+                }
             }
         }
-        if table {
-            table_written(t, &of);
+        if table && of.slots != 0 {
+            let ptr: usize = load(handle(t, &of, of.blocks));
+            batch.push(ptr, t.materials.table_slot * of.slots);
         }
+        batch.flush();
     }
 }
 
@@ -1776,24 +2219,33 @@ extern "system" fn material_binding(material: usize, ctx: usize, descriptor: usi
         // the handles it names (which the function stamps).
         unsafe {
             if let Some(of) = instances(t, material).filter(|of| of.handles != 0) {
+                let mut batch = MaterialBatch::new();
                 let root: u8 = load(descriptor + m.bind_root_at);
                 let view: u8 = load(descriptor + m.bind_view_at);
                 if (root != m.no_root_constant || view != 0) && of.slots != 0 {
                     #[cfg(feature = "diagnostics")]
                     table_looked(larp_hle::tableslots::BIND, material, &of);
                     if stamp(t, &of, of.blocks) == 0 {
-                        table_written(t, &of);
+                        let ptr: usize = load(handle(t, &of, of.blocks));
+                        batch.push(ptr, m.table_slot * of.slots);
                     }
                 }
                 let textures = usize::from(load::<u8>(descriptor + m.bind_textures_at));
                 let blocks_at = descriptor + m.bind_textures_at + 1 + textures;
                 let named = usize::from(load::<u8>(blocks_at));
+                let mut sizes_cache: Option<usize> = None;
                 for j in 0..named {
                     let k = usize::from(load::<u8>(blocks_at + 1 + j));
                     if k < of.blocks && stamp(t, &of, k) == 0 {
-                        block_written(t, &of, k);
+                        let sizes = *sizes_cache.get_or_insert_with(|| load(of.shader + m.block_sizes_at));
+                        if sizes != 0 {
+                            let size = usize::from(load::<u16>(sizes + size_of::<u16>() * k));
+                            let ptr: usize = load(handle(t, &of, k));
+                            batch.push(ptr, size);
+                        }
                     }
                 }
+                batch.flush();
             }
         }
     }
@@ -1895,14 +2347,16 @@ extern "system" fn record_rebuilt(set: usize) -> u64 {
 }
 
 /// In place of `drawpacket_build(item, model, a, b, e)` (the fifth on the
-/// stack, passed on there): the function, then the item's 92-byte draw
-/// record, which it writes on every path after its write-backs.
+/// stack, passed on there): accumulates every `written_back` range announced
+/// during the call plus the item's 92-byte draw record in a per-thread buffer
+/// and flushes them in one `heapfeed::written_batch` call at exit.
 extern "system" fn drawpacket_built(item: usize, model: usize, a: u64, b: u64, e: u64) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, u64, u64, u64) -> u64 = unsafe { original(DRAWPACKET_BUILD) };
     if !heapfeed::on() {
         return original(item, model, a, b, e);
     }
+    let _batch = DrawPacketScope::enter();
     let result = original(item, model, a, b, e);
     if item != 0
         && let Some((t, _)) = TABLE.get()
@@ -1910,7 +2364,7 @@ extern "system" fn drawpacket_built(item: usize, model: usize, a: u64, b: u64, e
         // SAFETY: the item the title passed; its caller uses it after the
         // call, so it is alive at the return.
         let record: usize = unsafe { load(item + t.draw_record_at) };
-        if record != 0 {
+        if record != 0 && !drawpacket_try_accumulate(record, t.draw_record) {
             heapfeed::written(record, t.draw_record, Event::WriteBack);
         }
     }
