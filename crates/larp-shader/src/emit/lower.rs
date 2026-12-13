@@ -748,9 +748,19 @@ struct Lower<'a> {
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
     exchange: Option<(u32, bool, Vec<bool>)>,
-    /// Second 2-dword-per-console-wave exchange slot for paired exchanges (`exchange_halves_pair`),
-    /// reserved only when total compute LDS stays `<= 8192` dwords (32 KiB).
-    exchange_extra: Option<u32>,
+    /// Pool of 2-dword-per-console-wave LDS exchange slots (`pool[0]` is `exchange.0`),
+    /// reserved up front within the 32 KiB compute LDS budget so consecutive Wave64
+    /// exchanges use disjoint slots and `prune_exchange_post_barriers` can drop
+    /// redundant post-load barriers safely.
+    exchange_pool: Vec<u32>,
+    /// Cached entry-block base index for each slot in `exchange_pool`.
+    exchange_pairs: Vec<Option<V>>,
+    /// Round-robin cursor into `exchange_pool`.
+    exchange_next: usize,
+    /// `(pool_idx, store_inst_id)` recorded for every store into `exchange_pool`.
+    exchange_stores: Vec<(usize, u32)>,
+    /// `(pool_indices, dxil_block, post_load_barrier_inst_id)` candidates for pruning.
+    exchange_post_barriers: Vec<(Vec<usize>, usize, u32)>,
     /// With `exchange`: nothing is exchanged, each host wave acts as a wave
     /// of its own ([`with_local_waves`]).
     local: bool,
@@ -786,10 +796,6 @@ struct Lower<'a> {
     own_bits: super::own_bits::OwnBits,
     /// The console lane (0..63) of this thread, made in the entry block.
     clane: Option<V>,
-    /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
-    pair: Option<V>,
-    /// The first dword of the second exchange slot for this thread's console wave.
-    pair_extra: Option<V>,
     /// Cached Wave64-emulated ballots `(lo_u32, hi_u32)` by `(ir_block, bool, negated)`,
     /// populated only on the unguarded top-level spine (`span.is_none() && guard_depth == 0`)
     /// or finished `tail[b]` / `entry`.
@@ -5063,7 +5069,7 @@ impl<'a> Lower<'a> {
         let mut lds_left = LdsLeft::default();
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
-        let mut exchange_extra: Option<u32> = None;
+        let mut exchange_pool: Vec<u32> = Vec::new();
         // how console wave64 waves map to host waves of 32 (`wave_base`)
         let mut halves = Halves::None;
         // by hash: the blocks every lane runs are those the whole console wave reaches together
@@ -5249,18 +5255,58 @@ impl<'a> Lower<'a> {
                 gone_slot = Some(s.lds_dwords);
                 s.lds_dwords += group.div_ceil(32);
             }
-            // P4-4 (4.1): reserve a second 2-dword-per-console-wave exchange slot for
-            // paired exchanges (`v_readfirstlane_b32`, `active_f64_sum`: 4 -> 2 barriers),
-            // strictly respecting the 32 KiB (8192-dword) compute LDS limit.
+            // Reserve a pool of disjoint 2-dword-per-console-wave exchange slots
+            // (at least 2 for paired exchanges `exchange_halves_pair`: 4 -> 2 barriers;
+            // up to 64 slots capped at +512 extra dwords / 2 KiB and `<= 8192` total
+            // compute LDS dwords so `prune_exchange_post_barriers` can eliminate
+            // redundant post-load barriers on disjoint slots).
             const MAX_CS_LDS_DWORDS: u32 = 8192;
-            if exchange.as_ref().is_some_and(|e| !e.1) && !own_barriers && !LOCAL_WAVES.get() {
-                let extra = 2 * group.div_ceil(64);
-                if s.lds_dwords
-                    .checked_add(extra)
-                    .is_some_and(|n| n <= MAX_CS_LDS_DWORDS)
-                {
-                    exchange_extra = Some(s.lds_dwords);
-                    s.lds_dwords += extra;
+            const MAX_EXCHANGE_POOL_EXTRA_DWORDS: u32 = 512;
+            const MAX_EXCHANGE_POOL_SLOTS: usize = 64;
+            if let Some((slot0, false, _)) = &exchange {
+                exchange_pool.push(*slot0);
+                if !own_barriers && !LOCAL_WAVES.get() {
+                    let per_slot = 2 * group.div_ceil(64);
+                    let est_sites: usize = x
+                        .p
+                        .blocks
+                        .iter()
+                        .flat_map(|blk| &blk.insts)
+                        .filter(|i| {
+                            let n = i.name();
+                            matches!(
+                                n,
+                                "v_readfirstlane_b32"
+                                    | "v_readlane_b32"
+                                    | "s_cbranch_execz"
+                                    | "s_cbranch_execnz"
+                                    | "s_and_saveexec_b64"
+                            ) || n.starts_with("v_mbcnt")
+                                || n.starts_with("s_bcnt1")
+                                || n.starts_with("ds_bpermute")
+                        })
+                        .count();
+                    let want_extra = est_sites.clamp(1, MAX_EXCHANGE_POOL_SLOTS - 1);
+                    let mut extra_dwords = 0u32;
+                    for _ in 0..want_extra {
+                        // Always allow the 1st extra slot (for `exchange_halves_pair`) if
+                        // it fits in `MAX_CS_LDS_DWORDS`; cap further slots at 512 dwords.
+                        if exchange_pool.len() >= 2
+                            && extra_dwords + per_slot > MAX_EXCHANGE_POOL_EXTRA_DWORDS
+                        {
+                            break;
+                        }
+                        if s.lds_dwords
+                            .checked_add(per_slot)
+                            .is_some_and(|n| n <= MAX_CS_LDS_DWORDS)
+                        {
+                            exchange_pool.push(s.lds_dwords);
+                            s.lds_dwords += per_slot;
+                            extra_dwords += per_slot;
+                        } else {
+                            break;
+                        }
+                    }
                 }
             }
             if console_lanes || one_wave && s.lds_dwords > 0 {
@@ -5435,10 +5481,12 @@ impl<'a> Lower<'a> {
             lane_batch: HashMap::new(),
             own_bits,
             exchange,
-            exchange_extra,
+            exchange_pairs: vec![None; exchange_pool.len()],
+            exchange_pool,
+            exchange_next: 0,
+            exchange_stores: Vec::new(),
+            exchange_post_barriers: Vec::new(),
             clane: None,
-            pair: None,
-            pair_extra: None,
             wave64_ballots: HashMap::new(),
             guard_depth: 0,
             halves,
@@ -6268,6 +6316,10 @@ impl<'a> Lower<'a> {
         }
         if LANE_PAIRS.get() {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
+        } else if !self.exchange_post_barriers.is_empty() {
+            self.s
+                .m
+                .prune_exchange_post_barriers(&self.exchange_stores, &self.exchange_post_barriers);
         }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
@@ -8215,10 +8267,19 @@ impl<'a> Lower<'a> {
             .unwrap_or(self.cur_ir)
     }
 
+    /// Allocates the next slot index in `self.exchange_pool` (round-robin).
+    fn alloc_exchange_slot(&mut self) -> usize {
+        let len = self.exchange_pool.len();
+        debug_assert!(len > 0);
+        let idx = self.exchange_next % len;
+        self.exchange_next = self.exchange_next.wrapping_add(1);
+        idx
+    }
+
     /// `exchange`: each host wave gives `mine` (the same in all its lanes) for its half; both get
     /// (lower half's, upper half's). A group with no upper half gets 0 for it.
     fn exchange_halves(&mut self, at: usize, mine: V) -> (V, V) {
-        let Some((slot, small, _)) = self.exchange.as_ref().map(|(a, b, _)| (*a, *b, ())) else {
+        let Some((_, small, _)) = self.exchange.as_ref().map(|(a, b, _)| (*a, *b, ())) else {
             let z = self.s.m.i32(0);
             return (mine, z);
         };
@@ -8236,7 +8297,8 @@ impl<'a> Lower<'a> {
             return (lo, hi);
         }
         // the pair of dwords of this thread's console wave: its half's, then both
-        let pair = self.exchange_pair(slot);
+        let s_idx = self.alloc_exchange_slot();
+        let pair = self.exchange_pair(s_idx);
         let cl = self.console_lane();
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
@@ -8244,6 +8306,9 @@ impl<'a> Lower<'a> {
         let lds = self.s.lds();
         let ptr = self.s.m.element(at, lds, index);
         self.s.m.store(at, ptr, mine);
+        if let Some(sid) = self.s.m.last_body_inst(at) {
+            self.exchange_stores.push((s_idx, sid));
+        }
         self.group_sync(at);
         let one = self.s.m.i32(1);
         let k1 = self.s.m.bin(at, Bin::Add, pair, one);
@@ -8253,58 +8318,55 @@ impl<'a> Lower<'a> {
         let hi = self.s.m.load(at, p1);
         // the slots are written again only after every thread read them
         self.group_sync(at);
+        if let Some(bid) = self.s.m.last_body_inst(at) {
+            self.exchange_post_barriers.push((vec![s_idx], at, bid));
+        }
         (lo, hi)
     }
 
-    /// The first of the two exchange dwords of this thread's console wave (made in the entry
-    /// block): a group of several console waves has a pair for each.
-    fn exchange_pair(&mut self, slot: u32) -> V {
-        if let Some(v) = self.pair {
+    /// The first of the two exchange dwords for pool slot `pool_idx` of this thread's
+    /// console wave (made in the entry block): a group of several console waves has a
+    /// pair for each.
+    fn exchange_pair(&mut self, pool_idx: usize) -> V {
+        if let Some(v) = self.exchange_pairs[pool_idx] {
             return v;
         }
+        let slot = self.exchange_pool[pool_idx];
         let e = self.s.entry;
-        let thread = self.console_thread();
-        let six = self.s.m.i32(6);
-        let wave = self.s.m.bin(e, Bin::LShr, thread, six);
-        let one = self.s.m.i32(1);
-        let twice = self.s.m.bin(e, Bin::Shl, wave, one);
-        let base = self.s.m.i32(slot);
-        let v = self.s.m.bin(e, Bin::Add, base, twice);
-        self.pair = Some(v);
-        v
-    }
-
-    /// The first dword of the second exchange slot (`exchange_extra`) for this thread's
-    /// console wave, computed once in the entry block.
-    fn exchange_pair_extra(&mut self, slot: u32, extra: u32) -> V {
-        if let Some(v) = self.pair_extra {
-            return v;
-        }
-        let pair = self.exchange_pair(slot);
-        let e = self.s.entry;
-        let delta = self.s.m.i32(extra - slot);
-        let v = self.s.m.bin(e, Bin::Add, pair, delta);
-        self.pair_extra = Some(v);
+        let v = if pool_idx == 0 {
+            let thread = self.console_thread();
+            let six = self.s.m.i32(6);
+            let wave = self.s.m.bin(e, Bin::LShr, thread, six);
+            let one = self.s.m.i32(1);
+            let twice = self.s.m.bin(e, Bin::Shl, wave, one);
+            let base = self.s.m.i32(slot);
+            self.s.m.bin(e, Bin::Add, base, twice)
+        } else {
+            let base0 = self.exchange_pair(0);
+            let delta = self.s.m.i32(slot - self.exchange_pool[0]);
+            self.s.m.bin(e, Bin::Add, base0, delta)
+        };
+        self.exchange_pairs[pool_idx] = Some(v);
         v
     }
 
     /// P4-4 (4.1): exchanges two wave-uniform dwords `(a, b)` between the two 32-lane
     /// halves of a console wave64 in a single pair of group barriers (4 -> 2 barriers)
-    /// when `exchange_extra` fits within the 32 KiB LDS budget; otherwise falls back
-    /// cleanly to two `exchange_halves` calls.
+    /// when `exchange_pool` has at least 2 slots within the 32 KiB LDS budget; otherwise
+    /// falls back cleanly to two `exchange_halves` calls.
     fn exchange_halves_pair(&mut self, at: usize, a: V, b: V) -> ((V, V), (V, V)) {
-        let Some((slot, small, _)) = self.exchange.as_ref().map(|(a, b, _)| (*a, *b, ())) else {
+        let Some((_, small, _)) = self.exchange.as_ref().map(|(a, b, _)| (*a, *b, ())) else {
             let z = self.s.m.i32(0);
             return ((a, z), (b, z));
         };
-        if small || self.local {
+        if small || self.local || self.exchange_pool.len() < 2 {
             return (self.exchange_halves(at, a), self.exchange_halves(at, b));
         }
-        let Some(extra) = self.exchange_extra else {
-            return (self.exchange_halves(at, a), self.exchange_halves(at, b));
-        };
-        let pair_a = self.exchange_pair(slot);
-        let pair_b = self.exchange_pair_extra(slot, extra);
+        let sa = self.alloc_exchange_slot();
+        let sb = self.alloc_exchange_slot();
+        debug_assert_ne!(sa, sb);
+        let pair_a = self.exchange_pair(sa);
+        let pair_b = self.exchange_pair(sb);
         let cl = self.console_lane();
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
@@ -8313,8 +8375,14 @@ impl<'a> Lower<'a> {
         let lds = self.s.lds();
         let ptr_a = self.s.m.element(at, lds, idx_a);
         self.s.m.store(at, ptr_a, a);
+        if let Some(sid) = self.s.m.last_body_inst(at) {
+            self.exchange_stores.push((sa, sid));
+        }
         let ptr_b = self.s.m.element(at, lds, idx_b);
         self.s.m.store(at, ptr_b, b);
+        if let Some(sid) = self.s.m.last_body_inst(at) {
+            self.exchange_stores.push((sb, sid));
+        }
         self.group_sync(at);
         let one = self.s.m.i32(1);
         let ka1 = self.s.m.bin(at, Bin::Add, pair_a, one);
@@ -8328,6 +8396,9 @@ impl<'a> Lower<'a> {
         let b_lo = self.s.m.load(at, pb0);
         let b_hi = self.s.m.load(at, pb1);
         self.group_sync(at);
+        if let Some(bid) = self.s.m.last_body_inst(at) {
+            self.exchange_post_barriers.push((vec![sa, sb], at, bid));
+        }
         ((a_lo, a_hi), (b_lo, b_hi))
     }
 
@@ -9731,16 +9802,24 @@ impl<'a> Lower<'a> {
         };
         let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
         let r = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[g]);
-        let (lo, hi) = (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1));
-        let (z, k32) = (self.s.m.i32(0), self.s.m.i32(32));
+        let lo = self.s.m.extract(c, r, 0);
+        let z = self.s.m.i32(0);
         // FirstbitLo (dx.op 32): the lowest set bit
         let flo = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[lo]);
-        let fhi = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[hi]);
-        let fhi = self.s.m.bin(c, Bin::Add, fhi, k32);
-        let in_lo = self.s.m.cmp(c, pred::NE, lo, z);
-        let in_hi = self.s.m.cmp(c, pred::NE, hi, z);
-        let any = self.s.m.bin(c, Bin::Or, in_lo, in_hi);
-        let lane = self.s.m.select(c, in_lo, flo, fhi);
+        let (any, lane) = if host_uses_wave32() {
+            // On a 32-lane host wave (NVIDIA), word 1 of `waveActiveBallot` is always 0.
+            (self.s.m.cmp(c, pred::NE, lo, z), flo)
+        } else {
+            let hi = self.s.m.extract(c, r, 1);
+            let k32 = self.s.m.i32(32);
+            let fhi = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[hi]);
+            let fhi = self.s.m.bin(c, Bin::Add, fhi, k32);
+            let in_lo = self.s.m.cmp(c, pred::NE, lo, z);
+            let in_hi = self.s.m.cmp(c, pred::NE, hi, z);
+            let any = self.s.m.bin(c, Bin::Or, in_lo, in_hi);
+            let lane = self.s.m.select(c, in_lo, flo, fhi);
+            (any, lane)
+        };
         // no lane in EXEC: read this lane (one that is here); the read is not used
         // (lane pairs: lane 0, which is here as every lane is, so that the lane read is one
         // value for the wave)
@@ -10989,25 +11068,30 @@ impl<'a> Lower<'a> {
                 "s_lshl_b64" | "s_lshr_b64" | "s_ashr_i64" => {
                     let (a, b) = (half(self, 0, 0)?, half(self, 0, 1)?);
                     let n = src32(self, 1)?;
-                    let i64t = self.s.m.int(64);
-                    self.s.flags |= flags::INT64;
-                    let a = self.s.m.cast(c, Cast::ZExt, a, i64t);
-                    let b = self.s.m.cast(c, Cast::ZExt, b, i64t);
-                    let k32 = self.s.m.int_const(i64t, 32);
-                    let b = self.s.m.bin(c, Bin::Shl, b, k32);
-                    let x = self.s.m.bin(c, Bin::Or, a, b);
-                    let k63 = self.s.m.i32(63);
-                    let n = self.s.m.bin(c, Bin::And, n, k63);
-                    let n = self.s.m.cast(c, Cast::ZExt, n, i64t);
                     let op = match name {
                         "s_lshl_b64" => Bin::Shl,
                         "s_lshr_b64" => Bin::LShr,
                         _ => Bin::AShr,
                     };
-                    let r = self.s.m.bin(c, op, x, n);
-                    let rl = self.s.m.cast(c, Cast::Trunc, r, self.s.t.i32);
-                    let rh = self.s.m.bin(c, Bin::LShr, r, k32);
-                    let rh = self.s.m.cast(c, Cast::Trunc, rh, self.s.t.i32);
+                    let (rl, rh) = if let Some((_, k)) = self.s.m.int_k(n) {
+                        self.shift64_const(c, a, b, op, (k as u32) & 63)
+                    } else {
+                        let i64t = self.s.m.int(64);
+                        self.s.flags |= flags::INT64;
+                        let a = self.s.m.cast(c, Cast::ZExt, a, i64t);
+                        let b = self.s.m.cast(c, Cast::ZExt, b, i64t);
+                        let k32 = self.s.m.int_const(i64t, 32);
+                        let b = self.s.m.bin(c, Bin::Shl, b, k32);
+                        let x = self.s.m.bin(c, Bin::Or, a, b);
+                        let k63 = self.s.m.i32(63);
+                        let n = self.s.m.bin(c, Bin::And, n, k63);
+                        let n = self.s.m.cast(c, Cast::ZExt, n, i64t);
+                        let r = self.s.m.bin(c, op, x, n);
+                        let rl = self.s.m.cast(c, Cast::Trunc, r, self.s.t.i32);
+                        let rh = self.s.m.bin(c, Bin::LShr, r, k32);
+                        let rh = self.s.m.cast(c, Cast::Trunc, rh, self.s.t.i32);
+                        (rl, rh)
+                    };
                     self.set(lo, Val::I32(rl));
                     self.set(hi, Val::I32(rh));
                     let s = nonzero(self, rl, rh);
@@ -13319,10 +13403,34 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let base = li.read(Reg::S(code)).ok_or("a descriptor load")?;
         let mut addr = self.i32_of(base)?;
-        let k = self
-            .s
-            .m
-            .i32((*offset as u32).wrapping_add(4 * u32::from(first)));
+        let k_val = (*offset as u32).wrapping_add(4 * u32::from(first));
+        if root == RootType::Table
+            && !sampler
+            && matches!(soffset, Operand::Scalar { code: NULL, .. })
+            && *offset >= 0
+            && k_val & 31 == 0
+            && k_val < 0x1000_0000
+        {
+            // `base` is a descriptor-table byte offset in the view heap (`< 64 MiB`), so
+            // `base + k_val` cannot wrap `u32` and `((base + k_val) >> 5) << 2 == ((base >> 5) << 2) + (k_val >> 3)`
+            // for every `base` (no carry out of the low 5 bits since `k_val % 32 == 0`).
+            // Hoisting `(base >> 5) << 2` lets REUSE share the shift across the table
+            // and exposes `Add(base_byte, 4*m)` directly to `coalesce_raw_loads()`.
+            let five = self.s.m.i32(5);
+            let two = self.s.m.i32(2);
+            let index = self.s.m.bin(c, Bin::LShr, addr, five);
+            let base_byte = self.s.m.bin(c, Bin::Shl, index, two);
+            let byte = if k_val == 0 {
+                base_byte
+            } else {
+                let dk = self.s.m.i32(k_val >> 3);
+                self.s.m.bin(c, Bin::Add, base_byte, dk)
+            };
+            let h = self.s.root_srv_handle(super::shader::SLOT_TABLES);
+            let r = self.s.raw_buffer_load_i32(c, h, byte, 1, 4, true);
+            return Ok(self.s.m.extract(c, r, 0));
+        }
+        let k = self.s.m.i32(k_val);
         addr = self.s.m.bin(c, Bin::Add, addr, k);
         if !matches!(soffset, Operand::Scalar { code: NULL, .. }) {
             let so = self.operand(li, soffset)?;
@@ -13620,21 +13728,26 @@ impl<'a> Lower<'a> {
             }
             "v_lshlrev_b64" | "v_lshrrev_b64" | "v_ashrrev_i64" => {
                 let n = s(self, 0)?;
-                let x = self.src64(inst, 1)?;
-                let i64t = self.s.m.int(64);
-                let k63 = self.s.m.i32(63);
-                let n = self.s.m.bin(c, Bin::And, n, k63);
-                let n = self.s.m.cast(c, Cast::ZExt, n, i64t);
                 let op = match name {
                     "v_lshlrev_b64" => Bin::Shl,
                     "v_lshrrev_b64" => Bin::LShr,
                     _ => Bin::AShr,
                 };
-                let r = self.s.m.bin(c, op, x, n);
+                let (lo, hi) = if let Some((_, k)) = self.s.m.int_k(n) {
+                    let (xlo, xhi) = self.src64_pair(inst, 1)?;
+                    self.shift64_const(c, xlo, xhi, op, (k as u32) & 63)
+                } else {
+                    let x = self.src64(inst, 1)?;
+                    let i64t = self.s.m.int(64);
+                    let k63 = self.s.m.i32(63);
+                    let n = self.s.m.bin(c, Bin::And, n, k63);
+                    let n = self.s.m.cast(c, Cast::ZExt, n, i64t);
+                    let r = self.s.m.bin(c, op, x, n);
+                    self.split64(r)
+                };
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a 64-bit result");
                 };
-                let (lo, hi) = self.split64(r);
                 self.write(inst, Reg::V(reg), lo, guard);
                 self.write(inst, Reg::V(reg + 1), hi, guard);
                 Ok(())
@@ -14328,7 +14441,7 @@ impl<'a> Lower<'a> {
                 } else {
                     self.cross_lane(false)?;
                 }
-                if let Some(slot) = self.exchange.as_ref().map(|e| e.0) {
+                if self.exchange.is_some() {
                     if self.local && self.local_any {
                         // this host wave's lane of that number (lanes 32..63 are 0..31 here)
                         let k31 = self.s.m.i32(31);
@@ -14355,17 +14468,25 @@ impl<'a> Lower<'a> {
                     }
                     let cl = self.console_lane();
                     let is = self.s.m.cmp(self.cur, pred::EQ, cl, lane);
-                    let k = self.exchange_pair(slot);
+                    let s_idx = self.alloc_exchange_slot();
+                    let k = self.exchange_pair(s_idx);
                     let at = self.begin_guarded(Some(is));
                     let lds = self.s.lds();
-                    let ptr = self.s.m.element(self.cur, lds, k);
-                    self.s.m.store(self.cur, ptr, a);
+                    let store_bb = self.cur;
+                    let ptr = self.s.m.element(store_bb, lds, k);
+                    self.s.m.store(store_bb, ptr, a);
+                    if let Some(sid) = self.s.m.last_body_inst(store_bb) {
+                        self.exchange_stores.push((s_idx, sid));
+                    }
                     self.end_guarded(at, &[]);
                     let c2 = self.cur;
                     self.group_sync(c2);
                     let ptr = self.s.m.element(c2, lds, k);
                     let r = self.s.m.load(c2, ptr);
                     self.group_sync(c2);
+                    if let Some(bid) = self.s.m.last_body_inst(c2) {
+                        self.exchange_post_barriers.push((vec![s_idx], c2, bid));
+                    }
                     return int(self, r);
                 }
                 let r = self.read_lane(a, lane);
@@ -14540,6 +14661,106 @@ impl<'a> Lower<'a> {
     }
 
     /// A 64-bit source (a register pair; inline constants sign-extend).
+    /// Reads a 64-bit VALU operand as `(lo, hi)` 32-bit words without emitting `i64`
+    /// ops or setting `flags::INT64`.
+    fn src64_pair(&mut self, inst: &Inst, k: usize) -> Result<(V, V), Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        if v.abs >> k & 1 != 0 || v.neg >> k & 1 != 0 || v.sdwa.is_some() || v.dpp.is_some() {
+            return Err("64-bit operand modifiers");
+        }
+        let op = *v.src.get(k).ok_or("a missing operand")?;
+        let pair = |l: &mut Self, r: Reg, r1: Reg| -> Result<(V, V), Why> {
+            let lo = l.i32_of(inst.read(r).ok_or("an unread operand")?)?;
+            let hi = l.i32_of(inst.read(r1).ok_or("an unread operand")?)?;
+            Ok((lo, hi))
+        };
+        match op {
+            Operand::Vector { reg, .. } => pair(self, Reg::V(reg), Reg::V(reg + 1)),
+            Operand::Scalar { code, .. } if code != NULL => {
+                pair(self, Reg::S(code), Reg::S(code + 1))
+            }
+            Operand::Const(k @ 128..=208) => {
+                let x = crate::resource::inline(k).ok_or("a special operand")?;
+                let sx = i64::from(x as i32);
+                Ok((self.s.m.i32(sx as u32), self.s.m.i32((sx >> 32) as u32)))
+            }
+            _ => {
+                let x = self.operand(inst, &op)?;
+                Ok((x, self.s.m.i32(0)))
+            }
+        }
+    }
+
+    /// 32-bit funnel shift of a 64-bit `(lo, hi)` pair by compile-time constant `k` (`0..=63`),
+    /// avoiding `i64` instructions and `flags::INT64`.
+    fn shift64_const(&mut self, c: usize, lo: V, hi: V, op: Bin, k: u32) -> (V, V) {
+        debug_assert!(k < 64);
+        if k == 0 {
+            return (lo, hi);
+        }
+        let zero = self.s.m.i32(0);
+        match op {
+            Bin::Shl => {
+                if k < 32 {
+                    let sh = self.s.m.i32(k);
+                    let rsh = self.s.m.i32(32 - k);
+                    let rl = self.s.m.bin(c, Bin::Shl, lo, sh);
+                    let hi_part = self.s.m.bin(c, Bin::Shl, hi, sh);
+                    let carry = self.s.m.bin(c, Bin::LShr, lo, rsh);
+                    let rh = self.s.m.bin(c, Bin::Or, hi_part, carry);
+                    (rl, rh)
+                } else if k == 32 {
+                    (zero, lo)
+                } else {
+                    let sh = self.s.m.i32(k - 32);
+                    let rh = self.s.m.bin(c, Bin::Shl, lo, sh);
+                    (zero, rh)
+                }
+            }
+            Bin::LShr => {
+                if k < 32 {
+                    let sh = self.s.m.i32(k);
+                    let lsh = self.s.m.i32(32 - k);
+                    let lo_part = self.s.m.bin(c, Bin::LShr, lo, sh);
+                    let carry = self.s.m.bin(c, Bin::Shl, hi, lsh);
+                    let rl = self.s.m.bin(c, Bin::Or, lo_part, carry);
+                    let rh = self.s.m.bin(c, Bin::LShr, hi, sh);
+                    (rl, rh)
+                } else if k == 32 {
+                    (hi, zero)
+                } else {
+                    let sh = self.s.m.i32(k - 32);
+                    let rl = self.s.m.bin(c, Bin::LShr, hi, sh);
+                    (rl, zero)
+                }
+            }
+            Bin::AShr => {
+                if k < 32 {
+                    let sh = self.s.m.i32(k);
+                    let lsh = self.s.m.i32(32 - k);
+                    let lo_part = self.s.m.bin(c, Bin::LShr, lo, sh);
+                    let carry = self.s.m.bin(c, Bin::Shl, hi, lsh);
+                    let rl = self.s.m.bin(c, Bin::Or, lo_part, carry);
+                    let rh = self.s.m.bin(c, Bin::AShr, hi, sh);
+                    (rl, rh)
+                } else if k == 32 {
+                    let k31 = self.s.m.i32(31);
+                    let sign = self.s.m.bin(c, Bin::AShr, hi, k31);
+                    (hi, sign)
+                } else {
+                    let sh = self.s.m.i32(k - 32);
+                    let k31 = self.s.m.i32(31);
+                    let rl = self.s.m.bin(c, Bin::AShr, hi, sh);
+                    let sign = self.s.m.bin(c, Bin::AShr, hi, k31);
+                    (rl, sign)
+                }
+            }
+            _ => unreachable!("shift64_const called with non-shift binop"),
+        }
+    }
+
     fn src64(&mut self, inst: &Inst, k: usize) -> Result<V, Why> {
         let Fields::Valu(v) = &inst.fields else {
             unreachable!()

@@ -4632,4 +4632,209 @@ mod gpu {
             );
         }
     }
+
+    #[test]
+    fn s10a_wave32_first_lane_omits_dead_hi_word() {
+        let _gpu_lock = super::super::host::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let sop1 = |op: u32, sdst: u8, src0: u8| -> u32 {
+            0xBE80_0000 | (u32::from(sdst) << 16) | (op << 8) | u32::from(src0)
+        };
+        let vopc = |op: u32, vsrc1: u8, src0: u16| -> u32 {
+            0x7C00_0000 | (op << 17) | (u32::from(vsrc1) << 9) | (u32::from(src0) & 0x1FF)
+        };
+        // Wave32 program (`wave64 = false`) with guarded `v_readfirstlane_b32`:
+        // calls `first_lane(active)` directly.
+        //   v_cmp_le_u32 vcc_lo, s0, v0       (v0 >= s0)
+        //   s_and_saveexec_b32 s20, vcc_lo    (SOP1 op 0x3C)
+        //   v_readfirstlane_b32 s22, v0
+        //   s_mov_b32 exec_lo, s20            (SOP1 op 0x03, sdst=126)
+        //   v_mov_b32 v0, s22
+        let body = [
+            vopc(0xC3, 0, 0),
+            sop1(0x3C, 20, 106),
+            vop1(0x002, 22, vgpr(0)),
+            sop1(0x03, 126, 20),
+            vop1(0x001, 0, sgpr(22)),
+        ];
+        struct ResetWave32(Option<bool>);
+        impl Drop for ResetWave32 {
+            fn drop(&mut self) {
+                lower::TEST_HOST_WAVE32.set(self.0);
+            }
+        }
+        let (w32_shader, w32_ops) = {
+            let _reset = ResetWave32(lower::TEST_HOST_WAVE32.replace(Some(true)));
+            super::super::shader::recording(|| build_cs_with(&body, false, [32, 1, 1], false, false))
+        };
+        let (w64_shader, w64_ops) = {
+            let _reset = ResetWave32(lower::TEST_HOST_WAVE32.replace(Some(false)));
+            super::super::shader::recording(|| build_cs_with(&body, false, [32, 1, 1], false, false))
+        };
+        validate_dxil(&w32_shader.dxil, "s10a wave32 first_lane");
+        validate_dxil(&w64_shader.dxil, "s10a wave64 first_lane");
+        let w32_fbl = w32_ops.iter().filter(|o| o.contains("unaryBits")).count();
+        let w64_fbl = w64_ops.iter().filter(|o| o.contains("unaryBits")).count();
+        assert_eq!(
+            w32_fbl, 1,
+            "Wave32 first_lane must emit only 1 FirstbitLo (lo word), got {w32_fbl}: {w32_ops:?}"
+        );
+        assert_eq!(
+            w64_fbl, 2,
+            "Wave64 first_lane must keep both lo+hi FirstbitLo, got {w64_fbl}: {w64_ops:?}"
+        );
+        // Run bit-exact on Wave32 hardware GPU.
+        if let Ok(host) = device(false) {
+            let mut opts1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+            let supports_wave32 = unsafe {
+                host.device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS1,
+                        std::ptr::from_mut(&mut opts1).cast(),
+                        std::mem::size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS1>() as u32,
+                    )
+                    .is_ok()
+            } && opts1.WaveLaneCountMin <= 32
+                && opts1.WaveLaneCountMax >= 32;
+            if supports_wave32 {
+                let cases = [[0u32, 0, 0, 0], [7, 0, 0, 0], [31, 0, 0, 0]];
+                let expected = [0u32, 7, 31];
+                let got = run(&host, &w32_shader, &cases, None).expect("hardware s10a wave32 first_lane");
+                assert_eq!(got, expected, "Wave32 first_lane must return exact first active lane");
+            }
+        }
+    }
+
+    #[test]
+    fn s11_const_64bit_shifts_use_32bit_funnel_no_int64() {
+        let sop2 = |op: u32, sdst: u8, src0: u8, src1: u8| -> u32 {
+            (2u32 << 30)
+                | (op << 23)
+                | (u32::from(sdst) << 16)
+                | (u32::from(src1) << 8)
+                | u32::from(src0)
+        };
+        let sopc = |op: u32, src0: u8, src1: u8| -> u32 {
+            0xBF00_0000 | (op << 16) | (u32::from(src1) << 8) | u32::from(src0)
+        };
+        let vop3_2 = |op: u32, vdst: u8, src0: u16, src1: u16| -> [u32; 2] {
+            [
+                (0x35 << 26) | (op << 16) | u32::from(vdst),
+                (u32::from(src1) << 9) | u32::from(src0),
+            ]
+        };
+        // Parse the DXBC container's `SFI0` feature flags word.
+        let sfi0_flags = |dxil: &[u8]| -> u64 {
+            assert!(dxil.len() >= 32 && &dxil[0..4] == b"DXBC");
+            let count = u32::from_le_bytes(dxil[28..32].try_into().unwrap()) as usize;
+            for i in 0..count {
+                let off = u32::from_le_bytes(dxil[32 + 4 * i..36 + 4 * i].try_into().unwrap()) as usize;
+                if &dxil[off..off + 4] == b"SFI0" {
+                    return u64::from_le_bytes(dxil[off + 8..off + 16].try_into().unwrap());
+                }
+            }
+            panic!("missing SFI0 chunk");
+        };
+
+        const SHIFTS: [u32; 7] = [0, 1, 8, 31, 32, 33, 63];
+        let inputs: [u64; 3] = [
+            0x1234_5678_9ABC_DEF0u64, // positive
+            0xFEDC_BA98_7654_3210u64, // negative (MSB=1)
+            0x8000_0000_0000_0001u64, // boundary bits
+        ];
+
+        // 1. Scalar 64-bit constant shifts: s_lshl_b64 (0x1F), s_lshr_b64 (0x21), s_ashr_i64 (0x23)
+        for (name, op) in [
+            ("s_lshl_b64", 0x1Fu32),
+            ("s_lshr_b64", 0x21u32),
+            ("s_ashr_i64", 0x23u32),
+        ] {
+            let mut body = vec![s_mov_b32(14, 128)]; // s14 = 0 (selected result)
+            for (idx, &sh) in SHIFTS.iter().enumerate() {
+                let sh_inline = (128 + sh) as u8;
+                body.push(sop2(op, 12, 0, sh_inline)); // s[12:13] = s[0:1] <op> sh
+                // If s2 == 2*idx -> pick lo (s12); if s2 == 2*idx+1 -> pick hi (s13)
+                body.push(sopc(0x00, 2, (128 + 2 * idx) as u8));
+                body.push(sop2(0x0A, 14, 12, 14));
+                body.push(sopc(0x00, 2, (128 + 2 * idx + 1) as u8));
+                body.push(sop2(0x0A, 14, 13, 14));
+            }
+            body.push(vop1(0x001, 0, sgpr(14)));
+            let shader = build_valu_cs(&body);
+            validate_dxil(&shader.dxil, name);
+            assert_eq!(
+                sfi0_flags(&shader.dxil) & super::super::shader::flags::INT64,
+                0,
+                "{name} with constant shift must NOT set SFI0 INT64 flag"
+            );
+            let mut cases = Vec::new();
+            let mut want = Vec::new();
+            for &x in &inputs {
+                for (idx, &sh) in SHIFTS.iter().enumerate() {
+                    let res: u64 = match op {
+                        0x1F => x << sh,
+                        0x21 => x >> sh,
+                        0x23 => ((x as i64) >> sh) as u64,
+                        _ => unreachable!(),
+                    };
+                    cases.push([x as u32, (x >> 32) as u32, (2 * idx) as u32, 0]);
+                    want.push(res as u32);
+                    cases.push([x as u32, (x >> 32) as u32, (2 * idx + 1) as u32, 0]);
+                    want.push((res >> 32) as u32);
+                }
+            }
+            for (backend, got) in host_float_tests::eval_shader(2, &body, &cases) {
+                for (c, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                    assert_eq!(g, w, "{backend} {name} case {c}: got {g:#010x}, want {w:#010x}");
+                }
+            }
+        }
+
+        // 2. Vector 64-bit constant shifts: v_lshlrev_b64 (0x2FF), v_lshrrev_b64 (0x300), v_ashrrev_i64 (0x301)
+        for (name, op) in [
+            ("v_lshlrev_b64", 0x2FFu32),
+            ("v_lshrrev_b64", 0x300u32),
+            ("v_ashrrev_i64", 0x301u32),
+        ] {
+            let mut body = vec![vop1(0x001, 0, 128)]; // v0 = 0
+            for (idx, &sh) in SHIFTS.iter().enumerate() {
+                let sh_inline = (128 + sh) as u16;
+                body.extend_from_slice(&vop3_2(op, 6, sh_inline, vgpr(1))); // v[6:7] = v[1:2] <op> sh
+                // v_cmp_eq_u32 vcc_lo, (2*idx), v3  (VOPC op 0xC2); v_cndmask_b32 v0, v0, v6, vcc_lo
+                body.push(0x7C00_0000 | (0xC2 << 17) | (3u32 << 9) | (128 + 2 * idx as u32));
+                body.push(host_float_tests::vop2(0x01, 0, 6, vgpr(0)));
+                body.push(0x7C00_0000 | (0xC2 << 17) | (3u32 << 9) | (128 + 2 * idx as u32 + 1));
+                body.push(host_float_tests::vop2(0x01, 0, 7, vgpr(0)));
+            }
+            let shader = build_valu_cs(&body);
+            validate_dxil(&shader.dxil, name);
+            assert_eq!(
+                sfi0_flags(&shader.dxil) & super::super::shader::flags::INT64,
+                0,
+                "{name} with constant shift must NOT set SFI0 INT64 flag"
+            );
+            let mut cases = Vec::new();
+            let mut want = Vec::new();
+            for &x in &inputs {
+                for (idx, &sh) in SHIFTS.iter().enumerate() {
+                    let res: u64 = match op {
+                        0x2FF => x << sh,
+                        0x300 => x >> sh,
+                        0x301 => ((x as i64) >> sh) as u64,
+                        _ => unreachable!(),
+                    };
+                    cases.push([x as u32, (x >> 32) as u32, (2 * idx) as u32, 0]);
+                    want.push(res as u32);
+                    cases.push([x as u32, (x >> 32) as u32, (2 * idx + 1) as u32, 0]);
+                    want.push((res >> 32) as u32);
+                }
+            }
+            for (backend, got) in host_float_tests::eval_shader(2, &body, &cases) {
+                for (c, (&g, &w)) in got.iter().zip(&want).enumerate() {
+                    assert_eq!(g, w, "{backend} {name} case {c}: got {g:#010x}, want {w:#010x}");
+                }
+            }
+        }
+    }
 }
