@@ -23,7 +23,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -367,36 +366,44 @@ fn seek_penalty(file: &std::fs::File) -> Option<bool> {
     let end = path.iter().enumerate().filter(|&(_, &c)| c == u16::from(b'\\')).nth(3)?.0;
     path.truncate(end);
     path.push(0);
+    static CACHE: OnceLock<Mutex<HashMap<Vec<u16>, Option<bool>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&path) {
+        return cached;
+    }
     // SAFETY: a NUL-terminated path; no access is asked, only queries.
     let handle = unsafe {
         CreateFileW(path.as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut())
     };
-    if handle == INVALID_HANDLE_VALUE {
-        return None;
-    }
-    // SAFETY: a handle we just opened and nobody else owns; closed on drop.
-    let volume = unsafe { std::fs::File::from_raw_handle(handle) };
-    let query = STORAGE_PROPERTY_QUERY {
-        PropertyId: StorageDeviceSeekPenaltyProperty,
-        QueryType: PropertyStandardQuery,
-        AdditionalParameters: [0],
+    let result = if handle == INVALID_HANDLE_VALUE {
+        None
+    } else {
+        // SAFETY: a handle we just opened and nobody else owns; closed on drop.
+        let volume = unsafe { std::fs::File::from_raw_handle(handle) };
+        let query = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceSeekPenaltyProperty,
+            QueryType: PropertyStandardQuery,
+            AdditionalParameters: [0],
+        };
+        let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+        let mut size = 0u32;
+        // SAFETY: both buffers are the sizes passed; the call is synchronous.
+        let ok = unsafe {
+            DeviceIoControl(
+                volume.as_raw_handle(),
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                (&raw const query).cast(),
+                size_of_val(&query) as u32,
+                (&raw mut answer).cast(),
+                size_of_val(&answer) as u32,
+                &mut size,
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0 && size as usize >= size_of_val(&answer)).then_some(answer.IncursSeekPenalty)
     };
-    let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
-    let mut size = 0u32;
-    // SAFETY: both buffers are the sizes passed; the call is synchronous.
-    let ok = unsafe {
-        DeviceIoControl(
-            volume.as_raw_handle(),
-            IOCTL_STORAGE_QUERY_PROPERTY,
-            (&raw const query).cast(),
-            size_of_val(&query) as u32,
-            (&raw mut answer).cast(),
-            size_of_val(&answer) as u32,
-            &mut size,
-            std::ptr::null_mut(),
-        )
-    };
-    (ok != 0 && size as usize >= size_of_val(&answer)).then_some(answer.IncursSeekPenalty)
+    cache.lock().unwrap_or_else(|e| e.into_inner()).insert(path, result);
+    result
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -696,9 +703,12 @@ fn work(scheduler: &'static Scheduler) {
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
-            let mut lanes = scheduler.lock();
-            lanes.release_staging(&mut job);
-            if std::mem::take(&mut lanes.starved) {
+            let wake = {
+                let mut lanes = scheduler.lock();
+                lanes.release_staging(&mut job);
+                std::mem::take(&mut lanes.starved)
+            };
+            if wake {
                 scheduler.work.notify_all();
             }
         }
@@ -715,12 +725,16 @@ fn work(scheduler: &'static Scheduler) {
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish` publishes status completion.
         job.request.release_file();
-        lanes = scheduler.lock();
-        lanes.finish(&job, result.map(drop));
-        if std::mem::take(&mut lanes.starved) {
+        let wake_work = {
+            let mut lanes = scheduler.lock();
+            lanes.finish(&job, result.map(drop));
+            std::mem::take(&mut lanes.starved)
+        };
+        if wake_work {
             scheduler.work.notify_all();
         }
         scheduler.finished.notify_all();
+        lanes = scheduler.lock();
     }
 }
 
@@ -1193,7 +1207,9 @@ fn queue(this: QueueRef, command: Command) {
         // ever make room. They go now.
         if !lane.unsubmitted.is_empty() {
             lanes.submit(id);
+            drop(lanes);
             scheduler.work.notify_all();
+            lanes = scheduler.lock();
             continue;
         }
         lanes = scheduler
@@ -1222,6 +1238,7 @@ extern "system" fn submit(this: QueueRef) {
     let pending = lanes.lanes.get(&id).map_or(0, |l| l.unsubmitted.len());
     tracing::trace!(commands = pending, "dstorage: submit");
     lanes.submit(id);
+    drop(lanes);
     scheduler.work.notify_all();
 }
 
@@ -1308,15 +1325,22 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // faults into the guard like the title's own writes.
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
-        let bytes = if options & MEMORY_SOURCE == 0 {
-            let mut data = vec![0; size];
-            read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
-            Some(data)
-        } else { None };
+        if options & MEMORY_SOURCE == 0 {
+            return with_scratch(&SCRATCH_READ, size, |data| {
+                read_into(request, data).map_err(|hr| fail(hr, "reading the plain source"))?;
+                stats::timed(Phase::Write, || {
+                    into_destination(request, into, size, |out| {
+                        out.copy_from_slice(data);
+                        Ok(size)
+                    })
+                })
+                .map(|()| Served::Plain)
+                .map_err(|hr| fail(hr, "copying"))
+            });
+        }
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
-                if let Some(data) = &bytes { out.copy_from_slice(data); }
-                else { read_into(request, out)?; }
+                read_into(request, out)?;
                 Ok(size)
             })
         })
@@ -1332,9 +1356,10 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         let bytes = stored.bytes();
         if store::check() {
             let mut decoded = vec![0; size];
-            let n = unpacked_source(request, bc)
-                .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
-                .ok();
+            let n = with_unpacked_source(request, bc, |source| {
+                unpack(request, bc, tables, source, &mut decoded)
+            })
+            .ok();
             wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
         }
         let n = bytes.len().min(size);
@@ -1346,15 +1371,16 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         })?;
         return Ok(Served::Stored);
     }
-    let source = unpacked_source(request, bc)?;
     let mut kept = None;
-    stats::timed(Phase::Write, || {
-        into_destination(request, into, size, |out| {
-            let n = unpack(request, bc, tables, &source, out)?;
-            if let Some(wanted) = &wanted {
-                kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
-            }
-            Ok(n)
+    with_unpacked_source(request, bc, |source| {
+        stats::timed(Phase::Write, || {
+            into_destination(request, into, size, |out| {
+                let n = unpack(request, bc, tables, source, out)?;
+                if let Some(wanted) = &wanted {
+                    kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
+                }
+                Ok(n)
+            })
         })
     })?;
     if let (Some(wanted), Some(kept)) = (wanted, kept) {
@@ -1382,17 +1408,51 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
         .as_ref()
 }
 
+/// Reusable per-worker scratch buffers (read source & zlib intermediate) to
+/// avoid per-request heap allocation and zeroing. Buffers above this cap are
+/// released after the oversized request finishes.
+const MAX_RETAINED_SCRATCH: usize = 8 << 20;
+
+thread_local! {
+    static SCRATCH_READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    static SCRATCH_INFLATE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn with_scratch<R>(
+    cell: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>,
+    size: usize,
+    f: impl FnOnce(&mut [u8]) -> R,
+) -> R {
+    cell.with_borrow_mut(|buf| {
+        if buf.len() < size {
+            buf.resize(size, 0);
+        }
+        let result = f(&mut buf[..size]);
+        if buf.capacity() > MAX_RETAINED_SCRATCH {
+            buf.clear();
+            buf.shrink_to_fit();
+        }
+        result
+    })
+}
+
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
-    let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
-    if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
-        packed.truncate(n);
-        return Ok(Cow::Owned(packed));
-    }
-    Ok(source)
+fn with_unpacked_source<R>(
+    request: &Request,
+    bc: u8,
+    f: impl FnOnce(&[u8]) -> Result<R, HRESULT>,
+) -> Result<R, HRESULT> {
+    with_read_source(request, |source| {
+        if bc != 0 && request.options & ZLIB != 0 {
+            let inter = request.intermediate_size as usize;
+            return with_scratch(&SCRATCH_INFLATE, inter, |packed| {
+                let n = inflate(source, packed).map_err(|hr| fail(request, hr, "zlib"))?;
+                f(&packed[..n])
+            });
+        }
+        f(source)
+    })
 }
 
 /// The last stage into `out` (the destination's size): BCPack with
@@ -1482,18 +1542,22 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+/// file into the worker's TLS scratch buffer.
+fn with_read_source<R>(
+    request: &Request,
+    f: impl FnOnce(&[u8]) -> Result<R, HRESULT>,
+) -> Result<R, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return f(bytes);
     }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    with_scratch(&SCRATCH_READ, size, |bytes| {
+        read_into(request, bytes).map_err(|hr| fail(request, hr, "reading the source"))?;
+        f(bytes)
+    })
 }
 
 /// Fills `out` (the source size) from the request's file or memory.

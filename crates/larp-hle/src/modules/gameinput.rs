@@ -1037,7 +1037,9 @@ impl Hub {
         hub.poll();
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: poll");
-            super::placement::title_thread();
+            if !larp_core::topology::bind_background_thread() {
+                super::placement::title_thread();
+            }
             loop {
                 std::thread::sleep(POLL);
                 hub.poll();
@@ -1045,6 +1047,7 @@ impl Hub {
         });
         std::thread::spawn(move || {
             larp_tracy::thread_name("gameinput: rumble");
+            larp_core::topology::bind_background_thread();
             loop {
                 std::thread::sleep(POLL);
                 hub.rumble();
@@ -1072,9 +1075,10 @@ impl Hub {
     fn poll(&self) {
         stats::poll_begins();
         let (pads, keys) = {
-            let asked = Instant::now();
+            let debug = tracing::enabled!(tracing::Level::DEBUG);
+            let asked = debug.then(Instant::now);
             let mut source = lock(&self.source);
-            let wait = asked.elapsed();
+            let wait = asked.map_or(Duration::ZERO, |t| t.elapsed());
             let mut pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             // `LARP_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
             let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
@@ -1084,9 +1088,11 @@ impl Hub {
                     pad.buttons &= !held_by_trainer;
                 }
             }
-            let typed = Instant::now();
+            let typed = debug.then(Instant::now);
             let keys = source.keys();
-            stats::poll_host(wait, typed.elapsed());
+            if let Some(typed) = typed {
+                stats::poll_host(wait, typed.elapsed());
+            }
             (pads, keys)
         };
         #[cfg(feature = "diagnostics")]

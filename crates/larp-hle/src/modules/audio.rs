@@ -20,7 +20,7 @@ use std::alloc::Layout;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, Weak};
 use std::time::Instant;
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
@@ -109,6 +109,10 @@ static HEAP: Mutex<Heap> = Mutex::new(Heap {
     created: false,
     sizes: [0; 2],
 });
+
+/// Incremented under `HEAP` whenever a block is freed so per-voice cached
+/// `Arc<Backing>` entries automatically invalidate on free/reuse.
+static HEAP_FREE_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// Device addresses start above 0, which means "none" to titles.
 const APU_BASE: u32 = 0x0001_0000;
@@ -223,6 +227,7 @@ fn heap_free(ptr: *mut u8) {
         };
         heap.by_apu.remove(&block.apu);
         heap.give_back(block.apu, block.apu + block.backing.layout.size() as u32);
+        HEAP_FREE_GEN.fetch_add(1, Ordering::Release);
         block
     };
     // Dropped outside `HEAP`; deallocation runs only once all retained
@@ -419,6 +424,66 @@ impl HeapSlice {
         // SAFETY: `self._backing` keeps `self.ptr` live and `offset + src.len() <= self.len`.
         unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), self.ptr.add(offset), src.len()) };
     }
+}
+
+struct CachedBlock {
+    free_gen: u64,
+    start: u32,
+    size: usize,
+    backing: Weak<Backing>,
+}
+
+impl CachedBlock {
+    fn slice(&self, apu: u32, len: usize) -> Option<HeapSlice> {
+        if self.free_gen != HEAP_FREE_GEN.load(Ordering::Acquire) {
+            return None;
+        }
+        let offset = apu.checked_sub(self.start)? as usize;
+        if !heap_range_fits(self.size, offset, len) {
+            return None;
+        }
+        let backing = self.backing.upgrade()?;
+        // SAFETY: `heap_range_fits` guarantees `offset <= self.size <= layout.size()`.
+        let ptr = unsafe { backing.ptr.add(offset) };
+        Some(HeapSlice {
+            _backing: backing,
+            ptr,
+            len,
+        })
+    }
+}
+
+/// `len` bytes of title memory at a device address, using a per-voice cached
+/// `Weak<Backing>` fast path to avoid locking `HEAP` on every XMA block/frame
+/// without retaining freed allocations after `ApuFree`.
+fn heap_slice_cached(cache: &mut Option<CachedBlock>, apu: u32, len: usize) -> Option<HeapSlice> {
+    if let Some(hit) = cache.as_ref().and_then(|block| block.slice(apu, len)) {
+        return Some(hit);
+    }
+    let heap = lock(&HEAP);
+    let free_gen = HEAP_FREE_GEN.load(Ordering::Acquire);
+    let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
+    let block = &heap.blocks[&host];
+    let offset = (apu - start) as usize;
+    if !heap_range_fits(block.size, offset, len) {
+        return None;
+    }
+    let backing = Arc::clone(&block.backing);
+    let size = block.size;
+    // SAFETY: `heap_range_fits` guarantees `offset <= size <= layout.size()`.
+    let ptr = unsafe { backing.ptr.add(offset) };
+    drop(heap);
+    *cache = Some(CachedBlock {
+        free_gen,
+        start,
+        size,
+        backing: Arc::downgrade(&backing),
+    });
+    Some(HeapSlice {
+        _backing: backing,
+        ptr,
+        len,
+    })
 }
 
 /// `len` bytes of title memory at a device address, if one heap block holds
@@ -724,6 +789,8 @@ struct Voice {
     /// Samples per channel still to drop (start or loop subframe skips).
     skip: usize,
     ended: bool,
+    out_block: Option<CachedBlock>,
+    in_block: Option<CachedBlock>,
     trace: Trace,
 }
 
@@ -932,6 +999,8 @@ impl Xma {
             frame_buf: Vec::with_capacity(xma::PACKET_BYTES),
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
+            out_block: None,
+            in_block: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -1006,7 +1075,7 @@ impl Xma {
         if self.array == 0 {
             return;
         }
-        let start = Instant::now();
+        let start = tracing::enabled!(tracing::Level::DEBUG).then(Instant::now);
         busy.clear();
         busy.extend((0..self.slots.len() as u32).filter(|&i| {
             self.slots[i as usize].state.load(Ordering::Acquire) != SLOT_INACTIVE
@@ -1046,9 +1115,11 @@ impl Xma {
             });
             first = false;
         }
-        let took = start.elapsed();
-        if took.as_millis() >= 4 {
-            tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
+        if let Some(start) = start {
+            let took = start.elapsed();
+            if took.as_millis() >= 4 {
+                tracing::debug!(active, ms = took.as_millis(), "slow XMA decoding pass");
+            }
         }
     }
 }
@@ -1084,7 +1155,7 @@ fn step(context: Context, voice: &mut Voice, ring: &Mutex<Taken>) -> bool {
     let Some(address) = step_output_address(decoding.get(7), write) else {
         return false;
     };
-    let Some(out) = heap_slice(address, BLOCK_BYTES) else {
+    let Some(out) = heap_slice_cached(&mut voice.out_block, address, BLOCK_BYTES) else {
         return false;
     };
     let mut pcm_bytes = [0u8; BLOCK_BYTES];
@@ -1167,7 +1238,11 @@ fn decode(context: &mut DecoderContext<'_>, voice: &mut Voice) -> bool {
         0 => (context.get(5), context.field(0, 0, 12)),
         _ => (context.get(6), context.field(1, 0, 12)),
     };
-    let Some(data_slice) = heap_slice(address & !0x7ff, packets as usize * xma::PACKET_BYTES) else {
+    let Some(data_slice) = heap_slice_cached(
+        &mut voice.in_block,
+        address & !0x7ff,
+        packets as usize * xma::PACKET_BYTES,
+    ) else {
         context.set_field(0, 20 + current, 1, 0);
         return true;
     };
@@ -1335,6 +1410,7 @@ fn wake_decoder() {
         decoder_thread(std::thread::Builder::new()
             .name("larp XMA decoder".into())
             .spawn(move || {
+                larp_core::topology::bind_background_thread();
                 #[cfg(windows)]
                 if priority != 0 {
                     use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority};
@@ -1988,6 +2064,8 @@ mod tests {
             frame_buf: Vec::new(),
             skip: 0,
             ended: true,
+            out_block: None,
+            in_block: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -2340,6 +2418,8 @@ mod tests {
             frame_buf: Vec::new(),
             skip: 0,
             ended: false,
+            out_block: None,
+            in_block: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -2499,6 +2579,8 @@ mod tests {
             frame_buf: Vec::new(),
             skip: 0,
             ended: false,
+            out_block: None,
+            in_block: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -2664,6 +2746,8 @@ mod tests {
             frame_buf: Vec::new(),
             skip: 0,
             ended: true,
+            out_block: None,
+            in_block: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
@@ -2729,6 +2813,8 @@ mod tests {
             frame_buf: Vec::new(),
             skip: 0,
             ended: true,
+            out_block: None,
+            in_block: None,
             trace: Trace {
                 since: Instant::now(),
                 produced: 0,
