@@ -3296,6 +3296,21 @@ fn record_jobs(
     // level's instance array. Entries stay in job-index order for the cursor below.
     type InstanceTable = (ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>);
     let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
+    // Hoist the live BLAS table + offsets upload, PSO/root-sig bind, and initial
+    // `_pool` UAV barrier once per batch instead of repeating per TLAS.
+    struct HoistedLive {
+        table_gpu: u64,
+        offsets_gpu: u64,
+        table_entries: u32,
+        holds: Arc<Holds>,
+        ranges: Arc<Vec<Arc<Range>>>,
+        #[cfg(feature = "diagnostics")]
+        table: Vec<u64>,
+        #[cfg(feature = "diagnostics")]
+        offsets: Vec<u32>,
+    }
+    let mut hoisted: Option<HoistedLive> = None;
+    let mut written_array_ats: Vec<u64> = Vec::new();
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -3307,48 +3322,84 @@ fn record_jobs(
             // No room for its instance array: the top level gets no host structure.
             continue;
         };
-        let live = live();
-        let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
-        let ranges = live.ranges.clone();
-        let bytes = (table.len() as u64 * 8).max(16);
-        let Some((table_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the table fits.
-        unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
-        let bytes = (offsets.len() as u64 * 4).max(16);
-        let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
-        unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+        // Allocate per-TLAS output scratch before mutating compute pipeline state so a
+        // failed allocation never clobbers the list's PSO/root signature while returning
+        // `passes == false`.
         let Some(pooled) = take_uav_scratch(u64::from(job.count) * 64, "ray tracing instances") else {
             continue;
         };
+        let state = match &hoisted {
+            Some(h) => h,
+            None => {
+                let live = live();
+                let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
+                let ranges = live.ranges.clone();
+                let bytes = (table.len() as u64 * 8).max(16);
+                let Some((table_gpu, data)) = l.scratch(bytes) else {
+                    l.hold(Box::new(RetireUav(Some(ReturnUav(Some(pooled))))));
+                    continue;
+                };
+                // SAFETY: `bytes` of upload memory the list holds; the table fits.
+                unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
+                let bytes = (offsets.len() as u64 * 4).max(16);
+                let Some((offsets_gpu, data)) = l.scratch(bytes) else {
+                    l.hold(Box::new(RetireUav(Some(ReturnUav(Some(pooled))))));
+                    continue;
+                };
+                // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
+                unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+                ready.copies.instances.bind(l);
+                // SAFETY: an open list, live buffers; invariant bindings hoisted once per batch.
+                unsafe {
+                    l.list.SetComputeRootShaderResourceView(2, table_gpu);
+                    l.list.SetComputeRootShaderResourceView(3, offsets_gpu);
+                    l.list.SetComputeRootUnorderedAccessView(
+                        5,
+                        ready.counts_gpu + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
+                    );
+                    // Wait for any earlier dispatch on this list that read the instance array pool.
+                    l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
+                }
+                l.keep(&ready.counts);
+                let h = HoistedLive {
+                    table_gpu,
+                    offsets_gpu,
+                    table_entries: (table.len() / 2) as u32,
+                    holds,
+                    ranges,
+                    #[cfg(feature = "diagnostics")]
+                    table: table.clone(),
+                    #[cfg(feature = "diagnostics")]
+                    offsets: offsets.clone(),
+                };
+                hoisted.insert(h)
+            }
+        };
         let out = pooled.resource.clone();
-        ready.copies.instances.bind(l);
         l.hold(Box::new(array.clone()));
         #[cfg(feature = "diagnostics")]
-        count_instances(&job.described, table, offsets);
+        count_instances(&job.described, &state.table, &state.offsets);
         let array_gpu = ready.copies.gpu + array.at;
+        let _ = (state.table_gpu, state.offsets_gpu);
         // SAFETY: an open list, live buffers.
         unsafe {
-            let constants = [job.count, (table.len() / 2) as u32, bias, 0];
+            // Only emit an intra-batch pool UAV barrier if two TLASes in the same
+            // batch write the same array slot in place; disjoint arrays run concurrently.
+            if written_array_ats.contains(&array.at) {
+                l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
+                written_array_ats.clear();
+            }
+            written_array_ats.push(array.at);
+            let constants = [job.count, state.table_entries, bias, 0];
             l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
             l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
-            l.list.SetComputeRootShaderResourceView(2, table_gpu);
-            l.list.SetComputeRootShaderResourceView(3, offsets_gpu);
             l.list.SetComputeRootUnorderedAccessView(4, out.GetGPUVirtualAddress());
-            l.list.SetComputeRootUnorderedAccessView(
-                5,
-                ready.counts_gpu + u64::from(larp_shader::emit::sites::RT_COUNTS) * 4,
-            );
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
-            // The array may be written again in place: after any dispatch on this list that
-            // read it.
-            l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]);
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
-        l.keep(&ready.counts);
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
         passes = true;
-        tables.push((k, (out.clone(), holds, ranges)));
+        tables.push((k, (out.clone(), state.holds.clone(), state.ranges.clone())));
         written.push(out);
         pooled_uavs.push(pooled);
     }
@@ -3638,12 +3689,13 @@ fn record_jobs(
         }
         return passes;
     }
-    // The layer's scratch, for a rehydrate call's builds.
+    // The layer's scratch, for a rehydrate call's builds (pooled in UNORDERED_ACCESS,
+    // kept separate from `pooled_uavs` which transition NON_PIXEL_SHADER_RESOURCE -> UAV).
     SCRATCH_MOST.fetch_max(scratch_len, Ordering::Relaxed);
     let scratch = if scratch_len == 0 {
         None
     } else {
-        let Some(scratch) = buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else {
+        let Some(scratch) = take_uav_scratch(scratch_len, "ray tracing scratch") else {
             // The structures stay mapped but unbuilt this time: they are taken out.
             let mut m = map();
             for (_, k, _, _) in &descs {
@@ -3657,7 +3709,7 @@ fn record_jobs(
         Some(scratch)
     };
     // SAFETY: a live buffer.
-    let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
+    let base = scratch.as_ref().map_or(0, |s| unsafe { s.resource.GetGPUVirtualAddress() });
     // Synchronize Enhanced-Barrier title shadows (`owned_title_buffer` via
     // `is_enhanced_shadow`) with Enhanced `D3D12_BUFFER_BARRIER`s using a consistent
     // `CS | BUILD_RTAS` sync scope (satisfying D3D12 Sequential Barriers containment across
@@ -3731,7 +3783,7 @@ fn record_jobs(
             let (enh_scratch_res, legacy_scratch_res, s_addr) = match at {
                 Ok((buf, title, true)) => (Some(buf), None, *title),
                 Ok((buf, title, false)) => (None, Some(buf), *title),
-                Err(offset) => (None, scratch.as_ref(), base + *offset),
+                Err(offset) => (None, scratch.as_ref().map(|s| &s.resource), base + *offset),
             };
             let s_range = (s_addr, s_addr.saturating_add(*need));
             let d_addr = desc.DestAccelerationStructureData;
@@ -3831,16 +3883,14 @@ fn record_jobs(
             ));
         }
         l4.ResourceBarrier(&after);
-        // Enhanced post-build barriers closing every Enhanced shadow opened in `before`
-        // (and any Enhanced title scratch) back to `SYNC_ALL` / `ACCESS_COMMON`.
-        let enh_after_iter = copies
-            .iter()
-            .filter(|(c, _, _)| crate::barriers::is_enhanced_shadow(c))
-            .map(|(c, _, _)| &c.buffer)
-            .chain(scratch_at.iter().filter_map(|(at, _, _)| match at {
-                Ok((buf, _, true)) => Some(buf),
-                _ => None,
-            }));
+        // Enhanced post-build barriers closing only Enhanced title scratch buffers written
+        // by `BuildRaytracingAccelerationStructure` back to `SYNC_ALL` / `ACCESS_COMMON`.
+        // Read-only VB/IB/transform `copies` were never written by the build and need no
+        // post-build barrier.
+        let enh_after_iter = scratch_at.iter().filter_map(|(at, _, _)| match at {
+            Ok((buf, _, true)) => Some(buf),
+            _ => None,
+        });
         let enh_after_sync = [rt_sync, crate::barriers::SYNC_ALL];
         match bounded_uav_targets(enh_after_iter, |r| r.as_raw() as usize) {
             Some(targets) if !targets.is_empty() => {
@@ -3861,8 +3911,9 @@ fn record_jobs(
         shown_built(l, *dest, resource, *gpu, span, holds);
     }
     give_sizes(l, post.as_ref(), &jobs, &descs);
-    if let Some(scratch) = &scratch {
-        l.keep(scratch);
+    if let Some(scratch) = scratch {
+        l.keep(&scratch.resource);
+        l.hold(Box::new(RetireUav(Some(ReturnUav(Some(scratch))))));
     }
     drop(jobs);
     passes
@@ -3947,9 +3998,14 @@ fn give_sizes(
         return;
     }
     let Some(post) = post else { return };
-    // Every `give_sizes` destination is `!c.owned()` (legacy-created shadow); use global
-    // Enhanced `CopyBefore`/`CopyAfter` barriers rather than directly naming promoted
-    // legacy buffers in `D3D12_BUFFER_BARRIER`. Zero barriers emit when no copies run.
+    // Every `give_sizes` destination is `!c.owned()` (legacy-created shadow):
+    // - Naming an implicitly promoted legacy buffer in `D3D12_BUFFER_BARRIER` violates
+    //   Enhanced/Legacy interop.
+    // - Legacy `D3D12_RESOURCE_BARRIER_TYPE_UAV` does not synchronize `COPY_DEST` per
+    //   D3D12 spec, and legacy `Transition` fails if the buffer was already promoted
+    //   earlier in the list.
+    // Keep global `CopyBefore`/`CopyAfter` (zero barriers emit when `pending` is empty,
+    // which is the normal `regions::owned` staging path above).
     crate::barriers::wait(l, crate::barriers::Wait::CopyBefore);
     for (copy, dest, slot) in &pending {
         // SAFETY: an open list; both buffers live while the list holds them (the copy is
@@ -4284,6 +4340,7 @@ const COPY_ROOT: RootShape = RootShape { constants: 4, srvs: 0, uavs: 1 };
 fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> Option<Pass> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
+    const D3DCOMPILE_OPTIMIZATION_LEVEL3: u32 = 1 << 15;
     // SAFETY: the source and names live through the call; out pointers ours.
     let compiled = unsafe {
         D3DCompile(
@@ -4294,7 +4351,7 @@ fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> O
             None,
             s!("main"),
             s!("cs_5_1"),
-            0,
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
             0,
             &mut code,
             Some(&mut errors),

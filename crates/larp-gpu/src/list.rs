@@ -1242,10 +1242,14 @@ fn resolve_legacy_barrier<T, H>(
 }
 
 /// The barrier on host resources, or `None` if it names a resource the host
-/// GPU does not have (buffers so far), or is a transition of a texture:
-/// recorded here as the texture barrier it stands for
-/// (`crate::barriers::title_transition`).
-fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
+/// GPU does not have, or is a title texture transition / enhanced UAV barrier
+/// collected into `transitions` for a single batched
+/// `crate::barriers::title_transitions` call.
+fn host_barrier(
+    list: &crate::host::HostList,
+    b: &Barrier,
+    transitions: &mut Vec<(usize, u32, u32, u32)>,
+) -> Option<Barrier> {
     use windows::core::Interface;
     if b.kind == 0 {
         // A split barrier's first half: its second half transitions.
@@ -1255,15 +1259,41 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
         }
         if crate::resource::host_copy_ref(b.first).is_some() {
             let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
-            crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
+            transitions.push((b.first as usize, subresource, before, b.last as u32));
         }
         return None;
     }
     // A title texture's host texture is named by enhanced barriers alone
-    // (`crate::barriers`): a legacy barrier that names one names no
-    // resource on the host. A texture of the layer's own (an object at a
-    // loaded handle) or a depth texture's colour twin is retained on the
-    // host list until reset so the host resource outlives any title release.
+    // (`crate::barriers`): a legacy UAV barrier on one becomes a targeted
+    // enhanced `LAYOUT_UNORDERED_ACCESS -> LAYOUT_UNORDERED_ACCESS` texture
+    // barrier (batched with `transitions`) instead of a global NULL UAV barrier;
+    // an aliasing barrier on one still maps to `LegacyBarrierHost::Null`. A
+    // texture of the layer's own (an object at a loaded handle) or a depth
+    // texture's colour twin is retained on the host list until reset so the
+    // host resource outlives any title release.
+    if b.kind == 2
+        && !b.first.is_null()
+        && let Some((copy, twin)) = crate::resource::host_side_ref(b.first)
+        && twin.is_none()
+        && copy.rest().is_none()
+    {
+        // Only emit an all-subresource Enhanced `UAV -> UAV` texture barrier for
+        // single-subresource textures; multi-subresource textures may have some
+        // mips/slices in non-UAV layouts (e.g. SRV) where `WHOLE` `UAV -> UAV`
+        // would violate Enhanced Barriers layout tracking.
+        // SAFETY: live host texture.
+        let desc = unsafe { copy.texture.GetDesc() };
+        let single_subresource = desc.MipLevels <= 1
+            && desc.Flags.contains(windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+            && (desc.Dimension
+                == windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE3D
+                || desc.DepthOrArraySize <= 1);
+        if single_subresource {
+            const UNORDERED_ACCESS: u32 = 0x8;
+            transitions.push((b.first as usize, u32::MAX, UNORDERED_ACCESS, UNORDERED_ACCESS));
+            return None;
+        }
+    }
     let resolve = |r: This, prefer_twin: bool| -> Option<
         LegacyBarrierHost<
             std::sync::Arc<crate::resource::Twin>,
@@ -1314,46 +1344,81 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     if let Some(list) = host_list(this)
         && !barriers.is_null()
     {
+        use windows::core::Interface;
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         let mut stack = [UAV_BARRIER; 16];
         let mut n = 0usize;
         let mut spilled: Vec<Barrier> = Vec::new();
-        let mut has_buffer = false;
-        for b in barriers {
-            if !has_buffer
-                && b.kind != 1
-                && !b.first.is_null()
-                && crate::resource::buffer_bytes(b.first).is_some()
-            {
-                has_buffer = true;
-            }
-            if let Some(hb) = host_barrier(list, b) {
-                if spilled.is_empty() && n < stack.len() {
-                    stack[n] = hb;
-                    n += 1;
-                } else {
-                    if spilled.is_empty() {
-                        spilled.reserve(n + 2);
-                        spilled.extend_from_slice(&stack[..n]);
-                    }
-                    spilled.push(hb);
-                }
-            }
-        }
-        // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
-        if has_buffer {
-            if spilled.is_empty() && n < stack.len() {
-                stack[n] = UAV_BARRIER;
-                n += 1;
+        let mut transitions: Vec<(usize, u32, u32, u32)> = Vec::new();
+        let mut enh_buffers: Vec<crate::barriers::Buffer> = Vec::new();
+        let mut has_unmatched_buffer = false;
+        let mut any_buffer = false;
+        let push_legacy = |hb: Barrier, stack: &mut [Barrier; 16], n: &mut usize, spilled: &mut Vec<Barrier>| {
+            if spilled.is_empty() && *n < stack.len() {
+                stack[*n] = hb;
+                *n += 1;
             } else {
                 if spilled.is_empty() {
-                    spilled.reserve(n + 1);
-                    spilled.extend_from_slice(&stack[..n]);
+                    spilled.reserve(*n + 2);
+                    spilled.extend_from_slice(&stack[..*n]);
                 }
-                spilled.push(UAV_BARRIER);
+                spilled.push(hb);
             }
+        };
+        for b in barriers {
+            if b.kind != 1
+                && !b.first.is_null()
+                && let Some((ptr, size)) = crate::resource::buffer_bytes(b.first)
+            {
+                any_buffer = true;
+                if size > 0 {
+                    let addr = ptr as u64;
+                    if let Some(shadow) = crate::shadow::find(addr, size).filter(|s| s.left(addr) >= size) {
+                        if crate::barriers::is_enhanced_shadow(&shadow) {
+                            let buf = crate::barriers::Buffer::whole(
+                                &shadow.buffer,
+                                [crate::barriers::SYNC_ALL, crate::barriers::SYNC_ALL],
+                                [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COMMON],
+                            );
+                            if !enh_buffers.contains(&buf) {
+                                list.keep(&shadow.buffer);
+                                enh_buffers.push(buf);
+                            }
+                        } else {
+                            let raw = shadow.buffer.as_raw().cast_const().cast();
+                            let targeted = Barrier { kind: 2, flags: 0, first: raw, second: 0, last: 0 };
+                            let existing = if spilled.is_empty() { &stack[..n] } else { spilled.as_slice() };
+                            if !existing.iter().any(|e| e.kind == 2 && e.first == raw) {
+                                list.keep(&shadow.buffer);
+                                push_legacy(targeted, &mut stack, &mut n, &mut spilled);
+                            }
+                        }
+                    } else {
+                        has_unmatched_buffer = true;
+                    }
+                }
+                continue;
+            }
+            if let Some(hb) = host_barrier(list, b, &mut transitions) {
+                push_legacy(hb, &mut stack, &mut n, &mut spilled);
+            }
+        }
+        if !transitions.is_empty() {
+            crate::barriers::title_transitions(list, &transitions);
+        }
+        if !enh_buffers.is_empty() {
+            list.noted_barrier();
+            #[cfg(feature = "diagnostics")]
+            crate::barriers::other_barrier(list);
+            crate::barriers::record_buffers_7(&list.list7, &enh_buffers);
+        }
+        // Fallback for buffers without a single host shadow: wait for every
+        // earlier shader write via a legacy NULL UAV barrier.
+        if has_unmatched_buffer {
+            push_legacy(UAV_BARRIER, &mut stack, &mut n, &mut spilled);
+        }
+        if any_buffer {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
@@ -1545,7 +1610,9 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     }
     if !enh {
         crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
-    } else if same {
+    } else {
+        // `from.buffer` was read-only when `!same`; only the written destination
+        // `to.buffer` needs a post-copy barrier back to `SYNC_ALL` / `ACCESS_COMMON`.
         crate::barriers::wait_buffers(
             list,
             crate::barriers::Wait::CopyAfter,
@@ -1554,23 +1621,6 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
                 [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
                 [crate::barriers::ACCESS_COPY_DEST, crate::barriers::ACCESS_COMMON],
             )],
-        );
-    } else {
-        crate::barriers::wait_buffers(
-            list,
-            crate::barriers::Wait::CopyAfter,
-            &[
-                crate::barriers::Buffer::whole(
-                    &from.buffer,
-                    [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
-                    [crate::barriers::ACCESS_COPY_SOURCE, crate::barriers::ACCESS_COMMON],
-                ),
-                crate::barriers::Buffer::whole(
-                    &to.buffer,
-                    [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
-                    [crate::barriers::ACCESS_COPY_DEST, crate::barriers::ACCESS_COMMON],
-                ),
-            ],
         );
     }
     true
