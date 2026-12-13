@@ -3259,7 +3259,7 @@ fn find_mesh_alloc(
     let compute_in_bounds = |count_src: MeshCountSrc, max_count: u32| -> Vec<bool> {
         let mut proven = vec![false; p.blocks.len()];
         if lds_slot.is_some()
-            || (oob.is_some() && !early_return_empty)
+            || !early_return_empty
             || max_count < threads
             || !matches!(count_src, MeshCountSrc::Value(_) | MeshCountSrc::Const(_))
         {
@@ -3659,6 +3659,7 @@ pub(super) fn lane_uniform(
     all: &[bool],
     waterfall_reads: &[Value],
 ) -> (HashSet<Value>, HashSet<Value>) {
+    let rpo = crate::ir::reverse_postorder(&p.blocks);
     let mut non_uniform_s: HashSet<Value> = st
         .masks
         .keys()
@@ -3666,78 +3667,92 @@ pub(super) fn lane_uniform(
         .chain(waterfall_reads.iter())
         .copied()
         .collect();
-    let mut same: HashSet<Value> = HashSet::new();
-    for b in crate::ir::reverse_postorder(&p.blocks) {
-        let block = &p.blocks[b];
-        let whole = block.preds.iter().all(|&q| all.get(q).copied().unwrap_or(false));
-        for phi in &block.phis {
-            match phi.reg {
-                Reg::V(_) => {
-                    if whole && phi.args.iter().all(|a| same.contains(a)) {
-                        same.insert(phi.value);
-                    }
+
+    // Phase 1: monotone fixed-point over-approximation of `non_uniform_s` so
+    // non-uniform scalar values carried around loop back-edges always taint
+    // loop-header scalar PHIs before Phase 2 computes `same`.
+    loop {
+        let mut changed = false;
+        for &b in &rpo {
+            let block = &p.blocks[b];
+            let whole = block.preds.iter().all(|&q| all.get(q).copied().unwrap_or(false));
+            for phi in &block.phis {
+                if matches!(phi.reg, Reg::S(_) | Reg::Scc)
+                    && (!whole || phi.args.iter().any(|a| non_uniform_s.contains(a)))
+                {
+                    changed |= non_uniform_s.insert(phi.value);
                 }
-                Reg::S(_) | Reg::Scc => {
-                    if !whole || phi.args.iter().any(|a| non_uniform_s.contains(a)) {
-                        non_uniform_s.insert(phi.value);
+            }
+            for (i, inst) in block.insts.iter().enumerate() {
+                let name = inst.name();
+                // A non-waterfall `v_readfirstlane_b32` broadcasts the first active
+                // lane's value to a single wave-uniform scalar destination; any EXEC
+                // guard selects which lane supplies the source, it does not mask the
+                // scalar write (`lower.rs:9453-9454`). Keeping it out of `non_uniform_s`
+                // prevents split wave64 compute shaders from inserting a divergent
+                // cross-half LDS group barrier.
+                let is_uniform_rfl = name == "v_readfirstlane_b32"
+                    && inst.writes.first().is_some_and(|w| !waterfall_reads.contains(&w.1));
+                if is_uniform_rfl {
+                    continue;
+                }
+                let taints_s = st.guards[b][i].is_some()
+                    || inst.reads.iter().any(|&(r, rv)| match r {
+                        Reg::S(c) if c == EXEC || c == EXEC + 1 => false,
+                        Reg::S(_) | Reg::Scc => non_uniform_s.contains(&rv),
+                        Reg::V(_) => true,
+                    });
+                if taints_s {
+                    for &(r, w) in &inst.writes {
+                        if matches!(r, Reg::S(_) | Reg::Scc) {
+                            changed |= non_uniform_s.insert(w);
+                        }
                     }
                 }
             }
         }
+        if !changed {
+            break;
+        }
+    }
+
+    // Phase 2: single RPO pass computing wave-uniform VGPRs (`same`) using the
+    // converged `non_uniform_s`.
+    let mut same: HashSet<Value> = HashSet::new();
+    for &b in &rpo {
+        let block = &p.blocks[b];
+        let whole = block.preds.iter().all(|&q| all.get(q).copied().unwrap_or(false));
+        for phi in &block.phis {
+            if matches!(phi.reg, Reg::V(_))
+                && whole
+                && phi.args.iter().all(|a| same.contains(a))
+            {
+                same.insert(phi.value);
+            }
+        }
         for (i, inst) in block.insts.iter().enumerate() {
             let name = inst.name();
-            match &inst.fields {
-                Fields::Valu(v)
-                    if v.dpp.is_none()
-                        && v.sdwa.is_none()
-                        && !name.starts_with("v_mbcnt")
-                        && !name.starts_with("v_cmpx")
-                        && !name.starts_with("v_interp")
-                        && !name.starts_with("v_read")
-                        && !name.contains("lane") =>
-                {
-                    if st.guards[b][i].is_some() {
-                        for &(r, w) in &inst.writes {
-                            if matches!(r, Reg::S(_) | Reg::Scc) {
-                                non_uniform_s.insert(w);
-                            }
-                        }
-                        continue;
-                    }
-                    // Check EVERY register read (including implicit VCC on VOP2
-                    // `v_cndmask_b32` / `v_add_co_ci_u32` and all multi-dword VGPR operands).
-                    let alike = inst.reads.iter().all(|&(r, rv)| match r {
-                        Reg::V(_) => same.contains(&rv),
-                        Reg::S(c) if c == EXEC || c == EXEC + 1 => true,
-                        Reg::S(_) | Reg::Scc => !non_uniform_s.contains(&rv) || same.contains(&rv),
-                    });
-                    if alike {
-                        same.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
-                    } else {
-                        for &(r, w) in &inst.writes {
-                            if matches!(r, Reg::S(_) | Reg::Scc) {
-                                non_uniform_s.insert(w);
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    let is_uniform_rfl = name == "v_readfirstlane_b32"
-                        && inst.writes.first().is_some_and(|w| !waterfall_reads.contains(&w.1));
-                    if !is_uniform_rfl {
-                        let reads_non_unif = inst.reads.iter().any(|&(r, rv)| match r {
-                            Reg::S(c) if c == EXEC || c == EXEC + 1 => false,
-                            Reg::S(_) | Reg::Scc => non_uniform_s.contains(&rv),
-                            Reg::V(_) => !same.contains(&rv),
-                        });
-                        if reads_non_unif {
-                            for &(r, w) in &inst.writes {
-                                if matches!(r, Reg::S(_) | Reg::Scc) {
-                                    non_uniform_s.insert(w);
-                                }
-                            }
-                        }
-                    }
+            if let Fields::Valu(v) = &inst.fields
+                && v.dpp.is_none()
+                && v.sdwa.is_none()
+                && !name.starts_with("v_mbcnt")
+                && !name.starts_with("v_cmpx")
+                && !name.starts_with("v_interp")
+                && !name.starts_with("v_read")
+                && !name.starts_with("v_movrel")
+                && !name.starts_with("v_swaprel")
+                && !name.contains("lane")
+                && st.guards[b][i].is_none()
+            {
+                // Check EVERY register read (including implicit VCC on VOP2
+                // `v_cndmask_b32` / `v_add_co_ci_u32` and all multi-dword VGPR operands).
+                let alike = inst.reads.iter().all(|&(r, rv)| match r {
+                    Reg::V(_) => same.contains(&rv),
+                    Reg::S(c) if c == EXEC || c == EXEC + 1 => true,
+                    Reg::S(_) | Reg::Scc => !non_uniform_s.contains(&rv) || same.contains(&rv),
+                });
+                if alike {
+                    same.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
                 }
             }
         }
@@ -19108,9 +19123,9 @@ impl<'a> Lower<'a> {
     /// The block a lane stopped by [`LOOP_LIMIT`] leaves through.
     ///
     /// Populated in [`Self::finalize_abort_block`] once all blocks have been
-    /// lowered so opaque pixel shaders without a console kill, depth/stencil/
-    /// coverage export, or UAV writes do not emit `dx.op.discard` (which
-    /// disables automatic hardware Early-Z / HiZ).
+    /// lowered. Pixel shaders unconditionally emit `dx.op.discard(true)` so a
+    /// loop-watchdog abort discards the pixel rather than exporting solid black
+    /// (`0.0`) to every render target.
     fn abort_block(&mut self) -> usize {
         if let Some(a) = self.abort {
             return a;
@@ -19129,49 +19144,9 @@ impl<'a> Lower<'a> {
         if !self.s.pixel {
             return;
         }
-        const EXPORTS: u32 = 0b111 | (1 << 8);
-        let depth_or_cov = matches!(
-            self.x.native.io,
-            StageIo::Ps { db_shader_control, .. } if db_shader_control & EXPORTS != 0
-        ) || self
-            .s
-            .outputs
-            .iter()
-            .any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20));
-        let keep_discard = depth_or_cov
-            || self.s.flags & flags::ROVS != 0
-            || self.s.m.has_discard_or_uav_write(a);
-        if keep_discard {
-            let t = self.s.m.bool(true);
-            self.s
-                .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
-            return;
-        }
-        let targets: Vec<(usize, u8, u8, u8)> = self
-            .s
-            .outputs
-            .iter()
-            .enumerate()
-            .filter(|(_, o)| o.kind == 16 && o.usage != 0)
-            .map(|(id, o)| (id, o.cols, o.usage, o.comp))
-            .collect();
-        let void = self.s.t.void;
-        for (id, cols, usage, comp) in targets {
-            let (name, zero) = if comp == 9 {
-                ("storeOutput.f32", self.s.m.f32(0))
-            } else {
-                ("storeOutput.i32", self.s.m.i32(0))
-            };
-            let id_v = self.s.m.i32(id as u32);
-            let row_v = self.s.m.i32(0);
-            for col in 0..cols {
-                if usage & (1 << col) != 0 {
-                    let col_v = self.s.m.i8(col);
-                    self.s
-                        .op(a, name, Attr::NoUnwind, void, 5, &[id_v, row_v, col_v, zero]);
-                }
-            }
-        }
+        let t = self.s.m.bool(true);
+        self.s
+            .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
     }
 
     /// The DXIL block a branch from IR block `from` to `to` goes to.
@@ -21452,7 +21427,7 @@ mod w2_shader_opt_tests {
     }
 
     #[test]
-    fn abort_block_omits_discard_on_opaque_ps_and_creates_pso() {
+    fn abort_block_emits_discard_on_opaque_ps_and_creates_pso() {
         let words = [
             s_mov_b32(1, 128),
             vop1(0x001, 4, 128),
@@ -21475,12 +21450,17 @@ mod w2_shader_opt_tests {
             slot: 0,
         }];
         let lowered = lower_ps(&words, layout.clone(), Vec::new(), 0, 0xf, vec![sv_target0()]);
-        let names = dxil_names(&lowered.dxil);
-        assert!(
-            !names.iter().any(|n| n == "dx.op.discard"),
-            "opaque PS abort_block must NOT emit dx.op.discard (preserves Early-Z/HiZ): {names:?}"
+        let counts = dxil_call_counts(&lowered.dxil);
+        assert_eq!(
+            counts.get("dx.op.discard").copied().unwrap_or(0),
+            1,
+            "opaque PS abort_block must unconditionally emit dx.op.discard(true): {counts:?}"
         );
-        assert!(names.iter().any(|n| n == "dx.op.storeOutput.f32"));
+        assert_eq!(
+            counts.get("dx.op.storeOutput.f32").copied().unwrap_or(0),
+            4,
+            "opaque PS abort_block must NOT emit zeroed storeOutput.f32 (only normal 4 RGBA exports): {counts:?}"
+        );
         assert_eq!(dxil_rets(&lowered.dxil), 2, "normal return + abort_block return");
         validate_dxil(&lowered.dxil, "opaque PS with abort_block");
 
@@ -21507,7 +21487,7 @@ mod w2_shader_opt_tests {
                 };
                 let vs = super::super::host::stub_vs(&ps).expect("stub_vs");
                 host.pipeline(&vs, &ps)
-                    .expect("opaque PS without discard in abort_block must create a valid D3D12 PSO");
+                    .expect("opaque PS with discard in abort_block must create a valid D3D12 PSO");
             }
         }
 
@@ -21523,8 +21503,8 @@ mod w2_shader_opt_tests {
         ];
         let z_lowered = lower_ps(&z_only, layout, Vec::new(), 0, 0, Vec::new());
         assert!(
-            !dxil_names(&z_lowered.dxil).iter().any(|n| n == "dx.op.discard"),
-            "depth-only prepass PS abort_block must NOT emit dx.op.discard"
+            dxil_names(&z_lowered.dxil).iter().any(|n| n == "dx.op.discard"),
+            "depth-only prepass PS abort_block must emit dx.op.discard(true)"
         );
         validate_dxil(&z_lowered.dxil, "depth-only PS with abort_block");
     }
@@ -21853,5 +21833,280 @@ mod w2_shader_opt_tests {
             validate_dxil(&sh.dxil, lbl);
         }
         assert_eq!(ref_bfe(0x1234_5678, 4, 8, false, false), 0x67);
+    }
+
+    #[test]
+    fn lane_uniform_handles_loop_backedge_scalar_phi_and_v_movreld() {
+        // 1. Loop carrying a non-uniform scalar `s1` around a back-edge:
+        //    B0: s1 = 0; s2 = 0; -> B1
+        //    B1 (header, all lanes run):
+        //      s1_phi = phi(s1_init, s1_next)
+        //      v0 = v_mov_b32 s1_phi   <-- MUST NOT be marked `same`!
+        //      v1 = v_mbcnt_lo_u32_b32 -1, 0
+        //      vcc_lo = v_cmp_lt_u32 v1, 16
+        //      s1 = s_and_b32 vcc_lo, s1_phi
+        //      s2 = s_add_u32 s2, 1
+        //      s_cmp_ge_u32 s2, 4
+        //      s_cbranch_scc0 B1
+        //    B2: s_endpgm
+        const fn s_and_b32(sdst: u8, src0: u8, src1: u8) -> u32 {
+            0x8000_0000 | (0x0Eu32 << 23) | (sdst as u32) << 16 | (src1 as u32) << 8 | src0 as u32
+        }
+        const fn s_cbranch_scc0(rel: i16) -> u32 {
+            0xBF80_0000 | (0x04u32 << 16) | (rel as u16) as u32
+        }
+        // VOPC wave32: `v_cmp_lt_u32 vcc_lo, v1, 16` -> VOP3 `v_cmp_lt_u32` (op=0xC1, dst=106=vcc_lo)
+        let mut loop_words = vec![
+            s_mov_b32(1, 128),               // s1 = 0
+            s_mov_b32(2, 128),               // s2 = 0
+            vop1(0x001, 0, 1),               // v0 = v_mov_b32 s1 (reads loop scalar PHI!)
+        ];
+        loop_words.extend_from_slice(&vop3(0x365, 1, 193, 128, 0)); // v1 = v_mbcnt_lo_u32_b32 -1, 0
+        loop_words.extend_from_slice(&vop3(0x0C1, 106, 256 + 1, 128 + 16, 0)); // vcc_lo = v_cmp_lt_u32 v1, 16
+        loop_words.extend_from_slice(&[
+            s_and_b32(1, 106, 1),            // s1 = s_and_b32 vcc_lo, s1 (tainted on back-edge!)
+            s_add_u32(2, 2, 129),            // s2 += 1
+            s_cmp_ge_u32(2, 128 + 4),        // s2 >= 4?
+            s_cbranch_scc0(-9),              // jump back to `v_mov_b32 v0, s1`
+            S_ENDPGM,
+        ]);
+        let code: Vec<u8> = loop_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, false, 4).expect("ir::build loop");
+        let st = structure::structure(&p).expect("structure loop");
+        let all = super::all_lane_blocks(&st).expect("all_lane_blocks");
+        let (same, non_uniform_s) = super::lane_uniform(&p, &st, &all, &[]);
+
+        // Find the loop-header scalar PHI for `s1` and the `v_mov_b32 v0, s1` value.
+        let s1_phi = p
+            .blocks
+            .iter()
+            .flat_map(|b| &b.phis)
+            .find(|phi| phi.reg == crate::ir::Reg::S(1))
+            .expect("loop header scalar PHI for s1");
+        assert!(
+            non_uniform_s.contains(&s1_phi.value),
+            "loop back-edge tainted scalar PHI for s1 must be in non_uniform_s"
+        );
+        let v0_def = p
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find(|inst| inst.name() == "v_mov_b32")
+            .and_then(|inst| inst.writes.first().map(|w| w.1))
+            .expect("v_mov_b32 v0, s1");
+        assert!(
+            !same.contains(&v0_def),
+            "v_mov_b32 reading loop-tainted scalar PHI must NOT be marked wave-uniform"
+        );
+
+        // 2. `v_movreld_b32 v0, s0` writes `v0..vgprs` in IR, leaving non-selected lanes' VGPRs
+        //    with their prior per-lane values: NONE of its VGPR writes may be marked `same`!
+        let mut movrel_words = vec![
+            s_mov_b32(0, 128),               // s0 = 0 (uniform)
+            s_mov_b32(124, 128),             // m0 = 0 (uniform)
+        ];
+        movrel_words.extend_from_slice(&vop3(0x365, 0, 193, 128, 0)); // v0 = per-lane id
+        movrel_words.extend_from_slice(&vop3(0x365, 1, 193, 128, 0)); // v1 = per-lane id
+        movrel_words.push(vop1(0x042, 0, 0)); // v_movreld_b32 v0, s0
+        movrel_words.push(S_ENDPGM);
+        let mr_code: Vec<u8> = movrel_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let mr_p = ir::build(&mr_code, false, 4).expect("ir::build movreld");
+        let mr_st = structure::structure(&mr_p).expect("structure movreld");
+        let mr_all = super::all_lane_blocks(&mr_st).expect("all_lane_blocks movreld");
+        let (mr_same, _) = super::lane_uniform(&mr_p, &mr_st, &mr_all, &[]);
+        let movreld = mr_p
+            .blocks
+            .iter()
+            .flat_map(|b| &b.insts)
+            .find(|inst| inst.name() == "v_movreld_b32")
+            .expect("v_movreld_b32 inst");
+        for &(_, w) in &movreld.writes {
+            assert!(
+                !mr_same.contains(&w),
+                "v_movreld_b32 write {w:?} must NEVER be marked wave-uniform"
+            );
+        }
+
+        // 3. A guarded non-waterfall `v_readfirstlane_b32` still broadcasts a single
+        //    wave-uniform scalar across the guest wave (the EXEC guard selects the source
+        //    lane, not masking the scalar write) and must NOT be placed in `non_uniform_s`.
+        //    Sequence: v0 = mbcnt; s_mov_b64 exec, 1; v_readfirstlane_b32 m0, v0; s_mov_b64 exec, -1.
+        let mut rfl_words = Vec::new();
+        rfl_words.extend_from_slice(&vop3(0x365, 0, 193, 128, 0)); // v0 = per-lane id
+        rfl_words.push(0xBE80_0000 | (126 << 16) | (0x04 << 8) | 0x81); // s_mov_b64 exec, 1
+        rfl_words.push(vop1(0x002, 124, 256 + 0)); // v_readfirstlane_b32 m0, v0
+        rfl_words.push(0xBE80_0000 | (126 << 16) | (0x04 << 8) | 0xC1); // s_mov_b64 exec, -1
+        rfl_words.push(S_ENDPGM);
+        let rfl_code: Vec<u8> = rfl_words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let rfl_p = ir::build(&rfl_code, true, 4).expect("ir::build guarded rfl");
+        let rfl_st = structure::structure(&rfl_p).expect("structure guarded rfl");
+        let rfl_all = super::all_lane_blocks(&rfl_st).expect("all_lane_blocks guarded rfl");
+        let (_, rfl_non_uniform_s) = super::lane_uniform(&rfl_p, &rfl_st, &rfl_all, &[]);
+        let (rfl_blk, rfl_idx, rfl_w) = rfl_p
+            .blocks
+            .iter()
+            .enumerate()
+            .find_map(|(b, blk)| {
+                blk.insts.iter().enumerate().find_map(|(i, inst)| {
+                    (inst.name() == "v_readfirstlane_b32")
+                        .then(|| (b, i, inst.writes[0].1))
+                })
+            })
+            .expect("v_readfirstlane_b32 inst");
+        assert!(
+            rfl_st.guards[rfl_blk][rfl_idx].is_some(),
+            "test setup: v_readfirstlane_b32 must be guarded by EXEC=1"
+        );
+        assert!(
+            !rfl_non_uniform_s.contains(&rfl_w),
+            "guarded non-waterfall v_readfirstlane_b32 destination must stay wave-uniform (not in non_uniform_s)"
+        );
+    }
+
+    #[test]
+    fn mesh_compute_in_bounds_disabled_when_side_effects_skip_early_return() {
+        let sop2 = |op: u32, sdst: u8, src0: u8, src1: u8| -> u32 {
+            (2u32 << 30)
+                | (op << 23)
+                | (u32::from(sdst) << 16)
+                | (u32::from(src1) << 8)
+                | u32::from(src0)
+        };
+        let sopc = |op: u32, src0: u8, src1: u8| -> u32 {
+            0xBF00_0000 | (op << 16) | (u32::from(src1) << 8) | u32::from(src0)
+        };
+        let build_plan = |with_uav_store: bool| -> super::MeshAllocPlan {
+            let mut words: Vec<u32> = vec![
+                vop1(0x001, 1, 242), // v1 = 1.0
+            ];
+            words.extend_from_slice(&vop3(0x365, 2, 193, 128, 0)); // v2 = flat thread id (wave32)
+            if with_uav_store {
+                words.push(s_mov_b32(11, 0x80));
+                words.extend_from_slice(&s_load_dwordx4(16, 10));
+                words.extend_from_slice(&buffer_store_dword(1, 16, 0));
+            }
+            // Wave-0 `GS_ALLOC_REQ` with `verts = s8`, `prims = s9` (no `oob` guard!).
+            words.extend_from_slice(&[
+                sop2(0x20, 12, 3, 128 + 24),  // s12 = MergedWaveInfo >> 24
+                sopc(0x06, 12, 128),          // s12 == 0
+                0xBF84_0004,                  // s_cbranch_scc0 +4
+                sop2(0x1E, 13, 9, 128 + 12),  // s13 = s9 << 12
+                sop2(0x10, 13, 13, 8),        // s13 |= s8
+                s_mov_b32(124, 13),           // m0 = s13
+                0xBF90_0009,                  // s_sendmsg GS_ALLOC_REQ
+            ]);
+            // Guarded `if (flat < s8) { exp pos0 ... }` (when `s8 > 0 && s9 == 0`, `out_v` is
+            // normalized to `0`, so without `early_return_empty` this branch is NOT in bounds!).
+            words.extend_from_slice(&vop3(0x0C1, 106, 256 + 2, 8, 0)); // vcc_lo = v2 < s8
+            words.extend_from_slice(&[
+                0xBE80_0000 | (14u32 << 16) | (0x3Cu32 << 8) | 106u32, // s_and_saveexec_b32 s14, vcc_lo
+                0xBF88_0002,                                           // s_cbranch_execz +2
+                0xF800_08CF,
+                0x0101_0101,                                           // exp pos0 v1..v1, done
+                0xBEFE_030E,                                           // s_mov_b32 exec_lo, s14
+                0xF800_0141,
+                0x0000_0000,                                           // exp prim v0
+                S_ENDPGM,
+            ]);
+            let native = NativeProgram {
+                stage: HwStage::Ms,
+                wave64: false,
+                vgprs: 4,
+                layout: vec![
+                    RootParam {
+                        root: RootType::Constants,
+                        table_offset_dwords: 0,
+                        sgprs: 2,
+                        base_register: 0,
+                        user_data: 0,
+                        slot: 0,
+                    },
+                    RootParam {
+                        root: RootType::Table,
+                        table_offset_dwords: 0,
+                        sgprs: 1,
+                        base_register: 0,
+                        user_data: 2,
+                        slot: 1,
+                    },
+                ],
+                used: vec![UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 0,
+                    dwords: 4,
+                    user_data: 2,
+                    slot: 1,
+                }],
+                io: StageIo::Ms(crate::native::MeshIo {
+                    outputs: Vec::new(),
+                    clip_cntl: 0,
+                    threads: 32,
+                    max_vertices: 32,
+                    max_primitives: 32,
+                    topology: 2,
+                    lds_bytes: 0,
+                }),
+                code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+            };
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let st = structure::structure(&p).expect("structure");
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+                .expect("resource");
+            let stage_io = io::raise(&p, &native).expect("io");
+            let parts = super::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &stage_io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            };
+            let fixed = super::Fixed::new(&parts);
+            let bad = std::collections::HashMap::new();
+            let order = ir::reverse_postorder(&p.blocks);
+            let mut index = vec![usize::MAX; p.blocks.len()];
+            for (n, &b) in order.iter().enumerate() {
+                index[b] = n;
+            }
+            let idom = ir::idoms(&p.blocks, &order, &index);
+            super::find_mesh_alloc(
+                &p,
+                &st,
+                &stage_io,
+                &res,
+                &bad,
+                &fixed,
+                &order,
+                &index,
+                &idom,
+                false,
+                32,
+                32,
+                32,
+                0,
+            )
+            .expect("find_mesh_alloc must succeed")
+        };
+
+        let pure_plan = build_plan(false);
+        assert!(pure_plan.early_return_empty, "pure mesh shader enables early_return_empty");
+        assert!(
+            pure_plan.vert_in_bounds_blocks.iter().any(|&b| b),
+            "pure mesh shader with early_return_empty may prove flat < out_v in guarded block"
+        );
+
+        let uav_plan = build_plan(true);
+        assert!(!uav_plan.early_return_empty, "UAV-writing mesh shader disables early_return_empty");
+        assert!(
+            uav_plan.vert_in_bounds_blocks.iter().all(|&b| !b)
+                && uav_plan.prim_in_bounds_blocks.iter().all(|&b| !b),
+            "mesh shader without early_return_empty must NEVER elide flat < out_v/out_p bounds checks even when oob is None"
+        );
     }
 }

@@ -974,7 +974,6 @@ fn emit_program(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
-    let native_f16 = lower::host_native_16bit();
     let sig = |fourcc, f16| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data, f16),
@@ -982,8 +981,12 @@ fn emit_program(
         }
     };
     let pixel = native.stage == HwStage::Ps;
-    let in_f16 = native_f16 && matches!(native.stage, HwStage::Ps | HwStage::Gs);
-    let out_f16 = native_f16 && matches!(native.stage, HwStage::Ms | HwStage::Vs | HwStage::Gs);
+    // Keep inter-stage varying signatures in FP32 so producer/consumer stages
+    // match and pixel interpolation follows guest RTZ narrowing (`lower.rs`,
+    // `f16_narrow`); intra-stage scalar/arithmetic 16-bit ops
+    // (`host_native_16bit()`) remain enabled.
+    let in_f16 = false;
+    let out_f16 = false;
     let mut inputs = sig(FourCC::ISG1, in_f16)?;
     let mut outputs = sig(FourCC::OSG1, out_f16)?;
     // Interpolation as the console container's PSV0 declares it, falling back

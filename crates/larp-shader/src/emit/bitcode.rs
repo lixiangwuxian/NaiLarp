@@ -826,6 +826,79 @@ impl Module {
                 && args.first().and_then(|&a| self.int_value(a)) == Some(65))
     }
 
+    /// Decodes a `half -> f32` widening (`Cast::FpExt` or `dx.op.legacyF16ToF32`)
+    /// into either a constant IEEE binary16 bit pattern (`Ok(bits)`) or the
+    /// originating `f32` value narrowed via `Cast::FpTrunc` / `dx.op.legacyF32ToF16`
+    /// (`Err(f)`). Never trusts unverified buffer/input loads.
+    fn f16_widening_source(&self, idx: u32) -> Option<Result<u16, V>> {
+        match &self.insts[idx as usize].op {
+            Op::Cast(Cast::FpExt, x) => match *x {
+                V::Const(ci) => match self.consts[ci as usize] {
+                    (ty, Const::Float(bits)) if self.types[ty.0 as usize] == TypeDef::Half => {
+                        Some(Ok(bits as u16))
+                    }
+                    _ => None,
+                },
+                V::Inst(xi) => match self.insts[xi as usize].op {
+                    Op::Cast(Cast::FpTrunc, f)
+                        if self.types[self.type_of(f).0 as usize] == TypeDef::Float =>
+                    {
+                        Some(Err(f))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            },
+            Op::Call(f, args)
+                if self.funcs[*f as usize].name == "dx.op.legacyF16ToF32" && args.len() == 2 =>
+            {
+                let src = match args[1] {
+                    V::Inst(ai) => match self.insts[ai as usize].op {
+                        Op::Bin(Bin::And, a, b) => {
+                            if self.int_value(b).map(|x| x & 0xFFFF) == Some(0xFFFF) {
+                                a
+                            } else if self.int_value(a).map(|x| x & 0xFFFF) == Some(0xFFFF) {
+                                b
+                            } else {
+                                args[1]
+                            }
+                        }
+                        _ => args[1],
+                    },
+                    other => other,
+                };
+                if let Some((_, k)) = self.int_k(src) {
+                    Some(Ok((k as u32 & 0xFFFF) as u16))
+                } else if let V::Inst(si) = src {
+                    match &self.insts[si as usize].op {
+                        Op::Call(cf, cargs)
+                            if self.funcs[*cf as usize].name == "dx.op.legacyF32ToF16"
+                                && cargs.len() == 2 =>
+                        {
+                            Some(Err(cargs[1]))
+                        }
+                        Op::Cast(Cast::ZExt, z) => {
+                            if let V::Inst(zi) = *z
+                                && let Op::Cast(Cast::Bitcast, h_val) = self.insts[zi as usize].op
+                                && let V::Inst(hi) = h_val
+                                && let Op::Cast(Cast::FpTrunc, f) = self.insts[hi as usize].op
+                                && self.types[self.type_of(f).0 as usize] == TypeDef::Float
+                            {
+                                Some(Err(f))
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// Sound finite `f64` lower bound `lo` on `v` (`v >= lo` for all runtime
     /// bit patterns; `v` is provably NEVER `NaN` and NEVER `-Inf`, though `+Inf`
     /// is permitted).
@@ -845,6 +918,14 @@ impl Module {
         };
         let is_f32 = self.types[self.insts[idx as usize].ty.0 as usize] == TypeDef::Float;
         let next = depth - 1;
+        if is_f32 && let Some(src) = self.f16_widening_source(idx) {
+            return match src {
+                Ok(h) => f16_bits_to_f64(h),
+                Err(f) => self
+                    .min_val_f32(f, next, visiting)
+                    .and_then(round_f16_bound_down),
+            };
+        }
         match &self.insts[idx as usize].op {
             Op::Cast(Cast::UiToFp, _) if is_f32 => Some(0.0),
             Op::Cast(Cast::Bitcast, inner) => {
@@ -1081,10 +1162,7 @@ impl Module {
                     }
                     None
                 } else if is_f32
-                    && (name.starts_with("dx.op.waveReadLaneFirst.")
-                        || name.starts_with("dx.op.waveReadLaneAt.")
-                        || name.starts_with("dx.op.quadReadLaneAt.")
-                        || name.starts_with("dx.op.quadOp."))
+                    && name.starts_with("dx.op.waveReadLaneFirst.")
                     && args.len() >= 2
                 {
                     self.min_val_f32(args[1], next, visiting)
@@ -1117,6 +1195,14 @@ impl Module {
         };
         let is_f32 = self.types[self.insts[idx as usize].ty.0 as usize] == TypeDef::Float;
         let next = depth - 1;
+        if is_f32 && let Some(src) = self.f16_widening_source(idx) {
+            return match src {
+                Ok(h) => f16_bits_to_f64(h),
+                Err(f) => self
+                    .max_val_f32(f, next, visiting)
+                    .and_then(round_f16_bound_up),
+            };
+        }
         match &self.insts[idx as usize].op {
             Op::Cast(Cast::Bitcast, inner) => {
                 if self.types[self.type_of(*inner).0 as usize] == TypeDef::Float {
@@ -1236,10 +1322,7 @@ impl Module {
                         _ => None,
                     }
                 } else if is_f32
-                    && (name.starts_with("dx.op.waveReadLaneFirst.")
-                        || name.starts_with("dx.op.waveReadLaneAt.")
-                        || name.starts_with("dx.op.quadReadLaneAt.")
-                        || name.starts_with("dx.op.quadOp."))
+                    && name.starts_with("dx.op.waveReadLaneFirst.")
                     && args.len() >= 2
                 {
                     self.max_val_f32(args[1], next, visiting)
@@ -1275,6 +1358,14 @@ impl Module {
         };
         let is_f32 = self.types[self.insts[idx as usize].ty.0 as usize] == TypeDef::Float;
         let next = depth - 1;
+        if is_f32 && let Some(src) = self.f16_widening_source(idx) {
+            return match src {
+                Ok(h) => f16_bits_to_f64(h).map(f64::abs),
+                Err(f) => self
+                    .max_abs_f32(f, next, visiting)
+                    .and_then(round_f16_bound_up),
+            };
+        }
         match &self.insts[idx as usize].op {
             Op::Cast(Cast::UiToFp, x) if is_f32 => {
                 match self.types[self.type_of(*x).0 as usize] {
@@ -1289,29 +1380,6 @@ impl Module {
                 match self.types[self.type_of(*x).0 as usize] {
                     TypeDef::Int(b) if b <= 32 => Some(f64::from(u32::MAX)),
                     TypeDef::Int(b) if b <= 64 => Some(u64::MAX as f64),
-                    _ => None,
-                }
-            }
-            Op::Cast(Cast::FpExt, x) if is_f32 => {
-                // Only finite when `x` is a finite `half` constant or an `fptrunc` of an
-                // `f32` proven within `[-65504, 65504]` (so `fptrunc` never overflows to `±Inf`).
-                match *x {
-                    V::Const(ci) => match self.consts[ci as usize] {
-                        (ty, Const::Float(bits)) if self.types[ty.0 as usize] == TypeDef::Half => {
-                            let h = bits as u16;
-                            ((h & 0x7C00) != 0x7C00).then_some(65504.0)
-                        }
-                        _ => None,
-                    },
-                    V::Inst(xi) => match self.insts[xi as usize].op {
-                        Op::Cast(Cast::FpTrunc, f)
-                            if self.types[self.type_of(f).0 as usize] == TypeDef::Float =>
-                        {
-                            self.max_abs_f32(f, next, visiting)
-                                .filter(|&m| m <= 65504.0)
-                        }
-                        _ => None,
-                    },
                     _ => None,
                 }
             }
@@ -1590,61 +1658,7 @@ impl Module {
                     let bound = sum * ROUND_SLACK;
                     (bound.is_finite() && bound <= MAX_ARITH_BOUND).then_some(bound)
                 } else if is_f32
-                    && name == "dx.op.legacyF16ToF32"
-                    && args.len() == 2
-                {
-                    // Sound iff input is a finite f16 constant or a `legacyF32ToF16`/`fptrunc`
-                    // of a float proven within `[-65504, 65504]` (never unverified loads).
-                    let src = match args[1] {
-                        V::Inst(ai) => match self.insts[ai as usize].op {
-                            Op::Bin(Bin::And, a, b) => {
-                                if self.int_value(b).map(|x| x & 0xFFFF) == Some(0xFFFF) {
-                                    a
-                                } else if self.int_value(a).map(|x| x & 0xFFFF) == Some(0xFFFF) {
-                                    b
-                                } else {
-                                    args[1]
-                                }
-                            }
-                            _ => args[1],
-                        },
-                        other => other,
-                    };
-                    if let Some((_, k)) = self.int_k(src) {
-                        let h = (k as u32) & 0xFFFF;
-                        ((h & 0x7C00) != 0x7C00).then_some(65504.0)
-                    } else if let V::Inst(si) = src {
-                        match &self.insts[si as usize].op {
-                            Op::Call(cf, cargs)
-                                if self.funcs[*cf as usize].name == "dx.op.legacyF32ToF16"
-                                    && cargs.len() == 2 =>
-                            {
-                                self.max_abs_f32(cargs[1], next, visiting)
-                                    .filter(|&m| m <= 65504.0)
-                            }
-                            Op::Cast(Cast::ZExt, z) => {
-                                if let V::Inst(zi) = *z
-                                    && let Op::Cast(Cast::Bitcast, h_val) = self.insts[zi as usize].op
-                                    && let V::Inst(hi) = h_val
-                                    && let Op::Cast(Cast::FpTrunc, f) = self.insts[hi as usize].op
-                                    && self.types[self.type_of(f).0 as usize] == TypeDef::Float
-                                {
-                                    self.max_abs_f32(f, next, visiting)
-                                        .filter(|&m| m <= 65504.0)
-                                } else {
-                                    None
-                                }
-                            }
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    }
-                } else if is_f32
-                    && (name.starts_with("dx.op.waveReadLaneFirst.")
-                        || name.starts_with("dx.op.waveReadLaneAt.")
-                        || name.starts_with("dx.op.quadReadLaneAt.")
-                        || name.starts_with("dx.op.quadOp."))
+                    && name.starts_with("dx.op.waveReadLaneFirst.")
                     && args.len() >= 2
                 {
                     self.max_abs_f32(args[1], next, visiting)
@@ -2731,6 +2745,25 @@ fn map_operands(op: &mut Op, mut f: impl FnMut(&mut V)) {
     }
 }
 
+#[cfg(test)]
+impl Module {
+    pub(crate) fn raw_load_i32_masks_and_aligns(&self, blk: usize) -> Vec<(u8, u32)> {
+        self.blocks[blk]
+            .body
+            .iter()
+            .filter_map(|&id| match &self.insts[id as usize].op {
+                Op::Call(f, args) if self.funcs[*f as usize].name == "dx.op.rawBufferLoad.i32" => {
+                    Some((
+                        self.int_k(args[4]).unwrap().1 as u8,
+                        self.int_k(args[5]).unwrap().1 as u32,
+                    ))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+}
+
 /// A block's successors (at most two), without allocating.
 struct Succs {
     to: [usize; 2],
@@ -2750,6 +2783,67 @@ fn successors(term: Option<Term>) -> Succs {
         Some(Term::CondBr(_, t, f)) => Succs { to: [t, f], len: 2 },
         _ => Succs { to: [0, 0], len: 0 },
     }
+}
+
+/// Exact finite value of an IEEE binary16 bit pattern (`None` for `±Inf` / `NaN`).
+fn f16_bits_to_f64(bits: u16) -> Option<f64> {
+    let exp = (bits >> 10) & 0x1F;
+    if exp == 0x1F {
+        return None;
+    }
+    let frac = bits & 0x3FF;
+    let mag = if exp == 0 {
+        f64::from(frac) * (1.0 / 16_777_216.0)
+    } else {
+        f64::from(1024 + frac) * 2.0f64.powi(i32::from(exp) - 25)
+    };
+    Some(if bits & 0x8000 != 0 { -mag } else { mag })
+}
+
+/// Smallest finite IEEE binary16 value `>= v` (FTZ-safe for negative subnormals).
+/// Returns `None` if `v` is non-finite or `|v| > 65504.0` (where narrowing to
+/// `half` can overflow to `±Inf`).
+fn round_f16_bound_up(v: f64) -> Option<f64> {
+    const F16_MIN_NORMAL: f64 = 1.0 / 16_384.0; // 2^-14
+    if !v.is_finite() || v.abs() > 65504.0 {
+        return None;
+    }
+    if v == 0.0 {
+        return Some(0.0);
+    }
+    if v > 0.0 {
+        let (mut lo, mut hi) = (0u16, 0x7BFFu16);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if f16_bits_to_f64(mid).unwrap() < v {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        f16_bits_to_f64(lo)
+    } else {
+        if v > -F16_MIN_NORMAL {
+            return Some(0.0);
+        }
+        let abs_v = -v;
+        let (mut lo, mut hi) = (0x0400u16, 0x7BFFu16);
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if f16_bits_to_f64(mid).unwrap() <= abs_v {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        f16_bits_to_f64(lo).map(|m| -m)
+    }
+}
+
+/// Largest finite IEEE binary16 value `<= v` (FTZ-safe for positive subnormals).
+/// Returns `None` if `v` is non-finite or `|v| > 65504.0`.
+fn round_f16_bound_down(v: f64) -> Option<f64> {
+    round_f16_bound_up(-v).map(|u| if u == 0.0 { 0.0 } else { -u })
 }
 
 /// LLVM's signed VBR operand: magnitude shifted left, sign in bit 0.
@@ -2953,5 +3047,106 @@ mod tests {
         m.single_latches();
         let bytes = m.write();
         assert!(bytes.starts_with(b"BC\xC0\xDE"));
+    }
+
+    #[test]
+    fn f16_outward_rounding_bounds_and_lane_shuffle_finiteness() {
+        // 1. Exhaustive sanity checks on `f16_bits_to_f64`, `round_f16_bound_up`, `round_f16_bound_down`.
+        assert_eq!(round_f16_bound_up(0.9999), Some(1.0));
+        assert_eq!(round_f16_bound_up(0.9999009999), Some(1.0));
+        assert_eq!(round_f16_bound_down(0.9999), Some(0.99951171875));
+        assert_eq!(round_f16_bound_up(65504.0), Some(65504.0));
+        assert_eq!(round_f16_bound_up(65504.0001), None);
+        assert_eq!(round_f16_bound_down(-65504.0), Some(-65504.0));
+        assert_eq!(round_f16_bound_down(-65504.0001), None);
+        // FTZ safety for binary16 subnormals (`< 2^-14`).
+        assert_eq!(round_f16_bound_down(1e-6), Some(0.0));
+        assert_eq!(round_f16_bound_up(-1e-6), Some(0.0));
+        assert_eq!(round_f16_bound_up(0.0), Some(0.0));
+        assert_eq!(round_f16_bound_down(0.0), Some(0.0));
+        // Every exact normal binary16 is a fixed point of both outward rounders.
+        let mut prev = -1.0f64;
+        for bits in 0u16..=0x7BFFu16 {
+            let val = f16_bits_to_f64(bits).expect("finite f16");
+            assert!(val > prev, "f16 magnitudes must be strictly increasing at {bits:#06x}");
+            prev = val;
+            assert_eq!(round_f16_bound_up(val), Some(val));
+            if bits == 0 || bits >= 0x0400 {
+                assert_eq!(round_f16_bound_down(val), Some(val));
+                assert_eq!(round_f16_bound_down(-val), Some(-val));
+                assert_eq!(round_f16_bound_up(-val), Some(-val));
+            }
+        }
+        assert_eq!(f16_bits_to_f64(0x7C00), None);
+        assert_eq!(f16_bits_to_f64(0x7E00), None);
+
+        // 2. Module-level checks: Astra's `half(saturate(x) * 0.9999)` and lane shuffles.
+        let mut m = Module::default();
+        let (void, i8t, i32t, f32t, f16t) =
+            (m.void(), m.int(8), m.int(32), m.float(), m.half());
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let f_in_ty = m.func_ty(f32t, vec![i32t, i32t, i32t, i8t, i32t]);
+        m.ptr(f_in_ty);
+        let f_in = m.function("dx.op.loadInput.f32", f_in_ty, Some(Attr::ReadNone), false);
+        let f_u_ty = m.func_ty(f32t, vec![i32t, f32t]);
+        m.ptr(f_u_ty);
+        let f_u = m.function("dx.op.unary.f32", f_u_ty, Some(Attr::ReadNone), false);
+        let f_wrlf_ty = m.func_ty(f32t, vec![i32t, f32t]);
+        m.ptr(f_wrlf_ty);
+        let f_wrlf = m.function("dx.op.waveReadLaneFirst.f32", f_wrlf_ty, Some(Attr::NoUnwind), false);
+        let f_shuf_ty = m.func_ty(f32t, vec![i32t, f32t, i32t]);
+        m.ptr(f_shuf_ty);
+        let f_wla = m.function("dx.op.waveReadLaneAt.f32", f_shuf_ty, Some(Attr::NoUnwind), false);
+        let f_qla = m.function("dx.op.quadReadLaneAt.f32", f_shuf_ty, Some(Attr::NoUnwind), false);
+        let f_qop = m.function("dx.op.quadOp.f32", f_shuf_ty, Some(Attr::NoUnwind), false);
+
+        let b = m.new_block();
+        let (c0, c1, c4, op7, op117, op118, op122, op123) = (
+            m.i32(0), m.i32(1), m.i32(4), m.i32(7), m.i32(117), m.i32(118), m.i32(122), m.i32(123),
+        );
+        let (i8_0, undef) = (m.i8(0), m.undef(i32t));
+        let f1 = m.f32(1.0f32.to_bits());
+        let f09999 = m.f32(0.9999f32.to_bits());
+
+        let x = m.call(b, f_in, vec![c4, c0, c0, i8_0, undef]);
+        let sat = m.call(b, f_u, vec![op7, x]);
+        let scaled = m.bin(b, Bin::Mul, sat, f09999);
+        let h = m.cast(b, Cast::FpTrunc, scaled, f16t);
+        let hf = m.cast(b, Cast::FpExt, h, f32t);
+        let one_minus_h = m.bin(b, Bin::Sub, f1, hf);
+        let inv = m.bin(b, Bin::SDiv, f1, one_minus_h);
+
+        let wrlf = m.call(b, f_wrlf, vec![op118, sat]);
+        let wla = m.call(b, f_wla, vec![op117, sat, c1]);
+        let qla = m.call(b, f_qla, vec![op122, sat, c1]);
+        let qop = m.call(b, f_qop, vec![op123, sat, c1]);
+        m.terminate(b, Term::Ret);
+
+        let mut v = Vec::new();
+        assert_eq!(m.max_abs_f32(hf, 8, &mut v), Some(1.0));
+        v.clear();
+        assert_eq!(m.max_val_f32(hf, 8, &mut v), Some(1.0));
+        v.clear();
+        assert_eq!(m.min_val_f32(one_minus_h, 8, &mut v), Some(0.0));
+        v.clear();
+        assert_eq!(m.max_abs_f32(inv, 8, &mut v), None);
+
+        // Only `waveReadLaneFirst` reads a guaranteed-active lane; the others must return `None`.
+        v.clear();
+        assert_eq!(m.min_val_f32(wrlf, 8, &mut v), Some(0.0));
+        v.clear();
+        assert_eq!(m.max_val_f32(wrlf, 8, &mut v), Some(1.0));
+        v.clear();
+        assert_eq!(m.max_abs_f32(wrlf, 8, &mut v), Some(1.0));
+        for shuf in [wla, qla, qop] {
+            v.clear();
+            assert_eq!(m.min_val_f32(shuf, 8, &mut v), None);
+            v.clear();
+            assert_eq!(m.max_val_f32(shuf, 8, &mut v), None);
+            v.clear();
+            assert_eq!(m.max_abs_f32(shuf, 8, &mut v), None);
+        }
     }
 }
