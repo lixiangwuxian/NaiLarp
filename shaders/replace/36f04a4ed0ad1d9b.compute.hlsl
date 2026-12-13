@@ -2540,7 +2540,7 @@ void comp_main()
                                     uint _1961 = _1959;
                                     uint _1965 = min((min(_1959, 2097151u) << 2u), 2147483584u);
                                     uint _1972 = asuint(asfloat(view_shifts.Load<uint>((_1965 >> 2u) * 4 + 0))) >> 2u;
-                                    float2 _1980 = asfloat(heap_ByteAddressBuffer(NonUniformResourceIndex(_1961)).Load2(_1972 * 4u));
+                                    float2 _1980 = asfloat(uint2(heap_ByteAddressBuffer(NonUniformResourceIndex(_1961)).Load<uint>(_1972 * 4 + 0), heap_ByteAddressBuffer(NonUniformResourceIndex(_1961)).Load<uint>((_1972 + 1u) * 4 + 0)));
                                     uint _1992 = ((asuint(_1980.x) << 4u) & 2097136u) | 12u;
                                     uint _1993 = _1992 + (262140u & (_1874 >> 13u));
                                     uint _1998 = asuint(asfloat(view_shifts.Load<uint>((_1965 >> 2u) * 4 + 0)));
@@ -2550,7 +2550,7 @@ void comp_main()
                                     uint _2017 = 12u + (32752u & (_2007 >> 17u));
                                     uint _2018 = _2017 + _2016;
                                     uint _2022 = _2018 >> 2u;
-                                    float2 _2029 = asfloat(heap_ByteAddressBuffer(NonUniformResourceIndex(_1961)).Load2(_2022 * 4u));
+                                    float2 _2029 = asfloat(uint2(heap_ByteAddressBuffer(NonUniformResourceIndex(_1961)).Load<uint>(_2022 * 4 + 0), heap_ByteAddressBuffer(NonUniformResourceIndex(_1961)).Load<uint>((_2022 + 1u) * 4 + 0)));
                                     uint _2044 = (_1992 + (asuint(_1980.y) << 2u)) + ((((asuint(_2029.x) << 2u) & 65536u) | (65535u & asuint(_2029.y))) << 1u);
                                     uint _2045 = _2044 + (254u & (_2007 << 1u));
                                     uint _2046 = 2147483644u & _2045;
@@ -2593,7 +2593,7 @@ void comp_main()
                                         uint _2208 = asuint(asfloat(view_shifts.Load<uint>((_2175 >> 2u) * 4 + 0)));
                                         uint _2209 = _2203 + _2208;
                                         uint _2213 = _2209 >> 2u;
-                                        float2 _2220 = asfloat(heap_ByteAddressBuffer(NonUniformResourceIndex(_2171)).Load2(_2213 * 4u));
+                                        float2 _2220 = asfloat(uint2(heap_ByteAddressBuffer(NonUniformResourceIndex(_2171)).Load<uint>(_2213 * 4 + 0), heap_ByteAddressBuffer(NonUniformResourceIndex(_2171)).Load<uint>((_2213 + 1u) * 4 + 0)));
                                         _2225 = asuint(_2220.x);
                                         _2226 = asuint(_2220.y);
                                     }
@@ -2639,7 +2639,7 @@ void comp_main()
                                         uint _2292 = asuint(asfloat(view_shifts.Load<uint>((_2175 >> 2u) * 4 + 0)));
                                         uint _2293 = _2287 + _2292;
                                         uint _2297 = _2293 >> 2u;
-                                        float2 _2304 = asfloat(heap_ByteAddressBuffer(NonUniformResourceIndex(_2171)).Load2(_2297 * 4u));
+                                        float2 _2304 = asfloat(uint2(heap_ByteAddressBuffer(NonUniformResourceIndex(_2171)).Load<uint>(_2297 * 4 + 0), heap_ByteAddressBuffer(NonUniformResourceIndex(_2171)).Load<uint>((_2297 + 1u) * 4 + 0)));
                                         _2309 = asuint(_2304.x);
                                         _2310 = asuint(_2304.y);
                                     }
@@ -2687,7 +2687,7 @@ void comp_main()
                                         uint _2380 = asuint(asfloat(view_shifts.Load<uint>((_2175 >> 2u) * 4 + 0)));
                                         uint _2381 = _2375 + _2380;
                                         uint _2385 = _2381 >> 2u;
-                                        float2 _2392 = asfloat(heap_ByteAddressBuffer(NonUniformResourceIndex(_2171)).Load2(_2385 * 4u));
+                                        float2 _2392 = asfloat(uint2(heap_ByteAddressBuffer(NonUniformResourceIndex(_2171)).Load<uint>(_2385 * 4 + 0), heap_ByteAddressBuffer(NonUniformResourceIndex(_2171)).Load<uint>((_2385 + 1u) * 4 + 0)));
                                         _2397 = asuint(_2392.x);
                                         _2398 = asuint(_2392.y);
                                     }

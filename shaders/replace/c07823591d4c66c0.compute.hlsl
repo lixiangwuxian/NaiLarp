@@ -262,10 +262,10 @@ void comp_main()
     uint _584 = _581 ? (_579 << 4u) : 0u;
     uint _585 = min((_581 ? HEAP_VIEW_SLOT : _579), NULL_SLOT);
     uint _589 = min((_584 + 128u), 2147483584u) >> 2u;
-    float3 _599 = asfloat(heap_ByteAddressBuffer(_585).Load3(_589 * 4u));
+    float3 _599 = asfloat(uint3(heap_ByteAddressBuffer(_585).Load<uint>(_589 * 4 + 0), heap_ByteAddressBuffer(_585).Load<uint>((_589 + 1u) * 4 + 0), heap_ByteAddressBuffer(_585).Load<uint>((_589 + 2u) * 4 + 0)));
     float _601 = _599.y;
     uint _606 = min((_584 + 144u), 2147483584u) >> 2u;
-    float3 _616 = asfloat(heap_ByteAddressBuffer(_585).Load3(_606 * 4u));
+    float3 _616 = asfloat(uint3(heap_ByteAddressBuffer(_585).Load<uint>(_606 * 4 + 0), heap_ByteAddressBuffer(_585).Load<uint>((_606 + 1u) * 4 + 0), heap_ByteAddressBuffer(_585).Load<uint>((_606 + 2u) * 4 + 0)));
     float _618 = _616.y;
     precise float _620 = 255.0f * _567;
     precise float _624 = 255.0f * _568;
