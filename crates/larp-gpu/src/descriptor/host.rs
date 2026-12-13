@@ -3057,6 +3057,27 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(crate::shadow::Found, u64, u64
     buffer_copy_by(view).map(|(copy, _)| copy)
 }
 
+/// Resolves a buffer view's host copy as [`buffer_copy_by`] does, reusing the
+/// `(shadow, base, width)` already found during [`make_with_shadow`] whenever
+/// the view's read address lies inside `[base, base + width.max(1))` so staging
+/// a buffer view does not look up the same shadow copy twice.
+#[allow(clippy::type_complexity)]
+pub(super) fn resolve_buffer_copy(
+    view: &View,
+    made_shadow: Option<(crate::shadow::Found, u64, u64)>,
+) -> Option<((crate::shadow::Found, u64, u64), (u64, u64))> {
+    if let Some((shadow, base, width)) = made_shadow {
+        let (address, len) = buffer_range(view)?;
+        if len == 0 {
+            return None;
+        }
+        if address >= base && address - base < width.max(1) {
+            return Some(((shadow, address, len), (base, width)));
+        }
+    }
+    buffer_copy_by(view)
+}
+
 /// [`buffer_copy`], with the title range (address, bytes) the copy was
 /// found by: the whole buffer, or the range the view reads.
 pub(crate) fn buffer_copy_by(view: &View) -> Option<((crate::shadow::Found, u64, u64), (u64, u64))> {
@@ -3718,12 +3739,14 @@ pub(crate) fn find_in_list(address: u64, len: u64) -> Option<std::sync::Arc<crat
     })
 }
 
+#[allow(clippy::type_complexity)]
 fn buffer_srv(
+    device: &ID3D12Device,
     address: u64,
     len: u64,
     desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-) -> Option<(Kept, u32)> {
+) -> Option<(Kept, u32, (crate::shadow::Found, u64, u64))> {
     let Some(shadow) = (if copy_memo() {
         find_in_list(address, len).map(crate::shadow::Found::Shared)
     } else {
@@ -3732,8 +3755,9 @@ fn buffer_srv(
         null_buffer(buffer_null::NO_COPY);
         return None;
     };
-    let (on_grid, shift) = buffer_srv_on(&shadow, address, len, desc, at)?;
-    Some((Some(on_grid.unwrap_or_else(|| shadow.buffer.clone())), shift))
+    let (on_grid, shift) = buffer_srv_on(device, &shadow, address, len, desc, at)?;
+    let kept = Some(on_grid.unwrap_or_else(|| shadow.buffer.clone()));
+    Some((kept, shift, (shadow, address, len)))
 }
 
 /// Why a placed shader view of a buffer has no [`fed_bytes`].
@@ -3801,6 +3825,7 @@ pub(super) fn fed_bytes(resource: &[u32; 14], desc: &[u32; 16]) -> Result<(u64, 
 /// `crate::shadow::Shadow::on_element`), and the bytes its raw view begins
 /// early by.
 fn buffer_srv_on(
+    device: &ID3D12Device,
     shadow: &crate::shadow::Shadow,
     address: u64,
     len: u64,
@@ -3816,12 +3841,12 @@ fn buffer_srv_on(
     // SAFETY: a buffer view's union member.
     let structured = unsafe { desc.Anonymous.Buffer };
     let title_raw = desc.Format == DXGI_FORMAT_R32_TYPELESS && structured.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
-    let element = match () {
+    let untyped = match () {
         () if title_raw => 4,
         () if desc.Format == DXGI_FORMAT_UNKNOWN => structured.StructureByteStride,
         () => 0,
     };
-    let window = raw_window(offset, structured.FirstElement, structured.NumElements, element);
+    let window = raw_window(offset, structured.FirstElement, structured.NumElements, untyped);
     if let Some((first, count, _)) = window {
         desc.Format = DXGI_FORMAT_R32_TYPELESS;
         desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
@@ -3834,17 +3859,15 @@ fn buffer_srv_on(
     let shift = window.map_or(0, |w| w.2);
     // A typed view of a typeless format: in its float format, if it has one
     // for shaders (`typeless_as_float`).
-    // SAFETY: a buffer view's union member.
-    let typed = window.is_none() && {
-        let b = unsafe { desc.Anonymous.Buffer };
-        b.StructureByteStride == 0 && b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 == 0
-    };
+    let typed = window.is_none()
+        && structured.StructureByteStride == 0
+        && structured.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 == 0;
     if typed && let Some(float) = typeless_as_float(desc.Format) {
         desc.Format = float;
         #[cfg(feature = "diagnostics")]
         crate::nullviews::BUFFER_MADE[crate::nullviews::MADE_AS_FLOAT].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    let element = element_size(&desc);
+    let unit = if window.is_some() { 4 } else { element_size(&desc) };
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
     // The host buffer the view is made on: the copy, or for a typed view
@@ -3854,20 +3877,20 @@ fn buffer_srv_on(
     let mut on_grid: Option<(ID3D12Resource, u64)> = None;
     if window.is_none() {
         let mut start = offset;
-        if element == 0 || offset % element != 0 {
-            let grid = (element > 0).then(|| shadow.on_element(address, element)).flatten();
+        if unit == 0 || offset % unit != 0 {
+            let grid = (unit > 0).then(|| shadow.on_element(address, unit)).flatten();
             let Some((grid, at, bytes)) = grid else {
                 once!(
                     offset,
-                    element,
+                    element = unit,
                     "buffer view: not on an element of its host copy, left null"
                 );
                 let why = match () {
-                    () if element == 0 => w::REFUSED,
+                    () if unit == 0 => w::REFUSED,
                     () if shadow.has_grids() => w::OFF_ELEMENT_NO_ALIAS,
                     () => w::OFF_ELEMENT,
                 };
-                left_null(why, false, address, len, element, buffer.FirstElement);
+                left_null(why, false, address, len, unit, buffer.FirstElement);
                 null_buffer(why);
                 return None;
             };
@@ -3875,15 +3898,14 @@ fn buffer_srv_on(
             {
                 use crate::nullviews::{BUFFER_MADE, MADE_ON_GRID, MADE_ON_GRID_12};
                 BUFFER_MADE[MADE_ON_GRID].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                BUFFER_MADE[MADE_ON_GRID_12].fetch_add(u64::from(element == 12), std::sync::atomic::Ordering::Relaxed);
+                BUFFER_MADE[MADE_ON_GRID_12].fetch_add(u64::from(unit == 12), std::sync::atomic::Ordering::Relaxed);
             }
             start = at;
             on_grid = Some((grid, bytes));
         }
-        buffer.FirstElement += start / element;
+        buffer.FirstElement += start / unit;
     }
     let width = on_grid.as_ref().map_or_else(|| shadow.host_shape().0, |g| g.1);
-    let unit = if window.is_some() { 4 } else { element };
     if window.is_none() {
         buffer.NumElements = with_slack(buffer.NumElements, unit);
     }
@@ -3894,7 +3916,7 @@ fn buffer_srv_on(
         // The title's view has no elements: it reads zeros and drops writes,
         // as the host's null view does. Not a refusal (#2297 read the
         // warning as a cause).
-        left_null(w::NO_ELEMENTS, false, address, len, element, first);
+        left_null(w::NO_ELEMENTS, false, address, len, unit, first);
         null_buffer(w::NO_ELEMENTS);
         once_debug!(
             format = desc.Format.0,
@@ -3908,7 +3930,7 @@ fn buffer_srv_on(
     if !buffer_srv_view_ok(desc.Format, buffer, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
-        left_null(why, false, address, len, element, first);
+        left_null(why, false, address, len, unit, first);
         null_buffer(why);
         once!(
             format = desc.Format.0,
@@ -3925,15 +3947,10 @@ fn buffer_srv_on(
     if desc.Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING {
         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     }
-    let host = host()?;
     let on_grid = on_grid.map(|g| g.0);
-    // The bytes of an element, as `buffer_view_ok` took them.
-    let bytes = match () {
-        () if raw => 4,
-        () if stride > 0 => u64::from(stride),
-        () => crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0),
-    };
-    crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
+    // The bytes of an element, as `buffer_view_ok` took them (`unit` matches
+    // `raw => 4`, `stride > 0 => stride`, else `resource::element(format)`).
+    crate::byteviews::srv(device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, unit, at);
     #[cfg(feature = "diagnostics")]
     made_how(
         false,
@@ -3950,12 +3967,14 @@ fn buffer_srv_on(
 /// written by shaders (upload memory).
 /// shortcut: what shaders write stays in the host copy; title memory (and
 /// so the CPU, and copies run on the CPU) does not see it.
+#[allow(clippy::type_complexity)]
 fn buffer_uav(
+    device: &ID3D12Device,
     address: u64,
     len: u64,
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
-) -> Option<(Kept, u32)> {
+) -> Option<(Kept, u32, (crate::shadow::Found, u64, u64))> {
     use buffer_null as w;
     let Some(shadow) = (if copy_memo() {
         find_in_list(address, len).map(crate::shadow::Found::Shared)
@@ -3965,7 +3984,7 @@ fn buffer_uav(
         null_buffer(w::NO_COPY);
         return None;
     };
-    let flags = shadow.host_shape().1;
+    let (width, flags) = shadow.host_shape();
     if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
         once!("unordered buffer view: shaders cannot write its host copy, left null");
         null_buffer(w::NOT_WRITABLE);
@@ -3980,13 +3999,6 @@ fn buffer_uav(
     // SAFETY: a buffer view's union member.
     let buffer = unsafe { &mut desc.Anonymous.Buffer };
     let title_raw = format == DXGI_FORMAT_R32_TYPELESS && buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
-    let element = if buffer.StructureByteStride > 0 {
-        u64::from(buffer.StructureByteStride)
-    } else if buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 {
-        4
-    } else {
-        crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
-    };
     let offset = shadow.offset(address);
     // A structured view, or the title's raw view, as a raw view from the
     // 16 bytes at or below its bytes (see `raw_window`).
@@ -3997,12 +4009,20 @@ fn buffer_uav(
     };
     let window = raw_window(offset, buffer.FirstElement, buffer.NumElements, untyped);
     let shift = window.map_or(0, |w| w.2);
-    if let Some((first, count, _)) = window {
+    let unit = if let Some((first, count, _)) = window {
         buffer.FirstElement = first;
         buffer.NumElements = count;
         buffer.StructureByteStride = 0;
         buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+        4
     } else {
+        let element = if buffer.StructureByteStride > 0 {
+            u64::from(buffer.StructureByteStride)
+        } else if buffer.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0 {
+            4
+        } else {
+            crate::resource::element(desc.Format.0 as u32).map_or(0, |(bytes, _)| bytes)
+        };
         if element == 0 || offset % element != 0 {
             once!(offset, element, "unordered buffer view: not on an element of its host copy, left null");
             left_null(w::OFF_ELEMENT, true, address, len, element, buffer.FirstElement);
@@ -4010,10 +4030,9 @@ fn buffer_uav(
             return None;
         }
         buffer.FirstElement += offset / element;
-    }
+        element
+    };
     buffer.CounterOffsetInBytes = 0;
-    let width = shadow.host_shape().0;
-    let unit = if window.is_some() { 4 } else { element };
     if window.is_none() {
         buffer.NumElements = with_slack(buffer.NumElements, unit);
     }
@@ -4029,7 +4048,7 @@ fn buffer_uav(
         // The title's view has no elements: it reads zeros and drops writes,
         // as the host's null view does. Not a refusal (#2297 read the
         // warning as a cause).
-        left_null(w::NO_ELEMENTS, true, address, len, element, first);
+        left_null(w::NO_ELEMENTS, true, address, len, unit, first);
         null_buffer(w::NO_ELEMENTS);
         once_debug!(
             format = desc.Format.0,
@@ -4043,7 +4062,7 @@ fn buffer_uav(
     if !buffer_uav_view_ok(desc.Format, buffer, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let why = refusal(desc.Format, first, count, raw, unit, width);
-        left_null(why, true, address, len, element, first);
+        left_null(why, true, address, len, unit, first);
         null_buffer(why);
         once!(
             format = desc.Format.0,
@@ -4056,10 +4075,9 @@ fn buffer_uav(
         );
         return None;
     }
-    let host = host()?;
     // SAFETY: a live buffer and a slot of our heap.
     unsafe {
-        host.device
+        device
             .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
     };
     crate::shows::wrote(at, Some(&shadow.buffer), "as an unordered buffer view");
@@ -4071,7 +4089,8 @@ fn buffer_uav(
         window.map(|w| w.2),
         offset,
     );
-    Some((Some(shadow.buffer.clone()), shift))
+    let kept = Some(shadow.buffer.clone());
+    Some((kept, shift, (shadow, address, len)))
 }
 
 /// Whether the mips and slices a view names are ones `texture` has.
@@ -4353,6 +4372,17 @@ fn sampler_in_views(view: &View, place: &'static str) -> bool {
 /// entry in its heap's table of shifts must say ([`HostHeap::set_shift`]);
 /// or `None` if it cannot.
 pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept, u32)> {
+    make_with_shadow(view, at).map(|(kept, shift, _)| (kept, shift))
+}
+
+/// As [`make`], also returning the buffer `(shadow, base, width)` already
+/// looked up for buffer SRVs/UAVs so staged views can skip a second shadow
+/// lookup ([`resolve_buffer_copy`]).
+#[allow(clippy::type_complexity)]
+pub(super) fn make_with_shadow(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> Option<(Kept, u32, Option<(crate::shadow::Found, u64, u64)>)> {
     let host = host()?;
     let device = &host.device;
     match view {
@@ -4373,7 +4403,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             // SAFETY: a slot of our heap; the range lies in the host copy.
             unsafe { device.CreateConstantBufferView(Some(&desc), at) };
             crate::shows::wrote(at, Some(&shadow.buffer), "as a constant view");
-            Some((Some(shadow.buffer.clone()), 0))
+            Some((Some(shadow.buffer.clone()), 0, None))
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
@@ -4421,11 +4451,12 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                     )
                 };
                 crate::shows::wrote(at, Some(texture), "as a shader view of an object");
-                Some((Some(texture.clone()), 0))
+                Some((Some(texture.clone()), 0, None))
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
-                buffer_srv(data as u64, len, srv_desc(desc), at)
+                let (kept, shift, shadow) = buffer_srv(device, data as u64, len, srv_desc(desc), at)?;
+                Some((kept, shift, Some(shadow)))
             } else {
                 None
             }
@@ -4435,7 +4466,8 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             let Some(texture) = crate::resource::host_resource(resource) else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at)
+                        let (kept, shift, shadow) = buffer_uav(device, data as u64, len, uav_desc(desc), at)?;
+                        Some((kept, shift, Some(shadow)))
                     }
                     _ => None,
                 };
@@ -4489,7 +4521,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                 )
             };
             crate::shows::wrote(at, Some(texture), "as an unordered view of an object");
-            Some((Some(texture.clone()), 0))
+            Some((Some(texture.clone()), 0, None))
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
@@ -4500,17 +4532,17 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             };
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
-            Some((None, 0))
+            Some((None, 0, None))
         }
         View::ConsoleSampler(words) => {
             let desc = crate::sampler::console(words);
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
-            Some((None, 0))
+            Some((None, 0, None))
         }
         View::Placed(unordered, resource, desc) => {
             if crate::texevents::takes(view) {
-                return make_event(view, at).map(|(kept, _)| (kept, 0));
+                return make_event(view, at).map(|(kept, _)| (kept, 0, None));
             }
             if let Some(view) = placed_texture_with(view, true) {
                 let made = make(&view, at);
@@ -4524,7 +4556,7 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
                         crate::nullviews::OLD_REFUSED
                     });
                 }
-                return made;
+                return made.map(|(kept, shift)| (kept, shift, None));
             }
             const BUFFER: u32 = 1;
             #[cfg(feature = "diagnostics")]
@@ -4543,9 +4575,11 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
             let (address, len) = buffer_extent(view)?;
             let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
             if *unordered {
-                buffer_uav(address, len, uav_desc(words), at)
+                let (kept, shift, shadow) = buffer_uav(device, address, len, uav_desc(words), at)?;
+                Some((kept, shift, Some(shadow)))
             } else {
-                buffer_srv(address, len, srv_desc(words), at)
+                let (kept, shift, shadow) = buffer_srv(device, address, len, srv_desc(words), at)?;
+                Some((kept, shift, Some(shadow)))
             }
         }
     }

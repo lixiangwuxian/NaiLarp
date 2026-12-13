@@ -48,6 +48,111 @@ std::arch::global_asm!(
     ".def larp_read_in_place; .scl 2; .type 32; .endef",
     ".seh_proc larp_read_in_place",
     "larp_read_in_place:",
+    ".seh_endprologue",
+    "test r8, r8",
+    "jz 9f",
+    "cmp r8, 2048",
+    "ja larp_read_in_place_rep",
+    ".globl larp_read_in_place_fast_start",
+    "larp_read_in_place_fast_start:",
+    "cmp r8, 64",
+    "jb 3f",
+    "mov r9, r8",
+    "lea r10, [rdx + r8 - 64]",
+    "lea r11, [rcx + r8 - 64]",
+    "sub r9, 64",
+    "jz 2f",
+    "1:",
+    "movdqu xmm0, xmmword ptr [rdx]",
+    "movdqu xmm1, xmmword ptr [rdx + 16]",
+    "movdqu xmm2, xmmword ptr [rdx + 32]",
+    "movdqu xmm3, xmmword ptr [rdx + 48]",
+    "movdqu xmmword ptr [rcx], xmm0",
+    "movdqu xmmword ptr [rcx + 16], xmm1",
+    "movdqu xmmword ptr [rcx + 32], xmm2",
+    "movdqu xmmword ptr [rcx + 48], xmm3",
+    "add rdx, 64",
+    "add rcx, 64",
+    "sub r9, 64",
+    "ja 1b",
+    "2:",
+    "movdqu xmm0, xmmword ptr [r10]",
+    "movdqu xmm1, xmmword ptr [r10 + 16]",
+    "movdqu xmm2, xmmword ptr [r10 + 32]",
+    "movdqu xmm3, xmmword ptr [r10 + 48]",
+    "movdqu xmmword ptr [r11], xmm0",
+    "movdqu xmmword ptr [r11 + 16], xmm1",
+    "movdqu xmmword ptr [r11 + 32], xmm2",
+    "movdqu xmmword ptr [r11 + 48], xmm3",
+    "xor eax, eax",
+    "ret",
+    "3:",
+    "cmp r8, 32",
+    "jb 4f",
+    "movdqu xmm0, xmmword ptr [rdx]",
+    "movdqu xmm1, xmmword ptr [rdx + 16]",
+    "movdqu xmm2, xmmword ptr [rdx + r8 - 32]",
+    "movdqu xmm3, xmmword ptr [rdx + r8 - 16]",
+    "movdqu xmmword ptr [rcx], xmm0",
+    "movdqu xmmword ptr [rcx + 16], xmm1",
+    "movdqu xmmword ptr [rcx + r8 - 32], xmm2",
+    "movdqu xmmword ptr [rcx + r8 - 16], xmm3",
+    "xor eax, eax",
+    "ret",
+    "4:",
+    "cmp r8, 16",
+    "jb 5f",
+    "movdqu xmm0, xmmword ptr [rdx]",
+    "movdqu xmm1, xmmword ptr [rdx + r8 - 16]",
+    "movdqu xmmword ptr [rcx], xmm0",
+    "movdqu xmmword ptr [rcx + r8 - 16], xmm1",
+    "xor eax, eax",
+    "ret",
+    "5:",
+    "cmp r8, 8",
+    "jb 6f",
+    "mov rax, qword ptr [rdx]",
+    "mov r9, qword ptr [rdx + r8 - 8]",
+    "mov qword ptr [rcx], rax",
+    "mov qword ptr [rcx + r8 - 8], r9",
+    "xor eax, eax",
+    "ret",
+    "6:",
+    "cmp r8, 4",
+    "jb 7f",
+    "mov eax, dword ptr [rdx]",
+    "mov r9d, dword ptr [rdx + r8 - 4]",
+    "mov dword ptr [rcx], eax",
+    "mov dword ptr [rcx + r8 - 4], r9d",
+    "xor eax, eax",
+    "ret",
+    "7:",
+    "cmp r8, 2",
+    "jb 8f",
+    "movzx eax, word ptr [rdx]",
+    "movzx r9d, word ptr [rdx + r8 - 2]",
+    "mov word ptr [rcx], ax",
+    "mov word ptr [rcx + r8 - 2], r9w",
+    "xor eax, eax",
+    "ret",
+    "8:",
+    "mov al, byte ptr [rdx]",
+    "mov byte ptr [rcx], al",
+    ".globl larp_read_in_place_fast_end",
+    "larp_read_in_place_fast_end:",
+    "9:",
+    "xor eax, eax",
+    "ret",
+    ".globl larp_read_in_place_fast_fault",
+    "larp_read_in_place_fast_fault:",
+    "mov eax, 1",
+    "ret",
+    ".seh_endproc",
+    ".p2align 4",
+    ".globl larp_read_in_place_rep",
+    ".def larp_read_in_place_rep; .scl 2; .type 32; .endef",
+    ".seh_proc larp_read_in_place_rep",
+    "larp_read_in_place_rep:",
     "push rdi",
     ".seh_pushreg rdi",
     "push rsi",
@@ -77,13 +182,30 @@ unsafe extern "C" {
     /// Copies `len` bytes from `src` to `dst`; 0 if done, 1 if a page
     /// faulted (part of `dst` may be written).
     fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
-    /// The copy instruction, and where a fault in it goes on.
+    /// The fast SSE2/register copy range, and where a fault in it goes on.
+    static larp_read_in_place_fast_start: u8;
+    static larp_read_in_place_fast_end: u8;
+    static larp_read_in_place_fast_fault: u8;
+    /// The `rep movsb` copy instruction, and where a fault in it goes on.
     static larp_read_in_place_at: u8;
     static larp_read_in_place_fault: u8;
 }
 
 #[cfg(target_arch = "x86_64")]
+static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
 fn install() {
+    if INSTALLED.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    install_slow();
+}
+
+#[cfg(target_arch = "x86_64")]
+#[cold]
+fn install_slow() {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_IN_PAGE_ERROR, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
@@ -98,21 +220,29 @@ fn install() {
                 return EXCEPTION_CONTINUE_SEARCH;
             }
             let context = &mut *(*info).ContextRecord;
-            if context.Rip as usize != std::ptr::addr_of!(larp_read_in_place_at) as usize {
-                return EXCEPTION_CONTINUE_SEARCH;
+            let rip = context.Rip as usize;
+            let fast_start = std::ptr::addr_of!(larp_read_in_place_fast_start) as usize;
+            let fast_end = std::ptr::addr_of!(larp_read_in_place_fast_end) as usize;
+            if rip >= fast_start && rip < fast_end {
+                context.Rip = std::ptr::addr_of!(larp_read_in_place_fast_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
             }
-            // Not expected (the source is known readable, the destination
-            // is ours): the kernel reads the range, as it would have.
-            context.Rip = std::ptr::addr_of!(larp_read_in_place_fault) as u64;
-            EXCEPTION_CONTINUE_EXECUTION
+            if rip == std::ptr::addr_of!(larp_read_in_place_at) as usize {
+                // Not expected (the source is known readable, the destination
+                // is ours): the kernel reads the range, as it would have.
+                context.Rip = std::ptr::addr_of!(larp_read_in_place_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            EXCEPTION_CONTINUE_SEARCH
         }
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
     // SAFETY: the handler reads the exception and moves only a thread that
-    // faulted on our copy instruction to that routine's failure return.
+    // faulted on our copy instructions to that routine's failure return.
     ONCE.call_once(|| unsafe {
         AddVectoredExceptionHandler(1, Some(on_fault));
     });
+    INSTALLED.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// Since the last frame-rate line, reads of title memory that went through
@@ -155,14 +285,17 @@ pub(crate) mod how {
     pub(crate) const HEAPS: u8 = 7;
     /// No read of title memory (nothing to copy, or a diagnostics copy
     /// mode).
+    #[cfg(feature = "diagnostics")]
     pub(crate) const NONE: u8 = 8;
     #[cfg(feature = "diagnostics")]
     pub(crate) const N: usize = 9;
 }
 
 /// Outside a step.
+#[cfg(feature = "diagnostics")]
 const NOT_STEP: u8 = u8::MAX;
 
+#[cfg(feature = "diagnostics")]
 thread_local! {
     /// In a copy or fill step: [`how::NONE`] until its first read says how
     /// it went; [`NOT_STEP`] outside one.
@@ -181,6 +314,7 @@ impl Step {
     }
 }
 
+#[cfg(feature = "diagnostics")]
 impl Drop for Step {
     fn drop(&mut self) {
         STEP.with(|s| s.set(NOT_STEP));
@@ -189,18 +323,24 @@ impl Drop for Step {
 
 /// Reads of title memory on this thread are a copy or fill step's until
 /// what it returns is dropped.
+#[inline]
 pub(crate) fn step() -> Step {
+    #[cfg(feature = "diagnostics")]
     STEP.with(|s| s.set(how::NONE));
     Step(())
 }
 
 /// Notes how a read went, if it is a step's first.
+#[inline]
 pub(crate) fn step_read(how: u8) {
+    #[cfg(feature = "diagnostics")]
     STEP.with(|s| {
         if s.get() == how::NONE {
             s.set(how);
         }
     });
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = how;
 }
 
 /// Diagnostics: copy and fill steps since the last line, by producer
@@ -364,5 +504,90 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     {
         let _ = (src, dst, len);
         false
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod tests {
+    use super::copy_known;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+    };
+
+    #[test]
+    fn copy_known_matches_every_small_medium_and_bulk_size_and_alignment() {
+        let mut src = vec![0u8; 8192 + 32];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(37).wrapping_add(13) ^ (i >> 5)) as u8;
+        }
+        let mut dst = vec![0xAAu8; 8192 + 32];
+        let mut sizes: Vec<usize> = (0..=140).collect();
+        sizes.extend([191, 192, 193, 255, 256, 257, 511, 512, 1024, 2047, 2048, 2049, 4096, 8192]);
+        for &len in &sizes {
+            for align in [0usize, 1, 3, 7, 15] {
+                dst.fill(0xAA);
+                let ok = copy_known(
+                    unsafe { src.as_ptr().add(align) },
+                    unsafe { dst.as_mut_ptr().add(align) },
+                    len,
+                );
+                assert!(ok, "copy_known failed for len={len} align={align}");
+                assert_eq!(&dst[..align], &vec![0xAA; align][..], "underflow len={len} align={align}");
+                assert_eq!(
+                    &dst[align..align + len],
+                    &src[align..align + len],
+                    "mismatch len={len} align={align}"
+                );
+                assert_eq!(
+                    dst[align + len], 0xAA,
+                    "overflow len={len} align={align}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn copy_known_bounds_and_fault_recovery_across_fast_and_rep_paths() {
+        const PAGE: usize = 4096;
+        // Allocate 3 pages: [NOACCESS | READWRITE | NOACCESS] so any 1-byte
+        // out-of-bounds read traps, and crossing into the trailing page tests
+        // fault recovery across every fast-path size tier and `rep movsb`.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), PAGE * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as *mut u8;
+        assert!(!base.is_null());
+        let mut old = 0u32;
+        unsafe {
+            assert_ne!(VirtualProtect(base.cast(), PAGE, PAGE_NOACCESS, &mut old), 0);
+            assert_ne!(VirtualProtect(base.add(PAGE * 2).cast(), PAGE, PAGE_NOACCESS, &mut old), 0);
+        }
+        let mid = unsafe { base.add(PAGE) };
+        let mid_slice = unsafe { std::slice::from_raw_parts_mut(mid, PAGE) };
+        for (i, b) in mid_slice.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(17).wrapping_add(5)) as u8;
+        }
+        let mut dst = vec![0u8; PAGE * 2];
+
+        // Valid reads flush against both page boundaries must succeed without faulting.
+        for len in [1usize, 2, 3, 4, 7, 8, 15, 16, 31, 32, 63, 64, 65, 128, 2048, 2049, PAGE] {
+            assert!(copy_known(mid, dst.as_mut_ptr(), len), "start boundary failed len={len}");
+            assert_eq!(&dst[..len], &mid_slice[..len]);
+            let tail_src = unsafe { mid.add(PAGE - len) };
+            assert!(copy_known(tail_src, dst.as_mut_ptr(), len), "end boundary failed len={len}");
+            assert_eq!(&dst[..len], &mid_slice[PAGE - len..]);
+        }
+
+        // Faulting reads on NOACCESS memory must cleanly return false for every tier.
+        let bad = unsafe { base.add(PAGE * 2) };
+        for len in [1usize, 2, 4, 8, 16, 32, 64, 128, 2048, 2049, 4096] {
+            assert!(!copy_known(bad, dst.as_mut_ptr(), len), "expected fault on NOACCESS len={len}");
+        }
+        // Straddling readable -> NOACCESS must also cleanly return false.
+        for len in [2usize, 4, 8, 16, 32, 64, 128, 2048, 2049] {
+            let straddle = unsafe { bad.sub(len / 2) };
+            assert!(!copy_known(straddle, dst.as_mut_ptr(), len), "expected fault straddling len={len}");
+        }
+
+        unsafe {
+            VirtualFree(base.cast(), 0, MEM_RELEASE);
+        }
     }
 }

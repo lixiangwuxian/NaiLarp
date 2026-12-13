@@ -614,7 +614,7 @@ fn shape_at(n: usize) -> Option<&'static Shape> {
     SHAPE_PAGES.get(n / SHAPE_PAGE)?.get()?.get(n % SHAPE_PAGE)?.get()
 }
 
-/// The shapes' numbers by their words' hash ([`shape_hash`]), read with no
+/// The shapes' numbers by their words' hash ([`shape_hash_parts`]), read with no
 /// lock: at the place a hash begins and the places after it, a shape's
 /// number and one; 0 ends the search. A place is stored once, under
 /// [`VIEWS`]' lock, after its shape is in its page. Twice as many places as
@@ -626,26 +626,55 @@ static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
     [const { std::sync::atomic::AtomicU32::new(0) }; SHAPES * 2];
 
 /// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
-/// its high bits in [`SHAPE_INDEX`].
-fn shape_hash(shape: &Shape) -> u64 {
-    let mut h = u64::from(shape.0);
-    for &word in shape.1.iter().chain(&shape.2) {
-        h = (h ^ u64::from(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        h ^= h >> 29;
+/// its high bits in [`SHAPE_INDEX`]. Uses two independent 64-bit mixing lanes
+/// over packed `u32` pairs (words `desc[12..16]` are always zero after
+/// [`normalize_placed_desc`]) to cut per-view hashing latency.
+#[inline]
+fn shape_hash_parts(unordered: bool, resource: &[u32; 14], desc_prefix: &[u32; 10]) -> u64 {
+    const K0: u64 = 0x9E37_79B9_7F4A_7C15;
+    const K1: u64 = 0xBF58_476D_1CE4_E5B9;
+    #[inline]
+    fn pack(a: u32, b: u32) -> u64 {
+        u64::from(a) | (u64::from(b) << 32)
     }
-    h
+    let mut h0 = u64::from(unordered).wrapping_mul(K0);
+    let mut h1 = 0x94D0_49BB_1331_11EB_u64;
+    // 7 u64 pairs from `resource` (14 u32s)
+    h0 = (h0 ^ pack(resource[0], resource[1])).wrapping_mul(K0);
+    h1 = (h1 ^ pack(resource[2], resource[3])).wrapping_mul(K1);
+    h0 = (h0 ^ (h0 >> 29) ^ pack(resource[4], resource[5])).wrapping_mul(K0);
+    h1 = (h1 ^ (h1 >> 29) ^ pack(resource[6], resource[7])).wrapping_mul(K1);
+    h0 = (h0 ^ (h0 >> 29) ^ pack(resource[8], resource[9])).wrapping_mul(K0);
+    h1 = (h1 ^ (h1 >> 29) ^ pack(resource[10], resource[11])).wrapping_mul(K1);
+    h0 = (h0 ^ (h0 >> 29) ^ pack(resource[12], resource[13])).wrapping_mul(K0);
+    // 5 u64 pairs from `desc_prefix` (10 u32s)
+    h1 = (h1 ^ (h1 >> 29) ^ pack(desc_prefix[0], desc_prefix[1])).wrapping_mul(K1);
+    h0 = (h0 ^ (h0 >> 29) ^ pack(desc_prefix[2], desc_prefix[3])).wrapping_mul(K0);
+    h1 = (h1 ^ (h1 >> 29) ^ pack(desc_prefix[4], desc_prefix[5])).wrapping_mul(K1);
+    h0 = (h0 ^ (h0 >> 29) ^ pack(desc_prefix[6], desc_prefix[7])).wrapping_mul(K0);
+    h1 = (h1 ^ (h1 >> 29) ^ pack(desc_prefix[8], desc_prefix[9])).wrapping_mul(K1);
+    let mut h = (h0 ^ (h0 >> 29)) ^ (h1 ^ (h1 >> 29)).rotate_left(17);
+    h = h.wrapping_mul(K0);
+    h ^ (h >> 29)
+}
+
+#[inline]
+fn shape_eq_parts(shape: &Shape, unordered: bool, resource: &[u32; 14], desc_prefix: &[u32; 10]) -> bool {
+    shape.0 == unordered && shape.1 == *resource && shape.2[..10] == *desc_prefix && shape.2[10..] == [0; 4]
 }
 
 /// The number of `shape`, whose hash is `h`, from [`SHAPE_INDEX`]; the
 /// place for its number if it has none.
-fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
+fn shape_indexed_parts(unordered: bool, resource: &[u32; 14], desc_prefix: &[u32; 10], h: u64) -> Result<u32, usize> {
     const _: () = assert!((SHAPES * 2).is_power_of_two());
     let mut at = (h >> (64 - (SHAPES * 2).trailing_zeros())) as usize;
     loop {
         match SHAPE_INDEX[at].load(std::sync::atomic::Ordering::Acquire) {
             0 => return Err(at),
-            n if shape_at(n as usize - 1) == Some(shape) => return Ok(n - 1),
-            _ => at = (at + 1) % (SHAPES * 2),
+            n if shape_at(n as usize - 1).is_some_and(|s| shape_eq_parts(s, unordered, resource, desc_prefix)) => {
+                return Ok(n - 1);
+            }
+            _ => at = (at + 1) & (SHAPES * 2 - 1),
         }
     }
 }
@@ -673,19 +702,21 @@ thread_local! {
     /// The numbers of the shapes the thread named last, each at the place
     /// its words hash to: a shape's number never changes, so the title's
     /// creates of placed views mostly find it here, with no lock.
-    static SHAPE_NUMBERS: std::cell::RefCell<Vec<Option<(Shape, u32)>>> = const { std::cell::RefCell::new(Vec::new()) };
+    static SHAPE_NUMBERS: std::cell::RefCell<Vec<Option<(u64, Shape, u32)>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// The number of `shape` ([`Views::shape`]): from the thread's own list
-/// where it is there, else from [`SHAPE_INDEX`], and under [`VIEWS`]' lock
-/// only for a shape that has none yet.
-fn shape_number(shape: Shape) -> Option<u32> {
+/// The number of an already-normalized placed view's shape ([`Views::shape`]):
+/// from the thread's own list where it is there, else from [`SHAPE_INDEX`],
+/// and under [`SHAPE_LOCK`] only for a shape that has none yet.
+fn shape_number_parts(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> Option<u32> {
     #[cfg(feature = "diagnostics")]
     let had = |by: usize| SHAPES_NUMBERED[by].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let h = shape_hash(&shape);
-    let at = h as usize % SHAPE_NUMBERS_KEPT;
+    debug_assert_eq!(&desc[12..], &[0; 4]);
+    let desc_prefix: &[u32; 10] = desc[..10].try_into().unwrap();
+    let h = shape_hash_parts(unordered, resource, desc_prefix);
+    let at = (h as usize) & (SHAPE_NUMBERS_KEPT - 1);
     let known = SHAPE_NUMBERS.with_borrow(|kept| match kept.get(at) {
-        Some(Some((s, n))) if *s == shape => Some(*n),
+        Some(Some((kh, s, n))) if *kh == h && shape_eq_parts(s, unordered, resource, desc_prefix) => Some(*n),
         _ => None,
     });
     if known.is_some() {
@@ -693,7 +724,8 @@ fn shape_number(shape: Shape) -> Option<u32> {
         had(0);
         return known;
     }
-    let n = match shape_indexed(&shape, h) {
+    let shape = shape_of_normalized(unordered, resource, desc);
+    let n = match shape_indexed_parts(unordered, resource, desc_prefix, h) {
         Ok(n) => {
             #[cfg(feature = "diagnostics")]
             had(1);
@@ -709,7 +741,7 @@ fn shape_number(shape: Shape) -> Option<u32> {
         if kept.is_empty() {
             kept.resize(SHAPE_NUMBERS_KEPT, None);
         }
-        kept[at] = Some((shape, n));
+        kept[at] = Some((h, shape, n));
     });
     Some(n)
 }
@@ -762,8 +794,9 @@ fn constant_of(i: u32, generation: u32) -> View {
 /// Zeroes struct padding and unused union tail words in a placed view
 /// description so uninitialized stack bytes from the title do not create
 /// distinct [`Shape`] entries for identical views.
+#[inline]
 fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
-    let mut out = [0u32; 16];
+    let mut out = *desc;
     let used = if unordered {
         match desc[1] {
             1 => 9,  // Buffer (words 0..9; word 9 is tail padding)
@@ -775,6 +808,8 @@ fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
             _ => 10, // Unknown dimension: keep all 10 view words
         }
     } else {
+        // Alignment padding between Shader4ComponentMapping (offset 8) and the 8-byte-aligned union (offset 16).
+        out[3] = 0;
         match desc[1] {
             1 => 9,  // Buffer (word 3 padding, words 4..9 fields, word 9 tail padding)
             2 => 7,  // Texture1D
@@ -790,14 +825,12 @@ fn normalize_placed_desc(unordered: bool, desc: &[u32; 16]) -> [u32; 16] {
             _ => 10, // Unknown dimension: keep all 10 view words
         }
     };
-    out[..used].copy_from_slice(&desc[..used]);
-    if !unordered {
-        // Alignment padding between Shader4ComponentMapping (offset 8) and the 8-byte-aligned union (offset 16).
-        out[3] = 0;
-    }
-    out[10] = desc[10];
-    out[11] = desc[11];
+    out[used..10].fill(0);
     // Words 12..16 are console-only trailing fields never read by the host layer.
+    out[12] = 0;
+    out[13] = 0;
+    out[14] = 0;
+    out[15] = 0;
     out
 }
 
@@ -813,6 +846,7 @@ fn shape_of_normalized(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) 
 }
 
 /// A placed view's shape and its address.
+#[cfg(test)]
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
     let resource = crate::resource::placed_desc_key(resource);
     let desc = normalize_placed_desc(unordered, desc);
@@ -924,7 +958,8 @@ pub(crate) fn fill_line() {
 fn number_shape(shape: Shape, h: u64) -> Option<u32> {
     let mut shapes = SHAPE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // (Another thread may have numbered it since the caller looked.)
-    let place = match shape_indexed(&shape, h) {
+    let desc_prefix: &[u32; 10] = shape.2[..10].try_into().unwrap();
+    let place = match shape_indexed_parts(shape.0, &shape.1, desc_prefix, h) {
         Ok(n) => return Some(n),
         Err(place) => place,
     };
@@ -1021,14 +1056,13 @@ fn placed_words_for_normalized(
     desc: &[u32; 16],
     address: u64,
 ) -> [u32; 2] {
-    let shape = shape_of_normalized(unordered, resource, desc);
     if crate::mips::is_handle(address)
-        && let Some(shape) = shape_number(shape)
+        && let Some(shape) = shape_number_parts(unordered, resource, desc)
     {
         return mip_words(shape, address);
     }
     if address >> PLACED_ADDRESS_BITS == 0
-        && let Some(shape) = shape_number(shape)
+        && let Some(shape) = shape_number_parts(unordered, resource, desc)
     {
         #[cfg(feature = "diagnostics")]
         NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1049,14 +1083,16 @@ fn words_for(view: View) -> [u32; 2] {
             }
         }
         View::Placed(unordered, resource, desc) => {
-            let (shape, address) = shape_of(*unordered, resource, desc);
+            let resource = crate::resource::placed_desc_key(resource);
+            let desc = normalize_placed_desc(*unordered, desc);
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
             if crate::mips::is_handle(address)
-                && let Some(shape) = shape_number(shape)
+                && let Some(shape) = shape_number_parts(*unordered, &resource, &desc)
             {
                 return mip_words(shape, address);
             }
             if address >> PLACED_ADDRESS_BITS == 0
-                && let Some(shape) = shape_number(shape)
+                && let Some(shape) = shape_number_parts(*unordered, &resource, &desc)
             {
                 #[cfg(feature = "diagnostics")]
                 NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1673,6 +1709,7 @@ pub(crate) fn staged_record(handle: u64) -> Option<Record> {
 }
 
 /// A description of `N` words, if the title passes one.
+#[inline]
 fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
     // SAFETY: the title passes a description or null.
     (!desc.is_null()).then(|| unsafe { desc.read_unaligned() })
@@ -2261,6 +2298,16 @@ mod tests {
             let address = u64::from(norm_desc[10]) | u64::from(norm_desc[11]) << 32;
             let got = (super::shape_of_normalized(unordered, &norm_res, &norm_desc), address);
             assert_eq!(got, expected, "unordered={unordered}");
+
+            // `shape_number_parts` must assign identical shape IDs for identical
+            // normalized shapes and distinct IDs when a meaningful field differs.
+            let n1 = super::shape_number_parts(unordered, &norm_res, &norm_desc).unwrap();
+            let n2 = super::shape_number_parts(unordered, &norm_res, &norm_desc).unwrap();
+            assert_eq!(n1, n2);
+            let mut diff_desc = norm_desc;
+            diff_desc[6] = diff_desc[6].wrapping_add(1);
+            let n3 = super::shape_number_parts(unordered, &norm_res, &diff_desc).unwrap();
+            assert_ne!(n1, n3);
         }
     }
 
