@@ -1037,19 +1037,31 @@ impl Module {
                     && args.len() == 4
                     && self.int_value(args[0]) == Some(46)
                 {
-                    let la = self.min_val_f32(args[1], next, visiting)?;
-                    let lb = self.min_val_f32(args[2], next, visiting)?;
                     let lc = self.min_val_f32(args[3], next, visiting)?;
-                    if la >= 0.0 && lb >= 0.0 && lc >= 0.0 {
-                        let prod_ok = (la >= 1e-30 && lb >= 1e-30) || {
-                            let mut va = Vec::new();
-                            let mut vb = Vec::new();
-                            self.max_abs_f32(args[1], next, &mut va).is_some()
-                                && self.max_abs_f32(args[2], next, &mut vb).is_some()
-                        };
-                        if prod_ok {
-                            // Clamp subnormals to 0.0 for GPU FTZ safety (matching Mul/Rsqrt).
-                            return Some(if lc < 1e-35 { 0.0 } else { lc });
+                    if lc >= 0.0 {
+                        // `FMad(x, x, c)` for any finite `x` adds `x^2 >= +0.0` to `c >= 0.0`.
+                        if args[1] == args[2] {
+                            let mut vx = Vec::new();
+                            if self.max_abs_f32(args[1], next, &mut vx).is_some() {
+                                return Some(if lc < 1e-35 { 0.0 } else { lc });
+                            }
+                        }
+                        if let (Some(la), Some(lb)) = (
+                            self.min_val_f32(args[1], next, visiting),
+                            self.min_val_f32(args[2], next, visiting),
+                        ) && la >= 0.0
+                            && lb >= 0.0
+                        {
+                            let prod_ok = (la >= 1e-30 && lb >= 1e-30) || {
+                                let mut va = Vec::new();
+                                let mut vb = Vec::new();
+                                self.max_abs_f32(args[1], next, &mut va).is_some()
+                                    && self.max_abs_f32(args[2], next, &mut vb).is_some()
+                            };
+                            if prod_ok {
+                                // Clamp subnormals to 0.0 for GPU FTZ safety (matching Mul/Rsqrt).
+                                return Some(if lc < 1e-35 { 0.0 } else { lc });
+                            }
                         }
                     }
                     None
@@ -1603,9 +1615,10 @@ impl Module {
                     && args.len() == 4
                     && self.int_value(args[0]) == Some(46)
                 {
-                    self.is_provably_nonneg_f32(args[1], next)
-                        && self.is_provably_nonneg_f32(args[2], next)
-                        && self.is_provably_nonneg_f32(args[3], next)
+                    self.is_provably_nonneg_f32(args[3], next)
+                        && ((self.is_provably_nonneg_f32(args[1], next)
+                            && self.is_provably_nonneg_f32(args[2], next))
+                            || (args[1] == args[2] && self.is_provably_finite_f32(args[1], next)))
                 } else {
                     is_f32 && self.is_sample_cmp_call(v)
                 }
