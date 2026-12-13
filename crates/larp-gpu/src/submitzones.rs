@@ -77,9 +77,13 @@ pub(crate) enum Place {
     Wait,
     /// The frame event wait (`frame::wait`, sleeping to the tick).
     FrameWait,
+    /// Waiting for `larp-emit` to drain queued submissions before a sync point.
+    EmitDrain,
+    /// Waiting for the previous in-flight `larp-present` DXGI Present (backpressure).
+    PresentWait,
 }
 
-const PLACES: usize = 28;
+const PLACES: usize = 30;
 const NAMES: [&str; PLACES] = [
     "Sweep",
     "Lock",
@@ -109,6 +113,8 @@ const NAMES: [&str; PLACES] = [
     "Signal",
     "Wait",
     "FrameWait",
+    "EmitDrain",
+    "PresentWait",
 ];
 
 /// Per [`Place`] since the last report: total exclusive nanoseconds, calls, and
@@ -217,6 +223,8 @@ fn of(place: Place) -> Zone {
         Place::Signal => at!("the title's queue Signal"),
         Place::Wait => at!("the title's queue Wait"),
         Place::FrameWait => at!("frame event wait"),
+        Place::EmitDrain => at!("wait: larp-emit drain"),
+        Place::PresentWait => at!("wait: larp-present backpressure"),
     })
 }
 
