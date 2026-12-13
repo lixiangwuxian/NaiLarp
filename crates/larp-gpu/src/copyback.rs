@@ -733,6 +733,18 @@ mod source_dedup_tests {
     }
 
     #[test]
+    fn defer_disabled_never_defers_for_any_submission_count_or_verify_flag() {
+        for has_verify in [false, true] {
+            for pending in [0, 1, MAX_DEFERRED_SUBMISSIONS - 1, MAX_DEFERRED_SUBMISSIONS, u32::MAX] {
+                assert!(
+                    !should_defer_copyback(false, has_verify, pending),
+                    "defer_ok=false must never defer (has_verify={has_verify}, pending={pending})"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn hazard_gated_readback_conflict_detection() {
         assert!(!ranges_overlap(0x1000, 0x2000, 0x2000, 0x3000));
         assert!(!ranges_overlap(0x3000, 0x4000, 0x1000, 0x2000));

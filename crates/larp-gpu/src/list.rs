@@ -1514,6 +1514,14 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+/// Whether a legacy buffer `ResourceBarrier` transition `(before, after)` is a
+/// true no-op: only identical pure-read states skip the barrier; cross-stage
+/// read-to-read transitions (`before != after`) must still synchronize.
+#[inline]
+fn is_noop_buffer_transition(before: u32, after: u32) -> bool {
+    before == after && crate::barriers::is_readonly_buffer_state(before)
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
@@ -1555,12 +1563,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                     }
                     let before = (b.second >> 32) as u32;
                     let after = b.last as u32;
-                    // Pure read-to-read buffer transition (neither side has
-                    // UAV/CopyDest/StreamOut/RTAS/COMMON): requires zero GPU
-                    // sync or cache flush.
-                    if crate::barriers::is_readonly_buffer_state(before)
-                        && crate::barriers::is_readonly_buffer_state(after)
-                    {
+                    // Only identical pure-read buffer transitions are no-ops;
+                    // cross-stage read-to-read transitions (`before != after`)
+                    // must still synchronize.
+                    if is_noop_buffer_transition(before, after) {
                         continue;
                     }
                 }
@@ -1569,17 +1575,12 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                     let addr = ptr as u64;
                     if let Some(shadow) = crate::shadow::find(addr, size).filter(|s| s.left(addr) >= size) {
                         if crate::barriers::is_enhanced_shadow(&shadow) {
-                            let (sync_after, access_after) = if b.kind == 0 {
-                                crate::barriers::buffer_state_sync_access(b.last as u32)
-                            } else {
-                                (crate::barriers::SYNC_ALL, crate::barriers::ACCESS_COMMON)
-                            };
                             let buf = crate::barriers::Buffer::whole(
                                 &shadow.buffer,
-                                [crate::barriers::SYNC_ALL, sync_after],
-                                [crate::barriers::ACCESS_COMMON, access_after],
+                                [crate::barriers::SYNC_ALL, crate::barriers::SYNC_ALL],
+                                [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COMMON],
                             );
-                            if !enh_buffers.contains(&buf) {
+                            if !enh_buffers.iter().any(|existing| existing.same_resource(&buf)) {
                                 list.keep(&shadow.buffer);
                                 enh_buffers.push(buf);
                             }
@@ -2005,7 +2006,8 @@ extern "system" fn copy_texture_region(
         return;
     }
     let mut from = src;
-    let _upload; // keeps the source alive while this call records it
+    let _upload: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>; // keeps the source alive while this call records it
+    let mut close_enhanced_source = false;
     #[cfg(feature = "diagnostics")]
     let mut read = None;
     if src.kind == FOOTPRINT {
@@ -2017,10 +2019,11 @@ extern "system" fn copy_texture_region(
         };
         // Memory the GPU owns: from its host copy, on the card.
         let (buffer, offset) = if crate::regions::owned(data as usize, bytes as usize) {
-            let Some(placed) = owned_footprint_source(list, host, data as u64, bytes) else {
+            let Some((buffer, offset, close_after)) = owned_footprint_source(list, host, data as u64, bytes) else {
                 return;
             };
-            placed
+            close_enhanced_source = close_after;
+            (buffer, offset)
         } else {
             let Some((buffer, staging)) = list.upload(host, bytes) else {
                 return;
@@ -2037,7 +2040,7 @@ extern "system" fn copy_texture_region(
             // SAFETY: a live buffer.
             read = Some((unsafe { buffer.GetGPUVirtualAddress() } + offset, bytes));
         }
-        _upload = buffer;
+        _upload = Some(buffer);
     } else {
         let Some(texture) = crate::resource::host_resource(src.resource) else {
             return;
@@ -2048,6 +2051,7 @@ extern "system" fn copy_texture_region(
         }
         uses(list, src.resource, COPY_SOURCE);
         from.resource = texture.as_raw().cast_const().cast();
+        _upload = None;
     }
     uses(list, dst.resource, COPY_DEST);
     crate::texture::host_written(dst.resource);
@@ -2090,19 +2094,34 @@ extern "system" fn copy_texture_region(
             host_box,
         )
     };
+    if close_enhanced_source
+        && let Some(ref src_buf) = _upload
+    {
+        crate::barriers::wait_buffers(
+            list,
+            crate::barriers::Wait::CopyAfter,
+            &[crate::barriers::Buffer::whole(
+                src_buf,
+                [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
+                [crate::barriers::ACCESS_COPY_SOURCE, crate::barriers::ACCESS_COMMON],
+            )],
+        );
+    }
 }
 
 /// The buffer and offset a buffer-to-texture copy reads `bytes` of title
 /// memory at `data` from, memory the GPU owns: its host copy, where the
 /// offset suits a placed footprint (512 bytes); else a buffer of the list's
-/// own the bytes are first copied into on the card. `None` (said once) if
-/// there is no host copy.
+/// own the bytes are first copied into on the card. The third tuple element
+/// is `true` when the returned buffer is an aligned Enhanced shadow that the
+/// caller must close with `Wait::CopyAfter` after `CopyTextureRegion`. `None`
+/// (said once) if there is no host copy.
 fn owned_footprint_source(
     list: &crate::host::HostList,
     host: &crate::host::Host,
     data: u64,
     bytes: u64,
-) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64, bool)> {
     use windows::Win32::Graphics::Direct3D12::{
         D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
     };
@@ -2124,7 +2143,8 @@ fn owned_footprint_source(
         };
         Some(through)
     };
-    if crate::barriers::is_enhanced_shadow(&shadow) {
+    let enhanced = crate::barriers::is_enhanced_shadow(&shadow);
+    if enhanced {
         crate::barriers::wait_buffers(
             list,
             crate::barriers::Wait::CopyBefore,
@@ -2138,7 +2158,7 @@ fn owned_footprint_source(
         crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
     }
     let Some(through) = through else {
-        return Some((shadow.buffer.clone(), at));
+        return Some((shadow.buffer.clone(), at, enhanced));
     };
     // SAFETY: an open list; the range lies in the live copy (checked
     // above); `through` is fresh, so in the common state until this copy.
@@ -2151,8 +2171,19 @@ fn owned_footprint_source(
             D3D12_RESOURCE_STATE_COPY_SOURCE,
         )]);
     }
+    if enhanced {
+        crate::barriers::wait_buffers(
+            list,
+            crate::barriers::Wait::CopyAfter,
+            &[crate::barriers::Buffer::whole(
+                &shadow.buffer,
+                [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
+                [crate::barriers::ACCESS_COPY_SOURCE, crate::barriers::ACCESS_COMMON],
+            )],
+        );
+    }
     list.keep(&through);
-    Some((through, 0))
+    Some((through, 0, false))
 }
 
 /// Records a texture to buffer copy (a read back) of [`copy_texture_region`]
@@ -4139,5 +4170,23 @@ mod legacy_barrier_tests {
                 [crate::barriers::ACCESS_COPY_DEST, crate::barriers::ACCESS_COMMON],
             )
         );
+    }
+
+    #[test]
+    fn readonly_buffer_transitions_only_skip_identical_states() {
+        use super::is_noop_buffer_transition;
+        // Identical pure-read states are true no-ops.
+        for s in [0x1, 0x2, 0x40, 0x80, 0xc0, 0x200, 0x800] {
+            assert!(is_noop_buffer_transition(s, s), "identical read state {s:#x} should skip");
+        }
+        // Cross-stage read-to-read transitions (`before != after`) must NOT be skipped.
+        assert!(!is_noop_buffer_transition(0x800, 0x40));
+        assert!(!is_noop_buffer_transition(0x40, 0x200));
+        assert!(!is_noop_buffer_transition(0x1, 0x80));
+        assert!(!is_noop_buffer_transition(0x2, 0x800));
+        // Write or COMMON states (even identical) must never be skipped.
+        for s in [0x0, 0x8, 0x100, 0x400, 0x40_0000] {
+            assert!(!is_noop_buffer_transition(s, s), "state {s:#x}->{s:#x} must not skip");
+        }
     }
 }

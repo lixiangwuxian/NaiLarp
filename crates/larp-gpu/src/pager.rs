@@ -560,6 +560,15 @@ impl WarmPool {
         debug_assert_eq!(self.bytes, 0);
     }
 
+    /// Whether a freed block of `(order, committed)` can be cached under `cap`.
+    fn will_accept(order: usize, committed: u32, cap: u64) -> bool {
+        if cap == 0 || committed == 0 || order > MAX_ORDER {
+            return false;
+        }
+        let block_bytes = u64::from(committed) * PAGE as u64;
+        block_bytes <= WARM_BLOCK_MAX.min(cap)
+    }
+
     /// Returns a freed block to the warm pool if `cap > 0` and it fits,
     /// evicting oldest blocks as needed; otherwise calls `evict` immediately
     /// (and drains the pool when `cap == 0`).
@@ -578,12 +587,11 @@ impl WarmPool {
             evict(page, order, committed);
             return;
         }
-        let block_bytes = u64::from(committed) * PAGE as u64;
-        let max_block = WARM_BLOCK_MAX.min(cap);
-        if committed == 0 || order > MAX_ORDER || block_bytes > max_block {
+        if !Self::will_accept(order, committed, cap) {
             evict(page, order, committed);
             return;
         }
+        let block_bytes = u64::from(committed) * PAGE as u64;
         while self.bytes + block_bytes > cap {
             if !self.evict_oldest(&mut evict) {
                 break;
@@ -692,6 +700,54 @@ impl State {
         written
     }
 
+    /// Updates page protection on `pages` committed pages starting at `page`.
+    /// Used to mark released warm-pool spans `PAGE_NOACCESS` (so deferred reads
+    /// of freed streamed VBs fail cleanly through VEH/kernel instead of reading
+    /// stale freed bytes) and restore `PAGE_READWRITE` when popped for reuse.
+    fn protect_at(base: usize, page: u32, pages: u32, protect: u32) -> bool {
+        use windows_sys::Win32::System::Memory::VirtualProtect;
+        if pages == 0 {
+            return true;
+        }
+        let started = std::time::Instant::now();
+        let (at, len) = (base + page as usize * PAGE, pages as usize * PAGE);
+        let mut old = 0u32;
+        // SAFETY: committed pages inside the arena's reservation that nothing
+        // is handed out in and no storage read writes.
+        let ok = unsafe { VirtualProtect(at as *const _, len, protect, &mut old) } != 0;
+        add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
+        ok
+    }
+
+    /// Parks a freed block in `warm` with `PAGE_NOACCESS` protection if `cap`
+    /// accepts it and `VirtualProtect` succeeds; otherwise decommits and returns
+    /// it to `buddy`.
+    fn give_or_evict(
+        base: usize,
+        warm: &mut WarmPool,
+        buddy: &mut Buddy,
+        page: u32,
+        order: usize,
+        committed: u32,
+        cap: u64,
+    ) {
+        use windows_sys::Win32::System::Memory::PAGE_NOACCESS;
+        let evict = |ep, eo, ec| {
+            Self::decommit_at(base, ep, ec);
+            buddy.give(ep, eo);
+        };
+        if WarmPool::will_accept(order, committed, cap) {
+            if Self::protect_at(base, page, committed, PAGE_NOACCESS) {
+                warm.give(page, order, committed, cap, evict);
+            } else {
+                Self::decommit_at(base, page, committed);
+                buddy.give(page, order);
+            }
+        } else {
+            warm.give(page, order, committed, cap, evict);
+        }
+    }
+
     /// A block nothing holds any more, its first `committed` pages
     /// committed, goes to the warm pool on high-RAM hosts or back to the free
     /// ones and the system, unless a storage read still writes it: then it
@@ -704,10 +760,7 @@ impl State {
             let base = self.base;
             let cap = warm_pool_cap();
             let (warm, buddy) = (&mut self.warm, &mut self.buddy);
-            warm.give(page, order, committed, cap, |ep, eo, ec| {
-                Self::decommit_at(base, ep, ec);
-                buddy.give(ep, eo);
-            });
+            Self::give_or_evict(base, warm, buddy, page, order, committed, cap);
         }
     }
 
@@ -721,10 +774,7 @@ impl State {
             resting,
             |page, order| Self::written_at(base, page, order),
             |page, order, committed| {
-                warm.give(page, order, committed, cap, |ep, eo, ec| {
-                    Self::decommit_at(base, ep, ec);
-                    buddy.give(ep, eo);
-                });
+                Self::give_or_evict(base, warm, buddy, page, order, committed, cap);
             },
         );
     }
@@ -801,6 +851,13 @@ impl State {
         let want = (round64k(bytes) / PAGE as u64) as u32;
         self.settle();
         if let Some((page, have)) = self.warm.take(order) {
+            use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+            if !Self::protect_at(self.base, page, have, PAGE_READWRITE) {
+                self.decommit(page, have);
+                self.buddy.give(page, order);
+                refuse(REFUSED_ROOM, round64k(bytes));
+                return None;
+            }
             let committed = if want > have {
                 if !self.commit(page + have, want - have) {
                     self.decommit(page, have);
@@ -909,7 +966,15 @@ impl State {
         }
         self.settle();
         let page = if let Some((page, have)) = self.warm.take(0) {
-            if have == 0 && !self.commit(page, 1) {
+            use windows_sys::Win32::System::Memory::PAGE_READWRITE;
+            if have == 0 {
+                if !self.commit(page, 1) {
+                    self.buddy.give(page, 0);
+                    refuse(REFUSED_ROOM, asked);
+                    return None;
+                }
+            } else if !Self::protect_at(self.base, page, have, PAGE_READWRITE) {
+                self.decommit(page, have);
                 self.buddy.give(page, 0);
                 refuse(REFUSED_ROOM, asked);
                 return None;
@@ -2015,5 +2080,79 @@ mod tests {
         pool.drain_all(|p, o, c| drained.push((p, o, c)));
         assert_eq!(pool.bytes(), 0);
         assert_eq!(drained, vec![(0, 1, 2), (4, 2, 3)]);
+    }
+
+    #[test]
+    fn warm_pool_protects_released_pages_with_noaccess_and_restores_on_reuse() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
+
+        let pages = 4u32;
+        let len = pages as usize * PAGE;
+        // SAFETY: reserving a standalone test virtual range.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE, PAGE_NOACCESS) } as usize;
+        assert_ne!(base, 0, "VirtualAlloc(MEM_RESERVE) failed");
+
+        let mut state = State::new(base, pages);
+        let addr = state.block(PAGE as u64, Kind::Gpu).expect("initial block allocation");
+        let page = state.page_of(addr).expect("page in arena");
+
+        // Write a known pattern to the allocated block and verify both read paths succeed.
+        // SAFETY: freshly committed PAGE_READWRITE block inside our test arena.
+        unsafe {
+            std::slice::from_raw_parts_mut(addr as *mut u8, 256).fill(0x5A);
+        }
+        let mut buf = [0u8; 256];
+        assert!(crate::safecopy::copy_known(addr as *const u8, buf.as_mut_ptr(), buf.len()));
+        assert_eq!(buf, [0x5A; 256]);
+        buf.fill(0);
+        assert!(crate::host::read_title(addr as *const u8, &mut buf));
+        assert_eq!(buf, [0x5A; 256]);
+
+        // Release the block into the warm pool (force cap > 0 regardless of host RAM).
+        let b = state.blocks.remove(&page).expect("live block");
+        let (warm, buddy) = (&mut state.warm, &mut state.buddy);
+        State::give_or_evict(base, warm, buddy, page, b.order as usize, b.committed, WARM_POOL_CAP);
+        assert_eq!(state.warm.bytes(), PAGE as u64);
+
+        // Released warm-pool page MUST fail deferred reads cleanly (PAGE_NOACCESS caught by VEH / kernel).
+        buf.fill(0xFF);
+        assert!(
+            !crate::safecopy::copy_known(addr as *const u8, buf.as_mut_ptr(), buf.len()),
+            "copy_known must fail on released PAGE_NOACCESS warm-pool page"
+        );
+        assert!(
+            !crate::host::read_title(addr as *const u8, &mut buf),
+            "read_title must fail on released PAGE_NOACCESS warm-pool page"
+        );
+
+        // Re-pop from the warm pool: must restore PAGE_READWRITE and reuse the same address.
+        let reused = state.block(PAGE as u64, Kind::Gpu).expect("warm-pool reuse");
+        assert_eq!(reused, addr, "expected LIFO reuse of warm-pool block");
+        assert_eq!(state.warm.bytes(), 0);
+        // SAFETY: restored to PAGE_READWRITE on pop from warm pool.
+        unsafe {
+            std::slice::from_raw_parts_mut(reused as *mut u8, 256).fill(0xA5);
+        }
+        buf.fill(0);
+        assert!(crate::safecopy::copy_known(reused as *const u8, buf.as_mut_ptr(), buf.len()));
+        assert_eq!(buf, [0xA5; 256]);
+        buf.fill(0);
+        assert!(crate::host::read_title(reused as *const u8, &mut buf));
+        assert_eq!(buf, [0xA5; 256]);
+
+        // Park back into warm pool (PAGE_NOACCESS) and evict via `VirtualFree(MEM_DECOMMIT)`
+        // to verify Windows decommits PAGE_NOACCESS pages cleanly.
+        let b2 = state.blocks.remove(&page).expect("reused block");
+        let (warm, buddy) = (&mut state.warm, &mut state.buddy);
+        State::give_or_evict(base, warm, buddy, page, b2.order as usize, b2.committed, WARM_POOL_CAP);
+        assert_eq!(state.warm.bytes(), PAGE as u64);
+        state.evict_warm_all();
+        assert_eq!(state.warm.bytes(), 0);
+        assert!(!crate::safecopy::copy_known(addr as *const u8, buf.as_mut_ptr(), buf.len()));
+
+        // SAFETY: releasing our standalone test virtual reservation.
+        unsafe {
+            assert_ne!(VirtualFree(base as *mut _, 0, MEM_RELEASE), 0);
+        }
     }
 }

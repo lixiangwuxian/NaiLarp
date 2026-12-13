@@ -10426,6 +10426,12 @@ impl Host {
                     for send in &owned {
                         list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                     }
+                    record_buffer_to_uav_barriers(
+                        &list,
+                        owned.iter().map(|send| &send.copy.buffer),
+                        D3D12_BARRIER_SYNC_COPY,
+                        D3D12_BARRIER_ACCESS_COPY_DEST,
+                    );
                 }
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<ID3D12CommandList> {
@@ -10510,6 +10516,12 @@ impl Host {
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
+                record_buffer_to_uav_barriers(
+                    &list,
+                    owned.iter().map(|send| &send.copy.buffer),
+                    D3D12_BARRIER_SYNC_COPY,
+                    D3D12_BARRIER_ACCESS_COPY_DEST,
+                );
                 crate::cardzones::layer_close(&list);
                 crate::submitzones::host(|| -> windows::core::Result<ID3D12CommandList> {
                     list.Close()?;
@@ -13507,12 +13519,16 @@ impl Host {
             } else {
                 None
             };
+            // Never defer copyback past its producing submission: mapped 1x1
+            // exposure targets (`Case::ReadMap`) and readback buffers must be
+            // snapshotted immediately behind the submission that wrote them so
+            // subsequent frames/submissions cannot overwrite or recycle them first.
             if let Some(behind_list) = crate::copyback::behind_or_defer(
                 self,
                 &runs,
                 this_submission,
                 &mut noted.moves,
-                queue == crate::queues::GRAPHICS,
+                false,
             ) {
                 emit_ops.push(EmitOp::List(behind_list));
             }
@@ -14654,9 +14670,9 @@ impl Host {
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
         if !own {
-            let defer_ok = late && queue == crate::queues::GRAPHICS;
+            // Never defer copyback past its producing submission.
             if let Some(behind) =
-                crate::copyback::behind_or_defer(self, runs, this_submission, &mut noted.moves, defer_ok)
+                crate::copyback::behind_or_defer(self, runs, this_submission, &mut noted.moves, false)
             {
                 lists.push(Some(behind));
             }
@@ -16172,16 +16188,19 @@ impl HostList {
     /// Behind a barrier of the title's that takes the subresources `sub`
     /// of depth texture `depth` into UNORDERED_ACCESS: its twin, which the
     /// shaders write and read from here, is given what the texture holds.
+    /// Returns whether the copy was recorded onto `self`.
     pub(crate) fn twin_in(
         &self,
         depth: &std::sync::Arc<crate::resource::HostTexture>,
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
-    ) {
-        if self.twin_copy(depth, twin, sub, true) {
+    ) -> bool {
+        let copied = self.twin_copy(depth, twin, sub, true);
+        if copied {
             #[cfg(feature = "diagnostics")]
             crate::barriers::stats::add(crate::barriers::stats::TWINS_IN, 1);
         }
+        copied
     }
 
     /// Ahead of a barrier of the title's that takes the subresources `sub`
@@ -16649,7 +16668,8 @@ impl HostList {
             // buffers (`pieces`, `mirrored`, `fed`, `uploaded`) stay on legacy
             // `ResourceBarrier` (combined with legacy `buffer`'s transition when
             // `*readable`).
-            if shadow.owned() && !shadow.pieces_buffer() {
+            let enhanced_shadow = crate::barriers::is_enhanced_shadow(shadow);
+            if enhanced_shadow {
                 let shadow_barrier = uav_to_buffer_barrier(
                     &shadow.buffer,
                     D3D12_BARRIER_SYNC_COPY,
@@ -16676,6 +16696,16 @@ impl HostList {
             }
             self.list.CopyBufferRegion(buffer, at, &shadow.buffer, offset, len);
             self.list.ResourceBarrier(&[transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, constants)]);
+            if enhanced_shadow {
+                crate::barriers::record_buffers_7(
+                    &self.list7,
+                    &[crate::barriers::Buffer::whole(
+                        &shadow.buffer,
+                        [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
+                        [crate::barriers::ACCESS_COPY_SOURCE, crate::barriers::ACCESS_COMMON],
+                    )],
+                );
+            }
             *readable = true;
             self.has_gpu_cmd.store(true, Ordering::Relaxed);
             self.has_card_reads.store(true, Ordering::Relaxed);
@@ -23575,6 +23605,77 @@ unsafe fn record_uav_to_buffer_barriers<'a>(
                 // D3D12 global barriers with `ACCESS_COMMON` before must pair with
                 // `ACCESS_COMMON` after (`D3D12Core.dll` rejects `COMMON -> COPY_DEST`).
                 AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
+            };
+            let group = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: 1,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pGlobalBarriers: &global,
+                },
+            };
+            // SAFETY: open list7, `global` outlives the call.
+            unsafe { list7.Barrier(&[group]) };
+        }
+    } else {
+        // SAFETY: open list; NULL UAV barrier holds no borrowed resource.
+        unsafe { list.ResourceBarrier(&[uav_barrier_null()]) };
+    }
+}
+
+/// Symmetric closing Enhanced Barrier returning `resources` from
+/// `(sync_before, access_before)` back to resting `(SYNC_ALL, ACCESS_COMMON)`
+/// (matching [`record_uav_to_buffer_barriers`]).
+///
+/// # Safety
+/// `list` must be open and every resource in `resources` must stay alive until
+/// the recorded command list finishes execution.
+unsafe fn record_buffer_to_uav_barriers<'a>(
+    list: &ID3D12GraphicsCommandList,
+    resources: impl IntoIterator<Item = &'a ID3D12Resource>,
+    sync_before: D3D12_BARRIER_SYNC,
+    access_before: D3D12_BARRIER_ACCESS,
+) {
+    if let Ok(list7) = list.cast::<ID3D12GraphicsCommandList7>() {
+        let mut seen: Vec<usize> = Vec::new();
+        let mut barriers: Vec<D3D12_BUFFER_BARRIER> = Vec::new();
+        let mut overflowed = false;
+        for res in resources {
+            let raw = res.as_raw() as usize;
+            if seen.contains(&raw) {
+                continue;
+            }
+            if seen.len() == MAX_TARGETED_UAV_BARRIERS {
+                overflowed = true;
+                break;
+            }
+            seen.push(raw);
+            barriers.push(D3D12_BUFFER_BARRIER {
+                SyncBefore: sync_before,
+                SyncAfter: SHADOW_WRITE_SYNC_BEFORE,
+                AccessBefore: access_before,
+                AccessAfter: SHADOW_WRITE_ACCESS_BEFORE,
+                // SAFETY: borrowed pointer matching `transition()`; `ManuallyDrop` never calls Release.
+                pResource: unsafe { std::mem::transmute_copy(res) },
+                Offset: 0,
+                Size: u64::MAX,
+            });
+        }
+        if !overflowed && !barriers.is_empty() {
+            let group = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: barriers.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 {
+                    pBufferBarriers: barriers.as_ptr(),
+                },
+            };
+            // SAFETY: open list7, `barriers` outlives the call, resources held by caller.
+            unsafe { list7.Barrier(&[group]) };
+        } else {
+            let global = D3D12_GLOBAL_BARRIER {
+                SyncBefore: sync_before,
+                SyncAfter: SHADOW_WRITE_SYNC_BEFORE,
+                AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
+                AccessAfter: SHADOW_WRITE_ACCESS_BEFORE,
             };
             let group = D3D12_BARRIER_GROUP {
                 Type: D3D12_BARRIER_TYPE_GLOBAL,

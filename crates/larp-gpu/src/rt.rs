@@ -863,6 +863,16 @@ impl Refusal {
 
 // ---- the map ----
 
+/// Monotonic generation counter assigned to every host acceleration structure
+/// build, rehydrate, copy, or compaction commit so async compaction never
+/// compacts or publishes stale geometry over a rebuilt slot at the same VA.
+static NEXT_BUILD_GEN: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_build_gen() -> u64 {
+    NEXT_BUILD_GEN.fetch_add(1, Ordering::Relaxed)
+}
+
 /// The layer's record of a host structure, by its name in [`MAP`].
 struct Structure {
     /// The buffer it lies in: the [`Block`] of the title's structure memory its name lies in, or
@@ -908,6 +918,12 @@ struct Structure {
     compacted: Option<(Arc<PostBuild>, u32)>,
     /// An updated structure: where the card writes its newest update's compacted size.
     updated: Option<(Arc<PostBuild>, u32)>,
+    /// Monotonic generation assigned on every build/rehydrate/copy/commit.
+    build_gen: u64,
+    /// Whether this structure has outstanding async compaction work (queued in
+    /// `PENDING_COMPACTIONS` or in-flight in `CommitCompactions`), preventing
+    /// in-place slab lease reuse while compaction reads or commits it.
+    compacting: bool,
 }
 
 impl Structure {
@@ -2665,6 +2681,8 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 compactable,
                 compacted,
                 updated,
+                build_gen: next_build_gen(),
+                compacting: false,
             },
         );
         C[C_COPIES].fetch_add(1, Ordering::Relaxed);
@@ -3680,7 +3698,7 @@ fn record_jobs(
         (compactable > 0).then(|| post_build(compactable)).flatten()
     };
     let mut slots = 0u32;
-    let mut async_compactions: Vec<(u64, u64, u64, Arc<PostBuild>, u32)> = Vec::new();
+    let mut async_compactions: Vec<(u64, u64, u64, u64, Arc<PostBuild>, u32)> = Vec::new();
     // The top levels built (dest, buffer, address, span, holds): the heap slots that show them
     // ([`shown_built`]), once the builds are recorded.
     #[allow(clippy::type_complexity)]
@@ -3712,6 +3730,7 @@ fn record_jobs(
                     s.lease.clone(),
                     s.build_flags,
                     s.geom_sig,
+                    s.compacting,
                 )
             });
             let mut flags = job.flags;
@@ -3739,7 +3758,9 @@ fn record_jobs(
             // a new range, and the mapped one's goes back when the new one replaces it.
             let placed = match &job.block {
                 Some(block) => Some((block.clone(), job.dest, None)),
-                None => match mapped.filter(|s| s.0 == job.top && s.2 >= info.ResultDataMaxSizeInBytes && s.5.is_some()) {
+                None => match mapped.filter(|s| {
+                    can_reuse_lease_in_place(s.0, s.2, s.5.is_some(), s.8, job.top, info.ResultDataMaxSizeInBytes)
+                }) {
                     Some(s) => {
                         C[C_IN_PLACE].fetch_add(1, Ordering::Relaxed);
                         Some((s.3, s.4, s.5))
@@ -3841,13 +3862,16 @@ fn record_jobs(
                 (p.clone(), slots - 1)
             });
             let at = slot.as_ref().map(|s| s.1);
+            let build_gen = next_build_gen();
+            let mut compacting = false;
             if rehydrate
                 && !job.top
                 && lease.is_some()
                 && job.posts.is_empty()
                 && let Some((ref post_buf, slot_idx)) = slot
             {
-                async_compactions.push((job.dest, gpu, size, post_buf.clone(), slot_idx));
+                compacting = true;
+                async_compactions.push((job.dest, gpu, size, build_gen, post_buf.clone(), slot_idx));
             }
             if job.top {
                 tops.push((job.dest, resource.clone(), gpu, span.clone(), holds.clone()));
@@ -3880,6 +3904,8 @@ fn record_jobs(
                     compactable,
                     compacted,
                     updated,
+                    build_gen,
+                    compacting,
                 },
             );
             descs.push((
@@ -3987,18 +4013,26 @@ fn record_jobs(
     let rt_sync =
         crate::barriers::SYNC_COMPUTE_SHADING | crate::barriers::SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
     let (enh_before_sync, enh_after_sync) = rt_enhanced_sync_scopes();
-    let enh_before_targets = bounded_uav_targets(
+    // Cover the symmetric union `copies ∪ scratch_at` on BOTH pre-build and
+    // post-build Enhanced buffer barriers so title scratch buffers are ordered
+    // before the build AND read-only VB/IB/transform shadows have their
+    // `rt_sync` scope cleanly closed back to `SYNC_ALL` afterward.
+    let enh_targets = bounded_uav_targets(
         copies
             .iter()
             .filter(|(c, _, _)| crate::barriers::is_enhanced_shadow(c))
-            .map(|(c, _, _)| &c.buffer),
+            .map(|(c, _, _)| &c.buffer)
+            .chain(scratch_at.iter().filter_map(|(at, _, _)| match at {
+                Ok((buf, _, true)) => Some(buf),
+                _ => None,
+            })),
         |r| r.as_raw() as usize,
     );
     let enh_access = [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COMMON];
-    match enh_before_targets {
+    match enh_targets.as_ref() {
         Some(targets) if !targets.is_empty() => {
             let enh: Vec<crate::barriers::Buffer> = targets
-                .into_iter()
+                .iter()
                 .map(|buf| crate::barriers::Buffer::whole(buf, enh_before_sync, enh_access))
                 .collect();
             crate::barriers::record_buffers_7(&l.list7, &enh);
@@ -4156,15 +4190,9 @@ fn record_jobs(
             ));
         }
         l4.ResourceBarrier(&after);
-        // Enhanced post-build barriers closing only Enhanced title scratch buffers written
-        // by `BuildRaytracingAccelerationStructure` into compute/copy/RTAS sync scope.
-        // Read-only VB/IB/transform `copies` were never written by the build and need no
-        // post-build barrier.
-        let enh_after_iter = scratch_at.iter().filter_map(|(at, _, _)| match at {
-            Ok((buf, _, true)) => Some(buf),
-            _ => None,
-        });
-        match bounded_uav_targets(enh_after_iter, |r| r.as_raw() as usize) {
+        // Enhanced post-build barriers closing the exact same symmetric union
+        // `copies ∪ scratch_at` back from `rt_sync` to `SYNC_ALL`.
+        match enh_targets {
             Some(targets) if !targets.is_empty() => {
                 let enh: Vec<crate::barriers::Buffer> = targets
                     .into_iter()
@@ -4288,10 +4316,60 @@ fn rt_enhanced_sync_scopes() -> ([u32; 2], [u32; 2]) {
     (before, after)
 }
 
+/// Whether an existing slab-leased structure at `job.dest` may be rebuilt in
+/// place. Never reuses a lease that has outstanding async compaction work
+/// (`compacting == true`), forcing a fresh `Lease` so compaction neither reads
+/// overwritten geometry nor publishes stale geometry over a newer build.
+#[inline]
+fn can_reuse_lease_in_place(
+    mapped_top: bool,
+    mapped_size: u64,
+    has_lease: bool,
+    compacting: bool,
+    job_top: bool,
+    needed_size: u64,
+) -> bool {
+    mapped_top == job_top && mapped_size >= needed_size && has_lease && !compacting
+}
+
+/// Whether `MAP[dest]` still matches the exact BLAS build queued for async
+/// compaction planning (`compact_rehydrated`).
+#[inline]
+fn can_plan_compaction(
+    entry_top: bool,
+    entry_compactable: bool,
+    entry_gpu: u64,
+    entry_build_gen: u64,
+    has_lease: bool,
+    expected_gpu: u64,
+    expected_gen: u64,
+) -> bool {
+    !entry_top
+        && entry_compactable
+        && has_lease
+        && entry_gpu == expected_gpu
+        && entry_build_gen == expected_gen
+}
+
+/// Whether `MAP[dest]` still matches the exact BLAS build whose compacted copy
+/// just completed (`CommitCompactions`), preventing stale geometry publication.
+#[inline]
+fn can_commit_compaction(
+    entry_top: bool,
+    entry_gpu: u64,
+    entry_build_gen: u64,
+    has_lease: bool,
+    expected_gpu: u64,
+    expected_gen: u64,
+) -> bool {
+    !entry_top && has_lease && entry_gpu == expected_gpu && entry_build_gen == expected_gen
+}
+
 struct PendingCompaction {
     dest: u64,
     source_gpu: u64,
     source_size: u64,
+    build_gen: u64,
     post: Arc<PostBuild>,
     slot: u32,
     ready: Arc<AtomicBool>,
@@ -4302,7 +4380,7 @@ static PENDING_COMPACT_COUNT: AtomicUsize = AtomicUsize::new(0);
 static PENDING_COMPACTIONS: Mutex<VecDeque<PendingCompaction>> = Mutex::new(VecDeque::new());
 
 fn enqueue_rehydrated_compactions(
-    items: Vec<(u64, u64, u64, Arc<PostBuild>, u32)>,
+    items: Vec<(u64, u64, u64, u64, Arc<PostBuild>, u32)>,
     ready: Arc<AtomicBool>,
     abandoned: Arc<AtomicBool>,
 ) {
@@ -4311,11 +4389,12 @@ fn enqueue_rehydrated_compactions(
         return;
     }
     let mut q = PENDING_COMPACTIONS.lock().unwrap_or_else(|e| e.into_inner());
-    for (dest, source_gpu, source_size, post, slot) in items {
+    for (dest, source_gpu, source_size, build_gen, post, slot) in items {
         q.push_back(PendingCompaction {
             dest,
             source_gpu,
             source_size,
+            build_gen,
             post,
             slot,
             ready: ready.clone(),
@@ -4332,7 +4411,7 @@ fn enqueue_rehydrated_compactions(
 /// in-flight TLAS referencing them drops its `Holds`.
 struct CommitCompactions {
     submitted: Arc<AtomicBool>,
-    entries: Vec<(u64, u64, Arc<Lease>)>,
+    entries: Vec<(u64, u64, u64, Arc<Lease>)>,
 }
 
 // SAFETY: `Lease` and `Arc<Lease>` are `Send`.
@@ -4341,7 +4420,20 @@ unsafe impl Send for CommitCompactions {}
 impl Drop for CommitCompactions {
     fn drop(&mut self) {
         let entries = std::mem::take(&mut self.entries);
-        if !self.submitted.load(Ordering::Acquire) || entries.is_empty() {
+        if entries.is_empty() {
+            return;
+        }
+        if !self.submitted.load(Ordering::Acquire) {
+            let mut m = map();
+            if let Some(m) = m.as_mut() {
+                for (dest, old_gpu, expected_gen, _) in entries {
+                    if let Some(s) = m.get_mut(&dest)
+                        && can_commit_compaction(s.top, s.gpu, s.build_gen, s.lease.is_some(), old_gpu, expected_gen)
+                    {
+                        s.compacting = false;
+                    }
+                }
+            }
             return;
         }
         let mut old_leases: Vec<Arc<Lease>> = Vec::new();
@@ -4352,9 +4444,9 @@ impl Drop for CommitCompactions {
         {
             let mut m = map();
             if let Some(m) = m.as_mut() {
-                for (dest, old_gpu, new_lease) in entries {
+                for (dest, old_gpu, expected_gen, new_lease) in entries {
                     let Some(s) = m.get_mut(&dest) else { continue };
-                    if s.top || s.gpu != old_gpu || s.lease.is_none() {
+                    if !can_commit_compaction(s.top, s.gpu, s.build_gen, s.lease.is_some(), old_gpu, expected_gen) {
                         continue;
                     }
                     let old_size = s.size;
@@ -4367,6 +4459,8 @@ impl Drop for CommitCompactions {
                     s.size = new_size;
                     s.compactable = false;
                     s.compacted = None;
+                    s.compacting = false;
+                    s.build_gen = next_build_gen();
                     swapped += 1;
                     from_bytes += old_size;
                     to_bytes += new_size;
@@ -4396,12 +4490,15 @@ fn compact_rehydrated(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
         return;
     }
     let mut ready_items = Vec::new();
+    let mut skipped_dests: Vec<(u64, u64, u64)> = Vec::new();
     {
         let mut q = PENDING_COMPACTIONS.lock().unwrap_or_else(|e| e.into_inner());
         while ready_items.len() < REHYDRATE_COMPACT_BATCH_LIMIT {
             let Some(front) = q.front() else { break };
             if front.abandoned.load(Ordering::Acquire) {
-                q.pop_front();
+                if let Some(item) = q.pop_front() {
+                    skipped_dests.push((item.dest, item.source_gpu, item.build_gen));
+                }
                 continue;
             }
             if !front.ready.load(Ordering::Acquire) {
@@ -4413,43 +4510,53 @@ fn compact_rehydrated(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
         }
         PENDING_COMPACT_COUNT.store(q.len(), Ordering::Relaxed);
     }
-    if ready_items.is_empty() {
+    if ready_items.is_empty() && skipped_dests.is_empty() {
         return;
     }
-    let mut planned: Vec<(u64, u64, ID3D12Resource, Arc<Lease>, Arc<Lease>)> = Vec::new();
-    let mut skipped_dests: Vec<(u64, u64)> = Vec::new();
+    let mut planned: Vec<(u64, u64, u64, ID3D12Resource, Arc<Lease>, Arc<Lease>)> = Vec::new();
     for item in ready_items {
         let compacted = Structure::qword(&(item.post, item.slot));
         let Some(target_len) = should_compact_rehydrated(item.source_size, compacted) else {
-            skipped_dests.push((item.dest, item.source_gpu));
+            skipped_dests.push((item.dest, item.source_gpu, item.build_gen));
             continue;
         };
         // Check `MAP` without holding it across `Lease::take` (preserving lock order).
         let source = map_read().as_ref().and_then(|m| {
             let s = m.get(&item.dest)?;
-            (!s.top && s.compactable && s.gpu == item.source_gpu)
-                .then(|| Some((s.resource.clone(), s.lease.clone()?)))
-                .flatten()
+            can_plan_compaction(
+                s.top,
+                s.compactable,
+                s.gpu,
+                s.build_gen,
+                s.lease.is_some(),
+                item.source_gpu,
+                item.build_gen,
+            )
+            .then(|| Some((s.resource.clone(), s.lease.clone()?)))
+            .flatten()
         });
         let Some((old_res, old_lease)) = source else {
             continue;
         };
         let Some(new_lease) = Lease::take(target_len) else {
+            skipped_dests.push((item.dest, item.source_gpu, item.build_gen));
             continue;
         };
-        planned.push((item.dest, item.source_gpu, old_res, old_lease, Arc::new(new_lease)));
+        planned.push((item.dest, item.source_gpu, item.build_gen, old_res, old_lease, Arc::new(new_lease)));
     }
-    // Release `PostBuild` handles for rehydrated BLASes we chose not to compact.
+    // Release `PostBuild` handles and clear `compacting` for skipped/abandoned rehydrated BLASes.
     if !skipped_dests.is_empty() {
         let mut m = map();
         if let Some(m) = m.as_mut() {
-            for (dest, source_gpu) in skipped_dests {
+            for (dest, source_gpu, expected_gen) in skipped_dests {
                 if let Some(s) = m.get_mut(&dest)
                     && !s.top
                     && s.gpu == source_gpu
+                    && s.build_gen == expected_gen
                 {
                     s.compactable = false;
                     s.compacted = None;
+                    s.compacting = false;
                 }
             }
         }
@@ -4458,7 +4565,7 @@ fn compact_rehydrated(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
         return;
     }
     let pre_targets = bounded_uav_targets(
-        planned.iter().flat_map(|(_, _, old_res, _, new_lease)| [old_res, &new_lease.resource]),
+        planned.iter().flat_map(|(_, _, _, old_res, _, new_lease)| [old_res, &new_lease.resource]),
         |r| r.as_raw() as usize,
     );
     let pre_barriers: Vec<D3D12_RESOURCE_BARRIER> = match pre_targets {
@@ -4466,7 +4573,7 @@ fn compact_rehydrated(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
         _ => vec![uav_barrier()],
     };
     let post_targets = bounded_uav_targets(
-        planned.iter().map(|(_, _, _, _, new_lease)| &new_lease.resource),
+        planned.iter().map(|(_, _, _, _, _, new_lease)| &new_lease.resource),
         |r| r.as_raw() as usize,
     );
     let post_barriers: Vec<D3D12_RESOURCE_BARRIER> = match post_targets {
@@ -4480,7 +4587,7 @@ fn compact_rehydrated(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
     // `D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE` and kept alive by `l`.
     unsafe {
         l4.ResourceBarrier(&pre_barriers);
-        for (_, old_gpu, _, _, new_lease) in &planned {
+        for (_, old_gpu, _, _, _, new_lease) in &planned {
             l4.CopyRaytracingAccelerationStructure(
                 new_lease.gpu,
                 *old_gpu,
@@ -4490,11 +4597,11 @@ fn compact_rehydrated(l: &HostList, l4: &ID3D12GraphicsCommandList4) {
         l4.ResourceBarrier(&post_barriers);
     }
     let mut commit_entries = Vec::with_capacity(planned.len());
-    for (dest, old_gpu, old_res, old_lease, new_lease) in planned {
+    for (dest, old_gpu, expected_gen, old_res, old_lease, new_lease) in planned {
         l.keep(&old_res);
         l.keep(&new_lease.resource);
         l.hold(Box::new(old_lease));
-        commit_entries.push((dest, old_gpu, new_lease));
+        commit_entries.push((dest, old_gpu, expected_gen, new_lease));
     }
     let submitted = Arc::new(AtomicBool::new(false));
     l.defer_host({
@@ -7435,6 +7542,35 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert_eq!(should_compact_rehydrated(100 * 1024, 95 * 1024), None);
         // Meaningful savings (~50%) compacted to 256-byte aligned size.
         assert_eq!(should_compact_rehydrated(65536, 32001), Some(32256));
+    }
+
+    #[test]
+    fn blas_build_gen_prevents_in_place_reuse_while_compacting_and_stale_publish() {
+        use super::{can_commit_compaction, can_plan_compaction, can_reuse_lease_in_place, next_build_gen};
+
+        let gen1 = next_build_gen();
+        let gen2 = next_build_gen();
+        assert!(gen2 > gen1, "build_gen must be strictly monotonic");
+
+        // In-place slab lease reuse is forbidden whenever outstanding compaction exists.
+        assert!(can_reuse_lease_in_place(false, 65536, true, false, false, 32768));
+        assert!(!can_reuse_lease_in_place(false, 65536, true, true, false, 32768));
+        assert!(!can_reuse_lease_in_place(false, 16384, true, false, false, 32768));
+        assert!(!can_reuse_lease_in_place(false, 65536, false, false, false, 32768));
+
+        let gpu = 0x1_0000_0000u64;
+        // Exact VA + build_gen match allows planning and commit.
+        assert!(can_plan_compaction(false, true, gpu, gen1, true, gpu, gen1));
+        assert!(can_commit_compaction(false, gpu, gen1, true, gpu, gen1));
+
+        // Same GPU VA with newer `build_gen` (rehydrate-over / ABA reuse) MUST refuse both plan and commit.
+        assert!(!can_plan_compaction(false, true, gpu, gen2, true, gpu, gen1));
+        assert!(!can_commit_compaction(false, gpu, gen2, true, gpu, gen1));
+
+        // Different GPU VA or non-leased / TLAS slot also refuses commit.
+        assert!(!can_commit_compaction(false, gpu + 256, gen1, true, gpu, gen1));
+        assert!(!can_commit_compaction(false, gpu, gen1, false, gpu, gen1));
+        assert!(!can_commit_compaction(true, gpu, gen1, true, gpu, gen1));
     }
 
     #[test]

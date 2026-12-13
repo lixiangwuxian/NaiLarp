@@ -567,7 +567,7 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     );
     if !enhanced.is_empty() {
         let barriers: Vec<crate::barriers::Buffer> = enhanced
-            .into_iter()
+            .iter()
             .map(|buf| {
                 crate::barriers::Buffer::whole(
                     buf,
@@ -595,6 +595,19 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
                 list.CopyBufferRegion(&c.buffer, from as u64, &c.shadow.buffer, from as u64, (to - from) as u64);
             }
         }
+    }
+    if !enhanced.is_empty() {
+        let close: Vec<crate::barriers::Buffer> = enhanced
+            .into_iter()
+            .map(|buf| {
+                crate::barriers::Buffer::whole(
+                    buf,
+                    [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
+                    [crate::barriers::ACCESS_COPY_SOURCE, crate::barriers::ACCESS_COMMON],
+                )
+            })
+            .collect();
+        crate::barriers::record_buffers(list, &close);
     }
 }
 

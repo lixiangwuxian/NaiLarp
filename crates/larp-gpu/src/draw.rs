@@ -1152,30 +1152,34 @@ impl ConstViewCache {
     }
 }
 
-/// Per-host-list-part cache deduplicating deferred CPU-filled `Constants::At`
-/// entries (`defer_fill` only — never `piece_constants`) by
-/// `(heap_key, title_address, size) -> dynamic slot`.
+/// Per-host-list-part-and-refresh-epoch cache deduplicating deferred CPU-filled
+/// `Constants::At` entries (`defer_fill` only — never `piece_constants`) by
+/// `(heap_key, title_address, size) -> dynamic slot`. Keyed on
+/// `list.refresh_key()` so an intervening `CopyBufferRegion` invalidates prior
+/// scratch slots.
 #[derive(Default)]
 struct ConstFillCache {
     list_id: u64,
+    refresh: u64,
     part: u64,
     entries: crate::host::FastMap<(usize, u64, u32), u32>,
 }
 
 impl ConstFillCache {
     #[inline]
-    fn get(&self, list_id: u64, part: u64, heap_key: usize, address: u64, size: u32) -> Option<u32> {
-        if self.list_id != list_id || self.part != part {
+    fn get(&self, (list_id, refresh): (u64, u64), part: u64, heap_key: usize, address: u64, size: u32) -> Option<u32> {
+        if self.list_id != list_id || self.refresh != refresh || self.part != part {
             return None;
         }
         self.entries.get(&(heap_key, address, size)).copied()
     }
 
     #[inline]
-    fn insert(&mut self, list_id: u64, part: u64, heap_key: usize, address: u64, size: u32, slot: u32) {
-        if self.list_id != list_id || self.part != part {
+    fn insert(&mut self, (list_id, refresh): (u64, u64), part: u64, heap_key: usize, address: u64, size: u32, slot: u32) {
+        if self.list_id != list_id || self.refresh != refresh || self.part != part {
             self.entries.clear();
             self.list_id = list_id;
+            self.refresh = refresh;
             self.part = part;
         }
         self.entries.insert((heap_key, address, size), slot);
@@ -1184,6 +1188,7 @@ impl ConstFillCache {
     #[inline]
     fn clear(&mut self) {
         self.list_id = 0;
+        self.refresh = 0;
         self.part = 0;
         self.entries.clear();
     }
@@ -1191,6 +1196,7 @@ impl ConstFillCache {
     #[inline]
     fn reuse(&mut self) {
         self.list_id = 0;
+        self.refresh = 0;
         self.part = 0;
         crate::host::Reuse::reuse(&mut self.entries);
     }
@@ -1674,6 +1680,10 @@ struct Built {
     found: Vec<u64>,
     /// Cached `has_packed_shift(&self.words)` updated only when `words` changes.
     has_packed_shift: bool,
+    /// Whether any entry in this built table points at a `defer_fill` scratch
+    /// slot, requiring rebuild if `list.refresh_key()` advances (e.g. after an
+    /// intervening `CopyBufferRegion`).
+    has_defer_fill: bool,
 }
 
 /// The counts a list's entries were walked under ([`Built`]):
@@ -1738,6 +1748,7 @@ impl Built {
         self.prior = false;
         self.owed = 0;
         self.has_packed_shift = false;
+        self.has_defer_fill = false;
         reuse_built_vec(&mut self.entries);
         reuse_built_vec(&mut self.owing);
         reuse_built_vec(&mut self.at);
@@ -1764,7 +1775,7 @@ impl SlotTable {
 /// with a view of the entry's record made in it, a single slot with the
 /// null view made for a view staging refused, the place of a constant
 /// view's constants or of a view's bytes ([`bytes_word`]).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u32)]
 enum Own {
     None = 0,
@@ -1787,14 +1798,14 @@ const LASTS_SHIFT: u32 = 27;
 /// an open lock the list must note, `crate::bufobj::opened`); while the
 /// list stands (a copy whose card buffer is the layer's, held by the list;
 /// a constant view's place; the null slot).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u32)]
 enum Lasts {
     Counts = 0,
     Opening = 1,
     List = 2,
-    /// Point-in-time snapshot (`card_constants_at` / `flights_write`) that
-    /// must not be carried across transient table fills.
+    /// Point-in-time snapshot (`card_constants_at` / `flights_write` /
+    /// `piece_constants`) that must not be carried across transient table fills.
     Once = 3,
 }
 
@@ -1810,19 +1821,46 @@ impl Lasts {
 }
 
 /// Whether an unchanged table entry `old` (whose previous table word was
-/// `word`, with `was_bytes` noting whether it came from `bytes_word`) can be
+/// `word`, with `was_bytes` noting whether it came from `bytes_word` and
+/// `same_refresh` noting whether `list.refresh_key()` has not advanced) can be
 /// carried directly into the next transient table fill within the same list.
 #[inline]
-fn can_carry_entry(old: u32, word: u32, was_bytes: bool) -> bool {
+fn can_carry_entry(old: u32, word: u32, was_bytes: bool, same_refresh: bool) -> bool {
     match Own::of(old) {
         Own::None => true,
         Own::Place => {
             was_bytes
                 || word & larp_shader::emit::CONSTANTS_IN_HEAP != 0
-                || Lasts::of(old) == Lasts::List
+                || (same_refresh && Lasts::of(old) == Lasts::List)
         }
         Own::View | Own::Refused => false,
     }
+}
+
+/// Preserved entry metadata passed into [`State::list_entry`] on a carry or
+/// descriptor rewalk so `Own::Place` retains its original [`Lasts`] (never
+/// promoting a non-carriable `Lasts::Once` snapshot to `Lasts::List`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct KeptEntry {
+    own: Own,
+    word: u32,
+    lasts: Lasts,
+}
+
+#[inline]
+fn kept_for_rewalk(entry: u32, word: u32) -> Option<KeptEntry> {
+    let lasts = Lasts::of(entry);
+    match Own::of(entry) {
+        Own::None => None,
+        Own::Place => Some(KeptEntry { own: Own::Place, word, lasts }),
+        own => Some(KeptEntry { own, word: table_word_slot(word), lasts }),
+    }
+}
+
+#[inline]
+fn retained_place_entry(kept: Option<KeptEntry>) -> Option<Entry> {
+    kept.filter(|k| k.own == Own::Place)
+        .map(|k| Entry { word: k.word, owed: false, lasts: k.lasts, own: Own::Place, defer_fill: false })
 }
 
 impl Own {
@@ -1844,6 +1882,9 @@ struct Entry {
     owed: bool,
     lasts: Lasts,
     own: Own,
+    /// True when this entry points at a `defer_fill` scratch slot whose
+    /// contents are tied to the active `list.refresh_key()` epoch.
+    defer_fill: bool,
 }
 
 /// Where a table's list is, for [`State::built_mut`]: in the root slot,
@@ -2385,7 +2426,7 @@ fn table_constants(
     if crate::regions::touches_owned(address as usize, size as usize) {
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, size as usize);
     }
-    if let Some(slot) = const_fills.get(list.id(), part, heap_key, address, size) {
+    if let Some(slot) = const_fills.get(list.refresh_key(), part, heap_key, address, size) {
         return Some(Constants::CachedSlot(slot));
     }
     let (buffer, offset, _, to) = list.scratch_view(u64::from(size))?;
@@ -5873,6 +5914,9 @@ impl State {
             let all = |n: [u32; 3]| n.iter().map(|n| u64::from(*n)).product();
             crate::list::note_dispatch_x(all(asked), all([x, y, z]));
         }
+        for stage in &p.stages {
+            crate::barriers::exposure_wait(list, &stage.shader.hash);
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
         #[cfg(not(feature = "diagnostics"))]
@@ -7294,7 +7338,8 @@ impl State {
             && built.list == list.id()
             && built.live == self.live.serial()
             && built.heap == heap_key
-            && built.writes == writes;
+            && built.writes == writes
+            && (!built.has_defer_fill || built.counts.buffers == now.buffers);
         if stands && built.counts == now && built.owed == 0 {
             built.found.clear();
             tablefill::add(N::Found, 1);
@@ -7363,7 +7408,11 @@ impl State {
             // What lasted until a count that moved is owed again by a
             // carried entry, as by a standing list's below.
             let emptied = (built.counts.buffers, built.counts.textures) != (now.buffers, now.textures);
+            let same_refresh = built.counts.buffers == now.buffers;
             let opened = built.counts.objects != now.objects;
+            if !from_before || !same_refresh {
+                built.has_defer_fill = false;
+            }
             // Whether a word is another than the list before had there (the
             // draws recorded before read that list where it lies).
             let mut changed = !from_before;
@@ -7400,8 +7449,9 @@ impl State {
                 next_bytes += usize::from(was_bytes);
                 // Carried: a staged view's slot or the null slot, bytes'
                 // place, the place of constants the card reads in place, and
-                // stable `Constants::At` slots within the same host-list part.
-                let carries = |old: u32| can_carry_entry(old, built.words[k as usize], was_bytes);
+                // stable `Constants::At` slots within the same host-list part
+                // and refresh epoch.
+                let carries = |old: u32| can_carry_entry(old, built.words[k as usize], was_bytes, same_refresh);
                 let kept = match before {
                     Some(old) if carries(old) => {
                         #[cfg(feature = "diagnostics")]
@@ -7431,9 +7481,11 @@ impl State {
                     // A single slot of the list's own with a view of the
                     // record: taken again for the same record, as at a walk
                     // again. (A constant view's bytes are taken anew.)
-                    Some(old) if Own::of(old) != Own::Place => {
-                        Some((Own::of(old), table_word_slot(built.words[k as usize])))
-                    }
+                    Some(old) if Own::of(old) != Own::Place => Some(KeptEntry {
+                        own: Own::of(old),
+                        word: table_word_slot(built.words[k as usize]),
+                        lasts: Lasts::of(old),
+                    }),
                     _ => None,
                 };
                 if from_before {
@@ -7444,7 +7496,7 @@ impl State {
                     crate::descriptor::stage::ParsedRecord::Staged(ref r) => match bytes_word(list, host, r) {
                         Some(word) => {
                             built.bytes.push(slot);
-                            Entry { word, owed: false, lasts: Lasts::List, own: Own::Place }
+                            Entry { word, owed: false, lasts: Lasts::List, own: Own::Place, defer_fill: false }
                         }
                         None => self.list_entry(
                             list,
@@ -7470,6 +7522,7 @@ impl State {
                         kept,
                     )?,
                 };
+                built.has_defer_fill |= entry.defer_fill;
                 changed |= entry.word != built.words[k as usize];
                 built.words[k as usize] = entry.word;
                 built.at[k as usize] = i as u16 + 1;
@@ -7511,11 +7564,7 @@ impl State {
                     continue;
                 }
                 let word = &mut built.words[k as usize];
-                let kept = match Own::of(*e) {
-                    Own::None => None,
-                    Own::Place => Some((Own::Place, *word)),
-                    own => Some((own, table_word_slot(*word))),
-                };
+                let kept = kept_for_rewalk(*e, *word);
                 let parsed = built
                     .records
                     .get(i)
@@ -7906,7 +7955,7 @@ impl State {
         parsed: crate::descriptor::stage::ParsedRecord,
         kind: ResourceType,
         read: bool,
-        kept: Option<(Own, u32)>,
+        kept: Option<KeptEntry>,
     ) -> Option<Entry> {
         use crate::descriptor::stage::{self, Found, Got, ParsedRecord};
         #[cfg(feature = "diagnostics")]
@@ -7923,7 +7972,7 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         let (staged_kind, constant_kind, single_kind, null_kind, elsewhere_kind, constant_made_kind) = (0, 0, 0, 0, 0, 0);
         // The word kept for the entry, if it was of this kind.
-        let kept_as = |own: Own| kept.and_then(|(was, word)| (was == own).then_some(word));
+        let kept_as = |own: Own| kept.and_then(|k| (k.own == own).then_some(k.word));
         // Diagnostics: an entry the layout names as constants whose record
         // is another view's (the stage reads that view's slot as a raw view
         // of constants).
@@ -7933,7 +7982,13 @@ impl State {
         };
         if title.is_none() {
             count(null_kind);
-            return Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None });
+            return Some(Entry {
+                word: host.title_null(),
+                owed: false,
+                lasts: Lasts::List,
+                own: Own::None,
+                defer_fill: false,
+            });
         }
         // What follows a view's slot: its memory made readable if the stage
         // reads the entry.
@@ -7975,7 +8030,7 @@ impl State {
                         } else {
                             pack_table_word(q.index, host)
                         };
-                        return Some(Entry { word, owed: ready.is_none(), lasts, own: Own::None });
+                        return Some(Entry { word, owed: ready.is_none(), lasts, own: Own::None, defer_fill: false });
                     }
                     stage::TakeOrQuick::Taken(got) => got,
                 };
@@ -8032,7 +8087,7 @@ impl State {
                         as_constants();
                         let lasts = ready.unwrap_or(Lasts::Counts);
                         let word = pack_shift_into_word(index, taken.shift());
-                        return Some(Entry { word, owed: ready.is_none(), lasts, own: Own::None });
+                        return Some(Entry { word, owed: ready.is_none(), lasts, own: Own::None, defer_fill: false });
                     }
                     Got::Direct(view) | Got::Other(view) => Some(view),
                     Got::Refused(view) => {
@@ -8053,6 +8108,7 @@ impl State {
                             owed: steady.is_none(),
                             lasts: lasts_of(steady),
                             own: Own::Refused,
+                            defer_fill: false,
                         });
                     }
                     Got::Gone => None,
@@ -8068,14 +8124,17 @@ impl State {
             ParsedRecord::Constant(address, size) => Some(View::Constant(address, size)),
             ParsedRecord::None => None,
         };
-        let constants = |word: u32| Some(Entry { word, owed: false, lasts: Lasts::List, own: Own::Place });
+        let constants = |word: u32| {
+            Some(Entry { word, owed: false, lasts: Lasts::List, own: Own::Place, defer_fill: false })
+        };
         // A constant view's place, kept: its bytes were asked for when it was
-        // made.
+        // made. Preserve the original `Lasts` so a non-carriable snapshot
+        // (`Lasts::Once`) is never promoted to `Lasts::List` during a rewalk.
         if matches!(view, Some(View::Constant(..)))
-            && let Some(word) = kept_as(Own::Place)
+            && let Some(entry) = retained_place_entry(kept)
         {
             count(constant_kind);
-            return constants(word);
+            return Some(entry);
         }
         match view {
             // The null constant view (no address, or no bytes): the
@@ -8116,7 +8175,7 @@ impl State {
                 }
                 Some(Constants::CachedSlot(index)) => {
                     count(constant_kind);
-                    constants(index)
+                    Some(Entry { word: index, owed: false, lasts: Lasts::List, own: Own::Place, defer_fill: true })
                 }
                 Some(Constants::At { buffer, offset, carriable, fill_key }) => {
                     let aligned = u64::from(size).next_multiple_of(256);
@@ -8133,7 +8192,8 @@ impl State {
                         index
                     };
                     if let Some((fill_addr, fill_size)) = fill_key {
-                        self.const_fills.insert(list.id(), self.part, heap_key, fill_addr, fill_size, index);
+                        self.const_fills
+                            .insert(list.refresh_key(), self.part, heap_key, fill_addr, fill_size, index);
                     }
                     count(constant_kind);
                     Some(Entry {
@@ -8141,11 +8201,18 @@ impl State {
                         owed: false,
                         lasts: if carriable { Lasts::List } else { Lasts::Once },
                         own: Own::Place,
+                        defer_fill: fill_key.is_some(),
                     })
                 }
                 None => {
                     count(null_kind);
-                    Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None })
+                    Some(Entry {
+                        word: host.title_null(),
+                        owed: false,
+                        lasts: Lasts::List,
+                        own: Own::None,
+                        defer_fill: false,
+                    })
                 }
             },
             Some(view) => {
@@ -8163,12 +8230,24 @@ impl State {
                 let steady = after(&view, None);
                 count(single_kind);
                 as_constants();
-                Some(Entry { word: pack_table_word(index, host), owed: steady.is_none(), lasts: lasts_of(steady), own: Own::View })
+                Some(Entry {
+                    word: pack_table_word(index, host),
+                    owed: steady.is_none(),
+                    lasts: lasts_of(steady),
+                    own: Own::View,
+                    defer_fill: false,
+                })
             }
             None => {
                 once!("table entry: one its layout names holds no view, it is given the null slot");
                 count(null_kind);
-                Some(Entry { word: host.title_null(), owed: false, lasts: Lasts::List, own: Own::None })
+                Some(Entry {
+                    word: host.title_null(),
+                    owed: false,
+                    lasts: Lasts::List,
+                    own: Own::None,
+                    defer_fill: false,
+                })
             }
         }
     }
@@ -8923,6 +9002,11 @@ impl State {
         if !ran {
             why("prepare failed");
             return false;
+        }
+        if kind == DISPATCH {
+            for stage in &p.stages {
+                crate::barriers::exposure_wait(list, &stage.shader.hash);
+            }
         }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
@@ -10827,18 +10911,24 @@ mod recording_state_tests {
         assert_eq!(views.get(1, 0x1000, 256, 512), None);
 
         let mut fills = ConstFillCache::default();
-        assert_eq!(fills.get(10, 0, 1, 0x8000, 128), None);
-        fills.insert(10, 0, 1, 0x8000, 128, 91);
-        assert_eq!(fills.get(10, 0, 1, 0x8000, 128), Some(91));
+        assert_eq!(fills.get((10, 0), 0, 1, 0x8000, 128), None);
+        fills.insert((10, 0), 0, 1, 0x8000, 128, 91);
+        assert_eq!(fills.get((10, 0), 0, 1, 0x8000, 128), Some(91));
+        // Intervening CopyBufferRegion (`refresh_key` epoch bump) MUST miss.
+        assert_eq!(fills.get((10, 1), 0, 1, 0x8000, 128), None);
         // Cut (part bump) or different list_id must miss.
-        assert_eq!(fills.get(10, 1, 1, 0x8000, 128), None);
-        assert_eq!(fills.get(11, 0, 1, 0x8000, 128), None);
+        assert_eq!(fills.get((10, 0), 1, 1, 0x8000, 128), None);
+        assert_eq!(fills.get((11, 0), 0, 1, 0x8000, 128), None);
+        // Inserting for a new refresh epoch invalidates the older epoch's entries cleanly.
+        fills.insert((10, 1), 0, 1, 0x8000, 128, 95);
+        assert_eq!(fills.get((10, 0), 0, 1, 0x8000, 128), None);
+        assert_eq!(fills.get((10, 1), 0, 1, 0x8000, 128), Some(95));
         // Inserting for a new part clears old part's entries cleanly.
-        fills.insert(10, 1, 1, 0x9000, 64, 92);
-        assert_eq!(fills.get(10, 0, 1, 0x8000, 128), None);
-        assert_eq!(fills.get(10, 1, 1, 0x9000, 64), Some(92));
+        fills.insert((10, 1), 1, 1, 0x9000, 64, 92);
+        assert_eq!(fills.get((10, 1), 0, 1, 0x8000, 128), None);
+        assert_eq!(fills.get((10, 1), 1, 1, 0x9000, 64), Some(92));
         fills.clear();
-        assert_eq!(fills.get(10, 1, 1, 0x9000, 64), None);
+        assert_eq!(fills.get((10, 1), 1, 1, 0x9000, 64), None);
     }
 
     #[test]
@@ -10848,25 +10938,65 @@ mod recording_state_tests {
             ((own as u32) << OWN_SHIFT) | ((lasts as u32) << LASTS_SHIFT)
         };
         // Staged / null entries always carry.
-        assert!(can_carry_entry(make(Own::None, Lasts::Counts), 5, false));
-        // Heap-resident bytes or constants carry.
-        assert!(can_carry_entry(make(Own::Place, Lasts::Once), 5, true));
+        assert!(can_carry_entry(make(Own::None, Lasts::Counts), 5, false, true));
+        assert!(can_carry_entry(make(Own::None, Lasts::Counts), 5, false, false));
+        // Heap-resident bytes or constants carry even across refresh bumps.
+        assert!(can_carry_entry(make(Own::Place, Lasts::Once), 5, true, false));
         assert!(can_carry_entry(
             make(Own::Place, Lasts::Once),
             larp_shader::emit::CONSTANTS_IN_HEAP | 12,
             false,
+            false,
         ));
-        // Stable `Constants::At` (direct card buffer / defer_fill / null) carries.
-        assert!(can_carry_entry(make(Own::Place, Lasts::List), 42, false));
+        // Stable `Constants::At` carries within the same refresh epoch,
+        // but MUST NOT carry across a refresh-key bump (intervening CopyBufferRegion).
+        assert!(can_carry_entry(make(Own::Place, Lasts::List), 42, false, true));
+        assert!(!can_carry_entry(make(Own::Place, Lasts::List), 42, false, false));
         // Point-in-time snapshots (`card_constants_at` / `flights_write` / `piece_constants`)
-        // must NOT carry across transient table fills.
-        assert!(!can_carry_entry(make(Own::Place, Lasts::Once), 42, false));
+        // must NOT carry across transient table fills even within the same refresh epoch.
+        assert!(!can_carry_entry(make(Own::Place, Lasts::Once), 42, false, true));
         // `piece_constants` takes no `ConstFillCache` parameter (compile-time guarantee
         // it can never bypass `pieces::readable_unwritten` via `const_fills`).
         let _piece_fn: fn(&crate::host::HostList, u64, u32) -> Option<super::Constants> = super::piece_constants;
         // Single-slot views and refused entries never carry via `can_carry_entry`.
-        assert!(!can_carry_entry(make(Own::View, Lasts::List), 42, false));
-        assert!(!can_carry_entry(make(Own::Refused, Lasts::List), 42, false));
+        assert!(!can_carry_entry(make(Own::View, Lasts::List), 42, false, true));
+        assert!(!can_carry_entry(make(Own::Refused, Lasts::List), 42, false, true));
+    }
+
+    #[test]
+    fn rewalk_preserves_original_lasts_on_non_carriable_own_place() {
+        use super::{Entry, Lasts, Own, can_carry_entry, kept_for_rewalk, retained_place_entry, walked};
+        let raw_slot = 7u32;
+        let initial = Entry {
+            word: 42,
+            owed: false,
+            lasts: Lasts::Once,
+            own: Own::Place,
+            defer_fill: false,
+        };
+        let encoded = walked(raw_slot, &initial);
+        assert_eq!(Own::of(encoded), Own::Place);
+        assert_eq!(Lasts::of(encoded), Lasts::Once);
+
+        // Descriptor rewalk retains the slot word AND preserves `Lasts::Once`
+        // instead of promoting it to `Lasts::List`.
+        let kept = kept_for_rewalk(encoded, initial.word);
+        let rewalked = retained_place_entry(kept).expect("Own::Place must be retained");
+        assert_eq!(rewalked.word, 42);
+        assert_eq!(rewalked.own, Own::Place);
+        assert_eq!(rewalked.lasts, Lasts::Once);
+        let after = walked(encoded, &rewalked);
+        assert_eq!(Lasts::of(after), Lasts::Once);
+        assert!(!can_carry_entry(after, rewalked.word, false, true));
+
+        // Stable `Lasts::List` `Own::Place` likewise preserves `Lasts::List`.
+        let stable = walked(
+            raw_slot,
+            &Entry { word: 99, owed: false, lasts: Lasts::List, own: Own::Place, defer_fill: false },
+        );
+        let stable_after = walked(stable, &retained_place_entry(kept_for_rewalk(stable, 99)).unwrap());
+        assert_eq!(Lasts::of(stable_after), Lasts::List);
+        assert!(can_carry_entry(stable_after, 99, false, true));
     }
 
     #[test]

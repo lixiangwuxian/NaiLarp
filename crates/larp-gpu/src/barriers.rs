@@ -285,6 +285,12 @@ impl Buffer {
     pub(crate) fn whole(resource: &ID3D12Resource, sync: [u32; 2], access: [u32; 2]) -> Self {
         Self { sync, access, resource: resource.as_raw(), offset: 0, size: u64::MAX }
     }
+
+    /// Whether two buffer barriers target the same host `ID3D12Resource`.
+    #[inline]
+    pub(crate) fn same_resource(&self, other: &Self) -> bool {
+        self.resource == other.resource
+    }
 }
 
 /// A legacy NULL UAV barrier (synchronizes all UAV / RTAS resources).
@@ -346,26 +352,100 @@ fn written_layout(layout: u32) -> bool {
     matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
 }
 
-fn widen_srv_for_copy_from(fg_active: bool, relaxed_casting: bool) -> bool {
-    fg_active || !relaxed_casting
-}
-
 /// Whether title `LAYOUT_SHADER_RESOURCE` barriers must be widened to
 /// `LAYOUT_GENERIC_READ` + `ACCESS_COPY_SOURCE` + `SYNC_COPY` so unbracketed
-/// layer copies (`dlssfg::dispatched` when frame generation is active, or
-/// `texture::alias` when relaxed format casting is unsupported) remain valid.
-///
-/// Frozen once per process so toggling frame generation mid-session can never
-/// flip `side()` from `LAYOUT_SHADER_RESOURCE` to `LAYOUT_GENERIC_READ` on
-/// textures already created or transitioned in `LAYOUT_SHADER_RESOURCE`.
+/// layer copies (`texture::alias` on format-alias pairs, `list::copy_into_block`,
+/// `copyback` reads of exposure targets, and `dlssfg::dispatched`) remain valid.
+#[inline]
 fn widen_srv_for_copy() -> bool {
-    static WIDEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *WIDEN.get_or_init(|| {
-        widen_srv_for_copy_from(
-            crate::dlssfg::generated_each() != 0 || crate::dlssfg::asked_count() != 0,
-            crate::formatviews::casting().is_some(),
-        )
-    })
+    true
+}
+
+/// Whether `layout` is any D3D12 unordered-access layout (generic, direct-queue,
+/// or compute-queue).
+#[inline]
+fn is_uav_layout(layout: u32) -> bool {
+    matches!(
+        layout,
+        LAYOUT_UNORDERED_ACCESS
+            | LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS
+            | LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS
+    )
+}
+
+/// Ensures a depth-twin barrier side `(layout, access, sync)` covers `SYNC_COPY`
+/// and non-`ACCESS_NO_ACCESS` (without illegally pairing `SYNC_CLEAR_UAV` with
+/// `ACCESS_COMMON`), so `twin_in` / `twin_out` copies maintain D3D12 Enhanced
+/// Barriers ordering and Sequential Barriers containment.
+#[inline]
+fn ensure_copy_scope(side: &mut (u32, u32, u32)) {
+    if side.2 & (SYNC_ALL | SYNC_COPY) == 0 {
+        side.2 |= SYNC_COPY;
+    }
+    if side.1 == ACCESS_NO_ACCESS {
+        side.1 = ACCESS_COMMON;
+    }
+    if side.1 == ACCESS_COMMON && (side.2 & SYNC_CLEAR_UNORDERED_ACCESS_VIEW != 0) {
+        side.2 = SYNC_ALL;
+    }
+}
+
+/// Adjusts `(before, after)` of a depth-twin texture barrier for `action` so
+/// every `TwinIn` / `TwinOut` / `UavBarrier` sequence satisfies D3D12
+/// Sequential Barriers containment:
+/// - `TwinIn`: `after` covers `SYNC_COPY` + non-`NO_ACCESS`; the closing
+///   barrier right after `twin_in` preserves `after.2` as `SyncBefore` and
+///   steps `SyncAfter` down to `SYNC_COPY`.
+/// - `TwinOut`: `before` covers `SYNC_COPY` + non-`NO_ACCESS`, containing both
+///   the `twin_in` closing `SYNC_COPY` and `depth_written`'s exit `SYNC_COPY`.
+/// - `UavBarrier`: if leaving UAV (`from_uav`), `before` covers `SYNC_COPY` +
+///   non-`NO_ACCESS`; if entering/staying UAV (`to_uav`), any non-`SYNC_NONE`
+///   `after` is clamped to `(LAYOUT_COMMON, ACCESS_COMMON, SYNC_COPY)` so
+///   `depth.texture` never leaves an uncontained `COMPUTE`/`SYNC_ALL` scope.
+#[inline]
+fn adjust_depth_twin_sides(
+    action: TwinAction,
+    from_uav: bool,
+    to_uav: bool,
+    before: &mut (u32, u32, u32),
+    after: &mut (u32, u32, u32),
+) {
+    match action {
+        TwinAction::None => {}
+        TwinAction::TwinIn => {
+            ensure_copy_scope(after);
+        }
+        TwinAction::TwinOut => {
+            ensure_copy_scope(before);
+        }
+        TwinAction::UavBarrier => {
+            if from_uav {
+                ensure_copy_scope(before);
+            }
+            if to_uav && after.2 != SYNC_NONE {
+                after.0 = LAYOUT_COMMON;
+                after.1 = ACCESS_COMMON;
+                after.2 = SYNC_COPY;
+            }
+        }
+    }
+}
+
+/// Closing barrier emitted on `depth.texture` immediately after `twin_in`:
+/// preserves `entry_sync_after` on `SyncBefore` (matching the entry barrier's
+/// `SyncAfter`) and steps `SyncAfter` down to `SYNC_COPY` / `ACCESS_COMMON` so
+/// subsequent `twin_out` copies are ordered and every `TwinOut` / `UavBarrier`
+/// exit satisfies Sequential Barriers containment.
+#[inline]
+fn depth_twin_in_close(resource: *mut core::ffi::c_void, sub: [u32; 6], entry_sync_after: u32) -> Texture {
+    Texture {
+        sync: [entry_sync_after, SYNC_COPY],
+        access: [ACCESS_COMMON, ACCESS_COMMON],
+        layout: [LAYOUT_COMMON, LAYOUT_COMMON],
+        resource,
+        sub,
+        flags: 0,
+    }
 }
 
 /// One side of a title texture entry on the host: the layout, access and
@@ -379,7 +459,9 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool, widen_srv: b
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
     let (layout, access, sync) = match layout {
         LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
-        LAYOUT_UNORDERED_ACCESS if depth_unordered => {
+        LAYOUT_UNORDERED_ACCESS | LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS | LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS
+            if depth_unordered =>
+        {
             if access == ACCESS_NO_ACCESS {
                 (LAYOUT_COMMON, access, sync)
             } else {
@@ -558,6 +640,7 @@ pub(crate) fn is_readonly_buffer_state(state: u32) -> bool {
 /// legacy `D3D12_RESOURCE_STATES` buffer transition target on an Enhanced
 /// `D3D12_BUFFER_BARRIER`. Falls back conservatively to `(SYNC_ALL, ACCESS_COMMON)`
 /// for `COMMON` (`0`), RTAS, or unrecognized/mixed write+read masks.
+#[cfg(test)]
 pub(crate) fn buffer_state_sync_access(state: u32) -> (u32, u32) {
     match state {
         0 => (SYNC_ALL, ACCESS_COMMON),
@@ -569,11 +652,11 @@ pub(crate) fn buffer_state_sync_access(state: u32) -> (u32, u32) {
             let mut access = 0u32;
             if s & 0x1 != 0 {
                 sync |= SYNC_ALL_SHADING;
-                access |= ACCESS_VERTEX_BUFFER | ACCESS_CONSTANT_BUFFER;
+                access |= ACCESS_VERTEX_BUFFER | ACCESS_CONSTANT_BUFFER | ACCESS_SHADER_RESOURCE;
             }
             if s & 0x2 != 0 {
-                sync |= SYNC_INDEX_INPUT;
-                access |= ACCESS_INDEX_BUFFER;
+                sync |= SYNC_INDEX_INPUT | SYNC_ALL_SHADING;
+                access |= ACCESS_INDEX_BUFFER | ACCESS_SHADER_RESOURCE;
             }
             if s & 0xc0 == 0xc0 {
                 sync |= SYNC_ALL_SHADING;
@@ -669,7 +752,6 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
         0x4 => LAYOUT_RENDER_TARGET,
         0x8 if !depth => LAYOUT_UNORDERED_ACCESS,
         0x10 => LAYOUT_DEPTH_STENCIL_WRITE,
-        0x40 | 0x80 | 0xc0 if !widen_srv_for_copy() => LAYOUT_SHADER_RESOURCE,
         _ => return None,
     };
     Some(around(texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE))
@@ -1034,8 +1116,16 @@ pub(crate) struct Read {
     stated: Vec<StatedEntry>,
     /// The entries that take a depth texture with a colour twin into
     /// UNORDERED_ACCESS (true) or out of it: pointer to the texture's borrowed
-    /// `Arc<HostTexture>`, its twin, and the entry's subresource range.
-    twins: Vec<(bool, *const std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>, [u32; 6])>,
+    /// `Arc<HostTexture>`, its twin, the entry's subresource range, and (for
+    /// `TwinIn`) the entry barrier's exact `SyncAfter` scope so the post-`twin_in`
+    /// closing barrier preserves D3D12 Sequential Barriers containment.
+    twins: Vec<(
+        bool,
+        *const std::sync::Arc<crate::resource::HostTexture>,
+        std::sync::Arc<crate::resource::Twin>,
+        [u32; 6],
+        u32,
+    )>,
     /// Depth-texture twins that need a targeted legacy UAV barrier (e.g.
     /// UAV->UAV or UNDEFINED<->UAV transitions where `twin_in`/`twin_out`
     /// do not run), avoiding a global `[ACCESS_COMMON, ACCESS_COMMON]` flush.
@@ -1253,26 +1343,33 @@ impl Read {
             return;
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
-        let [mut before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered, widen_srv));
+        let [mut before, mut after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered, widen_srv));
         let copy_arc_ptr = std::ptr::from_ref(copy);
         let copy_ptr = std::sync::Arc::as_ptr(copy);
         if let Some(twin) = twin {
-            match classify_twin_barrier(r.layout[0], r.layout[1], r.sync) {
+            let action = classify_twin_barrier(r.layout[0], r.layout[1], r.sync);
+            adjust_depth_twin_sides(
+                action,
+                is_uav_layout(r.layout[0]),
+                is_uav_layout(r.layout[1]),
+                &mut before,
+                &mut after,
+            );
+            match action {
                 TwinAction::None => {}
-                TwinAction::TwinIn => self.twins.push((true, copy_arc_ptr, twin.clone(), r.sub)),
-                TwinAction::TwinOut => {
-                    // `twin_out` with a depth plane runs `depth_written`, whose exit
-                    // barrier ends with `SyncAfter = SYNC_COPY`. Ensure this immediately
-                    // following barrier's `SyncBefore` contains `SYNC_COPY` (or `SYNC_ALL`)
-                    // for D3D12 Sequential Barriers containment even if the title passed
-                    // `ACCESS_NO_ACCESS` with `SYNC_NONE` or a non-copy sync scope.
-                    if twin.plane.is_some() && before.2 & (SYNC_ALL | SYNC_COPY) == 0 {
-                        before.2 |= SYNC_COPY;
-                        if before.1 == ACCESS_NO_ACCESS {
-                            before.1 = ACCESS_COMMON;
-                        }
+                TwinAction::TwinIn => {
+                    // Depth+stencil twins have a separate `twin.plane` texture
+                    // that `twin_in`'s `own_use(&twin.colour, ...)` does not
+                    // synchronize; emit a targeted UAV barrier before use.
+                    if twin.plane.is_some()
+                        && !self.twin_uavs.iter().any(|t| std::sync::Arc::ptr_eq(t, twin))
+                    {
+                        self.twin_uavs.push(twin.clone());
                     }
-                    self.twins.push((false, copy_arc_ptr, twin.clone(), r.sub));
+                    self.twins.push((true, copy_arc_ptr, twin.clone(), r.sub, after.2));
+                }
+                TwinAction::TwinOut => {
+                    self.twins.push((false, copy_arc_ptr, twin.clone(), r.sub, 0));
                 }
                 TwinAction::UavBarrier => {
                     if !self.twin_uavs.iter().any(|t| std::sync::Arc::ptr_eq(t, twin)) {
@@ -1330,32 +1427,29 @@ impl Read {
         self.kept.push(g);
     }
 
-    /// Inserts a targeted `D3D12_BUFFER_BARRIER` with immediate per-resource
-    /// subsumption.
-    fn keep_buffer(&mut self, raw: *mut core::ffi::c_void, mut g: Global) {
+    /// Inserts a targeted `D3D12_BUFFER_BARRIER` on an Enhanced `Shadow`
+    /// resource at `[SYNC_ALL, SYNC_ALL]` / `[ACCESS_COMMON, ACCESS_COMMON]`,
+    /// preserving single-buffer scope (instead of a GPU-wide global barrier)
+    /// while upholding the global resting invariant:
+    /// - Every resting Enhanced `Shadow` begins and ends at `(SYNC_ALL, ACCESS_COMMON)`
+    ///   across command lists, coalesced batches, and `ExecuteCommandLists` scopes.
+    /// - Every internal copy/RTAS bracket opens `[SYNC_ALL, S]` and closes `[S, SYNC_ALL]`.
+    /// - `ACCESS_COMMON` covers LARP's internal SRV reads (`raw_at` CBVs, `root_srv`
+    ///   VBs/IBs, indirect clamp) and all shader/copy accesses.
+    /// - Duplicate barriers on the same resource merge into one entry via
+    ///   [`merge_buffer_barrier`].
+    fn keep_buffer(&mut self, raw: *mut core::ffi::c_void, g: Global) {
         self.orders_indirect |= g.orders_indirect();
-        let before = g;
-        if g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
-            g.sync[1] |= SYNC_COMPUTE_SHADING;
-        }
-        if g.access[1] & ACCESS_INDIRECT_ARGUMENT != 0 {
-            g.access[1] |= ACCESS_SHADER_RESOURCE;
-        }
-        self.widened += u32::from(g != before);
-        for s in &mut g.sync {
-            if *s & SYNC_ALL != 0 {
-                *s = SYNC_ALL;
-            }
-        }
-        if self.buffers.iter().any(|prev| {
-            prev.resource == raw && Global { sync: prev.sync, access: prev.access }.subsumes(g)
-        }) {
-            return;
-        }
-        self.buffers.retain(|prev| {
-            prev.resource != raw || !g.subsumes(Global { sync: prev.sync, access: prev.access })
-        });
-        self.buffers.push(Buffer { sync: g.sync, access: g.access, resource: raw, offset: 0, size: u64::MAX });
+        merge_buffer_barrier(
+            &mut self.buffers,
+            Buffer {
+                sync: [SYNC_ALL, SYNC_ALL],
+                access: [ACCESS_COMMON, ACCESS_COMMON],
+                resource: raw,
+                offset: 0,
+                size: u64::MAX,
+            },
+        );
     }
 
     /// Test helper: pushes a raw global entry before running `host_access()`.
@@ -1658,6 +1752,29 @@ fn can_peephole_fold_texture(first: &Texture, second: &Texture) -> bool {
         && access_covers(first.access[0], second.access[0])
 }
 
+/// Appends `b` to `buffers`, merging into any existing entry targeting the same
+/// `ID3D12Resource` via sync/access union (with the `CLEAR_UAV` + `ACCESS_COMMON`
+/// -> `SYNC_ALL` spec guard) so one `Barrier()` call never emits duplicate buffer
+/// barriers on the same resource.
+fn merge_buffer_barrier(buffers: &mut Vec<Buffer>, b: Buffer) {
+    if let Some(existing) = buffers.iter_mut().find(|prev| prev.resource == b.resource) {
+        let mut sync0 = union_sync(existing.sync[0], b.sync[0]);
+        let mut sync1 = union_sync(existing.sync[1], b.sync[1]);
+        let acc0 = union_buffer_access(existing.access[0], b.access[0]);
+        let acc1 = union_buffer_access(existing.access[1], b.access[1]);
+        if acc0 == ACCESS_COMMON && (sync0 & SYNC_CLEAR_UNORDERED_ACCESS_VIEW != 0) {
+            sync0 = SYNC_ALL;
+        }
+        if acc1 == ACCESS_COMMON && (sync1 & SYNC_CLEAR_UNORDERED_ACCESS_VIEW != 0) {
+            sync1 = SYNC_ALL;
+        }
+        existing.sync = [sync0, sync1];
+        existing.access = [acc0, acc1];
+    } else {
+        buffers.push(b);
+    }
+}
+
 impl BarrierBatch {
     fn is_empty(&self) -> bool {
         self.globals.is_empty() && self.buffers.is_empty() && self.textures.is_empty()
@@ -1680,22 +1797,7 @@ impl BarrierBatch {
     }
 
     fn push_buffer(&mut self, b: Buffer) {
-        if let Some(existing) = self.buffers.iter_mut().find(|prev| prev.resource == b.resource) {
-            let mut sync0 = union_sync(existing.sync[0], b.sync[0]);
-            let mut sync1 = union_sync(existing.sync[1], b.sync[1]);
-            let acc0 = union_buffer_access(existing.access[0], b.access[0]);
-            let acc1 = union_buffer_access(existing.access[1], b.access[1]);
-            if acc0 == ACCESS_COMMON && (sync0 & SYNC_CLEAR_UNORDERED_ACCESS_VIEW != 0) {
-                sync0 = SYNC_ALL;
-            }
-            if acc1 == ACCESS_COMMON && (sync1 & SYNC_CLEAR_UNORDERED_ACCESS_VIEW != 0) {
-                sync1 = SYNC_ALL;
-            }
-            existing.sync = [sync0, sync1];
-            existing.access = [acc0, acc1];
-        } else {
-            self.buffers.push(b);
-        }
+        merge_buffer_barrier(&mut self.buffers, b);
     }
 }
 
@@ -1929,7 +2031,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             if has_twins || !(read.kept.is_empty() && read.buffers.is_empty() && read.textures.is_empty()) {
                 list.ensure_open();
             }
-            for &(_, copy_arc_ptr, ref twin, sub) in read.twins.iter().filter(|t| !t.0) {
+            for &(_, copy_arc_ptr, ref twin, sub, _) in read.twins.iter().filter(|t| !t.0) {
                 // SAFETY: `copy_arc_ptr` points to the live `Arc<HostTexture>` inside
                 // the title resource for the duration of this call.
                 list.twin_out(unsafe { &*copy_arc_ptr }, twin, sub);
@@ -1982,10 +2084,18 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 #[cfg(feature = "diagnostics")]
                 recorded(list, stats::SITE_TITLE);
             }
-            for &(_, copy_arc_ptr, ref twin, sub) in read.twins.iter().filter(|t| t.0) {
+            for &(_, copy_arc_ptr, ref twin, sub, entry_sync_after) in read.twins.iter().filter(|t| t.0) {
                 // SAFETY: `copy_arc_ptr` points to the live `Arc<HostTexture>` inside
                 // the title resource for the duration of this call.
-                list.twin_in(unsafe { &*copy_arc_ptr }, twin, sub);
+                let depth = unsafe { &*copy_arc_ptr };
+                let _ = list.twin_in(depth, twin, sub);
+                // Close `depth.texture`'s `SYNC_COPY` read from `twin_in` while
+                // preserving `entry_sync_after` on `SyncBefore` (Sequential
+                // Barriers containment with the entry barrier) and stepping
+                // `SyncAfter` down to `SYNC_COPY` (contained by every exit
+                // `TwinOut` / `UavBarrier`).
+                let close = depth_twin_in_close(depth.texture.as_raw(), sub, entry_sync_after);
+                record(&list.list7, &[], &[], &[close]);
             }
         }
         // (The list holds the textures and buffers from here.)
@@ -2013,20 +2123,18 @@ enum TwinAction {
     UavBarrier,
 }
 
-fn classify_twin_barrier(from: u32, to: u32, sync: [u32; 2]) -> TwinAction {
-    if to == LAYOUT_UNORDERED_ACCESS && !matches!(from, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+fn classify_twin_barrier(from: u32, to: u32, _sync: [u32; 2]) -> TwinAction {
+    let from_uav = is_uav_layout(from);
+    let to_uav = is_uav_layout(to);
+    if to_uav && !from_uav && from != LAYOUT_UNDEFINED {
         TwinAction::TwinIn
-    } else if from == LAYOUT_UNORDERED_ACCESS && !matches!(to, LAYOUT_UNORDERED_ACCESS | LAYOUT_UNDEFINED) {
+    } else if from_uav && !to_uav && to != LAYOUT_UNDEFINED {
         TwinAction::TwinOut
-    } else if from == LAYOUT_UNDEFINED && to == LAYOUT_UNORDERED_ACCESS {
-        // Persistent `twin.colour` may still have in-flight compute writes from
-        // an earlier pass even when the title passes `sync[0] == SYNC_NONE` for
-        // an `UNDEFINED -> UAV` depth transition; always emit a targeted UAV barrier.
-        TwinAction::UavBarrier
-    } else if (from == LAYOUT_UNORDERED_ACCESS || to == LAYOUT_UNORDERED_ACCESS)
-        && sync[0] != SYNC_NONE
-        && sync[1] != SYNC_NONE
-    {
+    } else if from_uav || to_uav {
+        // Any remaining transition touching UAV (UAV->UAV, UNDEFINED->UAV,
+        // UAV->UNDEFINED, including DIRECT/COMPUTE queue variants and even when
+        // title sync carries `SYNC_NONE`) emits a targeted legacy UAV barrier on
+        // the persistent colour/plane twin so compute writes cannot race.
         TwinAction::UavBarrier
     } else {
         TwinAction::None
@@ -2095,6 +2203,39 @@ pub(crate) fn title_transitions(list: &HostList, entries: &[(usize, u32, u32, u3
 /// title texture is driven by enhanced barriers alone.
 pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u32, before: u32, after: u32) {
     title_transitions(list, &[(resource, subresource, before, after)]);
+}
+
+/// Auto-exposure compute shader hashes requiring explicit host barriers before
+/// dispatch (upstream #1156, unconditional on all adapters).
+const EXPOSURE_SUMS: &str = "214cae4f6e1ef745";
+const EXPOSURE_METERS: &str = "e622b718b6d9b057";
+const EXPOSURE_FLUSH: Global = Global {
+    sync: [SYNC_ALL, SYNC_COMPUTE_SHADING],
+    access: [ACCESS_COMMON, ACCESS_COMMON],
+};
+const EXPOSURE_WAIT: Global = Global {
+    sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
+    access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
+};
+
+fn exposure_barriers_for(hash: &str) -> &'static [Global] {
+    match hash {
+        EXPOSURE_SUMS => &[EXPOSURE_FLUSH, EXPOSURE_WAIT],
+        EXPOSURE_METERS => &[EXPOSURE_FLUSH],
+        _ => &[],
+    }
+}
+
+/// Emits unconditional auto-exposure barriers before dispatching the known
+/// histogram/metering compute shaders (`EXPOSURE_SUMS` / `EXPOSURE_METERS`).
+pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
+    let barriers = exposure_barriers_for(hash);
+    if barriers.is_empty() {
+        return;
+    }
+    list.ensure_open();
+    list.noted_barrier();
+    record(&list.list7, barriers, &[], &[]);
 }
 
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
@@ -2808,44 +2949,245 @@ mod tests {
             classify_twin_barrier(LAYOUT_SHADER_RESOURCE, LAYOUT_DEPTH_STENCIL_WRITE, [SYNC_PIXEL_SHADING, SYNC_DEPTH_STENCIL]),
             TwinAction::None,
         );
-        // Entering / leaving UAV from/to a defined non-UAV layout -> twin copy handles ordering.
-        assert_eq!(
-            classify_twin_barrier(LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_UNORDERED_ACCESS, [SYNC_DEPTH_STENCIL, SYNC_COMPUTE_SHADING]),
-            TwinAction::TwinIn,
-        );
-        assert_eq!(
-            classify_twin_barrier(LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE, [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING]),
-            TwinAction::TwinOut,
-        );
-        // UAV -> UAV (or UNDEFINED <-> UAV) -> targeted UAV barrier on twin, not global flush.
-        assert_eq!(
-            classify_twin_barrier(LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS, [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING]),
-            TwinAction::UavBarrier,
-        );
-        assert_eq!(
-            classify_twin_barrier(LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, [SYNC_ALL, SYNC_COMPUTE_SHADING]),
-            TwinAction::UavBarrier,
-        );
-        // Even with `SYNC_NONE` before, `UNDEFINED -> UAV` must emit a UAV barrier
-        // on persistent `twin.colour` so prior compute writes cannot race.
-        assert_eq!(
-            classify_twin_barrier(LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, [SYNC_NONE, SYNC_COMPUTE_SHADING]),
-            TwinAction::UavBarrier,
-        );
-        assert_eq!(
-            classify_twin_barrier(LAYOUT_UNORDERED_ACCESS, LAYOUT_UNORDERED_ACCESS, [SYNC_NONE, SYNC_COMPUTE_SHADING]),
-            TwinAction::None,
-        );
+        // Entering / leaving UAV (generic, DIRECT_QUEUE, COMPUTE_QUEUE) from/to a defined non-UAV layout.
+        for uav in [
+            LAYOUT_UNORDERED_ACCESS,
+            LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS,
+            LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS,
+        ] {
+            assert_eq!(
+                classify_twin_barrier(LAYOUT_DEPTH_STENCIL_WRITE, uav, [SYNC_DEPTH_STENCIL, SYNC_COMPUTE_SHADING]),
+                TwinAction::TwinIn,
+            );
+            assert_eq!(
+                classify_twin_barrier(uav, LAYOUT_SHADER_RESOURCE, [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING]),
+                TwinAction::TwinOut,
+            );
+            // Any UAV<->UAV, UNDEFINED->UAV, or UAV->UNDEFINED (even with SYNC_NONE) emits UavBarrier.
+            assert_eq!(
+                classify_twin_barrier(uav, uav, [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING]),
+                TwinAction::UavBarrier,
+            );
+            assert_eq!(
+                classify_twin_barrier(uav, uav, [SYNC_NONE, SYNC_COMPUTE_SHADING]),
+                TwinAction::UavBarrier,
+            );
+            assert_eq!(
+                classify_twin_barrier(LAYOUT_UNDEFINED, uav, [SYNC_ALL, SYNC_COMPUTE_SHADING]),
+                TwinAction::UavBarrier,
+            );
+            assert_eq!(
+                classify_twin_barrier(LAYOUT_UNDEFINED, uav, [SYNC_NONE, SYNC_COMPUTE_SHADING]),
+                TwinAction::UavBarrier,
+            );
+            assert_eq!(
+                classify_twin_barrier(uav, LAYOUT_UNDEFINED, [SYNC_COMPUTE_SHADING, SYNC_NONE]),
+                TwinAction::UavBarrier,
+            );
+            // `side()` maps all three UAV variants of a depth-unordered texture to LAYOUT_COMMON.
+            assert_eq!(
+                side(uav, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, true, true),
+                (LAYOUT_COMMON, ACCESS_COMMON, SYNC_COMPUTE_SHADING | SYNC_COPY),
+            );
+        }
+        // `ensure_copy_scope` guarantees SYNC_COPY + non-NO_ACCESS without illegal CLEAR_UAV + COMMON.
+        let mut none_side = (LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_NONE);
+        ensure_copy_scope(&mut none_side);
+        assert_eq!(none_side, (LAYOUT_COMMON, ACCESS_COMMON, SYNC_COPY));
+
+        let mut compute_no_acc = (LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_COMPUTE_SHADING);
+        ensure_copy_scope(&mut compute_no_acc);
+        assert_eq!(compute_no_acc, (LAYOUT_COMMON, ACCESS_COMMON, SYNC_COMPUTE_SHADING | SYNC_COPY));
+
+        let mut clear_no_acc = (LAYOUT_COMMON, ACCESS_NO_ACCESS, SYNC_CLEAR_UNORDERED_ACCESS_VIEW);
+        ensure_copy_scope(&mut clear_no_acc);
+        assert_eq!(clear_no_acc, (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL));
     }
 
     #[test]
     fn widen_srv_for_copy_decision_and_freeze() {
-        assert!(!widen_srv_for_copy_from(false, true));
-        assert!(widen_srv_for_copy_from(true, true));
-        assert!(widen_srv_for_copy_from(false, false));
-        assert!(widen_srv_for_copy_from(true, false));
-        // Repeated calls are frozen to one consistent value for the process.
-        assert_eq!(widen_srv_for_copy(), widen_srv_for_copy());
+        assert!(widen_srv_for_copy());
+        assert_eq!(made_in(LAYOUT_SHADER_RESOURCE, false), LAYOUT_GENERIC_READ);
+        assert_eq!(
+            side(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_PIXEL_SHADING, false, widen_srv_for_copy()),
+            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_PIXEL_SHADING | SYNC_COPY),
+        );
+        assert_eq!(
+            side(LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false, widen_srv_for_copy()),
+            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_COMPUTE_SHADING | SYNC_COPY),
+        );
+        assert_eq!(
+            side(LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_ALL_SHADING, false, widen_srv_for_copy()),
+            (LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_ALL_SHADING | SYNC_COPY),
+        );
+    }
+
+    #[test]
+    fn exposure_barriers_for_matches_known_programs_only() {
+        assert_eq!(exposure_barriers_for(EXPOSURE_SUMS), &[EXPOSURE_FLUSH, EXPOSURE_WAIT]);
+        assert_eq!(exposure_barriers_for(EXPOSURE_METERS), &[EXPOSURE_FLUSH]);
+        assert!(exposure_barriers_for("0000000000000000").is_empty());
+        assert!(exposure_barriers_for("").is_empty());
+    }
+
+    #[test]
+    fn keep_buffer_emits_resting_sync_all_common_and_merges_same_resource_in_place() {
+        let buf_a = 0x1000usize as *mut core::ffi::c_void;
+        let buf_b = 0x2000usize as *mut core::ffi::c_void;
+
+        // Every targeted Enhanced Shadow GROUP_BUFFER barrier emits resting
+        // `[SYNC_ALL, SYNC_ALL]` / `[ACCESS_COMMON, ACCESS_COMMON]` (covering
+        // CBV/VB/IB/Indirect/SRV/UAV/Copy and satisfying Sequential Barriers
+        // containment across command lists, coalesced batches, and ECL scopes),
+        // while keeping single-buffer scope and tracking `orders_indirect`.
+        let mut r = Read::default();
+        r.keep_buffer(
+            buf_a,
+            Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_INDEX_INPUT],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDEX_BUFFER],
+            },
+        );
+        assert_eq!(r.buffers.len(), 1);
+        assert_eq!(r.buffers[0].resource, buf_a);
+        assert_eq!(r.buffers[0].sync, [SYNC_ALL, SYNC_ALL]);
+        assert_eq!(r.buffers[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
+        assert!(!r.orders_indirect);
+
+        // Indirect ordering flag is still tracked accurately.
+        r.keep_buffer(
+            buf_a,
+            Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+            },
+        );
+        assert!(r.orders_indirect);
+        // Same resource merges into ONE barrier instead of duplicating.
+        assert_eq!(r.buffers.len(), 1);
+        assert_eq!(r.buffers[0].sync, [SYNC_ALL, SYNC_ALL]);
+        assert_eq!(r.buffers[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
+
+        // Distinct resources keep separate targeted buffer barriers.
+        r.keep_buffer(
+            buf_b,
+            Global {
+                sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS],
+            },
+        );
+        assert_eq!(r.buffers.len(), 2);
+        assert_eq!(r.buffers[1].resource, buf_b);
+        assert_eq!(r.buffers[1].sync, [SYNC_ALL, SYNC_ALL]);
+        assert_eq!(r.buffers[1].access, [ACCESS_COMMON, ACCESS_COMMON]);
+    }
+
+    #[test]
+    fn keep_buffer_resting_invariant_contains_all_paired_brackets_and_coalescing() {
+        let buf_a = 0x1000usize as *mut core::ffi::c_void;
+        let mut r_group = Read::default();
+        r_group.keep_buffer(
+            buf_a,
+            Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_INDEX_INPUT],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDEX_BUFFER],
+            },
+        );
+        let title_b = r_group.buffers[0];
+        let copy_open = Buffer {
+            sync: [SYNC_ALL, SYNC_COPY],
+            access: [ACCESS_COMMON, ACCESS_COPY_SOURCE],
+            resource: buf_a,
+            offset: 0,
+            size: u64::MAX,
+        };
+        let copy_close = Buffer {
+            sync: [SYNC_COPY, SYNC_ALL],
+            access: [ACCESS_COPY_SOURCE, ACCESS_COMMON],
+            resource: buf_a,
+            offset: 0,
+            size: u64::MAX,
+        };
+        let rt_sync = SYNC_COMPUTE_SHADING | SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
+        let rt_open = Buffer {
+            sync: [SYNC_ALL, rt_sync],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+            resource: buf_a,
+            offset: 0,
+            size: u64::MAX,
+        };
+        let rt_close = Buffer {
+            sync: [rt_sync, SYNC_ALL],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+            resource: buf_a,
+            offset: 0,
+            size: u64::MAX,
+        };
+        // Every adjacent transition satisfies Sequential Barriers containment:
+        // title -> copy_open -> copy_close -> title -> rt_open -> rt_close -> title.
+        for [prev, next] in [
+            [title_b, copy_open],
+            [copy_open, copy_close],
+            [copy_close, title_b],
+            [title_b, rt_open],
+            [rt_open, rt_close],
+            [rt_close, title_b],
+            [title_b, title_b],
+        ] {
+            assert!(
+                sync_covers(next.sync[0], prev.sync[1]),
+                "containment violated: prev.sync[1]={:#x} not covered by next.sync[0]={:#x}",
+                prev.sync[1],
+                next.sync[0]
+            );
+            assert!(
+                access_covers(next.access[0], prev.access[1]),
+                "access containment violated: prev.access[1]={:#x} not covered by next.access[0]={:#x}",
+                prev.access[1],
+                next.access[0]
+            );
+        }
+        // Coalescing two `title_b` barriers preserves resting `(SYNC_ALL, ACCESS_COMMON)`.
+        let mut cb = CoalescedBarriers::default();
+        cb.push_group(&[], &[title_b], &[]);
+        cb.push_group(&[], &[title_b], &[]);
+        assert_eq!(cb.batches.len(), 1);
+        assert_eq!(cb.batches[0].buffers, vec![title_b]);
+    }
+
+    #[test]
+    fn depth_twin_paired_sequences_preserve_sequential_barrier_containment() {
+        let dummy = 0x4000usize as *mut core::ffi::c_void;
+
+        // 1. Ordinary compute UAV paired sequence:
+        //    Enter [DSW -> UAV] -> twin_in -> Close -> twin_out -> Exit [UAV -> SRV].
+        let mut enter_b = side(LAYOUT_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE, SYNC_DEPTH_STENCIL, true, true);
+        let mut enter_a = side(LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, true, true);
+        adjust_depth_twin_sides(TwinAction::TwinIn, false, true, &mut enter_b, &mut enter_a);
+        let close = depth_twin_in_close(dummy, WHOLE, enter_a.2);
+        assert!(sync_covers(close.sync[0], enter_a.2), "Close.SyncBefore must contain Enter.SyncAfter");
+        assert_eq!(close.sync, [SYNC_COMPUTE_SHADING | SYNC_COPY, SYNC_COPY]);
+
+        let mut exit_b = side(LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, true, true);
+        let mut exit_a = side(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_PIXEL_SHADING, true, true);
+        adjust_depth_twin_sides(TwinAction::TwinOut, true, false, &mut exit_b, &mut exit_a);
+        assert!(sync_covers(exit_b.2, close.sync[1]), "Exit.SyncBefore must contain Close.SyncAfter");
+
+        // 2. Enter -> twin_in -> Close -> UAV -> UNDEFINED (title passed SYNC_NONE / NO_ACCESS).
+        let mut disc_b = side(LAYOUT_UNORDERED_ACCESS, ACCESS_NO_ACCESS, SYNC_NONE, true, true);
+        let mut disc_a = side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, true, true);
+        adjust_depth_twin_sides(TwinAction::UavBarrier, true, false, &mut disc_b, &mut disc_a);
+        assert!(sync_covers(disc_b.2, close.sync[1]), "UAV->UNDEFINED SyncBefore must contain Close.SyncAfter");
+        assert_eq!(disc_b, (LAYOUT_COMMON, ACCESS_COMMON, SYNC_COPY));
+        assert_eq!(disc_a, (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE));
+
+        // 3. Enter -> twin_in -> Close -> UAV -> UAV ([COMPUTE, COMPUTE]) -> UAV -> UNDEFINED ([NONE, NONE]).
+        let mut mid_b = side(LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, true, true);
+        let mut mid_a = side(LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, true, true);
+        adjust_depth_twin_sides(TwinAction::UavBarrier, true, true, &mut mid_b, &mut mid_a);
+        assert!(sync_covers(mid_b.2, close.sync[1]));
+        assert_eq!(mid_a, (LAYOUT_COMMON, ACCESS_COMMON, SYNC_COPY));
+        assert!(sync_covers(disc_b.2, mid_a.2));
     }
 
     #[test]
@@ -3136,7 +3478,24 @@ mod tests {
                 while fence.GetCompletedValue() < fence_val {
                     std::thread::yield_now();
                 }
-                host.device.GetDeviceRemovedReason().unwrap();
+                if let Err(e) = host.device.GetDeviceRemovedReason() {
+                    if let Some(q) = &info_queue {
+                        let count = q.GetNumStoredMessagesAllowedByRetrievalFilter();
+                        for i in 0..count {
+                            let mut len = 0usize;
+                            let _ = q.GetMessage(i, None, &mut len);
+                            if len > 0 {
+                                let mut buf = vec![0u8; len];
+                                if q.GetMessage(i, Some(buf.as_mut_ptr().cast()), &mut len).is_ok() {
+                                    let msg = &*(buf.as_ptr().cast::<D3D12_MESSAGE>());
+                                    let text = std::ffi::CStr::from_ptr(msg.pDescription.cast()).to_string_lossy();
+                                    eprintln!("D3D12 [{:?} id={}] {text}", msg.Severity, msg.ID.0);
+                                }
+                            }
+                        }
+                    }
+                    panic!("Device removed in '{label}': {e:?}");
+                }
             };
 
             let mut check_tex_layouts = |prefix: &str, tex_fn: &dyn Fn(u32) -> ID3D12Resource, layouts: &[u32], access: u32| {
@@ -3273,6 +3632,159 @@ mod tests {
                 record(l7, &[], &[], &[back]);
                 record(l7, &[], &[], &[follow]);
             });
+            check_case("exposure_barriers_for global barriers validate on D3D12", &mut |_, l7| {
+                record(l7, exposure_barriers_for(EXPOSURE_SUMS), &[], &[]);
+                record(l7, exposure_barriers_for(EXPOSURE_METERS), &[], &[]);
+            });
+            let twin_depth_a = make_tex(
+                DXGI_FORMAT_R32_TYPELESS,
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+            );
+            let twin_depth_b = make_tex(
+                DXGI_FORMAT_R32_TYPELESS,
+                D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE,
+            );
+            let twin_colour = make_tex(
+                DXGI_FORMAT_R32_FLOAT,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                D3D12_BARRIER_LAYOUT_COMMON,
+            );
+            check_case("depth twin_in paired compute-UAV & UAV->UNDEFINED containment on D3D12", &mut |l, l7| {
+                // Full ordinary compute-UAV paired sequence matching real LARP depth+twin:
+                // typeless D32 depth texture (SRV + DSV, no DENY_SHADER_RESOURCE) + R32_FLOAT colour twin.
+                // Enter [DSW -> UAV] -> CopyResource (twin_in) -> Close -> CopyResource (twin_out) -> Exit [UAV -> SRV].
+                let dtex = &twin_depth_a;
+                let twin_tex = &twin_colour;
+                let mut enter_b =
+                    side(LAYOUT_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE, SYNC_DEPTH_STENCIL, true, true);
+                let mut enter_a =
+                    side(LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, true, true);
+                adjust_depth_twin_sides(TwinAction::TwinIn, false, true, &mut enter_b, &mut enter_a);
+                let enter = Texture {
+                    sync: [enter_b.2, enter_a.2],
+                    access: [enter_b.1, enter_a.1],
+                    layout: [enter_b.0, enter_a.0],
+                    resource: dtex.as_raw(),
+                    sub: WHOLE,
+                    flags: 0,
+                };
+                let close = depth_twin_in_close(dtex.as_raw(), WHOLE, enter_a.2);
+                let twin_to_dest = Texture {
+                    sync: [SYNC_ALL, SYNC_COPY],
+                    access: [ACCESS_COMMON, ACCESS_COPY_DEST],
+                    layout: [LAYOUT_COMMON, LAYOUT_COPY_DEST],
+                    resource: twin_tex.as_raw(),
+                    sub: WHOLE,
+                    flags: 0,
+                };
+                let twin_to_src = Texture {
+                    sync: [SYNC_COPY, SYNC_COPY],
+                    access: [ACCESS_COPY_DEST, ACCESS_COPY_SOURCE],
+                    layout: [LAYOUT_COPY_DEST, LAYOUT_COPY_SOURCE],
+                    resource: twin_tex.as_raw(),
+                    sub: WHOLE,
+                    flags: 0,
+                };
+                let twin_to_common = Texture {
+                    sync: [SYNC_COPY, SYNC_ALL],
+                    access: [ACCESS_COPY_SOURCE, ACCESS_COMMON],
+                    layout: [LAYOUT_COPY_SOURCE, LAYOUT_COMMON],
+                    resource: twin_tex.as_raw(),
+                    sub: WHOLE,
+                    flags: 0,
+                };
+                let mut exit_b =
+                    side(LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, true, true);
+                let mut exit_a = side(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_PIXEL_SHADING, true, true);
+                adjust_depth_twin_sides(TwinAction::TwinOut, true, false, &mut exit_b, &mut exit_a);
+                let exit = Texture {
+                    sync: [exit_b.2, exit_a.2],
+                    access: [exit_b.1, exit_a.1],
+                    layout: [exit_b.0, exit_a.0],
+                    resource: dtex.as_raw(),
+                    sub: WHOLE,
+                    flags: 0,
+                };
+                record(l7, &[], &[], &[enter, twin_to_dest]);
+                l.CopyResource(twin_tex, dtex);
+                record(l7, &[], &[], &[close, twin_to_src]);
+                l.CopyResource(dtex, twin_tex);
+                record(l7, &[], &[], &[exit, twin_to_common]);
+
+                // Enter -> twin_in -> Close -> UAV->UNDEFINED (SYNC_NONE) containment.
+                let dtex2 = &twin_depth_b;
+                let mut enter2_b =
+                    side(LAYOUT_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE, SYNC_DEPTH_STENCIL, true, true);
+                let mut enter2_a =
+                    side(LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, true, true);
+                adjust_depth_twin_sides(TwinAction::TwinIn, false, true, &mut enter2_b, &mut enter2_a);
+                let enter2 = Texture {
+                    sync: [enter2_b.2, enter2_a.2],
+                    access: [enter2_b.1, enter2_a.1],
+                    layout: [enter2_b.0, enter2_a.0],
+                    resource: dtex2.as_raw(),
+                    sub: WHOLE,
+                    flags: 0,
+                };
+                let close2 = depth_twin_in_close(dtex2.as_raw(), WHOLE, enter2_a.2);
+                let mut disc_b = side(LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS, ACCESS_NO_ACCESS, SYNC_NONE, true, true);
+                let mut disc_a = side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, true, true);
+                adjust_depth_twin_sides(TwinAction::UavBarrier, true, false, &mut disc_b, &mut disc_a);
+                let discard = Texture {
+                    sync: [disc_b.2, disc_a.2],
+                    access: [disc_b.1, disc_a.1],
+                    layout: [disc_b.0, disc_a.0],
+                    resource: dtex2.as_raw(),
+                    sub: WHOLE,
+                    flags: 0,
+                };
+                let twin_dest2 = Texture {
+                    sync: [SYNC_ALL, SYNC_COPY],
+                    access: [ACCESS_COMMON, ACCESS_COPY_DEST],
+                    layout: [LAYOUT_COMMON, LAYOUT_COPY_DEST],
+                    resource: twin_tex.as_raw(),
+                    sub: WHOLE,
+                    flags: 0,
+                };
+                record(l7, &[], &[], &[enter2, twin_dest2]);
+                l.CopyResource(twin_tex, dtex2);
+                record(l7, &[], &[], &[close2]);
+                record(l7, &[], &[], &[discard]);
+            });
+            check_case("keep_buffer resting SYNC_ALL/COMMON paired with copy & RTAS brackets on D3D12", &mut |l, l7| {
+                let mut r_in = Read::default();
+                r_in.keep_buffer(
+                    enh_buf.as_raw(),
+                    Global {
+                        sync: [SYNC_COMPUTE_SHADING, SYNC_INDEX_INPUT],
+                        access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDEX_BUFFER],
+                    },
+                );
+                assert_eq!(r_in.buffers[0].sync, [SYNC_ALL, SYNC_ALL]);
+                assert_eq!(r_in.buffers[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
+                // Resting GROUP_BUFFER -> copy open -> CopyBufferRegion -> copy close -> resting GROUP_BUFFER.
+                let copy_open = Buffer::whole(&enh_buf, [SYNC_ALL, SYNC_COPY], [ACCESS_COMMON, ACCESS_COPY_DEST]);
+                let copy_close = Buffer::whole(&enh_buf, [SYNC_COPY, SYNC_ALL], [ACCESS_COPY_DEST, ACCESS_COMMON]);
+                let rt_sync = SYNC_COMPUTE_SHADING | SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
+                let rt_open = Buffer::whole(&enh_buf, [SYNC_ALL, rt_sync], [ACCESS_COMMON, ACCESS_COMMON]);
+                let rt_close = Buffer::whole(&enh_buf, [rt_sync, SYNC_ALL], [ACCESS_COMMON, ACCESS_COMMON]);
+                record(l7, &[], &r_in.buffers, &[]);
+                record(l7, &[], &[copy_open], &[]);
+                l.CopyBufferRegion(&enh_buf, 0, &legacy_buf, 0, 256);
+                record(l7, &[], &[copy_close], &[]);
+                record(l7, &[], &r_in.buffers, &[]);
+                record(l7, &[], &[rt_open], &[]);
+                record(l7, &[], &[rt_close], &[]);
+                record(l7, &[], &r_in.buffers, &[]);
+
+                // Coalesced resting GROUP_BUFFER barriers remain valid across coalesced batches.
+                let mut cb = CoalescedBarriers::default();
+                cb.push_group(&[], &r_in.buffers, &[]);
+                cb.push_group(&[], &r_in.buffers, &[]);
+                cb.record_into(l7);
+            });
 
             // 5. Buffer barriers (enhanced + legacy COMMON).
             check_case("buf CopyBefore+Copy+CopyBetween+CopyAfter", &mut |l, l7| {
@@ -3291,11 +3803,19 @@ mod tests {
                         Buffer::whole(&legacy_buf, [SYNC_COPY, SYNC_ALL], [ACCESS_COPY_SOURCE, ACCESS_COMMON]),
                     ],
                 );
+                record_buffers_7(
+                    l7,
+                    &[Buffer::whole(&enh_buf, [SYNC_COPY, SYNC_ALL], [ACCESS_COPY_SOURCE, ACCESS_COMMON])],
+                );
             });
-            check_case("buf readbacks All/Common->CopySource", &mut |_, l7| {
+            check_case("buf readbacks All/Common->CopySource->All/Common", &mut |_, l7| {
                 record_buffers_7(
                     l7,
                     &[Buffer::whole(&enh_buf, [SYNC_ALL, SYNC_COPY], [ACCESS_COMMON, ACCESS_COPY_SOURCE])],
+                );
+                record_buffers_7(
+                    l7,
+                    &[Buffer::whole(&enh_buf, [SYNC_COPY, SYNC_ALL], [ACCESS_COPY_SOURCE, ACCESS_COMMON])],
                 );
             });
             check_case("buf rt before/mid/after Enhanced barriers", &mut |_, l7| {
@@ -3330,25 +3850,6 @@ mod tests {
                         &[Buffer::whole(&enh_buf, [SYNC_ALL, sync_after], [ACCESS_COMMON, access_after])],
                     );
                 }
-            });
-            check_case("GROUP_BUFFER narrowed Enhanced buffer barrier + sequential containment", &mut |_, l7| {
-                // Verify narrow `D3D12_BUFFER_BARRIER` works both standalone and immediately
-                // after a `SYNC_ALL` buffer/global barrier in the same ECL scope.
-                record_global_7(l7, [SYNC_COPY, SYNC_ALL], [ACCESS_COPY_DEST, ACCESS_COMMON]);
-                let b0 = Buffer::whole(&enh_buf, [SYNC_COPY, SYNC_ALL], [ACCESS_COPY_DEST, ACCESS_COMMON]);
-                let b1 = Buffer::whole(
-                    &enh_buf,
-                    [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
-                    [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
-                );
-                let b2 = Buffer::whole(
-                    &enh_buf,
-                    [SYNC_ALL_SHADING, SYNC_COPY],
-                    [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE],
-                );
-                record(l7, &[], &[b0], &[]);
-                record(l7, &[], &[b1], &[]);
-                record(l7, &[], &[b2], &[]);
             });
             check_case("CoalescedBarriers peephole fold RT->SRV->COPY_SOURCE", &mut |_, l7| {
                 let rt = mk_rt_uav(LAYOUT_RENDER_TARGET);
@@ -3401,6 +3902,44 @@ mod tests {
                 cb.record_into(l7);
             });
             drop(check_case);
+
+            // 5c. True cross-list Enhanced buffer containment across two command
+            // lists submitted in a single `ExecuteCommandLists` batch: list A
+            // runs a symmetric copy bracket ending in `SYNC_ALL`, list B runs a
+            // resting `GROUP_BUFFER` barrier beginning in `SYNC_ALL`.
+            {
+                let label = "GROUP_BUFFER resting Enhanced buffer barrier across two lists in one ECL";
+                let alloc_b: ID3D12CommandAllocator =
+                    host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                alloc.Reset().unwrap();
+                let list_a: ID3D12GraphicsCommandList =
+                    host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+                let list_b: ID3D12GraphicsCommandList =
+                    host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc_b, None).unwrap();
+                let l7_a: ID3D12GraphicsCommandList7 = list_a.cast().unwrap();
+                let l7_b: ID3D12GraphicsCommandList7 = list_b.cast().unwrap();
+                let open_copy = Buffer::whole(&enh_buf, [SYNC_ALL, SYNC_COPY], [ACCESS_COMMON, ACCESS_COPY_DEST]);
+                let close_copy = Buffer::whole(&enh_buf, [SYNC_COPY, SYNC_ALL], [ACCESS_COPY_DEST, ACCESS_COMMON]);
+                let resting = Buffer::whole(&enh_buf, [SYNC_ALL, SYNC_ALL], [ACCESS_COMMON, ACCESS_COMMON]);
+                record(&l7_a, &[], &[open_copy], &[]);
+                record(&l7_a, &[], &[close_copy], &[]);
+                record(&l7_b, &[], &[resting], &[]);
+                if let Err(e) = list_a.Close().and_then(|()| list_b.Close()) {
+                    failures.push(format!("REJECTED '{label}': {e:?}"));
+                } else {
+                    let cmd_a: ID3D12CommandList = list_a.cast().unwrap();
+                    let cmd_b: ID3D12CommandList = list_b.cast().unwrap();
+                    queue.ExecuteCommandLists(&[Some(cmd_a), Some(cmd_b)]);
+                    fence_val += 1;
+                    queue.Signal(&fence, fence_val).unwrap();
+                    while fence.GetCompletedValue() < fence_val {
+                        std::thread::yield_now();
+                    }
+                    if let Err(e) = host.device.GetDeviceRemovedReason() {
+                        panic!("Device removed in '{label}': {e:?}");
+                    }
+                }
+            }
 
             // 6. Compute-queue layouts on a real D3D12_COMMAND_LIST_TYPE_COMPUTE queue/list.
             {
