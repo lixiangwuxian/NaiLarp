@@ -5,8 +5,7 @@
 //! for the build is `larp_game::hooks::HeapEvents`. What the feed does
 //! with a range is its own.
 
-use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
@@ -467,6 +466,118 @@ mod tests {
         assert!(!unsafe { super::map_holds_in(3, ptr, STRIDE, inserted[0]) });
         assert!(!unsafe { super::map_holds_in(GROUPS, 0, STRIDE, inserted[0]) });
     }
+
+    #[test]
+    fn coalesce_ranges_merges_adjacent_overlapping_and_unsorted_spans() {
+        let mut empty: Vec<(usize, usize)> = Vec::new();
+        super::coalesce_ranges(&mut empty);
+        assert!(empty.is_empty());
+
+        let mut single = vec![(0x100, 0x200)];
+        super::coalesce_ranges(&mut single);
+        assert_eq!(single, vec![(0x100, 0x200)]);
+
+        let mut spans = vec![
+            (0x400, 0x500),
+            (0x100, 0x180),
+            (0x200, 0x300),
+            (0x180, 0x220), // adjacent to [0x100, 0x180) and overlaps [0x200, 0x300)
+            (0x120, 0x140), // strictly nested
+            (0x500, 0x600), // adjacent to [0x400, 0x500)
+        ];
+        super::coalesce_ranges(&mut spans);
+        assert_eq!(spans, vec![(0x100, 0x300), (0x400, 0x600)]);
+    }
+
+    #[test]
+    fn cached_pool_fast_div_matches_exact_division() {
+        for stride in [1u32, 2, 3, 4, 5, 7, 16, 24, 48, 64, 96, 128, 192, 255, 256, 312, 1000, 4096, u32::MAX] {
+            let pool = super::CachedPool::from_parts(0x1000, stride, 0x2000);
+            let s = stride as usize;
+            let samples = [
+                0usize,
+                1,
+                s.saturating_sub(1),
+                s,
+                s.saturating_add(1),
+                s.saturating_mul(17).saturating_sub(1),
+                s.saturating_mul(17),
+                s.saturating_mul(17).saturating_add(1),
+                0x00FF_FFFF,
+                u32::MAX as usize - 1,
+                u32::MAX as usize,
+                (u32::MAX as usize).saturating_add(s),
+            ];
+            for diff in samples {
+                assert_eq!(
+                    pool.div_stride(diff),
+                    diff / s,
+                    "fast div mismatch for diff={diff:#x}, stride={stride}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn freed_set_handles_inline_and_overflow_entries() {
+        let mut set = super::FreedSet::new();
+        for i in 1..=48usize {
+            set.push(i * 0x1000);
+        }
+        set.finish_inserts();
+        for i in 1..=48usize {
+            assert!(set.contains(i * 0x1000));
+        }
+        assert!(!set.contains(0));
+        assert!(!set.contains(49 * 0x1000));
+    }
+
+    #[test]
+    fn setters_done_handles_overflow_beyond_32_slots_and_zero_material() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        };
+
+        let _guard = SETTING_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guards = Vec::new();
+        // Fill all 32 lock-free slots plus 4 overflow entries + material 0.
+        for i in 0..36usize {
+            guards.push(super::Setting::new(0x1000_0000 + i * 0x10));
+        }
+        let zero_guard = super::Setting::new(0);
+        assert!(super::OVERFLOW_COUNT.load(Ordering::Acquire) >= 5);
+
+        // Unmatched material returns immediately without waiting even during overflow.
+        super::setters_done_with(0x9999_0000, || {
+            panic!("unmatched material must not wait during overflow");
+        });
+
+        // Overflow material waits until its guard drops.
+        let overflow_mat = 0x1000_0000 + 35 * 0x10;
+        let done = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let b_done = Arc::clone(&done);
+        let binder = std::thread::spawn(move || {
+            super::setters_done_with(overflow_mat, move || {
+                tx.send(()).unwrap();
+            });
+            b_done.store(true, Ordering::Release);
+        });
+
+        rx.recv().expect("overflow material must enter wait path");
+        assert!(!done.load(Ordering::Acquire));
+        drop(guards.pop()); // drops `overflow_mat`
+        binder.join().unwrap();
+        assert!(done.load(Ordering::Acquire));
+
+        drop(zero_guard);
+        drop(guards);
+        assert_eq!(super::SETTING.load(Ordering::SeqCst), 0);
+        assert_eq!(super::OVERFLOW_COUNT.load(Ordering::SeqCst), 0);
+        assert_eq!(super::WAITERS.load(Ordering::SeqCst), 0);
+    }
 }
 
 /// The detours' own state: how far each frame heap's write-back job went
@@ -749,10 +860,60 @@ struct Held {
     left: Option<(usize, usize, u32)>,
 }
 
-/// Per context (its page state's address): the page it kept at its last
-/// keep-enqueue of the graphics queue, its cursor there, and the page's
-/// lifetime generation at that kick.
-static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize, u32)>> = Mutex::new(BTreeMap::new());
+/// Sharded per-context table (by context page-state address): the page it kept
+/// at its last keep-enqueue of the graphics queue, its cursor there, and the
+/// page's lifetime generation at that kick.
+const LAST_KEPT_SHARDS: usize = 16;
+static LAST_KEPT: [Mutex<Vec<(usize, (usize, usize, u32))>>; LAST_KEPT_SHARDS] =
+    [const { Mutex::new(Vec::new()) }; LAST_KEPT_SHARDS];
+
+#[inline]
+fn last_kept_shard(cmdbuf: usize) -> usize {
+    ((cmdbuf >> 6) ^ (cmdbuf >> 12)) & (LAST_KEPT_SHARDS - 1)
+}
+
+/// Stack-backed set of freed page addresses for [`enqueue_pages`]: avoids heap
+/// allocation for the common `<= 32` freed pages per batch, and switches to
+/// binary search on sorted overflow for larger batches.
+struct FreedSet {
+    inline: [usize; 32],
+    len: usize,
+    overflow: Vec<usize>,
+}
+
+impl FreedSet {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [0; 32],
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, memory: usize) {
+        if self.len < self.inline.len() {
+            self.inline[self.len] = memory;
+            self.len += 1;
+        } else {
+            self.overflow.push(memory);
+        }
+    }
+
+    #[inline]
+    fn finish_inserts(&mut self) {
+        if !self.overflow.is_empty() {
+            self.overflow.sort_unstable();
+        }
+    }
+
+    #[inline]
+    fn contains(&self, memory: usize) -> bool {
+        self.inline[..self.len].contains(&memory)
+            || (!self.overflow.is_empty() && self.overflow.binary_search(&memory).is_ok())
+    }
+}
 
 /// The pages a batch of the graphics queue names, at its enqueue. Its freed
 /// pages are final ([`release_freed`]). So are the pages its context
@@ -781,15 +942,16 @@ static LAST_KEPT: Mutex<BTreeMap<usize, (usize, usize, u32)>> = Mutex::new(BTree
 /// As [`walk_freed`].
 unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) {
     let tp = &t.transient;
-    let mut freed = Vec::new();
+    let mut freed = FreedSet::new();
     // SAFETY: by the contract.
     unsafe {
         walk_freed(t, image, batch, |pool, memory, page| {
             freed.push(memory);
             release_page(pool, memory, page);
         });
+        freed.finish_inserts();
         walk_pages(t, image, batch, tp.entry_taken_at, tp.page_next_taken_at, |pool, memory, page| {
-            if memory != 0 && memory != held.kept && !freed.contains(&memory) {
+            if memory != 0 && memory != held.kept && !freed.contains(memory) {
                 retire_page_with(pool, memory, page, heapfeed::try_written);
             }
         });
@@ -1011,14 +1173,29 @@ unsafe fn keep_note(t: &HeapEvents, cmdbuf: usize, below_trim: usize) -> KeepNot
 unsafe fn kept_at_enqueue(t: &HeapEvents, image: usize, keeping: Keeping) -> Held {
     // SAFETY: by the contract.
     let now = unsafe { kept(t, image, keeping.cmdbuf) };
-    let mut last = LAST_KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut last = LAST_KEPT[last_kept_shard(keeping.cmdbuf)]
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     let Some((now, epoch)) = now else {
-        last.remove(&keeping.cmdbuf);
+        if let Some(i) = last.iter().position(|&(k, _)| k == keeping.cmdbuf) {
+            last.swap_remove(i);
+        }
         return Held::default();
     };
     let before = match epoch {
-        Some(epoch) => last.insert(keeping.cmdbuf, (now.memory, now.cursor, epoch)),
-        None => last.remove(&keeping.cmdbuf),
+        Some(epoch) => {
+            let value = (now.memory, now.cursor, epoch);
+            if let Some(entry) = last.iter_mut().find(|(k, _)| *k == keeping.cmdbuf) {
+                Some(std::mem::replace(&mut entry.1, value))
+            } else {
+                last.push((keeping.cmdbuf, value));
+                None
+            }
+        }
+        None => last
+            .iter()
+            .position(|&(k, _)| k == keeping.cmdbuf)
+            .map(|i| last.swap_remove(i).1),
     };
     drop(last);
     if now.record == keeping.entry.record {
@@ -1277,19 +1454,34 @@ unsafe fn table_written(t: &HeapEvents, of: &Instances) {
 /// before it runs the texture-index setter, itself counted) passes a
 /// material placed, cloned or made in the same call.
 struct Setters {
+    /// Overflow list used only when all [`ACTIVE_SLOTS`] lock-free slots are
+    /// occupied (or `material == 0`), plus the mutex paired with `done`.
     materials: Mutex<Vec<usize>>,
     done: Condvar,
 }
 
 static SETTERS: Setters = Setters { materials: Mutex::new(Vec::new()), done: Condvar::new() };
 
-/// How many entries [`SETTERS`] holds: read by every bind with no lock, so
-/// that binds take the lock only while some setter is in flight.
+/// Fixed lock-free table of materials currently in a [`Setting`] guard.
+/// `0` denotes an empty slot; `material == 0` or >32 concurrent setters spill
+/// into `SETTERS.materials`.
+const ACTIVE_SLOTS: usize = 32;
+static ACTIVE_MATERIALS: [AtomicUsize; ACTIVE_SLOTS] = [const { AtomicUsize::new(0) }; ACTIVE_SLOTS];
+/// Number of active setters currently spilled into `SETTERS.materials`.
+static OVERFLOW_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// Number of binder threads currently waiting in [`setters_done_with`].
+static WAITERS: AtomicUsize = AtomicUsize::new(0);
+
+/// How many setters are currently in flight: read by every bind with no lock,
+/// so that binds check [`ACTIVE_MATERIALS`] only while some setter is in flight.
 static SETTING: AtomicUsize = AtomicUsize::new(0);
 
 /// A setter of the material's instances in flight on this thread, from
 /// before its function to after its announcement.
-struct Setting(usize);
+struct Setting {
+    material: usize,
+    slot: Option<usize>,
+}
 
 /// Reader half of the local `SeqCst` Dekker barrier in [`material_binding`]:
 /// orders the title's stamp stores before loading [`SETTING`] without
@@ -1297,36 +1489,96 @@ struct Setting(usize);
 #[inline]
 fn bind_sees_setting() -> bool {
     fence(Ordering::SeqCst);
-    SETTING.load(Ordering::Relaxed) != 0
+    SETTING.load(Ordering::Acquire) != 0
 }
 
 impl Setting {
-    /// Entered before the title's function: the count's increment and the
-    /// local `SeqCst` fence publish the setter before any store or load of
-    /// the function (the handle's store, the stamp's test), pairing with
-    /// [`bind_sees_setting`] as a symmetric `SeqCst` Dekker barrier without
-    /// cross-CPU kernel IPIs.
+    /// Entered before the title's function: publishes `material` into the
+    /// lock-free table (or overflow mutex if full), then increments [`SETTING`]
+    /// with `SeqCst` (`LOCK XADD`, already a full barrier on x86-64) so the
+    /// setter is visible before any store or load of the function, pairing with
+    /// [`bind_sees_setting`] as a symmetric `SeqCst` Dekker barrier.
     fn new(material: usize) -> Self {
-        {
+        let mut claimed = None;
+        if material != 0 {
+            let start = (material >> 4) & (ACTIVE_SLOTS - 1);
+            for offset in 0..ACTIVE_SLOTS {
+                let idx = (start + offset) & (ACTIVE_SLOTS - 1);
+                if ACTIVE_MATERIALS[idx]
+                    .compare_exchange(0, material, Ordering::Release, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    claimed = Some(idx);
+                    break;
+                }
+            }
+        }
+        if claimed.is_none() {
             let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
             materials.push(material);
-            SETTING.fetch_add(1, Ordering::SeqCst);
+            OVERFLOW_COUNT.fetch_add(1, Ordering::Release);
         }
-        fence(Ordering::SeqCst);
-        Setting(material)
+        SETTING.fetch_add(1, Ordering::SeqCst);
+        Setting { material, slot: claimed }
     }
 }
 
 impl Drop for Setting {
     /// Left after the setter's announcement is queued.
     fn drop(&mut self) {
-        let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(i) = materials.iter().position(|&m| m == self.0) {
-            materials.swap_remove(i);
+        if let Some(idx) = self.slot {
+            // `SeqCst` store paired with the waiter's `WAITERS` RMW + `SeqCst`
+            // fence (store-buffer pattern): either this load of `WAITERS`
+            // sees the waiter, or the waiter's re-check sees the slot cleared.
+            ACTIVE_MATERIALS[idx].store(0, Ordering::SeqCst);
+            SETTING.fetch_sub(1, Ordering::SeqCst);
+            if WAITERS.load(Ordering::SeqCst) != 0 {
+                // Acquire and release `SETTERS.materials` before notifying so
+                // a waiter that observed `ACTIVE_MATERIALS[idx] == material`
+                // under the lock has entered `Condvar::wait` (no lost wakeup).
+                let guard = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
+                drop(guard);
+                SETTERS.done.notify_all();
+            }
+        } else {
+            let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(i) = materials.iter().position(|&m| m == self.material) {
+                materials.swap_remove(i);
+            }
+            OVERFLOW_COUNT.fetch_sub(1, Ordering::Release);
+            SETTING.fetch_sub(1, Ordering::SeqCst);
+            let notify = WAITERS.load(Ordering::SeqCst) != 0;
+            drop(materials);
+            if notify {
+                SETTERS.done.notify_all();
+            }
         }
-        SETTING.fetch_sub(1, Ordering::SeqCst);
-        drop(materials);
-        SETTERS.done.notify_all();
+    }
+}
+
+#[inline]
+fn active_has_lockfree(material: usize) -> bool {
+    if material != 0 {
+        for slot in &ACTIVE_MATERIALS {
+            if slot.load(Ordering::Acquire) == material {
+                return true;
+            }
+        }
+    }
+    OVERFLOW_COUNT.load(Ordering::Acquire) != 0
+}
+
+#[inline]
+fn active_has_locked(material: usize, overflow: &[usize]) -> bool {
+    (material != 0 && ACTIVE_MATERIALS.iter().any(|s| s.load(Ordering::Acquire) == material))
+        || overflow.contains(&material)
+}
+
+struct WaiterGuard;
+
+impl Drop for WaiterGuard {
+    fn drop(&mut self) {
+        WAITERS.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -1339,13 +1591,23 @@ fn setters_done(material: usize) {
 #[inline]
 fn setters_done_with(material: usize, on_wait: impl FnOnce()) {
     seen(BIND_WHILE_SETTING, 1);
+    if !active_has_lockfree(material) {
+        return;
+    }
     let mut materials = SETTERS.materials.lock().unwrap_or_else(PoisonError::into_inner);
-    if !materials.contains(&material) {
+    if !active_has_locked(material, &materials) {
         return;
     }
     seen(BIND_WAITED, 1);
+    WAITERS.fetch_add(1, Ordering::SeqCst);
+    fence(Ordering::SeqCst);
+    let _waiter = WaiterGuard;
+    // Re-check after publishing `WAITERS` (Dekker with `Setting::drop`).
+    if !active_has_locked(material, &materials) {
+        return;
+    }
     on_wait();
-    while materials.contains(&material) {
+    while active_has_locked(material, &materials) {
         materials = SETTERS.done.wait(materials).unwrap_or_else(PoisonError::into_inner);
     }
 }
@@ -1792,6 +2054,147 @@ unsafe fn map_holds(v: &ViewItems, image: usize, key: u32) -> bool {
     }
 }
 
+/// Cached pool descriptor for [`without_unheld`]: avoids repeated volatile
+/// global reads and 64-bit integer divisions per entity.
+#[derive(Clone, Copy)]
+struct CachedPool {
+    /// `0` = uncached, `1` = invalid/missing, `2` = power-of-two stride, `3` = reciprocal mulhi.
+    state: u8,
+    shift: u8,
+    base: usize,
+    stride: usize,
+    generations: usize,
+    /// `ceil(2^64 / stride)` for exact `((diff as u128 * inv as u128) >> 64)` when `diff <= u32::MAX`.
+    inv: u64,
+}
+
+impl CachedPool {
+    const UNCACHED: Self = Self {
+        state: 0,
+        shift: 0,
+        base: 0,
+        stride: 0,
+        generations: 0,
+        inv: 0,
+    };
+
+    #[inline]
+    fn from_parts(base: usize, stride: u32, generations: usize) -> Self {
+        if stride == 0 || generations == 0 {
+            return Self {
+                state: 1,
+                ..Self::UNCACHED
+            };
+        }
+        if stride.is_power_of_two() {
+            Self {
+                state: 2,
+                shift: stride.trailing_zeros() as u8,
+                base,
+                stride: stride as usize,
+                generations,
+                inv: 0,
+            }
+        } else {
+            // Non-power-of-two `stride >= 3`: `ceil(2^64 / stride) = u64::MAX / stride + 1`.
+            // For every `diff <= u32::MAX`: `diff * (stride - 1) <= (2^32 - 1)^2 < 2^64`,
+            // so `((diff as u128 * inv as u128) >> 64)` equals `diff / stride` exactly.
+            let inv = (u64::MAX / u64::from(stride)) + 1;
+            Self {
+                state: 3,
+                shift: 0,
+                base,
+                stride: stride as usize,
+                generations,
+                inv,
+            }
+        }
+    }
+
+    #[inline]
+    fn div_stride(&self, diff: usize) -> usize {
+        if self.state == 2 {
+            diff >> self.shift
+        } else if diff <= u32::MAX as usize {
+            (((diff as u128) * (self.inv as u128)) >> 64) as usize
+        } else {
+            diff / self.stride
+        }
+    }
+}
+
+/// Computes `instance_key` using a lazily populated local cache of the 32 pool
+/// descriptors so each pool's globals and reciprocal are computed at most once
+/// per [`without_unheld`] call.
+///
+/// # Safety
+/// Same contract as [`instance_key`].
+#[inline]
+unsafe fn instance_key_cached(
+    v: &ViewItems,
+    image: usize,
+    pools: &mut [CachedPool; 32],
+    object: usize,
+    pool: usize,
+) -> Option<u32> {
+    if object == 0 {
+        return Some(0x1FFFF);
+    }
+    let idx = pool & 0x1F;
+    let cached = &mut pools[idx];
+    if cached.state == 0 {
+        // SAFETY: by contract, reads the title's pool descriptor once per view.
+        unsafe {
+            let descriptor: usize = global(image + v.pools + size_of::<u64>() * idx);
+            *cached = if descriptor == 0 {
+                CachedPool {
+                    state: 1,
+                    ..CachedPool::UNCACHED
+                }
+            } else {
+                let base: usize = load(descriptor);
+                let stride = load::<u32>(descriptor + v.pool_stride_at);
+                let generations: usize = load(descriptor + v.pool_generations_at);
+                CachedPool::from_parts(base, stride, generations)
+            };
+        }
+    }
+    if cached.state == 1 || object < cached.base {
+        return None;
+    }
+    let index = cached.div_stride(object - cached.base) as u32 & 0x1FFFF;
+    // SAFETY: `generations` is the pool's generation table and `index` is in range.
+    let generation: u32 = unsafe { load(cached.generations + size_of::<u32>() * index as usize) };
+    Some(index | (idx as u32) << 17 | (generation << 5) & 0xFFC0_0000)
+}
+
+/// Sorts and merges overlapping or adjacent `[start, end)` byte ranges in place.
+fn coalesce_ranges(ranges: &mut Vec<(usize, usize)>) {
+    if ranges.len() <= 1 {
+        return;
+    }
+    ranges.sort_unstable_by_key(|&(start, _)| start);
+    let mut write = 0;
+    for read in 1..ranges.len() {
+        let (start, end) = ranges[read];
+        if start <= ranges[write].1 {
+            if end > ranges[write].1 {
+                ranges[write].1 = end;
+            }
+        } else {
+            write += 1;
+            ranges[write] = (start, end);
+        }
+    }
+    ranges.truncate(write + 1);
+}
+
+thread_local! {
+    /// Reusable per-thread scratch buffer for coalescing [`view_finished`] LOD
+    /// instance-list spans before submitting them to `heapfeed`.
+    static VIEW_RANGES: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
+}
+
 /// How often the finish job was spared an object its map does not hold.
 static UNHELD: AtomicU64 = AtomicU64::new(0);
 
@@ -1831,7 +2234,8 @@ unsafe fn without_unheld(vis: usize, original: extern "system" fn(usize) -> u64)
         }
         let groups_n = global::<u32>(image + v.map);
         let groups: usize = global(image + v.map + size_of::<u64>());
-        let unheld = |i: usize| -> Option<(usize, u32, usize)> {
+        let mut pools = [CachedPool::UNCACHED; 32];
+        let mut unheld = |i: usize| -> Option<(usize, u32, usize)> {
             let entry = entries + v.entry * i;
             let entity: usize = load(entry + v.entry_entity_at);
             if entity != 0 && load::<u8>(entity + v.skip_at) & v.skip_bit != 0 {
@@ -1839,7 +2243,7 @@ unsafe fn without_unheld(vis: usize, original: extern "system" fn(usize) -> u64)
             }
             let object: usize = load(entry + v.entry_object_at);
             let pool = if object == 0 { 0 } else { load::<u8>(object + v.pool_at) as usize };
-            let key = instance_key(v, image, object, pool)?;
+            let key = instance_key_cached(v, image, &mut pools, object, pool)?;
             (!map_holds_in(groups_n, groups, v.map_group, key)).then_some((object, key, pool))
         };
         let Some(first) = (0..count).find(|&i| unheld(i).is_some()) else {
@@ -1923,32 +2327,47 @@ extern "system" fn view_finished(vis: usize) -> u64 {
         if entries == 0 {
             return result;
         }
-        // Consecutive entries of one entity are the rule: its item is told
-        // once.
-        let (mut last, mut told) = (0, 0);
-        for i in 0..count.min(WALK_GUARD) {
-            let entity: usize = load(entries + v.entry * i + v.entry_entity_at);
-            if entity == 0 || entity == last || load::<u8>(entity + v.skip_at) & v.skip_bit != 0 {
-                continue;
-            }
-            last = entity;
-            let item = view_item(t, entity, view as u32);
-            if item == 0 || item == told {
-                continue;
-            }
-            told = item;
-            let record: usize = load(item + t.draw_record_at);
-            if record == 0 {
-                continue;
-            }
-            let bytes = load::<u32>(record + v.record_count_at) as usize * v.list_entry;
-            for lod in 0..v.lods {
-                let lod_list: usize = load(item + v.lod_lists_at + size_of::<u64>() * lod);
-                if lod_list != 0 && bytes != 0 {
-                    heapfeed::written(lod_list, bytes, Event::InstanceLists);
+        // Collect all LOD instance-list spans into a reusable TLS buffer, sort
+        // and coalesce adjacent/overlapping ranges, then submit once per span.
+        VIEW_RANGES.with_borrow_mut(|ranges| {
+            ranges.clear();
+            // Consecutive entries of one entity are the rule: its item is told
+            // once.
+            let (mut last, mut told) = (0, 0);
+            for i in 0..count.min(WALK_GUARD) {
+                let entity: usize = load(entries + v.entry * i + v.entry_entity_at);
+                if entity == 0 || entity == last || load::<u8>(entity + v.skip_at) & v.skip_bit != 0 {
+                    continue;
+                }
+                last = entity;
+                let item = view_item(t, entity, view as u32);
+                if item == 0 || item == told {
+                    continue;
+                }
+                told = item;
+                let record: usize = load(item + t.draw_record_at);
+                if record == 0 {
+                    continue;
+                }
+                let bytes = load::<u32>(record + v.record_count_at) as usize * v.list_entry;
+                if bytes == 0 {
+                    continue;
+                }
+                for lod in 0..v.lods {
+                    let lod_list: usize = load(item + v.lod_lists_at + size_of::<u64>() * lod);
+                    if lod_list != 0 {
+                        let end = lod_list.saturating_add(bytes);
+                        if end > lod_list {
+                            ranges.push((lod_list, end));
+                        }
+                    }
                 }
             }
-        }
+            coalesce_ranges(ranges);
+            for &(start, end) in ranges.iter() {
+                heapfeed::written(start, end - start, Event::InstanceLists);
+            }
+        });
         if count > WALK_GUARD {
             seen(WALK_STOPPED, 1);
         }

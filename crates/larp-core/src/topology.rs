@@ -431,6 +431,67 @@ pub fn bind_background_thread() -> bool {
     )
 }
 
+/// Orders the logical processors in `mask` so physical cores come first
+/// (one logical processor per core, ascending), followed by SMT siblings.
+pub fn primary_ideal_order(cores: &[(u8, u64)], mask: u64) -> Vec<u32> {
+    let mut core_masks: Vec<u64> = cores
+        .iter()
+        .map(|&(_, core_mask)| core_mask & mask)
+        .filter(|&m| m != 0)
+        .collect();
+    core_masks.sort_unstable_by_key(|m| m.trailing_zeros());
+    core_masks.dedup();
+
+    let mut order = Vec::with_capacity(mask.count_ones() as usize);
+    let mut covered = 0u64;
+    for &cm in &core_masks {
+        let first = cm.trailing_zeros();
+        order.push(first);
+        covered |= 1u64 << first;
+    }
+    for &cm in &core_masks {
+        let mut rest = cm & !covered;
+        while rest != 0 {
+            let cpu = rest.trailing_zeros();
+            order.push(cpu);
+            covered |= 1u64 << cpu;
+            rest &= rest - 1;
+        }
+    }
+    let mut extra = mask & !covered;
+    while extra != 0 {
+        let cpu = extra.trailing_zeros();
+        order.push(cpu);
+        extra &= extra - 1;
+    }
+    order
+}
+
+/// Ordered logical processors in the primary L3 domain (physical cores first,
+/// then SMT siblings), cached once.
+pub fn primary_ideal_processors() -> &'static [u32] {
+    static ORDER: OnceLock<Vec<u32>> = OnceLock::new();
+    ORDER.get_or_init(|| {
+        let Some(primary) = masks().primary else {
+            return Vec::new();
+        };
+        let cores = os::classed_cores().unwrap_or_default();
+        primary_ideal_order(&cores, primary as u64)
+    })
+}
+
+/// Returns the next ideal logical processor in the primary L3 domain,
+/// round-robin across physical cores first, then SMT siblings.
+pub fn next_primary_ideal_processor() -> Option<u32> {
+    let order = primary_ideal_processors();
+    if order.is_empty() {
+        return None;
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let idx = (NEXT.fetch_add(1, Relaxed) as usize) % order.len();
+    Some(order[idx])
+}
+
 /// `(bound, refused)` counts for secondary-CCD background thread bindings.
 pub fn background_counts() -> (u64, u64) {
     (
@@ -445,7 +506,7 @@ mod tests {
 
     use super::{
         CONSOLE_PROCESSORS, CoresMode, PlacementMasks, largest_cache_mask, listed,
-        parse_cores_mode, select_masks,
+        parse_cores_mode, primary_ideal_order, select_masks,
     };
 
     fn uniform_cores(count: usize, smt: usize) -> Vec<(u8, u64)> {
@@ -701,6 +762,31 @@ mod tests {
         assert!(!super::bind_mask_with(0xFFFF_0000, &bound, &refused, |_| false));
         assert_eq!(bound.load(Relaxed), 1);
         assert_eq!(refused.load(Relaxed), 2);
+    }
+
+    #[test]
+    fn primary_ideal_order_visits_physical_cores_before_smt_siblings() {
+        // 7950X3D CCD0: 8 physical cores x 2 SMT threads (0..15).
+        let cores = uniform_cores(16, 2);
+        let ccd0 = 0x0000_FFFFu64;
+        assert_eq!(
+            primary_ideal_order(&cores, ccd0),
+            vec![0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15]
+        );
+
+        // Reversed V-Cache on CCD1 (16..31).
+        let ccd1 = 0xFFFF_0000u64;
+        assert_eq!(
+            primary_ideal_order(&cores, ccd1),
+            vec![16, 18, 20, 22, 24, 26, 28, 30, 17, 19, 21, 23, 25, 27, 29, 31]
+        );
+
+        // Non-SMT cores (1 thread per core).
+        let no_smt = uniform_cores(8, 1);
+        assert_eq!(primary_ideal_order(&no_smt, 0xFF), vec![0, 1, 2, 3, 4, 5, 6, 7]);
+
+        // Fallback when core topology is empty.
+        assert_eq!(primary_ideal_order(&[], 0b10101), vec![0, 2, 4]);
     }
 
     #[test]

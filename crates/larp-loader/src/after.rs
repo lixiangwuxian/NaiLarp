@@ -12,7 +12,6 @@
 //! no function's.
 
 use std::cell::RefCell;
-use std::sync::Mutex;
 
 use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{
@@ -31,21 +30,22 @@ struct Site {
     cookie: usize,
 }
 
-static SITES: Mutex<Vec<Site>> = Mutex::new(Vec::new());
-
 thread_local! {
-    /// The calls under way on this thread: site, return address, rcx.
+    /// The calls under way on this thread: site pointer, return address, rcx.
     static UNDER_WAY: RefCell<Vec<(usize, usize, usize)>> = const { RefCell::new(Vec::new()) };
 }
 
-extern "C" fn enter(site: usize, back: usize, first: usize) -> usize {
-    UNDER_WAY.with_borrow_mut(|calls| calls.push((site, back, first)));
-    SITES.lock().unwrap_or_else(|e| e.into_inner())[site].callee
+extern "C" fn enter(site: *const Site, back: usize, first: usize) -> usize {
+    UNDER_WAY.with_borrow_mut(|calls| calls.push((site as usize, back, first)));
+    // SAFETY: `site` was leaked by `call_after` before patching the call site
+    // and is immutable for the rest of the process lifetime.
+    unsafe { (*site).callee }
 }
 
 extern "C" fn leave() -> usize {
     let (site, back, first) = UNDER_WAY.with_borrow_mut(|calls| calls.pop()).expect("a call that was entered");
-    let site = SITES.lock().unwrap_or_else(|e| e.into_inner())[site];
+    // SAFETY: `site` was leaked by `call_after` and lives for `'static`.
+    let site = unsafe { &*(site as *const Site) };
     (site.after)(first, site.cookie);
     back
 }
@@ -137,15 +137,11 @@ fn make_stub_executable(stub: usize, size: usize) -> bool {
 pub unsafe fn call_after(target: usize, old: &[u8; 5], after: fn(usize, usize), cookie: usize) -> Result<(), DetourError> {
     const STUB: usize = 24;
     let callee = (target + 5).wrapping_add_signed(i32::from_le_bytes([old[1], old[2], old[3], old[4]]) as isize);
-    let site = {
-        let mut sites = SITES.lock().unwrap_or_else(|e| e.into_inner());
-        sites.push(Site { callee, after, cookie });
-        sites.len() - 1
-    };
+    let site = Box::into_raw(Box::new(Site { callee, after, cookie }));
     // `mov r11, site; mov rax, thunk; jmp rax`, in a page of its own.
     let mut code = [0xCCu8; STUB];
     code[..2].copy_from_slice(&[0x49, 0xBB]);
-    code[2..10].copy_from_slice(&(site as u64).to_le_bytes());
+    code[2..10].copy_from_slice(&(site as usize as u64).to_le_bytes());
     code[10..12].copy_from_slice(&[0x48, 0xB8]);
     code[12..20].copy_from_slice(&(larp_after_thunk as *const () as u64).to_le_bytes());
     code[20..22].copy_from_slice(&[0xFF, 0xE0]);
@@ -154,16 +150,22 @@ pub unsafe fn call_after(target: usize, old: &[u8; 5], after: fn(usize, usize), 
     unsafe {
         let stub = VirtualAlloc(std::ptr::null(), STUB, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
         if stub == 0 {
+            drop(Box::from_raw(site));
             return Err(DetourError::NoRoom(target));
         }
         std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, STUB);
         // The stub is published to the call site next: an executable page it
         // must be, or the first call through it faults.
         if !make_stub_executable(stub, STUB) {
+            drop(Box::from_raw(site));
             return Err(DetourError::Protect(stub));
         }
         FlushInstructionCache(GetCurrentProcess(), stub as *const _, STUB);
-        call_site(target, old, stub)
+        let result = call_site(target, old, stub);
+        if result.is_err() {
+            drop(Box::from_raw(site));
+        }
+        result
     }
 }
 
@@ -234,6 +236,76 @@ mod tests {
                 &old,
                 "the call site must be as it was"
             );
+            assert_ne!(VirtualFree(page as *mut _, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn call_after_executes_callee_and_callback_lock_free_across_threads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static LAST_FIRST: AtomicUsize = AtomicUsize::new(0);
+        static LAST_COOKIE: AtomicUsize = AtomicUsize::new(0);
+        static CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+        fn record(first: usize, cookie: usize) {
+            LAST_FIRST.store(first, Ordering::Relaxed);
+            LAST_COOKIE.store(cookie, Ordering::Relaxed);
+            CALL_COUNT.fetch_add(1, Ordering::Relaxed);
+        }
+
+        // SAFETY: allocates an executable page containing a tiny caller and callee,
+        // patches the `call rel32` with `call_after`, invokes it concurrently from
+        // multiple threads, and frees the page afterwards.
+        unsafe {
+            let page = VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert_ne!(page, 0);
+
+            // Caller at page + 0x00:
+            //   sub rsp, 0x28       (48 83 EC 28)
+            //   call +0x17          (E8 17 00 00 00) -> page + 0x20
+            //   add rsp, 0x28       (48 83 C4 28)
+            //   ret                 (C3)
+            let call_at = page + 4;
+            let rel = (0x20i32) - (4 + 5);
+            let mut old = [0xE8u8; 5];
+            old[1..].copy_from_slice(&rel.to_le_bytes());
+
+            let p = page as *mut u8;
+            std::ptr::copy_nonoverlapping([0x48, 0x83, 0xEC, 0x28].as_ptr(), p, 4);
+            std::ptr::copy_nonoverlapping(old.as_ptr(), p.add(4), 5);
+            std::ptr::copy_nonoverlapping([0x48, 0x83, 0xC4, 0x28, 0xC3].as_ptr(), p.add(9), 5);
+
+            // Callee at page + 0x20:
+            //   lea rax, [rcx + rdx]  (48 8D 04 11)
+            //   ret                   (C3)
+            std::ptr::copy_nonoverlapping([0x48, 0x8D, 0x04, 0x11, 0xC3].as_ptr(), p.add(0x20), 5);
+
+            let mut was = 0u32;
+            assert_ne!(VirtualProtect(page as *const _, 0x1000, PAGE_EXECUTE_READ, &mut was), 0);
+            FlushInstructionCache(GetCurrentProcess(), page as *const _, 0x1000);
+
+            const COOKIE: usize = 0xCAFE_BABE_1234;
+            call_after(call_at, &old, record, COOKIE).expect("call_after must succeed");
+
+            let caller: extern "system" fn(usize, usize) -> usize = std::mem::transmute(page);
+            let mut threads = Vec::new();
+            for t in 0..4usize {
+                threads.push(std::thread::spawn(move || {
+                    for i in 0..100usize {
+                        let a = 0x1000 + t * 0x100 + i;
+                        let b = 0x55 + i;
+                        assert_eq!(caller(a, b), a + b);
+                    }
+                }));
+            }
+            for th in threads {
+                th.join().unwrap();
+            }
+            assert_eq!(CALL_COUNT.load(Ordering::Relaxed), 400);
+            assert_eq!(LAST_COOKIE.load(Ordering::Relaxed), COOKIE);
+            assert!(LAST_FIRST.load(Ordering::Relaxed) >= 0x1000);
+
             assert_ne!(VirtualFree(page as *mut _, 0, MEM_RELEASE), 0);
         }
     }

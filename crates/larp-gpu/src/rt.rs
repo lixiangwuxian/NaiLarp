@@ -3089,8 +3089,8 @@ mod indexed_table_tests {
 /// Every pooled buffer enters and leaves a command list in
 /// `D3D12_RESOURCE_STATE_UNORDERED_ACCESS` and is only returned to the pool
 /// through [`crate::host::retire`] once all GPU work in flight has completed.
-const RT_UAV_POOL_MAX_COUNT: usize = 8;
-const RT_UAV_POOL_MAX_BYTES: u64 = 16 << 20;
+const RT_UAV_POOL_MAX_COUNT: usize = 64;
+const RT_UAV_POOL_MAX_BYTES: u64 = 64 << 20;
 const RT_UAV_POOL_MIN_BYTES: u64 = 64 << 10;
 
 fn uav_pool_alloc_size(need: u64) -> u64 {
@@ -3633,6 +3633,9 @@ fn record_jobs(
         }
     }
     if descs.is_empty() {
+        for pooled in pooled_uavs {
+            l.hold(Box::new(RetireUav(Some(ReturnUav(Some(pooled))))));
+        }
         return passes;
     }
     // The layer's scratch, for a rehydrate call's builds.
@@ -3645,6 +3648,9 @@ fn record_jobs(
             let mut m = map();
             for (_, k, _, _) in &descs {
                 m.as_mut().and_then(|m| gone(m, jobs[*k].dest));
+            }
+            for pooled in pooled_uavs {
+                l.hold(Box::new(RetireUav(Some(ReturnUav(Some(pooled))))));
             }
             return passes;
         };
@@ -6340,10 +6346,62 @@ mod live_parts_tests {
 
         // Enforces max byte cap.
         let mut big: UavPool<u32> = UavPool::new();
-        assert_eq!(big.give(1, 8 << 20), None);
-        assert_eq!(big.give(2, 8 << 20), None);
+        let chunk = RT_UAV_POOL_MAX_BYTES / 4;
+        for i in 0..4u32 {
+            assert_eq!(big.give(i, chunk), None);
+        }
         assert_eq!(big.total_bytes, RT_UAV_POOL_MAX_BYTES);
-        assert_eq!(big.give(3, 64 << 10), Some(3));
+        assert_eq!(big.give(99, 64 << 10), Some(99));
+    }
+
+    #[test]
+    fn uav_pool_steady_state_multi_worker_has_zero_misses() {
+        use super::{UavPool, uav_pool_alloc_size};
+        use std::collections::VecDeque;
+
+        // Simulate 8 concurrent subrender workers x 3 frames in flight before
+        // retirement, each needing a <64 KiB decoded buffer and an instances
+        // buffer (16..200 KiB). After the 3 warmup frames, steady-state must
+        // achieve 100% pool hits with zero fresh allocations.
+        let mut pool: UavPool<u32> = UavPool::new();
+        let mut in_flight: VecDeque<Vec<(u32, u64)>> = VecDeque::new();
+        let mut next_id = 1u32;
+        let mut steady_allocs = 0u32;
+        let mut steady_hits = 0u32;
+
+        for frame in 0..12usize {
+            if in_flight.len() == 3
+                && let Some(retired) = in_flight.pop_front()
+            {
+                for (id, cap) in retired {
+                    assert_eq!(pool.give(id, cap), None, "steady-state pool must retain retired buffer");
+                }
+            }
+            let mut frame_bufs = Vec::new();
+            for worker in 0..8usize {
+                for &need in &[4096u64 + (worker as u64 * 1024), 48_000 + (worker as u64 * 16_384)] {
+                    let need = need.max(256).next_multiple_of(256);
+                    if let Some(hit) = pool.take(need) {
+                        if frame >= 3 {
+                            steady_hits += 1;
+                        }
+                        frame_bufs.push(hit);
+                    } else {
+                        if frame >= 3 {
+                            steady_allocs += 1;
+                        }
+                        let cap = uav_pool_alloc_size(need);
+                        let id = next_id;
+                        next_id += 1;
+                        frame_bufs.push((id, cap));
+                    }
+                }
+            }
+            in_flight.push_back(frame_bufs);
+        }
+
+        assert_eq!(steady_allocs, 0, "steady-state frames must not miss UAV pool");
+        assert_eq!(steady_hits, 9 * 8 * 2);
     }
 
     #[test]

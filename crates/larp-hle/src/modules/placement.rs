@@ -162,6 +162,10 @@ fn bind(thread: *mut c_void, side: Side) {
         }
         return;
     }
+    if let Some(ideal) = larp_core::topology::next_primary_ideal_processor() {
+        let set_ideal = host!("kernel32.dll", "SetThreadIdealProcessor": extern "system" fn(*mut c_void, u32) -> u32);
+        let _ = set_ideal(thread, ideal);
+    }
     BOUND_THREADS[side as usize].fetch_add(1, Relaxed);
 }
 

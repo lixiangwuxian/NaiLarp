@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex};
 use std::thread::ThreadId;
 use std::time::Duration;
@@ -151,6 +151,11 @@ pub extern "system" fn UnregisterAppConstrainedChangeNotification(registration: 
 static TITLE_PROCS: LazyLock<Mutex<HashMap<usize, isize>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Lock-free fast-path cache for the primary title window's original `WNDPROC`
+/// so high-rate Win32 messages avoid locking `TITLE_PROCS` on every dispatch.
+static PRIMARY_HWND: AtomicUsize = AtomicUsize::new(0);
+static PRIMARY_PROC: AtomicIsize = AtomicIsize::new(0);
+
 pub extern "system" fn CreateWindowExW(
     ex_style: u32,
     class: PCWSTR,
@@ -276,11 +281,20 @@ fn hook(hwnd: HWND) {
             );
             return;
         }
-        if replaced != 0 && replaced != previous && replaced != ours {
-            TITLE_PROCS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(hwnd as usize, replaced);
+        let final_proc = if replaced != 0 && replaced != previous && replaced != ours {
+            replaced
+        } else {
+            previous
+        };
+        {
+            let mut procs = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner());
+            if final_proc != previous {
+                procs.insert(hwnd as usize, final_proc);
+            }
+            if PRIMARY_HWND.load(Ordering::Relaxed) == 0 {
+                PRIMARY_PROC.store(final_proc, Ordering::Relaxed);
+                PRIMARY_HWND.store(hwnd as usize, Ordering::Release);
+            }
         }
         let brush = wm::GetClassLongPtrW(hwnd, wm::GCLP_HBRBACKGROUND);
         tracing::debug!(
@@ -355,14 +369,27 @@ extern "system" fn window_proc(
         // DefWindowProc asks the parent first and honors its cursor only on TRUE.
         return isize::from(message == wm::WM_SETCURSOR);
     }
-    let title = {
+    let cached = if message != wm::WM_NCDESTROY
+        && !hwnd.is_null()
+        && PRIMARY_HWND.load(Ordering::Acquire) == hwnd as usize
+    {
+        let proc = PRIMARY_PROC.load(Ordering::Relaxed);
+        (proc != 0).then_some(proc)
+    } else {
+        None
+    };
+    let title = cached.or_else(|| {
         let mut procs = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner());
         if message == wm::WM_NCDESTROY {
+            if PRIMARY_HWND.load(Ordering::Relaxed) == hwnd as usize {
+                PRIMARY_HWND.store(0, Ordering::Release);
+                PRIMARY_PROC.store(0, Ordering::Relaxed);
+            }
             procs.remove(&(hwnd as usize))
         } else {
             procs.get(&(hwnd as usize)).copied()
         }
-    };
+    });
     // SAFETY: `title` is the procedure or Win32 ANSI/Unicode call-proc token
     // saved by `hook`. Fall back to `DefWindowProcW` if absent rather than
     // calling `CallWindowProcW(NULL, ...)`.

@@ -319,6 +319,17 @@ pub extern "system" fn XApuEnqueueCommand(
         }
         NOTIFY => {}
         PROCESS => {
+            // Offload the title's Audio/Opus/DSP worker thread onto the
+            // secondary CCD on multi-CCD hosts (no-op on single-CCD CPUs) so
+            // high-priority Opus/DSP decoding does not preempt CCD0 render
+            // workers.
+            thread_local! {
+                static BOUND_BG: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+            }
+            if !BOUND_BG.with(|b| b.get()) {
+                BOUND_BG.with(|b| b.set(true));
+                larp_core::topology::bind_background_thread();
+            }
             // SAFETY: a process command is this struct.
             let command = unsafe { command.cast::<Process>().read_unaligned() };
             match slot {

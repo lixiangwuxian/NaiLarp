@@ -1405,8 +1405,11 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
     let clear = |i: usize| pages.is_null() || unsafe { *pages.add(i) } == 0;
     // Pages shown already where the title maps them stay out of the runs
     // (a run with one of them inside would be taken away and mapped again
-    // whole, a gap over a page that does not change).
-    let shown: Vec<bool> = {
+    // whole, a gap over a page that does not change). When `pages` is null
+    // every entry is a clear, so none can be shown already.
+    let shown: Vec<bool> = if pages.is_null() {
+        Vec::new()
+    } else {
         let physical = physical();
         (0..n)
             .map(|i| {
@@ -1415,16 +1418,17 @@ pub extern "system" fn XMemMapPhysicalPagesScatter(
             })
             .collect()
     };
+    let is_shown = |i: usize| shown.get(i).copied().unwrap_or(false);
     let mut i = 0;
     while i < n {
-        if shown[i] {
+        if is_shown(i) {
             larp_gpu::mapping_note(3, 1);
             i += 1;
             continue;
         }
         let mut run = 1;
         while i + run < n
-            && !shown[i + run]
+            && !is_shown(i + run)
             && physical_mapping_end(address(i) as usize, run) == Some(address(i + run) as usize)
             && clear(i + run) == clear(i)
         {
@@ -1848,6 +1852,32 @@ pub struct WorkingSet {
     pub kernel_pool_limit: u32,
 }
 
+/// Cached process commit (`PagefileUsage`) refreshed at most every 250 ms,
+/// matching [`title_used`], to avoid repeated `K32GetProcessMemoryInfo` kernel
+/// transitions on hot working-set polls.
+fn process_pagefile_usage() -> usize {
+    use std::time::{Duration, Instant};
+    static LAST: Mutex<Option<(Instant, usize)>> = Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, usage)) = *last
+        && at.elapsed() < Duration::from_millis(250)
+    {
+        return usage;
+    }
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: our own process and a sized structure.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    if ok != 0 {
+        *last = Some((Instant::now(), counters.PagefileUsage));
+        counters.PagefileUsage
+    } else {
+        last.map_or(0, |(_, usage)| usage)
+    }
+}
+
 /// The title's budget and what it uses (see below). No tools memory: a
 /// retail console.
 // shortcut: all fields are filled whatever the flags ask for, and use is
@@ -1857,12 +1887,6 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     if out.is_null() {
         return 0;
     }
-    let mut counters = PROCESS_MEMORY_COUNTERS {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: our own process and a sized structure.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
     let (gpu_optimal, standard) = larp_gpu::console::current().title_memory();
     // "Used" was all the process has committed, the layer's own memory and
     // the card's included (27 GB in one run's gameplay against a limit of
@@ -1878,7 +1902,11 @@ pub extern "system" fn XMemGetWorkingSetStatistics(_which: u32, out: *mut Workin
     // recorded otherwise ([`tracking`]).
     let title = report_title_memory();
     let own = title.then(title_used).flatten();
-    let process = counters.PagefileUsage;
+    let process = if title && own.is_some() && !logged {
+        0
+    } else {
+        process_pagefile_usage()
+    };
     let stats = WorkingSet {
         title_limit: title_limit_bytes(gpu_optimal, standard, TRANSFERRED.load(Ordering::Relaxed)),
         title_used: told(own, process, title),

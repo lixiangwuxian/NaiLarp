@@ -10,7 +10,8 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::{HashMap, VecDeque};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
@@ -151,27 +152,6 @@ impl QueueAccounting {
         }
         term.outstanding += 1;
         Some(WorkGuard(Arc::clone(self)))
-    }
-
-    fn wait_delay(&self, deadline: Instant) -> bool {
-        let mut term = lock(&self.term);
-        while !term.terminated {
-            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-                return false;
-            };
-            if remaining.is_zero() {
-                return false;
-            }
-            let (guard, result) = self
-                .term_cv
-                .wait_timeout(term, remaining)
-                .unwrap_or_else(|e| e.into_inner());
-            term = guard;
-            if result.timed_out() {
-                return term.terminated;
-            }
-        }
-        true
     }
 
     fn take_ready_termination_callbacks(
@@ -359,8 +339,14 @@ impl Port {
     /// The next queued task, waiting up to `timeout_ms`, or until `ended`
     /// (checked whenever the port is woken) says no task will come.
     fn take(&self, timeout_ms: u32, ended: impl Fn() -> bool) -> Option<ScheduledTask> {
+        let mut tasks = lock(&self.tasks);
+        if timeout_ms == 0 {
+            if ended() {
+                return None;
+            }
+            return tasks.pop_front();
+        }
         let waiting = |t: &mut VecDeque<ScheduledTask>| t.is_empty() && !ended();
-        let tasks = lock(&self.tasks);
         let mut tasks = if timeout_ms == INFINITE {
             self.ready
                 .wait_while(tasks, waiting)
@@ -444,11 +430,190 @@ struct TermState {
     running_callbacks: usize,
 }
 
+struct DelayedEntry {
+    deadline: Instant,
+    seq: u64,
+    queue: Arc<Queue>,
+    port: u32,
+    scheduled: ScheduledTask,
+}
+
+impl PartialEq for DelayedEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.deadline == other.deadline && self.seq == other.seq
+    }
+}
+
+impl Eq for DelayedEntry {}
+
+impl PartialOrd for DelayedEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for DelayedEntry {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Min-heap order via Reverse on (deadline, seq).
+        Reverse((self.deadline, self.seq)).cmp(&Reverse((other.deadline, other.seq)))
+    }
+}
+
+/// Shared lazy timer thread for delayed callbacks (`delay_ms > 0`), avoiding
+/// per-callback OS thread spawns and staying off CCD0 on multi-CCD hosts.
+struct DelayTimer {
+    heap: Mutex<BinaryHeap<DelayedEntry>>,
+    wake: Condvar,
+    started: Mutex<bool>,
+    next_seq: AtomicU64,
+}
+
+static DELAY_TIMER: DelayTimer = DelayTimer {
+    heap: Mutex::new(BinaryHeap::new()),
+    wake: Condvar::new(),
+    started: Mutex::new(false),
+    next_seq: AtomicU64::new(0),
+};
+
+impl DelayTimer {
+    fn ensure_started(&'static self) -> bool {
+        let mut started = lock(&self.started);
+        if *started {
+            return true;
+        }
+        match std::thread::Builder::new()
+            .name("xasync: delay timer".into())
+            .spawn(move || {
+                larp_tracy::thread_name("xasync: delay timer");
+                larp_core::topology::bind_background_thread();
+                self.run();
+            }) {
+            Ok(_) => {
+                *started = true;
+                true
+            }
+            Err(error) => {
+                tracing::warn!(%error, "xasync: failed to start shared delay timer thread");
+                false
+            }
+        }
+    }
+
+    fn schedule(&'static self, deadline: Instant, queue: Arc<Queue>, port: u32, scheduled: ScheduledTask) -> bool {
+        if !self.ensure_started() {
+            return false;
+        }
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let mut heap = lock(&self.heap);
+        // If termination raced before we acquired the heap lock, schedule as
+        // immediately due so the timer thread cancels it promptly without
+        // waiting for the full delay.
+        let effective_deadline = if queue.accounting.is_terminated() {
+            Instant::now()
+        } else {
+            deadline
+        };
+        let wake = heap
+            .peek()
+            .is_none_or(|top| effective_deadline < top.deadline);
+        heap.push(DelayedEntry {
+            deadline: effective_deadline,
+            seq,
+            queue,
+            port,
+            scheduled,
+        });
+        drop(heap);
+        if wake {
+            self.wake.notify_one();
+        }
+        true
+    }
+
+    fn drain_for(&self, accounting: &Arc<QueueAccounting>) -> Vec<ScheduledTask> {
+        let mut heap = lock(&self.heap);
+        if heap.is_empty() {
+            return Vec::new();
+        }
+        let mut removed = Vec::new();
+        let mut kept = BinaryHeap::with_capacity(heap.len());
+        while let Some(entry) = heap.pop() {
+            if entry.scheduled.belongs_to(accounting) {
+                removed.push(entry.scheduled);
+            } else {
+                kept.push(entry);
+            }
+        }
+        *heap = kept;
+        removed
+    }
+
+    fn run(&'static self) {
+        let mut heap = lock(&self.heap);
+        loop {
+            let Some(top) = heap.peek() else {
+                heap = self.wake.wait(heap).unwrap_or_else(|e| e.into_inner());
+                continue;
+            };
+            let now = Instant::now();
+            if top.deadline > now {
+                let wait = top.deadline - now;
+                heap = self
+                    .wake
+                    .wait_timeout(heap, wait)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+                continue;
+            }
+            let Some(entry) = heap.pop() else {
+                continue;
+            };
+            drop(heap);
+            // Never run arbitrary title callbacks (cancellations, Immediate
+            // ports, or monitor callbacks) inline on the shared timer thread,
+            // as a callback waiting on another delayed task would deadlock it.
+            if entry.queue.accounting.is_terminated()
+                || entry.queue.ports[entry.port as usize].mode == Mode::Immediate
+            {
+                std::thread::spawn(move || {
+                    super::placement::title_thread();
+                    if entry.queue.accounting.is_terminated() {
+                        entry.scheduled.run(true);
+                    } else if let Err(scheduled) = entry.queue.deliver(entry.port, entry.scheduled) {
+                        scheduled.run(true);
+                    }
+                });
+            } else {
+                match entry.queue.ports[entry.port as usize].submit(entry.scheduled) {
+                    Ok(()) => {
+                        if let Some(monitors) = entry.queue.snapshot_monitors() {
+                            let queue = entry.queue;
+                            let port = entry.port;
+                            std::thread::spawn(move || {
+                                super::placement::title_thread();
+                                queue.invoke_monitors(port, monitors);
+                            });
+                        }
+                    }
+                    Err(scheduled) => {
+                        std::thread::spawn(move || {
+                            super::placement::title_thread();
+                            scheduled.run(true);
+                        });
+                    }
+                }
+            }
+            heap = lock(&self.heap);
+        }
+    }
+}
+
 /// A queue handle is `Arc::into_raw` of this; duplicating and closing a
 /// handle add and drop a reference.
 pub struct Queue {
     ports: [Arc<Port>; 2],
     monitors: Mutex<Vec<(u64, usize, usize)>>,
+    monitor_count: AtomicUsize,
     accounting: Arc<QueueAccounting>,
 }
 
@@ -457,6 +622,7 @@ impl Queue {
         Arc::new(Queue {
             ports,
             monitors: Mutex::default(),
+            monitor_count: AtomicUsize::new(0),
             accounting: QueueAccounting::new(),
         })
     }
@@ -479,30 +645,36 @@ impl Queue {
                 return E_ABORT;
             }
         } else {
-            let queue = self.clone();
             let deadline = Instant::now() + Duration::from_millis(delay_ms.into());
-            std::thread::spawn(move || {
-                // (It delivers: the title's monitor callbacks, and an immediate port's task.)
-                super::placement::title_thread();
-                if queue.accounting.wait_delay(deadline) {
-                    scheduled.run(true);
-                } else if let Err(scheduled) = queue.deliver(port, scheduled) {
-                    scheduled.run(true);
-                }
-            });
+            if !DELAY_TIMER.schedule(deadline, self.clone(), port, scheduled) {
+                return E_ABORT;
+            }
         }
         S_OK
+    }
+
+    fn snapshot_monitors(&self) -> Option<Vec<(u64, usize, usize)>> {
+        if self.monitor_count.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let monitors = lock(&self.monitors).clone();
+        (!monitors.is_empty()).then_some(monitors)
+    }
+
+    fn invoke_monitors(self: &Arc<Self>, port: u32, monitors: Vec<(u64, usize, usize)>) {
+        for (_, context, callback) in monitors {
+            // SAFETY: stored from a `MonitorCallback` in `register_monitor`.
+            let callback: MonitorCallback = unsafe { std::mem::transmute(callback) };
+            callback(context as *mut c_void, Arc::as_ptr(self), port);
+        }
     }
 
     /// Delivers `task` unless the queue was terminated; returns `Err(task)` if terminated.
     fn deliver(self: &Arc<Self>, port: u32, task: ScheduledTask) -> Result<(), ScheduledTask> {
         self.ports[port as usize].submit(task)?;
         // Copied out: a monitor may unregister itself.
-        let monitors = lock(&self.monitors).clone();
-        for (_, context, callback) in monitors {
-            // SAFETY: stored from a `MonitorCallback` in `register_monitor`.
-            let callback: MonitorCallback = unsafe { std::mem::transmute(callback) };
-            callback(context as *mut c_void, Arc::as_ptr(self), port);
+        if let Some(monitors) = self.snapshot_monitors() {
+            self.invoke_monitors(port, monitors);
         }
         Ok(())
     }
@@ -519,6 +691,7 @@ impl Queue {
         if uses_pool {
             pending.extend(POOL.drain_for(&self.accounting));
         }
+        pending.extend(DELAY_TIMER.drain_for(&self.accounting));
         pending
     }
 }
@@ -739,7 +912,11 @@ pub fn XTaskQueueRegisterMonitor(
         return E_INVALIDARG;
     }
     let id = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
-    lock(&queue.monitors).push((id, context as usize, callback as usize));
+    {
+        let mut monitors = lock(&queue.monitors);
+        monitors.push((id, context as usize, callback as usize));
+        queue.monitor_count.store(monitors.len(), Ordering::Release);
+    }
     // SAFETY: checked non-null.
     unsafe { token.write(id) };
     S_OK
@@ -747,7 +924,9 @@ pub fn XTaskQueueRegisterMonitor(
 
 pub fn XTaskQueueUnregisterMonitor(handle: *const Queue, token: u64) {
     if let Some(queue) = queue(handle) {
-        lock(&queue.monitors).retain(|m| m.0 != token);
+        let mut monitors = lock(&queue.monitors);
+        monitors.retain(|m| m.0 != token);
+        queue.monitor_count.store(monitors.len(), Ordering::Release);
     }
 }
 
