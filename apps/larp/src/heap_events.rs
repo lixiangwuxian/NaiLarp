@@ -2364,9 +2364,10 @@ extern "system" fn view_finished(vis: usize) -> u64 {
                 }
             }
             coalesce_ranges(ranges);
-            for &(start, end) in ranges.iter() {
-                heapfeed::written(start, end - start, Event::InstanceLists);
+            for r in ranges.iter_mut() {
+                r.1 -= r.0;
             }
+            heapfeed::written_batch(ranges, Event::InstanceLists);
         });
         if count > WALK_GUARD {
             seen(WALK_STOPPED, 1);
