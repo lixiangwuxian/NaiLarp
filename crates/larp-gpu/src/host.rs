@@ -8551,7 +8551,7 @@ struct EmitSubmit {
     owned_readback: Vec<crate::shadow::OwnedSend>,
     owned_up: Vec<crate::shadow::OwnedSend>,
     pre_copyback: Option<crate::copyback::Prepared>,
-    heap: Option<(Vec<crate::heapfeed::Queued>, ID3D12Resource)>,
+    heap: Option<crate::heapfeed::DetachedSend>,
     card_copies: Vec<CardCopy>,
     capture_layers: Vec<crate::cardzones::Layer>,
 }
@@ -13097,10 +13097,11 @@ impl Host {
     ///
     /// Split async path: Phase A synchronously captures all title-memory state
     /// (`AskOnce`, `run_deferred`, `Snapshots`, `layouts_submitted`,
-    /// `pieces`/`owned_sends` take, `object_send` bracket capture), publishes
-    /// `PendingEmitInfo` to `Line`, and enqueues an immutable `EmitSubmit`
-    /// packet onto `larp-emit`. Phase B (`emit_submit` on `larp-emit`) runs WC
-    /// staging materialization (`heapfeed::take_for_send`), copy-list record +
+    /// `pieces`/`owned_sends` take, `object_send` bracket capture,
+    /// `heapfeed::detach_for_send`), publishes `PendingEmitInfo` to `Line`,
+    /// and enqueues an immutable `EmitSubmit` packet onto `larp-emit`.
+    /// Phase B (`emit_submit` on `larp-emit`) runs WC staging materialization
+    /// (`DetachedSend::materialize`), copy-list record +
     /// `copy_queue.ExecuteCommandLists` + `signal_copies`, `texture_send`,
     /// `sparse::send`, `card_before`, `Touch`, `behind_copies` + `send_groups`,
     /// and promotes the flight onto `Line` for `larp-relay`.
@@ -13515,11 +13516,12 @@ impl Host {
             ) {
                 emit_ops.push(EmitOp::List(behind_list));
             }
-            // Capture fed-heap uploads synchronously in Phase A so in-place
+            // Detach fed-heap uploads under `FEED` in Phase A so in-place
             // updates from subsequent submissions can never coalesce across
-            // submission boundaries.
+            // submission boundaries, while deferring write-combined staging
+            // materialization and `wait_large` to `larp-emit` in Phase B.
             let heap = if crate::heapfeed::queued() || crate::heapfeed::has_early_sent() {
-                crate::heapfeed::take_for_send(this_submission)
+                crate::heapfeed::detach_for_send(this_submission)
             } else {
                 None
             };
@@ -13669,7 +13671,7 @@ impl Host {
 
         self.texture_send_captured(packet.number, packet.textures);
 
-        let heap = packet.heap;
+        let heap = packet.heap.and_then(crate::heapfeed::DetachedSend::materialize);
         let pre_readback_backs = if crate::perf_flags::opt_copy_batch() {
             self.emit_copies_and_readbacks(
                 packet.number,

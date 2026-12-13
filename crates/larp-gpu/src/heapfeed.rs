@@ -3101,7 +3101,12 @@ impl DetachedSend {
         if self.out_queued.is_empty() {
             None
         } else {
-            self.card_buffer.take().map(|buf| (std::mem::take(&mut self.out_queued), buf))
+            let queued = std::mem::take(&mut self.out_queued);
+            let buffer = self.card_buffer.take()?;
+            if crate::cardzones::times() {
+                lie(&queued);
+            }
+            Some((queued, buffer))
         }
     }
 }
@@ -3384,22 +3389,14 @@ pub(crate) fn has_early_sent() -> bool {
 /// `Feed::early_sent` so later gap-bridging flushes in the same submission
 /// cannot bridge across them.
 pub(crate) fn take_for_send_early(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = drain_for_send(number, true)?;
-    if crate::cardzones::times() {
-        lie(&queued);
-    }
-    Some((queued, buffer))
+    drain_for_send(number, true)
 }
 
 /// Drains queued fed-heap copies for submission `number` (tail pass) so
 /// `Host::submit` can batch them with disjoint `small_send` copies in one
 /// `copy_send` call, clearing any `early_sent` exclusions from `early_copy_kick`.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
-    let (queued, buffer) = drain_for_send(number, false)?;
-    if crate::cardzones::times() {
-        lie(&queued);
-    }
-    Some((queued, buffer))
+    drain_for_send(number, false)
 }
 
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
@@ -3408,9 +3405,6 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
     let Some((queued, buffer)) = drain_for_send(number, false) else { return };
-    if crate::cardzones::times() {
-        lie(&queued);
-    }
     // Borrow both destination (`&buffer`) and source (`&q.buffer`) via `CopyRef`
     // so `copy_send_refs` performs zero per-copy COM AddRef/Release traffic.
     let copies: Vec<CopyRef<'_>> = queued
