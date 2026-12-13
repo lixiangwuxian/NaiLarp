@@ -80,12 +80,17 @@ const MAX_DEFERRED_SUBMISSIONS: u32 = 16;
 struct Pending {
     kept: Vec<(Arc<buffers::Kept>, Arc<HostTexture>)>,
     buffer_copies: Vec<readbacks::Copy>,
+    /// `(Arc<Readback> ptr, guest_start, guest_end)` keys for every entry in
+    /// `buffer_copies`, used to hazard-gate CPU->GPU `owned_readback` uploads
+    /// without flushing unrelated deferred copybacks.
+    readback_keys: Vec<(usize, usize, usize)>,
     submissions: u32,
 }
 
 static PENDING: Mutex<Pending> = Mutex::new(Pending {
     kept: Vec::new(),
     buffer_copies: Vec::new(),
+    readback_keys: Vec::new(),
     submissions: 0,
 });
 static PENDING_ANY: AtomicBool = AtomicBool::new(false);
@@ -105,13 +110,61 @@ pub(crate) fn has_pending_readbacks() -> bool {
     PENDING_READBACKS.load(Acquire)
 }
 
-/// Merges `(kept, buffer_copies)` into `pending`, deduplicating texture entries
-/// by `Arc<Kept>` pointer (keeping the latest `HostTexture`) and coalescing
-/// readback-object ranges by `Arc<Readback>` pointer.
+/// Whether two half-open guest address intervals `[a_start, a_end)` and
+/// `[b_start, b_end)` overlap.
+#[inline]
+fn ranges_overlap(a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> bool {
+    a_start < b_end && b_start < a_end
+}
+
+/// Whether any pending readback key `(rb_ptr, start, end)` conflicts with any
+/// incoming CPU->GPU readback upload key (same `Readback` object or overlapping
+/// guest address span).
+fn readback_keys_conflict(
+    pending_keys: &[(usize, usize, usize)],
+    upload_keys: &[(usize, usize, usize)],
+) -> bool {
+    pending_keys.iter().any(|&(p_ptr, p_start, p_end)| {
+        upload_keys
+            .iter()
+            .any(|&(u_ptr, u_start, u_end)| p_ptr == u_ptr || ranges_overlap(p_start, p_end, u_start, u_end))
+    })
+}
+
+/// Collects deduplicated `(rb_ptr, start, end)` keys for readback objects
+/// written by `runs`.
+fn collect_readback_keys(runs: &[&HostList]) -> Vec<(usize, usize, usize)> {
+    let mut keys: Vec<(usize, usize, usize)> = Vec::new();
+    for run in runs {
+        for writes in run.readback_writes() {
+            let Some(rb) = writes.shadow.readback() else {
+                continue;
+            };
+            let has_in_bounds = writes.ranges.iter().any(|&(from, to)| {
+                let s = from.saturating_sub(rb.start);
+                let e = to.saturating_sub(rb.start).min(rb.len);
+                s < e
+            });
+            if !has_in_bounds {
+                continue;
+            }
+            let key = (Arc::as_ptr(rb) as usize, rb.start, rb.start.saturating_add(rb.len));
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+    }
+    keys
+}
+
+/// Merges `(kept, buffer_copies, readback_keys)` into `pending`, deduplicating
+/// texture entries by `Arc<Kept>` pointer (keeping the latest `HostTexture`)
+/// and coalescing readback-object ranges by `Arc<Readback>` pointer.
 fn merge_pending(
     pending: &mut Pending,
     kept: Vec<(Arc<buffers::Kept>, Arc<HostTexture>)>,
     buffer_copies: Vec<readbacks::Copy>,
+    readback_keys: Vec<(usize, usize, usize)>,
 ) {
     for (k, copy) in kept {
         if let Some(slot) = pending.kept.iter_mut().find(|(existing, _)| Arc::ptr_eq(existing, &k)) {
@@ -127,9 +180,62 @@ fn merge_pending(
             pending.buffer_copies.push(c);
         }
     }
+    for key in readback_keys {
+        if !pending.readback_keys.contains(&key) {
+            pending.readback_keys.push(key);
+        }
+    }
     if !pending.kept.is_empty() || !pending.buffer_copies.is_empty() {
         pending.submissions = pending.submissions.saturating_add(1);
     }
+}
+
+/// Drains deferred readback-object buffer copies ONLY when `sends` contains an
+/// upload whose `Readback` overlaps a pending deferred readback copy.
+///
+/// Leaves deferred texture readbacks (`pending.kept`) untouched so they stay
+/// batched until Present, and avoids emitting any extra copyback work when the
+/// incoming uploads touch unrelated buffers.
+pub(crate) fn prepare_conflicting_readbacks(sends: &[crate::shadow::OwnedSend]) -> Option<Prepared> {
+    if sends.is_empty() || !has_pending_readbacks() {
+        return None;
+    }
+    let mut upload_keys: Vec<(usize, usize, usize)> = Vec::new();
+    for send in sends {
+        if let Some(rb) = send.copy.readback() {
+            let key = (Arc::as_ptr(rb) as usize, rb.start, rb.start.saturating_add(rb.len));
+            if !upload_keys.contains(&key) {
+                upload_keys.push(key);
+            }
+        }
+    }
+    if upload_keys.is_empty() {
+        return None;
+    }
+    let buffer_copies = {
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.buffer_copies.is_empty() {
+            return None;
+        }
+        if !pending.readback_keys.is_empty() && !readback_keys_conflict(&pending.readback_keys, &upload_keys) {
+            return None;
+        }
+        let buffer_copies = std::mem::take(&mut pending.buffer_copies);
+        pending.readback_keys.clear();
+        if pending.kept.is_empty() {
+            pending.submissions = 0;
+        }
+        update_pending_flags(&pending);
+        buffer_copies
+    };
+    Some(Prepared {
+        kept: Vec::new(),
+        buffer_copies,
+        to: Vec::new(),
+        from: Vec::new(),
+        moved: Vec::new(),
+        frame: crate::frame::current(),
+    })
 }
 
 fn update_pending_flags(pending: &Pending) {
@@ -205,6 +311,7 @@ pub(crate) fn prepare_pending() -> Option<Prepared> {
         let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
         let kept = std::mem::take(&mut pending.kept);
         let buffer_copies = std::mem::take(&mut pending.buffer_copies);
+        pending.readback_keys.clear();
         pending.submissions = 0;
         update_pending_flags(&pending);
         (kept, buffer_copies)
@@ -440,15 +547,17 @@ pub(crate) fn behind_or_defer(
         return None;
     }
     let has_verify = buffer_copies.iter().any(readbacks::Copy::has_verify);
+    let readback_keys = if buffer_copies.is_empty() { Vec::new() } else { collect_readback_keys(runs) };
     let (kept, buffer_copies) = {
         let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-        merge_pending(&mut pending, kept, buffer_copies);
+        merge_pending(&mut pending, kept, buffer_copies, readback_keys);
         if should_defer_copyback(defer_ok, has_verify, pending.submissions) {
             update_pending_flags(&pending);
             return None;
         }
         let kept = std::mem::take(&mut pending.kept);
         let buffer_copies = std::mem::take(&mut pending.buffer_copies);
+        pending.readback_keys.clear();
         pending.submissions = 0;
         update_pending_flags(&pending);
         (kept, buffer_copies)
@@ -594,7 +703,10 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod source_dedup_tests {
-    use super::{MAX_DEFERRED_SUBMISSIONS, first_pointer, should_defer_copyback};
+    use super::{
+        MAX_DEFERRED_SUBMISSIONS, first_pointer, ranges_overlap, readback_keys_conflict,
+        should_defer_copyback,
+    };
     use std::sync::Arc;
 
     #[test]
@@ -618,5 +730,24 @@ mod source_dedup_tests {
         assert!(!should_defer_copyback(false, false, 1));
         // Diagnostics verify compare -> must flush immediately.
         assert!(!should_defer_copyback(true, true, 1));
+    }
+
+    #[test]
+    fn hazard_gated_readback_conflict_detection() {
+        assert!(!ranges_overlap(0x1000, 0x2000, 0x2000, 0x3000));
+        assert!(!ranges_overlap(0x3000, 0x4000, 0x1000, 0x2000));
+        assert!(ranges_overlap(0x1000, 0x2000, 0x1800, 0x2800));
+        assert!(ranges_overlap(0x1000, 0x4000, 0x2000, 0x3000));
+
+        let pending = [(0xAAusize, 0x10000usize, 0x12000usize), (0xBB, 0x30000, 0x31000)];
+        // Disjoint uploads -> no conflict (skips unnecessary FlushCopyback).
+        assert!(!readback_keys_conflict(&pending, &[(0xCC, 0x20000, 0x21000)]));
+        assert!(!readback_keys_conflict(&pending, &[(0xDD, 0x12000, 0x14000)]));
+        assert!(!readback_keys_conflict(&pending, &[]));
+        assert!(!readback_keys_conflict(&[], &[(0xAA, 0x10000, 0x12000)]));
+        // Same Readback pointer -> conflict.
+        assert!(readback_keys_conflict(&pending, &[(0xBB, 0x90000, 0x91000)]));
+        // Overlapping guest range -> conflict even with distinct object pointer.
+        assert!(readback_keys_conflict(&pending, &[(0xEE, 0x11000, 0x13000)]));
     }
 }
