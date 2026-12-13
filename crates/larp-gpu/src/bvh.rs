@@ -52,6 +52,30 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
 /// The end is taken from the block records (all of them read); 0 if the
 /// header cannot be read. The bytes are read from the system copy of a
 /// piece's address.
+/// Upper bound on retained thread-local capacity for [`packed_indices`] block
+/// records so an unusually large mesh never pins megabytes per worker thread.
+const PACKED_RECORDS_MAX_CAP: usize = 256 << 10;
+
+thread_local! {
+    /// Reusable scratch buffer for [`packed_indices`] block-record reads.
+    static PACKED_RECORDS: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` with a reusable thread-local byte slice of length `byte_len`,
+/// shrinking the buffer back down if a spike grew it past [`PACKED_RECORDS_MAX_CAP`].
+fn with_packed_records<R>(byte_len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    PACKED_RECORDS.with(|cell| {
+        let mut records = cell.borrow_mut();
+        records.resize(byte_len, 0);
+        let out = f(&mut records[..byte_len]);
+        if records.capacity() > PACKED_RECORDS_MAX_CAP {
+            records.clear();
+            records.shrink_to(PACKED_RECORDS_MAX_CAP);
+        }
+        out
+    })
+}
+
 pub(crate) fn packed_indices(ib: u64) -> u64 {
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
@@ -60,14 +84,19 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
         return 0;
     };
     let blocks = u64::from(d0 & 0x1FFFF);
-    let mut records = vec![0u8; (blocks * 16) as usize];
-    if records.is_empty() || crate::host::read_into((ib + 12) as *const u8, &mut records) {
-        packed_indices_len(d0, d1, &records)
-    } else {
-        // The records could not be read: the furthest placement falls back
-        // to the format's maximum.
-        packed_indices_len(d0, d1, &[])
+    let byte_len = (blocks * 16) as usize;
+    if byte_len == 0 {
+        return packed_indices_len(d0, d1, &[]);
     }
+    with_packed_records(byte_len, |records| {
+        if crate::host::read_into((ib + 12) as *const u8, records) {
+            packed_indices_len(d0, d1, records)
+        } else {
+            // The records could not be read: the furthest placement falls back
+            // to the format's maximum.
+            packed_indices_len(d0, d1, &[])
+        }
+    })
 }
 
 /// The header and block-record arithmetic of [`packed_indices`], pure: the
@@ -375,5 +404,32 @@ mod tests {
         let expected = 12 + 16 * u64::from(blocks) + 4 * u64::from(d1) + 2 * 0xFFFF + 256 + 4;
         assert_eq!(expected, 251342);
         assert_eq!(packed_indices_len(blocks, d1, &records), expected);
+    }
+
+    #[test]
+    fn packed_records_tls_reuses_allocation_and_shrinks_after_spike() {
+        use super::{PACKED_RECORDS, PACKED_RECORDS_MAX_CAP, with_packed_records};
+
+        let first_ptr = with_packed_records(1024, |buf| {
+            assert_eq!(buf.len(), 1024);
+            buf.fill(0x5A);
+            buf.as_ptr() as usize
+        });
+        let second_ptr = with_packed_records(512, |buf| {
+            assert_eq!(buf.len(), 512);
+            buf.as_ptr() as usize
+        });
+        assert_eq!(first_ptr, second_ptr, "steady-state packed_indices calls must reuse TLS Vec buffer");
+
+        // A spike above `PACKED_RECORDS_MAX_CAP` shrinks back cleanly after use.
+        let spike_len = PACKED_RECORDS_MAX_CAP + 4096;
+        with_packed_records(spike_len, |buf| {
+            assert_eq!(buf.len(), spike_len);
+        });
+        let cap_after = PACKED_RECORDS.with(|cell| cell.borrow().capacity());
+        assert!(
+            cap_after <= PACKED_RECORDS_MAX_CAP,
+            "TLS capacity {cap_after} should shrink to <= {PACKED_RECORDS_MAX_CAP} after spike"
+        );
     }
 }

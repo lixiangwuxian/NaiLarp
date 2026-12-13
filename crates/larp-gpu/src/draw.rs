@@ -561,10 +561,20 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// Per-list deduplication cache for `Constants::At` raw SRVs keyed by
+    /// `(heap_key, buffer_ptr, offset, aligned_len) -> dynamic slot`.
+    const_views: ConstViewCache,
+    /// Per-host-list-part deduplication cache for CPU-filled / piece constant
+    /// scratch views keyed by `(heap_key, title_address, size) -> dynamic slot`.
+    const_fills: ConstFillCache,
     /// Active bump-allocated sub-slice of `HostList::scratch_words` owned
     /// exclusively by this state to avoid per-table `HostList::scratch` mutex
     /// locks and `list_views` HashMap probes.
     scratch_slice: ScratchSlice,
+    /// Per-list direct-mapped content dedup cache for small table word lists
+    /// within the currently active scratch chunk, preserving scratch offsets
+    /// so `Sent::constants` can elide `Set*Root32BitConstants`.
+    table_dedup: TableDedupCache,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -1113,6 +1123,210 @@ impl ScratchSlice {
 /// Words reserved per refill from `HostList::scratch_words` (4 KiB).
 const SCRATCH_SLICE_WORDS: usize = 1024;
 
+/// Per-list cache deduplicating `Constants::At` `raw_at` SRVs by
+/// `(heap_key, buf_ptr, offset, aligned_len) -> dynamic slot`.
+#[derive(Default)]
+struct ConstViewCache {
+    entries: crate::host::FastMap<(usize, usize, u64, u64), u32>,
+}
+
+impl ConstViewCache {
+    #[inline]
+    fn get(&self, heap_key: usize, buf_ptr: usize, offset: u64, len: u64) -> Option<u32> {
+        self.entries.get(&(heap_key, buf_ptr, offset, len)).copied()
+    }
+
+    #[inline]
+    fn insert(&mut self, heap_key: usize, buf_ptr: usize, offset: u64, len: u64, slot: u32) {
+        self.entries.insert((heap_key, buf_ptr, offset, len), slot);
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    #[inline]
+    fn reuse(&mut self) {
+        crate::host::Reuse::reuse(&mut self.entries);
+    }
+}
+
+/// Per-host-list-part cache deduplicating scratch-filled `Constants::At`
+/// entries (`defer_fill` and `piece_constants`) by
+/// `(heap_key, title_address, size) -> dynamic slot`.
+#[derive(Default)]
+struct ConstFillCache {
+    list_id: u64,
+    part: u64,
+    entries: crate::host::FastMap<(usize, u64, u32), u32>,
+}
+
+impl ConstFillCache {
+    #[inline]
+    fn get(&self, list_id: u64, part: u64, heap_key: usize, address: u64, size: u32) -> Option<u32> {
+        if self.list_id != list_id || self.part != part {
+            return None;
+        }
+        self.entries.get(&(heap_key, address, size)).copied()
+    }
+
+    #[inline]
+    fn insert(&mut self, list_id: u64, part: u64, heap_key: usize, address: u64, size: u32, slot: u32) {
+        if self.list_id != list_id || self.part != part {
+            self.entries.clear();
+            self.list_id = list_id;
+            self.part = part;
+        }
+        self.entries.insert((heap_key, address, size), slot);
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.list_id = 0;
+        self.part = 0;
+        self.entries.clear();
+    }
+
+    #[inline]
+    fn reuse(&mut self) {
+        self.list_id = 0;
+        self.part = 0;
+        crate::host::Reuse::reuse(&mut self.entries);
+    }
+}
+
+/// Maximum table word count eligible for per-list content deduplication.
+const TABLE_DEDUP_MAX_WORDS: usize = 32;
+
+/// Number of direct-mapped slots in [`TableDedupCache`] (power of two).
+const TABLE_DEDUP_SLOTS: usize = 32;
+
+#[derive(Clone, Copy)]
+struct TableDedupEntry {
+    epoch: u32,
+    len: u8,
+    hash: u64,
+    offset: u64,
+    words: [u32; TABLE_DEDUP_MAX_WORDS],
+}
+
+impl TableDedupEntry {
+    const EMPTY: Self = Self {
+        epoch: 0,
+        len: 0,
+        hash: 0,
+        offset: 0,
+        words: [0; TABLE_DEDUP_MAX_WORDS],
+    };
+}
+
+/// Compact per-list direct-mapped content deduplication cache for small
+/// descriptor table word lists placed into the active scratch chunk.
+/// Stores exact word copies in normal CPU RAM (never reading back write-combined
+/// upload scratch memory) and invalidates in O(1) via an epoch counter whenever
+/// the list, cut part, heap, or scratch chunk changes.
+struct TableDedupCache {
+    list_id: u64,
+    part: u64,
+    heap_key: usize,
+    chunk: usize,
+    epoch: u32,
+    entries: Option<Box<[TableDedupEntry; TABLE_DEDUP_SLOTS]>>,
+}
+
+impl Default for TableDedupCache {
+    fn default() -> Self {
+        Self {
+            list_id: 0,
+            part: 0,
+            heap_key: 0,
+            chunk: 0,
+            epoch: 1,
+            entries: None,
+        }
+    }
+}
+
+impl TableDedupCache {
+    #[inline]
+    fn hash_words(words: &[u32]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (words.len() as u64);
+        for &w in words {
+            h = (h ^ u64::from(w)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^ (h >> 33)
+    }
+
+    #[inline]
+    fn bump_epoch(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.epoch = 1;
+            if let Some(entries) = self.entries.as_deref_mut() {
+                for e in entries.iter_mut() {
+                    e.epoch = 0;
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.chunk = 0;
+        self.bump_epoch();
+    }
+
+    #[inline]
+    fn sync_chunk(&mut self, list_id: u64, part: u64, heap_key: usize, chunk: usize) {
+        if self.list_id != list_id || self.part != part || self.heap_key != heap_key || self.chunk != chunk {
+            self.bump_epoch();
+            self.list_id = list_id;
+            self.part = part;
+            self.heap_key = heap_key;
+            self.chunk = chunk;
+        }
+    }
+
+    #[inline]
+    fn lookup(&self, list_id: u64, part: u64, heap_key: usize, words: &[u32]) -> Option<(usize, u64)> {
+        if words.is_empty() || words.len() > TABLE_DEDUP_MAX_WORDS || self.chunk == 0 {
+            return None;
+        }
+        if self.list_id != list_id || self.part != part || self.heap_key != heap_key {
+            return None;
+        }
+        let entries = self.entries.as_deref()?;
+        let hash = Self::hash_words(words);
+        let slot = &entries[(hash as usize) & (TABLE_DEDUP_SLOTS - 1)];
+        if slot.epoch == self.epoch
+            && slot.hash == hash
+            && usize::from(slot.len) == words.len()
+            && &slot.words[..words.len()] == words
+        {
+            Some((self.chunk, slot.offset))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, list_id: u64, part: u64, heap_key: usize, chunk: usize, offset: u64, words: &[u32]) {
+        self.sync_chunk(list_id, part, heap_key, chunk);
+        if words.is_empty() || words.len() > TABLE_DEDUP_MAX_WORDS || chunk == 0 {
+            return;
+        }
+        let hash = Self::hash_words(words);
+        let entries = self.entries.get_or_insert_with(|| Box::new([TableDedupEntry::EMPTY; TABLE_DEDUP_SLOTS]));
+        let slot = &mut entries[(hash as usize) & (TABLE_DEDUP_SLOTS - 1)];
+        slot.epoch = self.epoch;
+        slot.len = words.len() as u8;
+        slot.hash = hash;
+        slot.offset = offset;
+        slot.words[..words.len()].copy_from_slice(words);
+    }
+}
+
 /// Memory the list handed out for the CPU to write and the GPU to read at
 /// the same address, the list's until its reset: ours, from our heap, not
 /// title memory. A root view bound inside it shows the block's bytes as
@@ -1188,7 +1402,10 @@ impl State {
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles.1.clear();
         self.list_views.clear();
+        self.const_views.clear();
+        self.const_fills.clear();
         self.scratch_slice.clear();
+        self.table_dedup.clear();
         self.bind_fast[0].invalidate();
         self.bind_fast[1].invalidate();
         self.tables_gone = true;
@@ -1576,6 +1793,9 @@ enum Lasts {
     Counts = 0,
     Opening = 1,
     List = 2,
+    /// Point-in-time snapshot (`card_constants_at` / `flights_write`) that
+    /// must not be carried across transient table fills.
+    Once = 3,
 }
 
 impl Lasts {
@@ -1583,8 +1803,25 @@ impl Lasts {
         match entry >> LASTS_SHIFT & 3 {
             1 => Lasts::Opening,
             2 => Lasts::List,
+            3 => Lasts::Once,
             _ => Lasts::Counts,
         }
+    }
+}
+
+/// Whether an unchanged table entry `old` (whose previous table word was
+/// `word`, with `was_bytes` noting whether it came from `bytes_word`) can be
+/// carried directly into the next transient table fill within the same list.
+#[inline]
+fn can_carry_entry(old: u32, word: u32, was_bytes: bool) -> bool {
+    match Own::of(old) {
+        Own::None => true,
+        Own::Place => {
+            was_bytes
+                || word & larp_shader::emit::CONSTANTS_IN_HEAP != 0
+                || Lasts::of(old) == Lasts::List
+        }
+        Own::View | Own::Refused => false,
     }
 }
 
@@ -1965,7 +2202,17 @@ fn entries_in(heap: &crate::descriptor::Heap, table: u64) -> u32 {
 /// None where a program was declared to write it (the card's bytes are not
 /// the system copy's) or with no scratch memory: the copy on the card is
 /// kept.
-fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants> {
+fn piece_constants(
+    list: &HostList,
+    part: u64,
+    heap_key: usize,
+    const_fills: &ConstFillCache,
+    address: u64,
+    size: u32,
+) -> Option<Constants> {
+    if let Some(slot) = const_fills.get(list.id(), part, heap_key, address, size) {
+        return Some(Constants::CachedSlot(slot));
+    }
     let Some(from) = crate::pieces::readable_unwritten(address, u64::from(size), crate::pieces::Reader::Constants) else {
         crate::host::CARD_CONSTANTS[10].fetch_add(1, Ordering::Relaxed);
         return None;
@@ -1980,7 +2227,12 @@ fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants
     if !crate::host::read_title(from as *const u8, into) {
         return None;
     }
-    Some(Constants::At(buffer.to_owned(), offset))
+    Some(Constants::At {
+        buffer: buffer.to_owned(),
+        offset,
+        carriable: true,
+        fill_key: Some((address, size)),
+    })
 }
 
 /// Where a draw reads the constants of a table's constant view
@@ -1991,7 +2243,18 @@ enum Constants {
     InHeap(u32),
     /// At this byte of a buffer of the host's, on 256 bytes with room for
     /// the view: a raw view is made of them at a slot of the list's own.
-    At(ID3D12Resource, u64),
+    /// `carriable` is true when the view remains valid across transient table
+    /// carries in this host-list part (direct card buffer, piece copy, or
+    /// deferred fill) and false for point-in-time GPU snapshots / flight writes.
+    At {
+        buffer: ID3D12Resource,
+        offset: u64,
+        carriable: bool,
+        fill_key: Option<(u64, u32)>,
+    },
+    /// Already filled and bound to a dynamic slot in this host-list part
+    /// (`ConstFillCache` hit).
+    CachedSlot(u32),
 }
 
 /// Where a table's constant view of `size` bytes at `address` reads its
@@ -2001,10 +2264,14 @@ enum Constants {
 /// piece, off 256 bytes: the list's scratch memory, filled now from the
 /// piece's system copy); else the list's scratch memory, filled
 /// when it is submitted (none without scratch memory).
+#[allow(clippy::too_many_arguments)]
 fn table_constants(
     list: &HostList,
+    part: u64,
+    heap_key: usize,
     host: &crate::descriptor::host::HostHeap,
     memo: &mut Memo,
+    const_fills: &ConstFillCache,
     address: u64,
     size: u32,
 ) -> Option<Constants> {
@@ -2033,7 +2300,12 @@ fn table_constants(
             && let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256))
         {
             shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
-            return Some(Constants::At(shadow.buffer.clone(), offset));
+            return Some(Constants::At {
+                buffer: shadow.buffer.clone(),
+                offset,
+                carriable: true,
+                fill_key: None,
+            });
         }
         #[cfg(feature = "diagnostics")]
         drawstat::add(drawstat::CONSTANTS_NOT_VIEWED, 1);
@@ -2058,7 +2330,7 @@ fn table_constants(
             // ([`piece_constants`]).
             if shadow.pieces_buffer() {
                 crate::host::CARD_CONSTANTS[8].fetch_add(1, Ordering::Relaxed);
-                if let Some(at) = piece_constants(list, address, size) {
+                if let Some(at) = piece_constants(list, part, heap_key, const_fills, address, size) {
                     crate::host::CARD_CONSTANTS[9].fetch_add(1, Ordering::Relaxed);
                     return Some(at);
                 }
@@ -2070,7 +2342,12 @@ fn table_constants(
             "no room for the view in the host buffer"
         } else if let Some(offset) = shadow.offset_in(address).filter(|at| at.is_multiple_of(256)) {
             crate::host::CARD_CONSTANTS[which].fetch_add(1, Ordering::Relaxed);
-            return Some(Constants::At(shadow.buffer.clone(), offset));
+            return Some(Constants::At {
+                buffer: shadow.buffer.clone(),
+                offset,
+                carriable: which != 0,
+                fill_key: None,
+            });
         } else {
             "not on 256 bytes of the host buffer's own bytes"
         };
@@ -2088,7 +2365,12 @@ fn table_constants(
             );
         }
         drop(named);
-        list.card_constants_at(shadow, address, u64::from(size)).map(|(buffer, at)| Constants::At(buffer, at))
+        list.card_constants_at(shadow, address, u64::from(size)).map(|(buffer, at)| Constants::At {
+            buffer,
+            offset: at,
+            carriable: false,
+            fill_key: None,
+        })
     };
     if crate::host::late()
         && crate::host::flights_write(address as usize, address as usize + size as usize)
@@ -2109,11 +2391,19 @@ fn table_constants(
     if crate::regions::touches_owned(address as usize, size as usize) {
         crate::regions::refused(crate::regions::Refused::Constants, address as usize, size as usize);
     }
+    if let Some(slot) = const_fills.get(list.id(), part, heap_key, address, size) {
+        return Some(Constants::CachedSlot(slot));
+    }
     let (buffer, offset, _, to) = list.scratch_view(u64::from(size))?;
     list.defer_fill(to, address as *const u8, size as usize, crate::host::StepFrom::FillTable);
     #[cfg(feature = "diagnostics")]
     drawstat::add(drawstat::CONSTANTS_FILLED, 1);
-    Some(Constants::At(buffer.to_owned(), offset))
+    Some(Constants::At {
+        buffer: buffer.to_owned(),
+        offset,
+        carriable: true,
+        fill_key: Some((address, size)),
+    })
 }
 
 /// Diagnostics: the hash of the program of `pipeline` translated as `t`.
@@ -3226,7 +3516,10 @@ impl State {
             lent,
             singles,
             list_views,
+            const_views,
+            const_fills,
             scratch_slice,
+            table_dedup,
             tables_gone,
             upload_blocks,
             part,
@@ -3306,7 +3599,10 @@ impl State {
         singles.0 = 0;
         singles.1.reuse();
         list_views.reuse();
+        const_views.reuse();
+        const_fills.reuse();
         scratch_slice.clear();
+        table_dedup.clear();
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -3928,6 +4224,8 @@ impl State {
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
         self.scratch_slice.clear();
+        self.const_fills.clear();
+        self.table_dedup.clear();
         for block in &mut self.upload_blocks {
             block.copy = None;
         }
@@ -7028,12 +7326,9 @@ impl State {
                 let was_bytes = from_before && built.before_bytes.get(next_bytes) == Some(&slot);
                 next_bytes += usize::from(was_bytes);
                 // Carried: a staged view's slot or the null slot, bytes'
-                // place, the place of constants the card reads in place.
-                let carries = |old: u32| match Own::of(old) {
-                    Own::None => true,
-                    Own::Place => was_bytes || built.words[k as usize] & larp_shader::emit::CONSTANTS_IN_HEAP != 0,
-                    Own::View | Own::Refused => false,
-                };
+                // place, the place of constants the card reads in place, and
+                // stable `Constants::At` slots within the same host-list part.
+                let carries = |old: u32| can_carry_entry(old, built.words[k as usize], was_bytes);
                 let kept = match before {
                     Some(old) if carries(old) => {
                         #[cfg(feature = "diagnostics")]
@@ -7450,6 +7745,9 @@ impl State {
         let chunk = buffer.as_raw() as usize;
         let view = if let Some(&v) = self.list_views.get(&(heap_key, chunk)) {
             v
+        } else if let Some(v) = host.scratch_view(&buffer) {
+            self.list_views.insert((heap_key, chunk), v);
+            v
         } else {
             let view = self.single(heap_key, host)?;
             // SAFETY: a live buffer.
@@ -7458,6 +7756,7 @@ impl State {
             self.list_views.insert((heap_key, chunk), view);
             view
         };
+        self.table_dedup.sync_chunk(list_id, self.part, heap_key, chunk);
         self.scratch_slice = ScratchSlice {
             list_id,
             part: self.part,
@@ -7474,7 +7773,9 @@ impl State {
     }
 
     /// `words` written into `list`'s scratch memory ([`State::place`]):
-    /// their chunk and byte offset.
+    /// their chunk and byte offset. Identical small tables within the same
+    /// active scratch chunk reuse their earlier offset so `user_data` offset
+    /// dwords stay unchanged and `Sent::constants` elides root-constant calls.
     fn put(
         &mut self,
         list: &HostList,
@@ -7482,10 +7783,15 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         words: &[u32],
     ) -> Option<(usize, u64)> {
+        let list_id = list.id();
+        if let Some(hit) = self.table_dedup.lookup(list_id, self.part, heap_key, words) {
+            return Some(hit);
+        }
         let (chunk, offset, to) = self.place(list, heap_key, host, words.len())?;
         // SAFETY: room for these words of the list's scratch memory, which
         // nothing else writes.
         unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
+        self.table_dedup.insert(list_id, self.part, heap_key, chunk, offset, words);
         Some((chunk, offset))
     }
 
@@ -7712,7 +8018,16 @@ impl State {
             }
             // A constant view: where its constants lie, for the shader's
             // raw loads (`larp_shader::emit::SLOT_TABLES`).
-            Some(View::Constant(address, size)) => match table_constants(list, host, &mut self.memo, address, size) {
+            Some(View::Constant(address, size)) => match table_constants(
+                list,
+                self.part,
+                heap_key,
+                host,
+                &mut self.memo,
+                &self.const_fills,
+                address,
+                size,
+            ) {
                 Some(Constants::InHeap(units)) => {
                     count(constant_kind);
                     // Diagnostics: the bytes kept for the compare once the
@@ -7726,14 +8041,34 @@ impl State {
                     }
                     constants(larp_shader::emit::CONSTANTS_IN_HEAP | units)
                 }
-                Some(Constants::At(buffer, offset)) => {
-                    let index = self.single(heap_key, host)?;
-                    // (With the room a constant buffer view of them had:
-                    // each source holds them on 256 bytes.)
-                    host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256));
+                Some(Constants::CachedSlot(index)) => {
                     count(constant_kind);
-                    count(constant_made_kind);
                     constants(index)
+                }
+                Some(Constants::At { buffer, offset, carriable, fill_key }) => {
+                    let aligned = u64::from(size).next_multiple_of(256);
+                    let buf_ptr = buffer.as_raw() as usize;
+                    let index = if let Some(index) = self.const_views.get(heap_key, buf_ptr, offset, aligned) {
+                        index
+                    } else {
+                        let index = self.single(heap_key, host)?;
+                        // (With the room a constant buffer view of them had:
+                        // each source holds them on 256 bytes.)
+                        host.raw_at(index, &buffer, offset, aligned);
+                        self.const_views.insert(heap_key, buf_ptr, offset, aligned, index);
+                        count(constant_made_kind);
+                        index
+                    };
+                    if let Some((fill_addr, fill_size)) = fill_key {
+                        self.const_fills.insert(list.id(), self.part, heap_key, fill_addr, fill_size, index);
+                    }
+                    count(constant_kind);
+                    Some(Entry {
+                        word: index,
+                        owed: false,
+                        lasts: if carriable { Lasts::List } else { Lasts::Once },
+                        own: Own::Place,
+                    })
                 }
                 None => {
                     count(null_kind);
@@ -7853,8 +8188,13 @@ impl State {
         if let Some(&index) = self.list_views.get(&(heap_key, 0)) {
             return Some(index);
         }
-        let index = self.single(heap_key, host)?;
-        host.null_raw_at(index);
+        let index = if let Some(index) = host.null_raw_slot() {
+            index
+        } else {
+            let index = self.single(heap_key, host)?;
+            host.null_raw_at(index);
+            index
+        };
         self.list_views.insert((heap_key, 0), index);
         Some(index)
     }
@@ -10396,5 +10736,101 @@ mod recording_state_tests {
         drop(state);
         assert!(drawn() >= d1 + 5);
         assert!(dispatched() >= p1 + 2);
+    }
+
+    #[test]
+    fn const_view_and_fill_caches_dedup_and_invalidate_on_part_or_clear() {
+        use super::{ConstFillCache, ConstViewCache};
+        let mut views = ConstViewCache::default();
+        assert_eq!(views.get(1, 0x1000, 256, 512), None);
+        views.insert(1, 0x1000, 256, 512, 77);
+        assert_eq!(views.get(1, 0x1000, 256, 512), Some(77));
+        // Distinct heap, buffer, offset, or aligned length must miss.
+        assert_eq!(views.get(2, 0x1000, 256, 512), None);
+        assert_eq!(views.get(1, 0x2000, 256, 512), None);
+        assert_eq!(views.get(1, 0x1000, 512, 512), None);
+        assert_eq!(views.get(1, 0x1000, 256, 768), None);
+        views.clear();
+        assert_eq!(views.get(1, 0x1000, 256, 512), None);
+
+        let mut fills = ConstFillCache::default();
+        assert_eq!(fills.get(10, 0, 1, 0x8000, 128), None);
+        fills.insert(10, 0, 1, 0x8000, 128, 91);
+        assert_eq!(fills.get(10, 0, 1, 0x8000, 128), Some(91));
+        // Cut (part bump) or different list_id must miss.
+        assert_eq!(fills.get(10, 1, 1, 0x8000, 128), None);
+        assert_eq!(fills.get(11, 0, 1, 0x8000, 128), None);
+        // Inserting for a new part clears old part's entries cleanly.
+        fills.insert(10, 1, 1, 0x9000, 64, 92);
+        assert_eq!(fills.get(10, 0, 1, 0x8000, 128), None);
+        assert_eq!(fills.get(10, 1, 1, 0x9000, 64), Some(92));
+        fills.clear();
+        assert_eq!(fills.get(10, 1, 1, 0x9000, 64), None);
+    }
+
+    #[test]
+    fn can_carry_entry_retains_stable_constants_at_and_rejects_once_snapshots() {
+        use super::{LASTS_SHIFT, Lasts, OWN_SHIFT, Own, can_carry_entry};
+        let make = |own: Own, lasts: Lasts| -> u32 {
+            ((own as u32) << OWN_SHIFT) | ((lasts as u32) << LASTS_SHIFT)
+        };
+        // Staged / null entries always carry.
+        assert!(can_carry_entry(make(Own::None, Lasts::Counts), 5, false));
+        // Heap-resident bytes or constants carry.
+        assert!(can_carry_entry(make(Own::Place, Lasts::Once), 5, true));
+        assert!(can_carry_entry(
+            make(Own::Place, Lasts::Once),
+            larp_shader::emit::CONSTANTS_IN_HEAP | 12,
+            false,
+        ));
+        // Stable `Constants::At` (direct card buffer / piece / defer_fill / null) carries.
+        assert!(can_carry_entry(make(Own::Place, Lasts::List), 42, false));
+        // Point-in-time GPU snapshot (`card_constants_at` / `flights_write`) must NOT carry.
+        assert!(!can_carry_entry(make(Own::Place, Lasts::Once), 42, false));
+        // Single-slot views and refused entries never carry via `can_carry_entry`.
+        assert!(!can_carry_entry(make(Own::View, Lasts::List), 42, false));
+        assert!(!can_carry_entry(make(Own::Refused, Lasts::List), 42, false));
+    }
+
+    #[test]
+    fn table_dedup_cache_reuses_identical_small_tables_and_invalidates_on_reset_cut_or_chunk() {
+        use super::{TABLE_DEDUP_MAX_WORDS, TableDedupCache};
+        let mut cache = TableDedupCache::default();
+        let a = [10u32, 20, 30, 40];
+        let b = [10u32, 20, 30, 41];
+        let c = [10u32, 20, 30];
+
+        assert_eq!(cache.lookup(1, 0, 100, &a), None);
+        cache.insert(1, 0, 100, 0xA000, 64, &a);
+        assert_eq!(cache.lookup(1, 0, 100, &a), Some((0xA000, 64)));
+        // Exact word comparison rejects different contents or lengths.
+        assert_eq!(cache.lookup(1, 0, 100, &b), None);
+        assert_eq!(cache.lookup(1, 0, 100, &c), None);
+
+        // Cut (`part` change), new list_id, or different heap_key must miss.
+        assert_eq!(cache.lookup(1, 1, 100, &a), None);
+        assert_eq!(cache.lookup(2, 0, 100, &a), None);
+        assert_eq!(cache.lookup(1, 0, 101, &a), None);
+
+        // Oversized table (> TABLE_DEDUP_MAX_WORDS) is not cached, and rolling to
+        // a new scratch chunk invalidates prior chunk entries in O(1).
+        let big = [7u32; TABLE_DEDUP_MAX_WORDS + 1];
+        cache.insert(1, 0, 100, 0xB000, 0, &big);
+        assert_eq!(cache.lookup(1, 0, 100, &big), None);
+        assert_eq!(cache.lookup(1, 0, 100, &a), None);
+
+        // Re-inserting into the new chunk works; `clear()` invalidates immediately.
+        cache.insert(1, 0, 100, 0xB000, 128, &a);
+        assert_eq!(cache.lookup(1, 0, 100, &a), Some((0xB000, 128)));
+        cache.clear();
+        assert_eq!(cache.lookup(1, 0, 100, &a), None);
+
+        // Epoch wraparound across `u32::MAX` never resurrects stale entries.
+        cache.insert(1, 0, 100, 0xC000, 256, &a);
+        assert_eq!(cache.lookup(1, 0, 100, &a), Some((0xC000, 256)));
+        cache.epoch = u32::MAX;
+        cache.clear();
+        assert_eq!(cache.epoch, 1);
+        assert_eq!(cache.lookup(1, 0, 100, &a), None);
     }
 }

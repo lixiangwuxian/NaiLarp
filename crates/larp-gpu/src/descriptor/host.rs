@@ -676,6 +676,44 @@ impl KeptSlot<ID3D12Resource> {
     }
 }
 
+/// Maximum permanent scratch-chunk `raw_at` SRV slots cached per [`HostHeap`].
+const SCRATCH_VIEWS_MAX_SLOTS: usize = 512;
+
+/// Maximum cumulative bytes of scratch chunks permanently pinned in a
+/// [`HostHeap`]'s `raw_at` SRV cache (matching `host.rs`'s `SPARE_MOST`).
+const SCRATCH_VIEWS_MAX_BYTES: u64 = 128 << 20;
+
+/// Per-`HostHeap` cache of permanent `raw_at` SRV slots for pooled scratch
+/// chunks. Because `HostHeap::raw_at` holds a COM reference to each cached
+/// buffer in `HostHeap::kept`, a cached buffer's raw pointer remains uniquely
+/// owned for the lifetime of the `HostHeap` (no ABA pointer reuse) while total
+/// pinned memory stays bounded by [`SCRATCH_VIEWS_MAX_BYTES`].
+#[derive(Default)]
+struct ScratchViewCache {
+    entries: crate::host::FastMap<usize, u32>,
+    bytes: u64,
+}
+
+impl ScratchViewCache {
+    #[inline]
+    fn get(&self, key: usize) -> Option<u32> {
+        self.entries.get(&key).copied()
+    }
+
+    #[inline]
+    fn can_admit(&self, width: u64) -> bool {
+        self.entries.len() < SCRATCH_VIEWS_MAX_SLOTS
+            && self.bytes.saturating_add(width) <= SCRATCH_VIEWS_MAX_BYTES
+    }
+
+    #[inline]
+    fn insert(&mut self, key: usize, slot: u32, width: u64) {
+        if self.entries.insert(key, slot).is_none() {
+            self.bytes = self.bytes.saturating_add(width);
+        }
+    }
+}
+
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
     cpu: usize,
@@ -712,6 +750,12 @@ pub(crate) struct HostHeap {
     kept: Vec<KeptSlot<ID3D12Resource>>,
     /// Lock-free bitmap allocator for dynamic slots `[0, dynamic)`.
     dynamic_slots: DynamicSlots,
+    /// Permanent `raw_at` SRV slots for pooled `HostList` scratch chunks,
+    /// avoiding per-list `CreateShaderResourceView` + `GetDesc` + `keep_shown`
+    /// churn across all subrender workers.
+    scratch_views: std::sync::RwLock<ScratchViewCache>,
+    /// Permanent `null_raw_at` SRV slot for null constant views in this heap.
+    null_raw: std::sync::OnceLock<u32>,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
     /// (`larp_shader::emit::SLOT_STRIDES`): an upload buffer of
@@ -1179,6 +1223,8 @@ impl HostHeap {
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
             dynamic_slots: DynamicSlots::new(dynamic, fixed),
+            scratch_views: std::sync::RwLock::new(ScratchViewCache::default()),
+            null_raw: std::sync::OnceLock::new(),
             strides_held: if strides.is_some() && crate::perf_flags::opt_view_mirror() {
                 let len = (count as usize).min(larp_shader::emit::SLOT_STRIDES_COUNT as usize);
                 (0..len).map(|_| std::sync::atomic::AtomicU32::new(0)).collect()
@@ -2153,6 +2199,54 @@ impl HostHeap {
         null_buffer_view(self.cpu(index));
         self.set_shift(index, 0);
         self.keep(index, None);
+    }
+
+    /// Returns a permanent raw-buffer SRV slot covering the whole of `buffer`
+    /// (a pooled `HostList` scratch chunk), creating and caching it on first
+    /// sight under [`SCRATCH_VIEWS_MAX_SLOTS`] / [`SCRATCH_VIEWS_MAX_BYTES`].
+    /// Returns `None` for sampler heaps or once the cache budget is full, in
+    /// which case callers fall back to a per-list dynamic slot.
+    pub(crate) fn scratch_view(&self, buffer: &ID3D12Resource) -> Option<u32> {
+        use windows::core::Interface;
+        if self.sampler {
+            return None;
+        }
+        let key = buffer.as_raw() as usize;
+        if let Some(slot) = self.scratch_views.read().unwrap_or_else(|e| e.into_inner()).get(key) {
+            return Some(slot);
+        }
+        // SAFETY: `buffer` is a live scratch chunk held by the caller's list.
+        let width = unsafe { buffer.GetDesc() }.Width;
+        let mut cache = self.scratch_views.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = cache.get(key) {
+            return Some(slot);
+        }
+        if !cache.can_admit(width) {
+            return None;
+        }
+        let slot = self.dynamic(1)?;
+        self.raw_at(slot, buffer, 0, width);
+        cache.insert(key, slot, width);
+        Some(slot)
+    }
+
+    /// Returns a permanent null raw-buffer SRV slot for null constant views in
+    /// this heap, allocating it once lazily.
+    pub(crate) fn null_raw_slot(&self) -> Option<u32> {
+        if self.sampler {
+            return None;
+        }
+        if let Some(&slot) = self.null_raw.get() {
+            return Some(slot);
+        }
+        let _guard = self.scratch_views.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(&slot) = self.null_raw.get() {
+            return Some(slot);
+        }
+        let slot = self.dynamic(1)?;
+        self.null_raw_at(slot);
+        let _ = self.null_raw.set(slot);
+        Some(slot)
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
@@ -6620,5 +6714,42 @@ mod tests {
         ));
         assert!(!can_skip_null_rewrite(true, 0, NULL_KIND_OTHER, NULL_KIND_OTHER));
         assert!(!can_skip_null_rewrite(true, 0, NULL_KIND_BUF_UAV, NULL_KIND_BUF_SRV));
+    }
+
+    #[test]
+    fn scratch_view_cache_persists_hits_and_enforces_slot_and_byte_budgets() {
+        use super::{SCRATCH_VIEWS_MAX_BYTES, SCRATCH_VIEWS_MAX_SLOTS, ScratchViewCache};
+        let mut cache = ScratchViewCache::default();
+        assert_eq!(cache.get(0x1000), None);
+        assert!(cache.can_admit(256 << 10));
+
+        cache.insert(0x1000, 42, 256 << 10);
+        assert_eq!(cache.get(0x1000), Some(42));
+        assert_eq!(cache.bytes, 256 << 10);
+
+        // Re-inserting an already-cached chunk key must not double-count bytes.
+        cache.insert(0x1000, 42, 256 << 10);
+        assert_eq!(cache.bytes, 256 << 10);
+
+        // Byte budget enforcement: admitting a chunk that pushes past `SCRATCH_VIEWS_MAX_BYTES` is rejected.
+        assert!(!cache.can_admit(SCRATCH_VIEWS_MAX_BYTES));
+        let remaining = SCRATCH_VIEWS_MAX_BYTES - cache.bytes;
+        assert!(cache.can_admit(remaining));
+        cache.insert(0x2000, 43, remaining);
+        assert_eq!(cache.get(0x2000), Some(43));
+        assert!(!cache.can_admit(1));
+
+        // Slot budget enforcement: filling up to `SCRATCH_VIEWS_MAX_SLOTS` rejects further entries.
+        let mut slot_cache = ScratchViewCache::default();
+        for i in 0..SCRATCH_VIEWS_MAX_SLOTS {
+            assert!(slot_cache.can_admit(4096));
+            slot_cache.insert(0x10_000 + i * 16, 100 + i as u32, 4096);
+        }
+        assert!(!slot_cache.can_admit(4096));
+        assert_eq!(slot_cache.get(0x10_000), Some(100));
+        assert_eq!(
+            slot_cache.get(0x10_000 + (SCRATCH_VIEWS_MAX_SLOTS - 1) * 16),
+            Some(100 + (SCRATCH_VIEWS_MAX_SLOTS - 1) as u32)
+        );
     }
 }
