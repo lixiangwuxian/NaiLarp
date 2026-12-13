@@ -202,6 +202,20 @@ fn pools() -> std::sync::MutexGuard<'static, [Pool; 4]> {
 /// A heap is in `POOLS` only once installed, so nothing cuts from it or
 /// releases it before. Two takes short of room at once make a heap each; one
 /// that empties goes by the rule for empty heaps, as any other.
+/// Selects the heap flags for a pooled buffer heap of `kind`.
+///
+/// Only strictly write-before-read staging heaps (`Upload`, `ReadBack`) opt
+/// into `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED` (when supported by the device),
+/// avoiding kernel/GPU zero-fill stalls during heap growth. Device-local
+/// `Card` (RTAS/scratch/sparse) and `Shared` (UAV) heaps remain zeroed.
+fn heap_flags_for(kind: Kind, not_zeroed: D3D12_HEAP_FLAGS) -> D3D12_HEAP_FLAGS {
+    let base = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+    match kind {
+        Kind::Upload | Kind::ReadBack => base | not_zeroed,
+        Kind::Card | Kind::Shared => base,
+    }
+}
+
 #[track_caller]
 fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usize, u64)> {
     {
@@ -241,7 +255,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             },
         },
         Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        Flags: heap_flags_for(kind, crate::host::not_zeroed_flag(device)),
     };
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
@@ -561,5 +575,17 @@ mod tests {
         free.give_back(at, len);
         assert!(free.empty(HEAP));
         assert_eq!(free.pieces.iter().collect::<Vec<_>>(), [(&0, &HEAP)]);
+    }
+
+    #[test]
+    fn heap_flags_for_applies_not_zeroed_only_to_upload_and_readback() {
+        let nz = D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
+        assert_eq!(heap_flags_for(Kind::Upload, nz), D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | nz);
+        assert_eq!(heap_flags_for(Kind::ReadBack, nz), D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | nz);
+        assert_eq!(heap_flags_for(Kind::Card, nz), D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS);
+        assert_eq!(heap_flags_for(Kind::Shared, nz), D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS);
+        // When device does not support CREATE_NOT_ZEROED, none receive it.
+        assert_eq!(heap_flags_for(Kind::Upload, D3D12_HEAP_FLAG_NONE), D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS);
+        assert_eq!(heap_flags_for(Kind::ReadBack, D3D12_HEAP_FLAG_NONE), D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS);
     }
 }

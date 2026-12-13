@@ -409,6 +409,36 @@ impl Copy {
     fn bytes(&self) -> u64 {
         self.ranges.iter().map(|&(from, to)| (to - from) as u64).sum()
     }
+
+    pub(super) fn has_verify(&self) -> bool {
+        #[cfg(feature = "diagnostics")]
+        {
+            self.verify.is_some()
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            false
+        }
+    }
+
+    pub(super) fn same_object(&self, other: &Copy) -> bool {
+        Arc::ptr_eq(&self.rb, &other.rb)
+    }
+
+    /// Merges a later submission's ranges for the same readback object into
+    /// `self`, keeping the newer shadow and read-back buffer.
+    pub(super) fn merge_from(&mut self, other: Copy) {
+        debug_assert!(Arc::ptr_eq(&self.rb, &other.rb));
+        let mut combined = std::mem::take(&mut self.ranges);
+        combined.extend(other.ranges);
+        self.ranges = joined(combined);
+        self.shadow = other.shadow;
+        self.buffer = other.buffer;
+        #[cfg(feature = "diagnostics")]
+        if other.verify.is_some() {
+            self.verify = other.verify;
+        }
+    }
 }
 
 /// A copy recorded behind a submission, landed once it has run.
@@ -487,21 +517,29 @@ pub(super) fn copies(host: &Host, runs: &[&HostList], number: u64) -> Vec<Copy> 
     out
 }
 
-/// Deduplicates items by `key`, preserving first-seen order.
-fn dedup_by_key<T, K: std::marker::Copy + Eq>(
-    items: impl IntoIterator<Item = T>,
+/// Partitions items into `(enhanced, legacy)` deduplicated by `key`, preserving
+/// first-seen order in each bucket.
+fn partition_dedup_by_key<T, K: std::marker::Copy + Eq>(
+    items: impl IntoIterator<Item = (bool, T)>,
     mut key: impl FnMut(&T) -> K,
-) -> Vec<T> {
-    let mut keys = Vec::new();
-    let mut out = Vec::new();
-    for item in items {
+) -> (Vec<T>, Vec<T>) {
+    let mut enhanced_keys = Vec::new();
+    let mut enhanced = Vec::new();
+    let mut legacy_keys = Vec::new();
+    let mut legacy = Vec::new();
+    for (is_enhanced, item) in items {
         let k = key(&item);
-        if !keys.contains(&k) {
-            keys.push(k);
-            out.push(item);
+        if is_enhanced {
+            if !enhanced_keys.contains(&k) {
+                enhanced_keys.push(k);
+                enhanced.push(item);
+            }
+        } else if !legacy_keys.contains(&k) {
+            legacy_keys.push(k);
+            legacy.push(item);
         }
     }
-    out
+    (enhanced, legacy)
 }
 
 /// Records `copies` on `list`, behind what the submission's shaders wrote.
@@ -510,14 +548,25 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     if copies.is_empty() {
         return;
     }
-    // Synchronize all prior GPU writes on only the touched Enhanced-Barrier
-    // shadow buffers before copying them out as `COPY_SOURCE`. Using
-    // `[SYNC_ALL, SYNC_COPY]` / `[ACCESS_COMMON, ACCESS_COPY_SOURCE]` satisfies
-    // D3D12 Sequential Barriers containment behind `copy_owned`/`read_back`
-    // (`SyncAfter = SYNC_ALL`) in the same `ExecuteCommandLists` scope.
-    if copies.iter().all(|c| crate::barriers::is_enhanced_shadow(&c.shadow)) {
-        let targets = dedup_by_key(copies.iter().map(|c| &c.shadow.buffer), |b| b.as_raw() as usize);
-        let barriers: Vec<crate::barriers::Buffer> = targets
+    // Partition Enhanced-Barrier shadow buffers (`owned_title_buffer`) from
+    // legacy-created shadow buffers:
+    // - Enhanced shadows get targeted `D3D12_BUFFER_BARRIER`s
+    //   (`[SYNC_ALL, SYNC_COPY]` / `[ACCESS_COMMON, ACCESS_COPY_SOURCE]`),
+    //   satisfying D3D12 Sequential Barriers containment behind
+    //   `copy_owned`/`read_back` (`SyncAfter = SYNC_ALL`) in the same
+    //   `ExecuteCommandLists` scope.
+    // - Legacy shadows get targeted legacy UAV barriers (`uav_barrier_for`),
+    //   avoiding both mixing legacy resources into `D3D12_BUFFER_BARRIER` and
+    //   the invalid `D3D12_GLOBAL_BARRIER` `[ACCESS_COMMON, ACCESS_COPY_SOURCE]`
+    //   pairing (D3D12 Debug Layer ID 1331).
+    let (enhanced, legacy) = partition_dedup_by_key(
+        copies
+            .iter()
+            .map(|c| (crate::barriers::is_enhanced_shadow(&c.shadow), &c.shadow.buffer)),
+        |b| b.as_raw() as usize,
+    );
+    if !enhanced.is_empty() {
+        let barriers: Vec<crate::barriers::Buffer> = enhanced
             .into_iter()
             .map(|buf| {
                 crate::barriers::Buffer::whole(
@@ -528,12 +577,14 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
             })
             .collect();
         crate::barriers::record_buffers(list, &barriers);
-    } else if let Ok(list7) = list.cast::<windows::Win32::Graphics::Direct3D12::ID3D12GraphicsCommandList7>() {
-        crate::barriers::record_global_7(
-            &list7,
-            [crate::barriers::SYNC_ALL, crate::barriers::SYNC_COPY],
-            [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COPY_SOURCE],
-        );
+    }
+    if !legacy.is_empty() {
+        let barriers: Vec<D3D12_RESOURCE_BARRIER> = legacy
+            .into_iter()
+            .map(crate::barriers::uav_barrier_for)
+            .collect();
+        // SAFETY: an open list; each legacy shadow buffer is held live by `copies`.
+        unsafe { list.ResourceBarrier(&barriers) };
     }
     // SAFETY: an open list; the card buffers and read-back buffers are live
     // (the copies hold them); each range lies inside both (the read-back
@@ -552,12 +603,9 @@ pub(super) fn not_recorded(copies: &[Copy]) {
     add(NO_LIST, copies.len() as u64);
 }
 
-/// `copies` are recorded behind the submission `last` ends, sent in
-/// `frame`: they land with it ([`land`]).
-pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
-    if copies.is_empty() {
-        return;
-    }
+/// Counts `copies` as sent in `frame` and returns their [`Back`] entries to
+/// land once the command list carrying them has run ([`land`]).
+pub(super) fn into_backs(copies: Vec<Copy>, frame: u64) -> Vec<Back> {
     let mut backs = Vec::with_capacity(copies.len());
     for c in copies {
         #[cfg(feature = "diagnostics")]
@@ -575,7 +623,16 @@ pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
         }
         backs.push(Back { copy: c, frame });
     }
-    last.defer_readback_backs(backs);
+    backs
+}
+
+/// `copies` are recorded behind the submission `last` ends, sent in
+/// `frame`: they land with it ([`land`]).
+pub(super) fn recorded(last: &HostList, copies: Vec<Copy>, frame: u64) {
+    if copies.is_empty() {
+        return;
+    }
+    last.defer_readback_backs(into_backs(copies, frame));
 }
 
 /// Content fingerprint used to detect CPU writes between readback landings and
@@ -977,7 +1034,7 @@ pub(super) fn report(frames: f64) {
 
 #[cfg(test)]
 mod content_hash_tests {
-    use super::{content_hash, dedup_by_key};
+    use super::{content_hash, partition_dedup_by_key};
 
     #[test]
     fn content_hash_distinguishes_two_bit_differential_pair_and_lengths() {
@@ -992,8 +1049,23 @@ mod content_hash_tests {
     }
 
     #[test]
-    fn dedup_by_key_preserves_order_and_drops_duplicates() {
-        assert_eq!(dedup_by_key(std::iter::empty::<u32>(), |&x| x), Vec::<u32>::new());
-        assert_eq!(dedup_by_key([3u32, 1, 3, 2, 1, 4], |&x| x), vec![3, 1, 2, 4]);
+    fn partition_dedup_by_key_separates_enhanced_and_legacy_in_order() {
+        assert_eq!(
+            partition_dedup_by_key(std::iter::empty::<(bool, u32)>(), |&x| x),
+            (Vec::<u32>::new(), Vec::<u32>::new())
+        );
+        let items = [
+            (true, 3u32),
+            (false, 10),
+            (true, 1),
+            (true, 3),
+            (false, 20),
+            (false, 10),
+            (true, 2),
+        ];
+        assert_eq!(
+            partition_dedup_by_key(items, |&x| x),
+            (vec![3, 1, 2], vec![10, 20])
+        );
     }
 }

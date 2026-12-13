@@ -41,14 +41,13 @@
 //! title memory with what the layer last left there: a CPU write (the vfx
 //! triangle collection's seed) goes up whole to the card.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-#[cfg(feature = "diagnostics")]
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
+use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::host::{Host, HostList};
+use crate::resource::HostTexture;
 
 pub mod buffers;
 pub(crate) mod readbacks;
@@ -69,7 +68,193 @@ pub(crate) fn writes(state: u32) -> bool {
 
 /// A copy into a texture's readback buffer recorded behind a submission,
 /// sent in that frame: counted once the submission has run ([`ran`]).
-pub(crate) struct Back(Arc<buffers::Kept>, u64);
+/// Holds the source [`HostTexture`] alive until the flight carrying the copy
+/// finishes on the GPU (required when deferred across submissions to Present).
+pub(crate) struct Back(Arc<buffers::Kept>, u64, Option<Arc<HostTexture>>);
+
+/// Maximum deferred graphics submissions before forcing an early flush even
+/// without Present (bounds latency during long no-Present loading loops).
+const MAX_DEFERRED_SUBMISSIONS: u32 = 16;
+
+#[derive(Default)]
+struct Pending {
+    kept: Vec<(Arc<buffers::Kept>, Arc<HostTexture>)>,
+    buffer_copies: Vec<readbacks::Copy>,
+    submissions: u32,
+}
+
+static PENDING: Mutex<Pending> = Mutex::new(Pending {
+    kept: Vec::new(),
+    buffer_copies: Vec::new(),
+    submissions: 0,
+});
+static PENDING_ANY: AtomicBool = AtomicBool::new(false);
+static PENDING_READBACKS: AtomicBool = AtomicBool::new(false);
+
+/// Whether any deferred copyback work is waiting to be flushed.
+#[inline]
+pub(crate) fn has_pending() -> bool {
+    PENDING_ANY.load(Acquire)
+}
+
+/// Whether any deferred readback-object buffer copy is waiting to be flushed
+/// (used to guard against a subsequent CPU->GPU `owned_readback` upload
+/// overwriting a pending GPU write before its copyback runs).
+#[inline]
+pub(crate) fn has_pending_readbacks() -> bool {
+    PENDING_READBACKS.load(Acquire)
+}
+
+/// Merges `(kept, buffer_copies)` into `pending`, deduplicating texture entries
+/// by `Arc<Kept>` pointer (keeping the latest `HostTexture`) and coalescing
+/// readback-object ranges by `Arc<Readback>` pointer.
+fn merge_pending(
+    pending: &mut Pending,
+    kept: Vec<(Arc<buffers::Kept>, Arc<HostTexture>)>,
+    buffer_copies: Vec<readbacks::Copy>,
+) {
+    for (k, copy) in kept {
+        if let Some(slot) = pending.kept.iter_mut().find(|(existing, _)| Arc::ptr_eq(existing, &k)) {
+            slot.1 = copy;
+        } else {
+            pending.kept.push((k, copy));
+        }
+    }
+    for c in buffer_copies {
+        if let Some(existing) = pending.buffer_copies.iter_mut().find(|e| e.same_object(&c)) {
+            existing.merge_from(c);
+        } else {
+            pending.buffer_copies.push(c);
+        }
+    }
+    if !pending.kept.is_empty() || !pending.buffer_copies.is_empty() {
+        pending.submissions = pending.submissions.saturating_add(1);
+    }
+}
+
+fn update_pending_flags(pending: &Pending) {
+    PENDING_READBACKS.store(!pending.buffer_copies.is_empty(), Release);
+    PENDING_ANY.store(!pending.kept.is_empty() || !pending.buffer_copies.is_empty(), Release);
+}
+
+/// Deferred copyback work whose texture layout brackets have been computed on
+/// the title thread against the current tracked host-texture layouts, ready to
+/// record into a graphics command list (e.g. Present or an explicit flush).
+pub(crate) struct Prepared {
+    kept: Vec<(Arc<buffers::Kept>, Arc<HostTexture>)>,
+    buffer_copies: Vec<readbacks::Copy>,
+    to: Vec<crate::barriers::Texture>,
+    from: Vec<crate::barriers::Texture>,
+    moved: Vec<usize>,
+    frame: u64,
+}
+
+// SAFETY: `Prepared` owns `Arc`s, `ID3D12Resource`s, and `barriers::Texture`
+// entries whose raw `ID3D12Resource` pointers are kept alive by `self.kept`
+// for the entire lifetime of `Prepared`.
+unsafe impl Send for Prepared {}
+
+/// Completion handles produced by [`Prepared::record`], to be landed once the
+/// command list carrying the copies finishes on the GPU.
+pub(crate) struct RecordedBacks {
+    pub(crate) texture_backs: Vec<Back>,
+    pub(crate) readback_backs: Vec<readbacks::Back>,
+    pub(crate) moved: Vec<usize>,
+}
+
+impl RecordedBacks {
+    /// Lands all backs immediately (for synchronous `Host::execute` completion).
+    pub(crate) fn land_now(self) {
+        if !self.texture_backs.is_empty() {
+            ran(self.texture_backs);
+        }
+        if !self.readback_backs.is_empty() {
+            readbacks::land(self.readback_backs);
+        }
+    }
+}
+
+fn build_brackets(
+    kept: &[(Arc<buffers::Kept>, Arc<HostTexture>)],
+) -> (Vec<crate::barriers::Texture>, Vec<crate::barriers::Texture>, Vec<usize>) {
+    let mut to = Vec::new();
+    let mut from = Vec::new();
+    let mut moved = Vec::new();
+    for (i, (_, copy)) in kept.iter().enumerate() {
+        if !first_pointer(kept, i, |(_, copy)| Arc::as_ptr(copy) as usize) {
+            continue;
+        }
+        let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
+        if !there.is_empty() {
+            moved.push(Arc::as_ptr(copy) as usize);
+        }
+        to.extend(there);
+        from.extend(back);
+    }
+    (to, from, moved)
+}
+
+/// Drains all deferred copyback work and computes its texture layout brackets
+/// against the current tracked host-texture layouts. Must be called on the
+/// title thread (under `Host::capture` or after `drain_emit()`).
+pub(crate) fn prepare_pending() -> Option<Prepared> {
+    if !has_pending() {
+        return None;
+    }
+    let (kept, buffer_copies) = {
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        let kept = std::mem::take(&mut pending.kept);
+        let buffer_copies = std::mem::take(&mut pending.buffer_copies);
+        pending.submissions = 0;
+        update_pending_flags(&pending);
+        (kept, buffer_copies)
+    };
+    if kept.is_empty() && buffer_copies.is_empty() {
+        return None;
+    }
+    let (to, from, moved) = build_brackets(&kept);
+    Some(Prepared {
+        kept,
+        buffer_copies,
+        to,
+        from,
+        moved,
+        frame: crate::frame::current(),
+    })
+}
+
+impl Prepared {
+    /// Records the prepared copyback barriers and copies onto an open graphics
+    /// command list `list`, returning completion handles to land when `list`
+    /// finishes on the GPU.
+    pub(crate) fn record(self, list: &ID3D12GraphicsCommandList) -> RecordedBacks {
+        crate::barriers::record_textures(list, &self.to);
+        buffers::record(list, &self.kept);
+        crate::barriers::record_textures(list, &self.from);
+        readbacks::record(list, &self.buffer_copies);
+        buffers::sent(&self.kept, self.frame);
+        let readback_backs = readbacks::into_backs(self.buffer_copies, self.frame);
+        let texture_backs = self
+            .kept
+            .into_iter()
+            .map(|(k, copy)| Back(k, self.frame, Some(copy)))
+            .collect();
+        RecordedBacks { texture_backs, readback_backs, moved: self.moved }
+    }
+
+    /// Re-queues this prepared batch if the caller aborted before recording it
+    /// (e.g. swap chain creation failure in `emit_present`).
+    pub(crate) fn not_recorded(self) {
+        buffers::not_recorded(&self.kept);
+        readbacks::not_recorded(&self.buffer_copies);
+    }
+}
+
+/// Pure decision helper: whether to defer pending copyback work instead of
+/// recording a `behind` list immediately on this submission.
+fn should_defer_copyback(defer_ok: bool, has_verify: bool, pending_submissions: u32) -> bool {
+    defer_ok && !has_verify && pending_submissions < MAX_DEFERRED_SUBMISSIONS
+}
 
 /// Whether an `Arc` in `items[index]` is the first occurrence of that allocation.
 fn first_pointer<T>(items: &[T], index: usize, pointer: impl Fn(&T) -> usize) -> bool {
@@ -224,38 +409,56 @@ pub(crate) fn mapped(
 /// layouts are those the runs leave it in. The textures it takes to the
 /// copy layout and back go into `moved` (by host copy), for the order
 /// between the host queues.
+///
+/// When `defer_ok` is true (asynchronous graphics-queue submissions), work is
+/// accumulated and coalesced across submissions of the frame and flushed once
+/// at Present (or earlier on hazards/settle/`MAX_DEFERRED_SUBMISSIONS`),
+/// eliminating redundant per-submission `behind` lists and `SYNC_ALL` barriers.
+#[cfg(test)]
 pub(crate) fn behind(
     host: &Host,
     runs: &[&HostList],
     number: u64,
     moved: &mut Vec<usize>,
 ) -> Option<ID3D12CommandList> {
+    behind_or_defer(host, runs, number, moved, false)
+}
+
+pub(crate) fn behind_or_defer(
+    host: &Host,
+    runs: &[&HostList],
+    number: u64,
+    moved: &mut Vec<usize>,
+    defer_ok: bool,
+) -> Option<ID3D12CommandList> {
     let last = runs.last()?;
     // The textures read through a buffer that the runs' lists wrote.
     let kept = buffers::written(runs);
     // The readback objects the runs' lists wrote, and the check's compares.
     let buffer_copies = readbacks::copies(host, runs, number);
+    if kept.is_empty() && buffer_copies.is_empty() && (!has_pending() || defer_ok) {
+        return None;
+    }
+    let has_verify = buffer_copies.iter().any(readbacks::Copy::has_verify);
+    let (kept, buffer_copies) = {
+        let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+        merge_pending(&mut pending, kept, buffer_copies);
+        if should_defer_copyback(defer_ok, has_verify, pending.submissions) {
+            update_pending_flags(&pending);
+            return None;
+        }
+        let kept = std::mem::take(&mut pending.kept);
+        let buffer_copies = std::mem::take(&mut pending.buffer_copies);
+        pending.submissions = 0;
+        update_pending_flags(&pending);
+        (kept, buffer_copies)
+    };
     if kept.is_empty() && buffer_copies.is_empty() {
         return None;
     }
     let frame = crate::frame::current();
-    // Every host texture copied, once; deduplicate in-place without a second Vec.
-    // Behind the runs' lists each is in the layouts they leave it in
-    // (`crate::host` applied them as it took the lists): taken to where a
-    // copy reads it, where those do not hold that, and back.
-    let mut to = Vec::new();
-    let mut from = Vec::new();
-    for (i, (_, copy)) in kept.iter().enumerate() {
-        if !first_pointer(&kept, i, |(_, copy)| Arc::as_ptr(copy) as usize) {
-            continue;
-        }
-        let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
-        if !there.is_empty() {
-            moved.push(Arc::as_ptr(copy) as usize);
-        }
-        to.extend(there);
-        from.extend(back);
-    }
+    let (to, from, bracket_moved) = build_brackets(&kept);
+    moved.extend(bracket_moved);
     let list = last.record_behind(|list| {
         // The textures are live (the runs and the work hold them).
         crate::barriers::record_textures(list, &to);
@@ -271,7 +474,9 @@ pub(crate) fn behind(
     readbacks::recorded(last, buffer_copies, frame);
     buffers::sent(&kept, frame);
     if !kept.is_empty() {
-        last.defer_texture_backs(kept.into_iter().map(|(k, _)| Back(k, frame)).collect());
+        last.defer_texture_backs(
+            kept.into_iter().map(|(k, copy)| Back(k, frame, Some(copy))).collect(),
+        );
     }
     Some(list)
 }
@@ -279,7 +484,7 @@ pub(crate) fn behind(
 /// The copies into textures' readback buffers of a submission that has
 /// run: counted (`buffers::ran`); nothing else is done with them.
 pub(crate) fn ran(backs: Vec<Back>) {
-    for Back(k, sent) in backs {
+    for Back(k, sent, _keep_alive) in backs {
         buffers::ran(&k, sent);
     }
 }
@@ -389,7 +594,7 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod source_dedup_tests {
-    use super::first_pointer;
+    use super::{MAX_DEFERRED_SUBMISSIONS, first_pointer, should_defer_copyback};
     use std::sync::Arc;
 
     #[test]
@@ -401,5 +606,17 @@ mod source_dedup_tests {
         assert!(first_pointer(&items, 0, pointer));
         assert!(first_pointer(&items, 1, pointer));
         assert!(!first_pointer(&items, 2, pointer));
+    }
+
+    #[test]
+    fn should_defer_copyback_enforces_sync_verify_and_submission_cap() {
+        assert!(should_defer_copyback(true, false, 1));
+        assert!(should_defer_copyback(true, false, MAX_DEFERRED_SUBMISSIONS - 1));
+        // Cap reached -> must flush even without Present.
+        assert!(!should_defer_copyback(true, false, MAX_DEFERRED_SUBMISSIONS));
+        // Synchronous / non-graphics submission -> must flush immediately.
+        assert!(!should_defer_copyback(false, false, 1));
+        // Diagnostics verify compare -> must flush immediately.
+        assert!(!should_defer_copyback(true, true, 1));
     }
 }
