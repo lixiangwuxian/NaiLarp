@@ -312,13 +312,40 @@ pub(crate) fn unmake_shown(handle: u64, texture: &windows::Win32::Graphics::Dire
 
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
+#[allow(dead_code)]
 pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
+    release_dynamic_batch(&[(heap, first, n)]);
+}
+
+/// Gives back all dynamic slot ranges in `ranges`, acquiring `SHADER_HEAPS`
+/// read lock once for the entire batch and caching the last resolved host heap
+/// across consecutive ranges of the same heap.
+pub(crate) fn release_dynamic_batch(ranges: &[(usize, u32, u32)]) {
+    if ranges.is_empty() {
+        return;
+    }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
-    {
-        host.release(first, n);
+    let mut last: Option<(usize, &host::HostHeap)> = None;
+    for &(heap, first, n) in ranges {
+        let host = match last {
+            Some((h, host)) if h == heap => Some(host),
+            _ => {
+                let found = if heaps.iter().any(|&(_, _, h)| h == heap) {
+                    // SAFETY: registered heaps are live (removed when dropped
+                    // under `SHADER_HEAPS.write()`).
+                    unsafe { &*(heap as *const Heap) }.host.get().and_then(Option::as_ref)
+                } else {
+                    None
+                };
+                if let Some(host) = found {
+                    last = Some((heap, host));
+                }
+                found
+            }
+        };
+        if let Some(host) = host {
+            host.release(first, n);
+        }
     }
 }
 
@@ -2405,5 +2432,12 @@ mod tests {
         );
         assert_eq!(super::view(handle), Some(expected_uav));
         assert!(super::staged_record(handle).is_some());
+    }
+
+    #[test]
+    fn release_dynamic_batch_handles_empty_and_unregistered_heaps() {
+        super::release_dynamic_batch(&[]);
+        // Unregistered heap pointers must be safely ignored without dereferencing.
+        super::release_dynamic_batch(&[(0x1000, 0, 16), (0x1000, 16, 16), (0x2000, 0, 8)]);
     }
 }

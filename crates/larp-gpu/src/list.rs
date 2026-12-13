@@ -145,13 +145,13 @@ struct List {
 
 #[derive(Default)]
 struct ExclusiveState {
-    cell: std::cell::UnsafeCell<crate::draw::State>,
+    cell: std::cell::UnsafeCell<Box<crate::draw::State>>,
     #[cfg(debug_assertions)]
     borrowed: std::sync::atomic::AtomicBool,
 }
 
 impl ExclusiveState {
-    fn new(state: crate::draw::State) -> Self {
+    fn new(state: Box<crate::draw::State>) -> Self {
         Self {
             cell: std::cell::UnsafeCell::new(state),
             #[cfg(debug_assertions)]
@@ -171,11 +171,9 @@ impl ExclusiveState {
             !self.borrowed.swap(true, std::sync::atomic::Ordering::Acquire),
             "concurrent or re-entrant access to List::state"
         );
-        StateGuard {
-            state: self,
-            // SAFETY: caller guarantees exclusive access to this `List`'s state.
-            ptr: self.cell.get(),
-        }
+        // SAFETY: caller guarantees exclusive access to this `List`'s state.
+        let ptr = (&mut **unsafe { &mut *self.cell.get() }) as *mut crate::draw::State;
+        StateGuard { state: self, ptr }
     }
 }
 
@@ -359,8 +357,9 @@ pub(crate) struct Detached {
     host: crate::host::HostList,
     _uploads: Vec<Vec<u8>>,
     /// The recording's draw state; none with an earlier part of a list cut
-    /// at waits (the state goes with the list's last part).
-    _state: Option<crate::draw::State>,
+    /// at waits (the state goes with the list's last part). Boxed so detaching
+    /// and recycling swap pointers instead of copying `draw::State` by value.
+    _state: Option<Box<crate::draw::State>>,
 }
 
 impl Detached {
@@ -402,12 +401,68 @@ const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 /// Draw states of lists that have run, cleared (`State::clear`), for the
 /// title's lists whose state goes with their submission ([`detach`]): a
 /// state taken new there grew its vectors and maps again in every
-/// recording. At most [`IDLE_MOST`]'s count of them.
-static SPARE_STATES: std::sync::Mutex<Vec<crate::draw::State>> = std::sync::Mutex::new(Vec::new());
+/// recording. Boxed so detach/recycle move 8-byte pointers rather than copying
+/// multi-KB `State` values. At most [`IDLE_MOST`]'s count of them.
+static SPARE_STATES: std::sync::Mutex<Vec<Box<crate::draw::State>>> = std::sync::Mutex::new(Vec::new());
 
-/// A cleared draw state ([`SPARE_STATES`]), or a new one.
-fn spare_state() -> crate::draw::State {
-    SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
+/// Pops up to `count` idle host lists from [`IDLE`] under one lock acquisition.
+fn take_idle_lists(count: usize) -> Vec<Idle> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    let (list_vec, total_bytes) = &mut *idle;
+    let take = count.min(list_vec.len());
+    let start = list_vec.len() - take;
+    let mut out = Vec::with_capacity(take);
+    for item in list_vec.drain(start..) {
+        *total_bytes -= item.1;
+        out.push(item);
+    }
+    out
+}
+
+/// Returns unused idle host lists popped in a batch back to [`IDLE`] under one
+/// lock acquisition.
+fn return_idle_lists(unused: Vec<Idle>) {
+    if unused.is_empty() {
+        return;
+    }
+    let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+    for item in unused {
+        if idle.0.len() < IDLE_MOST.0 && idle.1 + item.1 <= IDLE_MOST.1 {
+            idle.1 += item.1;
+            idle.0.push(item);
+        }
+    }
+}
+
+/// Pops up to `count` cleared draw states from [`SPARE_STATES`] under one lock
+/// acquisition.
+fn take_spare_states(count: usize) -> Vec<Box<crate::draw::State>> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    let take = count.min(spare.len());
+    let start = spare.len() - take;
+    spare.drain(start..).collect()
+}
+
+/// Returns unused cleared draw states popped in a batch back to [`SPARE_STATES`]
+/// under one lock acquisition.
+fn return_spare_states(unused: Vec<Box<crate::draw::State>>) {
+    if unused.is_empty() {
+        return;
+    }
+    let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
+    for state in unused {
+        if spare.len() < IDLE_MOST.0 {
+            spare.push(state);
+        } else {
+            break;
+        }
+    }
 }
 
 /// A host list that has run and was given back ([`IDLE`]), if one is kept.
@@ -416,6 +471,16 @@ fn idle_list() -> Option<crate::host::HostList> {
     let Idle(list, bytes) = idle.0.pop()?;
     idle.1 -= bytes;
     Some(list)
+}
+
+/// A newly created closed host list on no allocator (fallback when no idle
+/// host list is available).
+fn new_closed_host_list() -> Option<crate::host::HostList> {
+    crate::host::host().and_then(|h| {
+        let mut list = h.new_closed_list().ok()?;
+        list.mark_title();
+        Some(list)
+    })
 }
 
 /// A host list open for recording on one of this thread's allocators (for
@@ -439,13 +504,7 @@ fn fresh_list() -> Option<crate::host::HostList> {
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
 fn spare_list() -> Option<crate::host::HostList> {
-    idle_list().or_else(|| {
-        crate::host::host().and_then(|h| {
-            let mut list = h.new_closed_list().ok()?;
-            list.mark_title();
-            Some(list)
-        })
-    })
+    idle_list().or_else(new_closed_host_list)
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -768,10 +827,16 @@ pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 /// it has no wait and its host lists are in the entry being filled;
 /// otherwise the second naming is dropped (logged once).
 pub(crate) fn detach_parts(lists: &[This]) -> Parts {
-    let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
+    if lists.is_empty() {
+        return Vec::new();
+    }
+    let mut parts: Parts = vec![(Vec::new(), Vec::with_capacity(lists.len()), Vec::with_capacity(lists.len()))];
     // The lists taken: where its host lists are (entry, places), or none
     // for a list with a wait.
-    let mut seen: Vec<(This, Option<(usize, Vec<usize>)>)> = Vec::new();
+    let mut seen: Vec<(This, Option<(usize, Vec<usize>)>)> = Vec::with_capacity(lists.len());
+    let non_null = lists.iter().filter(|t| !t.is_null()).count();
+    let mut idle_batch = take_idle_lists(non_null);
+    let mut state_batch = take_spare_states(non_null);
     for &this in lists {
         if this.is_null() {
             continue;
@@ -791,12 +856,15 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = spare_list() else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        if list.host.is_none() {
+            continue;
+        }
+        let Some(fresh) = idle_batch.pop().map(|Idle(l, _)| l).or_else(spare_list) else {
+            continue;
+        };
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -804,7 +872,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         let earlier = std::mem::take(&mut list.earlier);
         let gate = std::mem::take(&mut list.gate);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let spare = spare_state();
+        let spare = state_batch.pop().unwrap_or_default();
         let state = std::mem::replace(list.state.cell.get_mut(), spare);
         let single = gate.is_empty() && earlier.iter().all(|part| part.waits.is_empty());
         let mut pieces: Vec<(Vec<ValueWait>, Detached)> = earlier
@@ -828,7 +896,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
                 _state: Some(state),
             },
         ));
-        let mut places = Vec::new();
+        let mut places = Vec::with_capacity(pieces.len());
         for (waits, detached) in pieces {
             if !waits.is_empty() {
                 parts.push((waits, Vec::new(), Vec::new()));
@@ -842,6 +910,8 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         }
         seen.push((this, single.then(|| (parts.len() - 1, places))));
     }
+    return_idle_lists(idle_batch);
+    return_spare_states(state_batch);
     // (The first entry is empty if the first list begins with a wait.)
     parts.retain(|(_, taken, _)| !taken.is_empty());
     parts
@@ -874,10 +944,16 @@ fn taking(list: &List, host: &crate::host::HostList) {
 /// writes ([`end_at_write`]) gives its parts in order, its upload memory and
 /// draw state going with the last.
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
-    let mut taken: Vec<Detached> = Vec::new();
+    if lists.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut taken: Vec<Detached> = Vec::with_capacity(lists.len());
     // The lists taken, with the places of their host lists in `taken`.
-    let mut seen: Vec<(This, Vec<usize>)> = Vec::new();
-    let mut order = Vec::new();
+    let mut seen: Vec<(This, Vec<usize>)> = Vec::with_capacity(lists.len());
+    let mut order = Vec::with_capacity(lists.len());
+    let non_null = lists.iter().filter(|t| !t.is_null()).count();
+    let mut idle_batch = take_idle_lists(non_null);
+    let mut state_batch = take_spare_states(non_null);
     for &this in lists {
         if this.is_null() {
             continue;
@@ -886,19 +962,22 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.extend_from_slice(places);
             continue;
         }
-        let Some(fresh) = spare_list() else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        if list.host.is_none() {
+            continue;
+        }
+        let Some(fresh) = idle_batch.pop().map(|Idle(l, _)| l).or_else(spare_list) else {
+            continue;
+        };
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
         taking(list, list.earlier.first().map_or(&host, |part| &part.host));
         let earlier = std::mem::take(&mut list.earlier);
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
-        let spare = spare_state();
+        let spare = state_batch.pop().unwrap_or_default();
         let state = std::mem::replace(list.state.cell.get_mut(), spare);
         let mut places = Vec::with_capacity(earlier.len() + 1);
         for part in earlier {
@@ -918,6 +997,8 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         order.extend_from_slice(&places);
         seen.push((this, places));
     }
+    return_idle_lists(idle_batch);
+    return_spare_states(state_batch);
     (taken, order)
 }
 
@@ -1012,7 +1093,7 @@ fn new_list(
             }
         }),
         state: {
-            let mut state = crate::draw::State::default();
+            let mut state = Box::<crate::draw::State>::default();
             state.set_pipeline(pipeline);
             ExclusiveState::new(state)
         },
@@ -3645,5 +3726,26 @@ mod legacy_barrier_tests {
         assert!(out_title.first.is_null());
         assert!(held_twins.is_empty());
         assert!(held_owned.is_empty());
+    }
+
+    #[test]
+    fn spare_state_batch_take_and_return_preserve_boxed_pointers() {
+        use super::{Detached, return_spare_states, take_spare_states};
+
+        let mut s1 = Box::<crate::draw::State>::default();
+        let mut s2 = Box::<crate::draw::State>::default();
+        s1.clear_for_recycle();
+        s2.clear_for_recycle();
+        let p1 = std::ptr::from_ref(s1.as_ref()) as usize;
+        let p2 = std::ptr::from_ref(s2.as_ref()) as usize;
+
+        return_spare_states(vec![s1, s2]);
+        let popped = take_spare_states(2);
+        assert_eq!(popped.len(), 2);
+        let ptrs: Vec<usize> = popped.iter().map(|b| std::ptr::from_ref(b.as_ref()) as usize).collect();
+        assert!(ptrs.contains(&p1) && ptrs.contains(&p2), "boxed State pointers must be swapped without re-boxing");
+
+        // `Detached` keeps `Option<Box<State>>` so moving it stays compact.
+        assert!(std::mem::size_of::<Detached>() < std::mem::size_of::<crate::draw::State>());
     }
 }

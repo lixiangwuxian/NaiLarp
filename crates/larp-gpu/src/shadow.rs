@@ -145,6 +145,11 @@ pub(crate) struct Shadow {
     held: crate::finals::Held,
     /// Its place in a heap shared with other copies (`crate::ownedslab`).
     slab: Option<crate::ownedslab::Placed>,
+    /// Per-shadow FIFO ticket pair serializing unlocked [`owned_upload_held`]
+    /// snapshots and hash publications on the *same* shadow in exact
+    /// reservation order while unrelated shadows copy concurrently.
+    upload_ticket: AtomicU64,
+    upload_done: AtomicU64,
 }
 
 /// The host heap a copy's buffer is placed in, from [`LEAD`] to its end,
@@ -2281,6 +2286,8 @@ impl Shadow {
             readback: None,
             held: Default::default(),
             slab: None,
+            upload_ticket: AtomicU64::new(0),
+            upload_done: AtomicU64::new(0),
         }
     }
 
@@ -4143,11 +4150,13 @@ impl OwnedSend {
 struct Sends {
     sends: Vec<OwnedSend>,
     staging: crate::staging::Staging,
+    in_flight: Option<Arc<crate::heapfeed::InFlight>>,
 }
 
 static OWNED_SENDS: Mutex<Sends> = Mutex::new(Sends {
     sends: Vec::new(),
     staging: crate::staging::Staging::new("upload memory of buffer objects and taken buffers", crate::bufobj::upload_memory),
+    in_flight: None,
 });
 
 pub(crate) fn trim_uploads(finished: u64, now: u64) {
@@ -4255,9 +4264,41 @@ fn no_upload(shadow: &Shadow) {
     }
 }
 
+/// RAII guard enforcing strict reservation-ordered snapshot and hash
+/// publication for concurrent unlocked uploads of the *same* [`Shadow`].
+struct ShadowUploadTicket<'a> {
+    done: &'a AtomicU64,
+    next: u64,
+}
+
+impl<'a> ShadowUploadTicket<'a> {
+    fn wait(done: &'a AtomicU64, ticket: u64) -> Self {
+        let mut spins = 0u32;
+        while done.load(Ordering::Acquire) != ticket {
+            if spins < 64 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        Self { done, next: ticket.wrapping_add(1) }
+    }
+}
+
+impl Drop for ShadowUploadTicket<'_> {
+    fn drop(&mut self) {
+        self.done.store(self.next, Ordering::Release);
+    }
+}
+
 /// [`owned_upload`] with [`OWNED_SENDS`] held already (`sends`) and the
 /// piece of upload memory cut in that same section (`piece`, of
-/// `shadow.len` bytes at least).
+/// `shadow.len` bytes at least). Reserves the slot in `sends.sends`, a
+/// per-shadow FIFO ticket, and an in-flight guard under `OWNED_SENDS`, then
+/// drops `OWNED_SENDS` before performing the WC staging copy so unrelated
+/// shadows copy concurrently while same-shadow snapshots and hash publications
+/// remain strictly reservation-ordered.
 fn owned_upload_held(
     mut sends: std::sync::MutexGuard<'static, Sends>,
     piece: crate::staging::Piece,
@@ -4266,8 +4307,31 @@ fn owned_upload_held(
 ) {
     let len = shadow.len;
     let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
-    // SAFETY: the upload memory's mapping, `len` bytes at least.
+
+    // Reserve submission order, per-shadow FIFO ticket, and in-flight guard
+    // under `OWNED_SENDS`. `_guard` is declared first so it drops last (after
+    // `_keep_upload` and `_ticket` release).
+    let ticket = shadow.upload_ticket.fetch_add(1, Ordering::Relaxed);
+    let group = Arc::clone(sends.in_flight.get_or_insert_with(|| Arc::new(crate::heapfeed::InFlight::new())));
+    let _guard = crate::heapfeed::InFlightGuard::new(group);
+    let _keep_upload = upload.clone();
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    OWNED_WAITING.store(true, Ordering::Release);
+    drop(sends);
+
+    // Wait unlocked for any earlier reserved upload of this exact shadow to
+    // finish snapshotting and publishing its hash before reading title memory.
+    let _ticket = ShadowUploadTicket::wait(&shadow.upload_done, ticket);
+
+    // SAFETY: `data` points to an exclusively cut upload staging slice of at
+    // least `len` bytes kept alive by `_keep_upload` and pinned in `Staging`
+    // (`waiting >= 1` until `owned_sends`, then `sent_in >= number` after).
     let into = unsafe { std::slice::from_raw_parts_mut(data, len as usize) };
+    copy_owned_payload(shadow, why, into);
+}
+
+fn copy_owned_payload(shadow: &Arc<Shadow>, why: Upload, into: &mut [u8]) {
+    let len = shadow.len;
     match &shadow.uploaded {
         Some(object) => {
             let why = match why {
@@ -4314,8 +4378,6 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
-    OWNED_WAITING.store(true, Ordering::Release);
 }
 
 /// Whether uploads of taken buffers or buffer objects wait for a
@@ -4328,13 +4390,25 @@ pub(crate) fn owned_sends_waiting() -> bool {
 /// `number`: the caller copies each ahead of the submission's lists and
 /// retires the upload buffers of their own once they are on the queue. The
 /// arenas they were cut from are used again once that submission has
-/// finished.
+/// finished. Waits unlocked for any in-flight staging copies reserved before
+/// this call to complete before returning.
 pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
-    let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-    OWNED_WAITING.store(false, Ordering::Release);
-    let sends = std::mem::take(&mut s.sends);
-    for send in &sends {
-        s.staging.taken(send.arena, number);
+    let (sends, wait) = {
+        let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        OWNED_WAITING.store(false, Ordering::Release);
+        let sends = std::mem::take(&mut s.sends);
+        for send in &sends {
+            s.staging.taken(send.arena, number);
+        }
+        let wait = if s.in_flight.as_ref().is_some_and(|g| g.active()) {
+            s.in_flight.replace(Arc::new(crate::heapfeed::InFlight::new()))
+        } else {
+            None
+        };
+        (sends, wait)
+    };
+    if let Some(group) = wait {
+        group.wait_zero();
     }
     sends
 }
@@ -6179,5 +6253,158 @@ mod carded_tests {
         }
 
         writer.join().expect("writer completed");
+    }
+
+    #[test]
+    fn unlocked_owned_sends_preserve_submission_order_and_wait_for_in_flight_copies() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct MockSend {
+            shadow_id: u32,
+            seq: u32,
+            dst_idx: usize,
+        }
+        struct MockOwned {
+            sends: Vec<MockSend>,
+            staging: Vec<Vec<u8>>,
+            in_flight: Option<Arc<crate::heapfeed::InFlight>>,
+        }
+
+        let state = Arc::new(Mutex::new(MockOwned {
+            sends: Vec::new(),
+            staging: Vec::new(),
+            in_flight: None,
+        }));
+        // Two overlapping unlocks on the same shadow: seq 1 reserves first,
+        // sleeps briefly unlocked while seq 2 reserves & completes, and
+        // `owned_sends` must wait for seq 1 and emit [seq 1, seq 2] in order.
+        let both_reserved = Arc::new(Barrier::new(2));
+        let seq1_reserved = Arc::new(AtomicBool::new(false));
+        let seq1_done = Arc::new(AtomicBool::new(false));
+
+        let st1 = Arc::clone(&state);
+        let b1 = Arc::clone(&both_reserved);
+        let r1 = Arc::clone(&seq1_reserved);
+        let d1 = Arc::clone(&seq1_done);
+        let t1 = thread::spawn(move || {
+            let (_guard, ptr) = {
+                let mut s = st1.lock().unwrap();
+                let idx = s.staging.len();
+                s.staging.push(vec![0u8; 256]);
+                let ptr = s.staging[idx].as_mut_ptr() as usize;
+                let grp = Arc::clone(s.in_flight.get_or_insert_with(|| Arc::new(crate::heapfeed::InFlight::new())));
+                let guard = crate::heapfeed::InFlightGuard::new(grp);
+                s.sends.push(MockSend { shadow_id: 7, seq: 1, dst_idx: idx });
+                r1.store(true, Ordering::Release);
+                (guard, ptr)
+            };
+            // Wait until seq 2 has reserved under the lock (proves lock was dropped!).
+            b1.wait();
+            // SAFETY: exclusive slice in `staging[idx]` while `_guard` is alive.
+            unsafe { std::ptr::write_bytes(ptr as *mut u8, 0x11, 256) };
+            d1.store(true, Ordering::Release);
+        });
+
+        let st2 = Arc::clone(&state);
+        let b2 = Arc::clone(&both_reserved);
+        let r2 = Arc::clone(&seq1_reserved);
+        let t2 = thread::spawn(move || {
+            while !r2.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            let (_guard, ptr) = {
+                let mut s = st2.lock().unwrap();
+                let idx = s.staging.len();
+                s.staging.push(vec![0u8; 256]);
+                let ptr = s.staging[idx].as_mut_ptr() as usize;
+                let grp = Arc::clone(s.in_flight.get_or_insert_with(|| Arc::new(crate::heapfeed::InFlight::new())));
+                let guard = crate::heapfeed::InFlightGuard::new(grp);
+                s.sends.push(MockSend { shadow_id: 7, seq: 2, dst_idx: idx });
+                (guard, ptr)
+            };
+            // Complete seq 2 before releasing seq 1 to copy.
+            unsafe { std::ptr::write_bytes(ptr as *mut u8, 0x22, 256) };
+            drop(_guard);
+            b2.wait();
+        });
+
+        // Wait until both entries are queued, then drain as `owned_sends` does.
+        loop {
+            if state.lock().unwrap().sends.len() == 2 {
+                break;
+            }
+            thread::yield_now();
+        }
+        let (drained, wait) = {
+            let mut s = state.lock().unwrap();
+            let sends = std::mem::take(&mut s.sends);
+            let wait = if s.in_flight.as_ref().is_some_and(|g| g.active()) {
+                s.in_flight.replace(Arc::new(crate::heapfeed::InFlight::new()))
+            } else {
+                None
+            };
+            (sends, wait)
+        };
+        if let Some(grp) = wait {
+            grp.wait_zero();
+        }
+        assert!(seq1_done.load(Ordering::Acquire), "drain returned before unlocked seq 1 copy finished");
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        assert_eq!(drained.len(), 2);
+        assert_eq!((drained[0].shadow_id, drained[0].seq), (7, 1));
+        assert_eq!((drained[1].shadow_id, drained[1].seq), (7, 2));
+        // Applying drained sends in order leaves seq 2's bytes on the shadow.
+        let s = state.lock().unwrap();
+        let mut gpu_shadow = vec![0u8; 256];
+        for send in &drained {
+            gpu_shadow.copy_from_slice(&s.staging[send.dst_idx]);
+        }
+        assert!(s.staging[drained[0].dst_idx].iter().all(|&b| b == 0x11));
+        assert!(s.staging[drained[1].dst_idx].iter().all(|&b| b == 0x22));
+        assert!(gpu_shadow.iter().all(|&b| b == 0x22));
+    }
+
+    #[test]
+    fn shadow_upload_ticket_serializes_same_shadow_snapshots_in_reservation_order() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let ticket_gen = Arc::new(AtomicU64::new(0));
+        let done = Arc::new(AtomicU64::new(0));
+        let log = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let reserved = Arc::new(Barrier::new(2));
+
+        let t0 = ticket_gen.fetch_add(1, Ordering::Relaxed);
+        let t1 = ticket_gen.fetch_add(1, Ordering::Relaxed);
+        assert_eq!((t0, t1), (0, 1));
+
+        // Thread B (ticket 1) starts immediately and tries to snapshot first,
+        // while Thread A (ticket 0) waits briefly before snapshotting.
+        let done_b = Arc::clone(&done);
+        let log_b = Arc::clone(&log);
+        let bar_b = Arc::clone(&reserved);
+        let hb = thread::spawn(move || {
+            bar_b.wait();
+            let _t = super::ShadowUploadTicket::wait(&done_b, t1);
+            log_b.lock().unwrap().push(1);
+        });
+
+        let done_a = Arc::clone(&done);
+        let log_a = Arc::clone(&log);
+        let bar_a = Arc::clone(&reserved);
+        let ha = thread::spawn(move || {
+            bar_a.wait();
+            thread::yield_now();
+            let _t = super::ShadowUploadTicket::wait(&done_a, t0);
+            log_a.lock().unwrap().push(0);
+        });
+
+        ha.join().unwrap();
+        hb.join().unwrap();
+        assert_eq!(*log.lock().unwrap(), vec![0, 1]);
+        assert_eq!(done.load(Ordering::Acquire), 2);
     }
 }
