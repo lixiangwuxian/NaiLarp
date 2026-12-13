@@ -628,9 +628,9 @@ impl Module {
                     }
                 } else if name == "dx.op.tertiary.i32"
                     && args.len() == 4
-                    && self.int_value(args[0]) == Some(51)
+                    && self.int_value(args[0]) == Some(52)
                 {
-                    // Ubfe (51): unsigned bitfield extract of `width` bits.
+                    // Ubfe (52): unsigned bitfield extract of `width` bits.
                     match self.int_k(args[1]) {
                         Some((_, 0)) => 0,
                         Some((_, w)) if w < 32 => (1u32 << (w as u32)) - 1,
@@ -746,6 +746,16 @@ impl Module {
         if self
             .min_val_f32(v, 6, &mut min_vis)
             .is_some_and(|lo| lo >= 1e-30)
+        {
+            let mut max_vis = Vec::new();
+            if self.max_abs_f32(v, 6, &mut max_vis).is_some() {
+                return true;
+            }
+        }
+        let mut max_val_vis = Vec::new();
+        if self
+            .max_val_f32(v, 6, &mut max_val_vis)
+            .is_some_and(|hi| hi <= -1e-30)
         {
             let mut max_vis = Vec::new();
             if self.max_abs_f32(v, 6, &mut max_vis).is_some() {
@@ -1149,15 +1159,47 @@ impl Module {
                     let mut min_vis = Vec::new();
                     return self.min_val_f32(*b, next, &mut min_vis).map(|lo| -lo);
                 }
+                if let Some(ha) = self.max_val_f32(*a, next, visiting) {
+                    let mut min_vis = Vec::new();
+                    if let Some(lb) = self.min_val_f32(*b, next, &mut min_vis) {
+                        let raw = ha - lb;
+                        let hi = if raw >= 0.0 {
+                            raw * ROUND_UP
+                        } else {
+                            raw * ROUND_DOWN
+                        };
+                        if hi.is_finite() && hi <= MAX_ARITH_BOUND {
+                            return Some(hi);
+                        }
+                    }
+                }
                 let mut max_vis = Vec::new();
                 self.max_abs_f32(v, depth, &mut max_vis)
             }
             Op::Call(f, args) => {
                 let name = self.funcs[*f as usize].name.as_str();
-                if name == "dx.op.unary.f32" && args.len() == 2 && self.int_value(args[0]) == Some(7)
-                {
-                    // Saturate: always <= 1.0.
-                    Some(1.0)
+                if name == "dx.op.unary.f32" && args.len() == 2 {
+                    match self.int_value(args[0]) {
+                        // Saturate: always <= 1.0.
+                        Some(7) => Some(1.0),
+                        // Cos, Sin, Frac of finite: always <= 1.0.
+                        Some(12 | 13 | 22) => {
+                            let mut max_vis = Vec::new();
+                            self.max_abs_f32(args[1], next, &mut max_vis).map(|_| 1.0)
+                        }
+                        // Log2 of positive finite: <= 128.0.
+                        Some(23) => {
+                            let mut min_vis = Vec::new();
+                            let lo = self.min_val_f32(args[1], next, &mut min_vis)?;
+                            if lo >= 1e-30 {
+                                let mut max_vis = Vec::new();
+                                self.max_abs_f32(args[1], next, &mut max_vis).map(|_| 128.0)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
                 } else if name == "dx.op.binary.f32" && args.len() == 3 {
                     match self.int_value(args[0]) {
                         // FMin (36): DXIL minNum(NaN, y) == y, so if EITHER arg has a sound

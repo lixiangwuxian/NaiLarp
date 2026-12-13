@@ -4837,4 +4837,184 @@ mod gpu {
             }
         }
     }
+
+    #[test]
+    fn p6b_non16b_raw_srv_coalesced_mask15_per_dword_oob_zero_on_gpu() {
+        // Verify on real GPU hardware AND WARP that a coalesced heap raw SRV
+        // `rawBufferLoad.i32(mask=15, align=4)` starting at byte offset 12 of a
+        // 20-byte (5-dword, non-16B-aligned!) raw SRV returns exact per-dword OOB
+        // zeros `[src[3], src[4], 0, 0]` (never zeroing the entire vec4 on partial OOB).
+        let mut s = super::super::shader::Shader::new(false);
+        s.threads = Some([1, 1, 1]);
+        let b = s.entry;
+        let (c0, c4, c12, c16, c20, c24) = (
+            s.m.i32(0), s.m.i32(4), s.m.i32(12), s.m.i32(16), s.m.i32(20), s.m.i32(24),
+        );
+        let h_srv = s.heap_handle(b, c0, false, false, (11, 0));
+        let h_uav = s.root_uav_handle(0);
+        let undef = s.m.undef(s.t.i32);
+        let mask15 = s.m.i8(15);
+        // Emit 4 separate scalar `mask=1` loads at bytes 12, 16, 20, 24 so `coalesce_raw_loads`
+        // merges them into ONE `rawBufferLoad.i32(mask=15, align=4)` crossing the 20B end!
+        let l0 = s.raw_buffer_load_i32(b, h_srv, c12, 1, 4, true);
+        let l1 = s.raw_buffer_load_i32(b, h_srv, c16, 1, 4, true);
+        let l2 = s.raw_buffer_load_i32(b, h_srv, c20, 1, 4, true);
+        let l3 = s.raw_buffer_load_i32(b, h_srv, c24, 1, 4, true);
+        let v0 = s.m.extract(b, l0, 0);
+        let v1 = s.m.extract(b, l1, 0);
+        let v2 = s.m.extract(b, l2, 0);
+        let v3 = s.m.extract(b, l3, 0);
+        s.op(
+            b,
+            "rawBufferStore.i32",
+            super::super::bitcode::Attr::NoUnwind,
+            s.t.void,
+            140,
+            &[h_uav, c0, undef, v0, v1, v2, v3, mask15, c4],
+        );
+        s.m.terminate(b, super::super::bitcode::Term::Ret);
+        let dxil = s.finish();
+        validate_dxil(&dxil, "p6b_non16b_raw_srv_coalesced_mask15");
+
+        let shader = HostShader {
+            stage: HwStage::Cs,
+            dxil,
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: vec![0],
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            slot_views: Vec::new(),
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+        };
+
+        let run_on = |host: &Host| -> Result<Vec<u32>, String> {
+            let (root, pso) = host.compute_pipeline(&shader)?;
+            let device = &host.device;
+            unsafe {
+                let queue: ID3D12CommandQueue = device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        ..Default::default()
+                    })
+                    .map_err(|e| e.to_string())?;
+                let alloc: ID3D12CommandAllocator = device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                    .map_err(|e| e.to_string())?;
+                let list: ID3D12GraphicsCommandList = device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                    .map_err(|e| e.to_string())?;
+
+                // Exact 20-byte (5-dword, non-16B-aligned!) D3D12 raw SRV!
+                let src_buf = buffer(device, 20, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let mut p = std::ptr::null_mut();
+                src_buf.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+                let src_data: [u32; 5] = [
+                    0x1111_0001,
+                    0x2222_0002,
+                    0x3333_0003,
+                    0x4444_0004,
+                    0x5555_0005,
+                ];
+                std::ptr::copy_nonoverlapping(src_data.as_ptr(), p.cast::<u32>(), src_data.len());
+                src_buf.Unmap(0, None);
+
+                let init_out = buffer(device, 16, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ);
+                init_out.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+                let sentinels = [0xDEAD_BEEFu32; 4];
+                std::ptr::copy_nonoverlapping(sentinels.as_ptr(), p.cast::<u32>(), 4);
+                init_out.Unmap(0, None);
+
+                let out_buf = buffer(device, 16, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST);
+                let back = buffer(device, 16, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+
+                let heap: ID3D12DescriptorHeap = device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 4,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        ..Default::default()
+                    })
+                    .map_err(|e| e.to_string())?;
+                let raw_srv_5dw = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: DXGI_FORMAT_R32_TYPELESS,
+                    ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Buffer: D3D12_BUFFER_SRV {
+                            FirstElement: 0,
+                            NumElements: 5,
+                            Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                            ..Default::default()
+                        },
+                    },
+                };
+                device.CreateShaderResourceView(
+                    &src_buf,
+                    Some(&raw_srv_5dw),
+                    heap.GetCPUDescriptorHandleForHeapStart(),
+                );
+
+                list.CopyBufferRegion(&out_buf, 0, &init_out, 0, 16);
+                list.ResourceBarrier(&[transition(
+                    &out_buf,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                )]);
+                list.SetDescriptorHeaps(&[Some(heap.clone())]);
+                list.SetComputeRootSignature(&root);
+                list.SetPipelineState(&pso);
+                let ud = [0u32];
+                list.SetComputeRoot32BitConstants(0, 1, ud.as_ptr().cast(), 0);
+                list.SetComputeRootUnorderedAccessView(1, out_buf.GetGPUVirtualAddress());
+                list.Dispatch(1, 1, 1);
+                list.ResourceBarrier(&[transition(
+                    &out_buf,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                list.CopyBufferRegion(&back, 0, &out_buf, 0, 16);
+                list.Close().map_err(|e| e.to_string())?;
+                let cmd: ID3D12CommandList = list.cast().map_err(|e| e.to_string())?;
+                queue.ExecuteCommandLists(&[Some(cmd)]);
+                let fence: ID3D12Fence =
+                    device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| e.to_string())?;
+                queue.Signal(&fence, 1).map_err(|e| e.to_string())?;
+                let start = std::time::Instant::now();
+                while fence.GetCompletedValue() < 1 {
+                    if let Err(e) = device.GetDeviceRemovedReason() {
+                        return Err(format!("device removed: {e}"));
+                    }
+                    if start.elapsed().as_secs() > 60 {
+                        return Err("dispatch timeout".to_owned());
+                    }
+                    std::thread::yield_now();
+                }
+
+                back.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+                let mut out = vec![0u32; 4];
+                std::ptr::copy_nonoverlapping(p.cast::<u32>(), out.as_mut_ptr(), 4);
+                back.Unmap(0, None);
+                Ok(out)
+            }
+        };
+
+        let expected = vec![0x4444_0004, 0x5555_0005, 0, 0];
+        let mut ran = 0;
+        for (label, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(h) = device(warp) else { continue };
+            let got = run_on(&h).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(
+                got, expected,
+                "{label}: non-16B-aligned 20B raw SRV mask=15 load at offset 12 must per-dword OOB zero"
+            );
+            ran += 1;
+        }
+        assert!(ran > 0, "at least one D3D12 adapter (hardware or WARP) must run");
+    }
 }

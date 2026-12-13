@@ -51,6 +51,17 @@ fn holds(rel: Rel, signed: bool, a: u32, b: u32) -> bool {
     }
 }
 
+fn flip(rel: Rel) -> Rel {
+    match rel {
+        Rel::Eq => Rel::Eq,
+        Rel::Ne => Rel::Ne,
+        Rel::Gt => Rel::Lt,
+        Rel::Ge => Rel::Le,
+        Rel::Lt => Rel::Gt,
+        Rel::Le => Rel::Ge,
+    }
+}
+
 fn immediate(op: Operand) -> Option<u32> {
     match op {
         // (the integers 0 to 64 and -1 to -16; not the floats and the flags)
@@ -84,15 +95,17 @@ fn compare(inst: &Inst) -> Option<(Rel, bool, u32, Value)> {
         _ => return None,
     };
     let Fields::Sop { src, imm, .. } = &inst.fields else { return None };
-    let k = match (immediate_form, src.as_slice(), imm) {
-        (true, [Operand::Scalar { dwords: 1, .. }], Some(k)) => {
+    let (rel, k) = match (immediate_form, src.as_slice(), imm) {
+        (true, [Operand::Scalar { dwords: 1, .. }], Some(k)) => (
+            rel,
             if signed {
                 *k as i16 as i32 as u32
             } else {
                 u32::from(*k)
-            }
-        }
-        (false, [Operand::Scalar { dwords: 1, .. }, k], _) => immediate(*k)?,
+            },
+        ),
+        (false, [Operand::Scalar { dwords: 1, .. }, k], _) => (rel, immediate(*k)?),
+        (false, [k, Operand::Scalar { dwords: 1, .. }], _) => (flip(rel), immediate(*k)?),
         _ => return None,
     };
     let [(Reg::S(_), v)] = inst.reads.as_slice() else { return None };
@@ -175,29 +188,26 @@ impl<'a> Counted<'a> {
         }
     }
 
-    /// The passes the loop at `header` makes each time it is entered, if it
-    /// counts to a literal (the module's comment). `back` tells the
-    /// header's predecessors that are back edges.
-    pub(super) fn passes(&self, header: usize, back: impl Fn(usize) -> bool) -> Option<u32> {
+    /// Checks whether a scalar conditional branch in `branch_blk` (where
+    /// taking the branch stays in the loop iff `stay_when_taken`) bounds the
+    /// loop at `header` whose sole back-edge sits at `h.preds[at]`.
+    fn try_branch(
+        &self,
+        header: usize,
+        at: usize,
+        branch_blk: usize,
+        stay_when_taken: bool,
+    ) -> Option<u32> {
         let h = &self.p.blocks[header];
-        let mut latches = h.preds.iter().enumerate().filter(|&(_, &q)| back(q));
-        let (at, &latch) = latches.next()?;
-        if latches.next().is_some() {
-            return None;
-        }
-        let l = &self.p.blocks[latch];
-        let Exit::Branch { taken, not_taken } = l.exit else { return None };
-        if (taken == header) == (not_taken == header) {
-            return None;
-        }
-        let branch = l.insts.last()?;
+        let b = &self.p.blocks[branch_blk];
+        let branch = b.insts.last()?;
         let on = match branch.name() {
             "s_cbranch_scc1" => true,
             "s_cbranch_scc0" => false,
             _ => return None,
         };
-        // The back edge is taken while the compare gives this.
-        let stays = on == (taken == header);
+        // The loop stays while the compare gives this.
+        let stays = on == stay_when_taken;
         let scc = branch.reads.iter().find(|r| r.0 == Reg::Scc)?.1;
         let (rel, signed, k, tested) = compare(self.inst(scc)?)?;
         // The join the test reads, and what the back edge gives it.
@@ -230,5 +240,138 @@ impl<'a> Counted<'a> {
             c = c.wrapping_add(step);
         }
         None
+    }
+
+    /// The passes the loop at `header` makes each time it is entered, if it
+    /// counts to a literal (the module's comment). `back` tells the
+    /// header's predecessors that are back edges.
+    pub(super) fn passes(&self, header: usize, back: impl Fn(usize) -> bool) -> Option<u32> {
+        let h = &self.p.blocks[header];
+        let mut latches = h.preds.iter().enumerate().filter(|&(_, &q)| back(q));
+        let (at, &latch) = latches.next()?;
+        if latches.next().is_some() {
+            return None;
+        }
+        // Bottom-tested loop: the latch branches back to `header` on a counted compare.
+        if let Exit::Branch { taken, not_taken } = self.p.blocks[latch].exit
+            && (taken == header) != (not_taken == header)
+            && let Some(n) = self.try_branch(header, at, latch, taken == header)
+        {
+            return Some(n);
+        }
+        // Top-tested loop: `header` branches to an exit outside the natural loop
+        // body while the latch jumps back unconditionally (or tests another break).
+        if latch != header
+            && let Exit::Branch { taken, not_taken } = h.exit
+        {
+            let mut in_loop = vec![false; self.p.blocks.len()];
+            in_loop[header] = true;
+            in_loop[latch] = true;
+            let mut stack = vec![latch];
+            while let Some(cur) = stack.pop() {
+                for &pr in &self.p.blocks[cur].preds {
+                    if !in_loop[pr] {
+                        in_loop[pr] = true;
+                        stack.push(pr);
+                    }
+                }
+            }
+            if in_loop[taken] != in_loop[not_taken] {
+                return self.try_branch(header, at, header, in_loop[taken]);
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Counted;
+    use crate::ir;
+
+    const S_ENDPGM: u32 = 0xBF81_0000;
+    const fn s_mov_b32(sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0 as u32
+    }
+    const fn s_add_u32(sdst: u8, src0: u8, src1: u8) -> u32 {
+        0x8000_0000 | (sdst as u32) << 16 | (src1 as u32) << 8 | src0 as u32
+    }
+    const fn s_cmp_u32(op: u32, src0: u8, src1: u8) -> u32 {
+        0xBF00_0000 | op << 16 | (src1 as u32) << 8 | src0 as u32
+    }
+    const fn s_branch(rel: i16) -> u32 {
+        0xBF80_0000 | 0x02 << 16 | (rel as u16) as u32
+    }
+    const fn s_cbranch_scc0(rel: i16) -> u32 {
+        0xBF80_0000 | 0x04 << 16 | (rel as u16) as u32
+    }
+    const fn s_cbranch_scc1(rel: i16) -> u32 {
+        0xBF80_0000 | 0x05 << 16 | (rel as u16) as u32
+    }
+
+    fn header_passes(words: &[u32]) -> Option<u32> {
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, false, 4).expect("ir::build");
+        let order = ir::reverse_postorder(&p.blocks);
+        let mut rpo = vec![usize::MAX; p.blocks.len()];
+        for (i, &b) in order.iter().enumerate() {
+            rpo[b] = i;
+        }
+        let counted = Counted::new(&p);
+        for &b in &order {
+            let back = |q: usize| rpo[q] != usize::MAX && rpo[b] <= rpo[q];
+            if p.blocks[b].preds.iter().any(|&q| back(q)) {
+                return counted.passes(b, back);
+            }
+        }
+        panic!("expected a loop header in test program");
+    }
+
+    #[test]
+    fn top_tested_scalar_loop_is_counted() {
+        let words = [
+            s_mov_b32(0, 128),        // 0: s0 = 0
+            s_cmp_u32(0x09, 0, 136),  // 1: s0 >= 8
+            s_cbranch_scc1(2),        // 2: if scc1 -> 5 (exit)
+            s_add_u32(0, 0, 129),     // 3: s0 += 1
+            s_branch(-4),             // 4: -> 1 (header)
+            S_ENDPGM,                 // 5: exit
+        ];
+        assert_eq!(header_passes(&words), Some(9));
+    }
+
+    #[test]
+    fn flipped_constant_first_compare_is_counted_bottom_and_top() {
+        let bottom = [
+            s_mov_b32(0, 128),
+            s_add_u32(0, 0, 129),
+            s_cmp_u32(0x08, 136, 0),
+            s_cbranch_scc1(-3),
+            S_ENDPGM,
+        ];
+        assert_eq!(header_passes(&bottom), Some(8));
+
+        let top = [
+            s_mov_b32(0, 128),
+            s_cmp_u32(0x08, 136, 0),
+            s_cbranch_scc0(2),
+            s_add_u32(0, 0, 129),
+            s_branch(-4),
+            S_ENDPGM,
+        ];
+        assert_eq!(header_passes(&top), Some(9));
+    }
+
+    #[test]
+    fn data_dependent_top_tested_loop_stays_uncounted() {
+        let words = [
+            s_mov_b32(0, 128),
+            s_cmp_u32(0x09, 0, 1),
+            s_cbranch_scc1(2),
+            s_add_u32(0, 0, 129),
+            s_branch(-4),
+            S_ENDPGM,
+        ];
+        assert_eq!(header_passes(&words), None);
     }
 }
