@@ -701,7 +701,7 @@ type LockFn = unsafe extern "system" fn(usize);
 /// free-node patch's `jbe` exactly the out-of-range half rather than a
 /// guess (issue #395, S2 §2.2).
 fn range_geometry_once() {
-    if RANGE_LOGGED.swap(true, Ordering::Relaxed) {
+    if RANGE_LOGGED.load(Ordering::Relaxed) || RANGE_LOGGED.swap(true, Ordering::Relaxed) {
         return;
     }
     // SAFETY: the title's four globals in its mapped image, read as the title
@@ -1497,14 +1497,16 @@ pub fn reflex(blake3_hex: &str, base: usize) {
 /// the lock one thread holds while a block's table is rewritten; first
 /// binds that took the lock, and those of them that found another thread
 /// holding it.
+const GLOBAL_TABLE_SHARDS: usize = 32;
 static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
-static GLOBAL_TABLE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static GLOBAL_TABLE_LOCKS: [std::sync::Mutex<()>; GLOBAL_TABLE_SHARDS] =
+    [const { std::sync::Mutex::new(()) }; GLOBAL_TABLE_SHARDS];
 static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 thread_local! {
-    /// This thread is inside a bind that holds the lock (a block's setter
-    /// may bind another block).
-    static GLOBAL_TABLE_INSIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Bitmask of `GLOBAL_TABLE_LOCKS` shard indices currently held by this
+    /// thread (a block's setter may nested-bind another block).
+    static GLOBAL_TABLE_HELD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// In place of `desc_global_table_bind_gfx_q(context, block)` and
@@ -1531,28 +1533,43 @@ fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
         // SAFETY: the title's array of a byte per block, in its image.
         && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    if written || GLOBAL_TABLE_INSIDE.get() {
+    let shard = index & (GLOBAL_TABLE_SHARDS - 1);
+    let bit = 1u32 << shard;
+    let held_mask = GLOBAL_TABLE_HELD.get();
+    if written || (held_mask & bit) != 0 {
         return original(context, block);
     }
-    let held = match GLOBAL_TABLE_LOCK.try_lock() {
-        Ok(held) => held,
-        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+    let lock = &GLOBAL_TABLE_LOCKS[shard];
+    let held = match lock.try_lock() {
+        Ok(held) => Some(held),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
         Err(std::sync::TryLockError::WouldBlock) => {
-            let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
-            if waited.is_power_of_two() {
-                tracing::debug!(
-                    "global tables: a frame's first bind found another thread in one {waited} times so far, of {} \
-                     first binds",
-                    GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
-                );
+            // If this thread already holds a higher-or-equal shard, blocking on
+            // a lower shard could form an AB-BA lock cycle; only block when
+            // outer (`held_mask == 0`) or strictly ascending in shard order.
+            let can_block = held_mask == 0 || shard > (31 - held_mask.leading_zeros() as usize);
+            if !can_block {
+                None
+            } else {
+                let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
+                if waited.is_power_of_two() {
+                    tracing::debug!(
+                        "global tables: a frame's first bind found another thread in one {waited} times so far, of {} \
+                         first binds",
+                        GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
+                    );
+                }
+                Some(lock.lock().unwrap_or_else(|e| e.into_inner()))
             }
-            GLOBAL_TABLE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
         }
     };
+    let Some(held) = held else {
+        return original(context, block);
+    };
     GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-    GLOBAL_TABLE_INSIDE.set(true);
+    GLOBAL_TABLE_HELD.set(held_mask | bit);
     let result = original(context, block);
-    GLOBAL_TABLE_INSIDE.set(false);
+    GLOBAL_TABLE_HELD.set(held_mask);
     drop(held);
     result
 }

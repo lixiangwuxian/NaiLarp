@@ -141,9 +141,95 @@ type TrackMap = std::collections::HashMap<usize, &'static [std::sync::atomic::At
 static TRACK: [std::sync::RwLock<Option<TrackMap>>; SHARDS] =
     [const { std::sync::RwLock::new(None) }; SHARDS];
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct TrackTlsEntry {
+    entry: usize,
+    cells: *const [std::sync::atomic::AtomicU64; 6],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<TrackTlsEntry>() == 16);
+    assert!(std::mem::offset_of!(TrackTlsEntry, entry) == 0);
+    assert!(std::mem::offset_of!(TrackTlsEntry, cells) == 8);
+};
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn TlsAlloc() -> u32;
+    fn TlsSetValue(dw_tls_index: u32, lp_tls_value: *mut std::ffi::c_void) -> i32;
+    fn TlsFree(dw_tls_index: u32) -> i32;
+}
+
+/// Byte offset inside the Windows x64 TEB (`0x1480 + idx * 8`) for the
+/// dedicated `TRACK_TLS` fast-path pointer when `TlsAlloc()` returned a slot
+/// `< 64`, or `0` if uninitialized / overflowed (falls back to `track_cell`).
+static TRACK_TLS_TEB_OFFSET: AtomicUsize = AtomicUsize::new(0);
+static TRACK_TLS_SLOT: OnceLock<Option<u32>> = OnceLock::new();
+
+fn track_tls_slot() -> Option<u32> {
+    const TLS_OUT_OF_INDEXES: u32 = 0xFFFF_FFFF;
+    *TRACK_TLS_SLOT.get_or_init(|| {
+        // SAFETY: standard Win32 TLS slot allocation, kept for process lifetime.
+        let idx = unsafe { TlsAlloc() };
+        if idx < 64 {
+            TRACK_TLS_TEB_OFFSET.store(0x1480 + (idx as usize) * 8, Ordering::Release);
+            Some(idx)
+        } else {
+            if idx != TLS_OUT_OF_INDEXES {
+                // SAFETY: `idx` was just allocated by `TlsAlloc` and will not be used.
+                unsafe { TlsFree(idx) };
+            }
+            None
+        }
+    })
+}
+
+struct TrackTlsTable {
+    entries: std::cell::UnsafeCell<Box<[TrackTlsEntry; TRACK_TLS_SIZE]>>,
+    slot: Option<u32>,
+}
+
+impl TrackTlsTable {
+    fn new() -> Self {
+        let mut entries: Box<[TrackTlsEntry; TRACK_TLS_SIZE]> = vec![
+            TrackTlsEntry {
+                entry: 0,
+                cells: std::ptr::null(),
+            };
+            TRACK_TLS_SIZE
+        ]
+        .into_boxed_slice()
+        .try_into()
+        .unwrap();
+        let slot = track_tls_slot();
+        if let Some(idx) = slot {
+            // SAFETY: `entries` is heap-allocated and remains at a stable address
+            // until `Drop` clears this thread's TLS slot.
+            unsafe {
+                TlsSetValue(idx, entries.as_mut_ptr() as *mut std::ffi::c_void);
+            }
+        }
+        Self {
+            entries: std::cell::UnsafeCell::new(entries),
+            slot,
+        }
+    }
+}
+
+impl Drop for TrackTlsTable {
+    fn drop(&mut self) {
+        if let Some(idx) = self.slot {
+            // SAFETY: clears this thread's TEB TLS slot before freeing `entries`.
+            unsafe {
+                TlsSetValue(idx, std::ptr::null_mut());
+            }
+        }
+    }
+}
+
 thread_local! {
-    static TRACK_TLS: std::cell::UnsafeCell<Box<[(usize, Option<&'static [std::sync::atomic::AtomicU64; 6]>); TRACK_TLS_SIZE]>> =
-        std::cell::UnsafeCell::new(vec![(0, None); TRACK_TLS_SIZE].into_boxed_slice().try_into().unwrap());
+    static TRACK_TLS: TrackTlsTable = TrackTlsTable::new();
     static SHADOW_TLS: std::cell::UnsafeCell<Box<[((usize, usize, usize), usize); SHADOW_TLS_SIZE]>> =
         std::cell::UnsafeCell::new(vec![((0, 0, 0), 0); SHADOW_TLS_SIZE].into_boxed_slice().try_into().unwrap());
 }
@@ -172,15 +258,17 @@ extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::
     let idx = hash_usize(entry) & (TRACK_TLS_SIZE - 1);
     let cells = TRACK_TLS.with(|tls| {
         // SAFETY: thread-local, non-reentrant access within this function only.
-        let table = unsafe { &mut *tls.get() };
+        let table = unsafe { &mut *tls.entries.get() };
         let slot_ref = &mut table[idx];
-        if slot_ref.0 == entry
-            && let Some(cells) = slot_ref.1
-        {
-            return cells;
+        if slot_ref.entry == entry && !slot_ref.cells.is_null() {
+            // SAFETY: `cells` is a leaked `&'static [AtomicU64; 6]`.
+            return unsafe { &*slot_ref.cells };
         }
         let cells = track_cell_slow(entry);
-        *slot_ref = (entry, Some(cells));
+        *slot_ref = TrackTlsEntry {
+            entry,
+            cells: cells as *const [std::sync::atomic::AtomicU64; 6],
+        };
         cells
     });
     &cells[at]
@@ -280,10 +368,48 @@ std::arch::global_asm!(
     .globl larp_track_cell
 larp_track_cell:
     pushfq
-    push rbp
-    mov rbp, rsp
     push rcx
     push rdx
+    mov rcx, [rip + {tls_off}]
+    test rcx, rcx
+    jz 1f
+    mov rcx, gs:[rcx]
+    test rcx, rcx
+    jz 1f
+    mov rdx, [rsp + 48]
+    shr rdx, 4
+    mov rax, 0x9E3779B97F4A7C15
+    imul rdx, rax
+    mov rax, rdx
+    shr rax, 32
+    xor rax, rdx
+    shr rdx, 16
+    xor rax, rdx
+    and eax, 0x7FF
+    shl rax, 4
+    add rcx, rax
+    mov rdx, [rsp + 48]
+    cmp [rcx], rdx
+    jne 1f
+    mov rax, [rcx + 8]
+    test rax, rax
+    jz 1f
+    mov edx, dword ptr [rsp + 40]
+    sub rdx, 5
+    jb 1f
+    shl rdx, 1
+    add rdx, [rsp + 32]
+    cmp rdx, 5
+    mov ecx, 5
+    cmova rdx, rcx
+    lea rax, [rax + rdx * 8]
+    pop rdx
+    pop rcx
+    popfq
+    ret
+1:
+    push rbp
+    mov rbp, rsp
     push r8
     push r9
     push r10
@@ -296,9 +422,9 @@ larp_track_cell:
     movups [rsp + 0x50], xmm3
     movups [rsp + 0x60], xmm4
     movups [rsp + 0x70], xmm5
-    mov rcx, [rbp + 40]
-    mov rdx, [rbp + 32]
-    mov r8, [rbp + 24]
+    mov rcx, [rbp + 56]
+    mov rdx, [rbp + 48]
+    mov r8, [rbp + 40]
     call {cell}
     movups xmm0, [rsp + 0x20]
     movups xmm1, [rsp + 0x30]
@@ -306,14 +432,14 @@ larp_track_cell:
     movups xmm3, [rsp + 0x50]
     movups xmm4, [rsp + 0x60]
     movups xmm5, [rsp + 0x70]
-    lea rsp, [rbp - 48]
+    lea rsp, [rbp - 32]
     pop r11
     pop r10
     pop r9
     pop r8
+    pop rbp
     pop rdx
     pop rcx
-    pop rbp
     popfq
     ret
 
@@ -497,6 +623,7 @@ larp_track_clear_first:
     ",
     cell = sym track_cell,
     view = sym shadow_view,
+    tls_off = sym TRACK_TLS_TEB_OFFSET,
 );
 
 /// `frame_run_render_phases` as it was.
@@ -946,5 +1073,126 @@ mod tests {
         }
         assert!(shards.len() >= 32, "expected wide shard spread, got {}", shards.len());
         assert!(slots.len() >= 56, "expected wide TLS spread, got {}", slots.len());
+    }
+
+    #[test]
+    fn larp_track_cell_preserves_gprs_flags_and_xmm_on_miss_and_hit() {
+        unsafe extern "C" {
+            fn larp_track_cell();
+        }
+
+        // Run on a fresh thread so the first call exercises the cold TLS-init +
+        // miss path (`1:`) and the second call exercises the pure-integer hot
+        // TLS-hit path without XMM spills.
+        std::thread::spawn(|| {
+            let entry = 0x2000_4080usize;
+            for pass in 0..2usize {
+                for slot in 5..=7usize {
+                    for kind in 0..=1usize {
+                        // On pass 0, do NOT warm TLS before calling `larp_track_cell` so
+                        // slot 5 kind 0 exercises the uninitialized-TLS cold path too.
+                        let target_entry = if pass == 0 { entry + 0x100 * slot + 0x10 * kind } else { entry };
+                        let expected = if pass == 0 {
+                            0usize
+                        } else {
+                            track_cell(entry, slot, kind) as usize
+                        };
+
+                        let xmm_in: [[u64; 2]; 6] = [
+                            [0x1111_2222_3333_4444, 0x5555_6666_7777_8888],
+                            [0x9999_AAAA_BBBB_CCCC, 0xDDDD_EEEE_FFFF_0001],
+                            [0x1234_5678_9ABC_DEF0, 0x0FED_CBA9_8765_4321],
+                            [0xCAFE_BABE_DEAD_BEEF, 0xFACE_FEED_B00C_1234],
+                            [0x0102_0304_0506_0708, 0x090A_0B0C_0D0E_0F10],
+                            [0xA5A5_5A5A_F0F0_0F0F, 0x3333_CCCC_7777_8888],
+                        ];
+                        let mut xmm_out = [[0u64; 2]; 6];
+                        let mut rcx_out: u64;
+                        let mut rdx_out: u64;
+                        let mut r8_out: u64;
+                        let mut r9_out: u64;
+                        let mut r10_out: u64;
+                        let mut r11_out: u64;
+                        let mut flags_before: u64;
+                        let mut flags_after: u64;
+                        let mut cell_ptr: usize;
+
+                        // SAFETY: calls `larp_track_cell` with its exact stack calling
+                        // convention (`push entry; push slot; push kind; call larp_track_cell`)
+                        // and verifies every volatile GPR, RFLAGS, and XMM0..XMM5 is preserved.
+                        unsafe {
+                            std::arch::asm!(
+                                "movups xmm0, [{xin} + 0x00]",
+                                "movups xmm1, [{xin} + 0x10]",
+                                "movups xmm2, [{xin} + 0x20]",
+                                "movups xmm3, [{xin} + 0x30]",
+                                "movups xmm4, [{xin} + 0x40]",
+                                "movups xmm5, [{xin} + 0x50]",
+                                "push {entry}",
+                                "push {slot}",
+                                "push {kind}",
+                                "mov rcx, 0x1111111122222222",
+                                "mov rdx, 0x3333333344444444",
+                                "mov r8,  0x5555555566666666",
+                                "mov r9,  0x7777777788888888",
+                                "mov r10, 0x99999999AAAAAAAA",
+                                "mov r11, 0xBBBBBBBBCCCCCCCC",
+                                "stc",
+                                "pushfq",
+                                "pop {f_before}",
+                                "call {func}",
+                                "pushfq",
+                                "pop {f_after}",
+                                "lea rsp, [rsp + 24]",
+                                "movups [{xout} + 0x00], xmm0",
+                                "movups [{xout} + 0x10], xmm1",
+                                "movups [{xout} + 0x20], xmm2",
+                                "movups [{xout} + 0x30], xmm3",
+                                "movups [{xout} + 0x40], xmm4",
+                                "movups [{xout} + 0x50], xmm5",
+                                xin = in(reg) xmm_in.as_ptr(),
+                                xout = in(reg) xmm_out.as_mut_ptr(),
+                                entry = in(reg) target_entry,
+                                slot = in(reg) slot,
+                                kind = in(reg) kind,
+                                func = sym larp_track_cell,
+                                f_before = out(reg) flags_before,
+                                f_after = out(reg) flags_after,
+                                out("rax") cell_ptr,
+                                out("rcx") rcx_out,
+                                out("rdx") rdx_out,
+                                out("r8") r8_out,
+                                out("r9") r9_out,
+                                out("r10") r10_out,
+                                out("r11") r11_out,
+                                out("xmm0") _,
+                                out("xmm1") _,
+                                out("xmm2") _,
+                                out("xmm3") _,
+                                out("xmm4") _,
+                                out("xmm5") _,
+                            );
+                        }
+
+                        let want = if pass == 0 {
+                            track_cell(target_entry, slot, kind) as usize
+                        } else {
+                            expected
+                        };
+                        assert_eq!(cell_ptr, want, "pass={pass} slot={slot} kind={kind}");
+                        assert_eq!(rcx_out, 0x1111_1111_2222_2222);
+                        assert_eq!(rdx_out, 0x3333_3333_4444_4444);
+                        assert_eq!(r8_out, 0x5555_5555_6666_6666);
+                        assert_eq!(r9_out, 0x7777_7777_8888_8888);
+                        assert_eq!(r10_out, 0x9999_9999_AAAA_AAAA);
+                        assert_eq!(r11_out, 0xBBBB_BBBB_CCCC_CCCC);
+                        assert_eq!(flags_after, flags_before);
+                        assert_eq!(xmm_out, xmm_in);
+                    }
+                }
+            }
+        })
+        .join()
+        .unwrap();
     }
 }

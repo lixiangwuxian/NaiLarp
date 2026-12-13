@@ -154,6 +154,18 @@ extern "C" fn restore(_entry: *const Entry) {
     }
 }
 
+extern "C" fn mark_dirty(dirty: u32) {
+    for added in &ADDED[..ADDED_COUNT.load(Ordering::Acquire)] {
+        let slot = added.load(Ordering::Relaxed) as usize + 1;
+        for row in &DIRTY_ROWS {
+            // SAFETY: a dirty word of an added slot, in memory the caller
+            // of `replay_dirty` keeps for good; its thread clears bits in
+            // it meanwhile.
+            unsafe { (*((row.load(Ordering::Relaxed) + slot * 4) as *const std::sync::atomic::AtomicU32)).fetch_or(dirty, Ordering::Relaxed) };
+        }
+    }
+}
+
 extern "C" fn end(entry: *const Entry) {
     // SAFETY: an entry of `replay_install`, never freed.
     let dirty = unsafe { (*entry).dirty };
@@ -165,15 +177,7 @@ extern "C" fn end(entry: *const Entry) {
         }
         return;
     }
-    for added in &ADDED[..ADDED_COUNT.load(Ordering::Acquire)] {
-        let slot = added.load(Ordering::Relaxed) as usize + 1;
-        for row in &DIRTY_ROWS {
-            // SAFETY: a dirty word of an added slot, in memory the caller
-            // of `replay_dirty` keeps for good; its thread clears bits in
-            // it meanwhile.
-            unsafe { (*((row.load(Ordering::Relaxed) + slot * 4) as *const std::sync::atomic::AtomicU32)).fetch_or(dirty, Ordering::Relaxed) };
-        }
-    }
+    mark_dirty(dirty);
 }
 
 /// One run of the function at [rbx] with the arguments the thunk saved.
@@ -218,6 +222,8 @@ std::arch::global_asm!(
         add rax, [rip + {flag_at}]
         cmp byte ptr [rax], 0
         jne 5f
+        cmp dword ptr [r11 + 8], 0
+        jne larp_replay_dirty_fast
         jmp 2f
     5:
         jmp qword ptr [r11]
@@ -281,6 +287,44 @@ std::arch::global_asm!(
         pop rbp
         ret
         .seh_endproc
+
+        .globl larp_replay_dirty_fast
+        .def larp_replay_dirty_fast; .scl 2; .type 32; .endef
+        .seh_proc larp_replay_dirty_fast
+    larp_replay_dirty_fast:
+        push rbx
+        .seh_pushreg rbx
+        sub rsp, 0x60
+        .seh_stackalloc 0x60
+        .seh_endprologue
+        mov rbx, r11
+        mov rax, [rsp + 0x90]
+        mov [rsp + 0x20], rax
+        mov rax, [rsp + 0x98]
+        mov [rsp + 0x28], rax
+        mov rax, [rsp + 0xA0]
+        mov [rsp + 0x30], rax
+        mov rax, [rsp + 0xA8]
+        mov [rsp + 0x38], rax
+        mov rax, [rsp + 0xB0]
+        mov [rsp + 0x40], rax
+        mov rax, [rsp + 0xB8]
+        mov [rsp + 0x48], rax
+        mov rax, [rsp + 0xC0]
+        mov [rsp + 0x50], rax
+        mov rax, [rsp + 0xC8]
+        mov [rsp + 0x58], rax
+        call qword ptr [rbx]
+        mov [rsp + 0x20], rax
+        movaps [rsp + 0x30], xmm0
+        mov ecx, dword ptr [rbx + 8]
+        call {mark_dirty}
+        mov rax, [rsp + 0x20]
+        movaps xmm0, [rsp + 0x30]
+        add rsp, 0x60
+        pop rbx
+        ret
+        .seh_endproc
         "
     ),
     tls_slot = sym TLS_SLOT,
@@ -289,6 +333,7 @@ std::arch::global_asm!(
     pass = sym pass,
     restore = sym restore,
     end = sym end,
+    mark_dirty = sym mark_dirty,
 );
 
 unsafe extern "C" {
@@ -469,8 +514,11 @@ pub unsafe fn replay_install(functions: &[(usize, usize, u32)]) -> Vec<(usize, D
 mod tests {
     use super::*;
 
+    static REPLAY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn replay_passes_use_the_count_captured_by_begin() {
+        let _guard = REPLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let previous_count = ADDED_COUNT.swap(2, Ordering::Relaxed);
         let previous_snapshot = ADDED_SNAPSHOT.with(|snapshot| snapshot.replace(0));
 
@@ -542,5 +590,87 @@ mod tests {
 
         // `target + len` overflowing u64 must be refused rather than wrapping.
         assert_eq!(displaced_in(&rip_rel, u64::MAX - 4), None);
+    }
+
+    #[test]
+    fn dirty_fast_path_preserves_stack_args_returns_and_sets_dirty_bits() {
+        use std::sync::atomic::AtomicU32;
+        let _guard = REPLAY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        extern "C" fn target(
+            a1: u64,
+            a2: u64,
+            a3: u64,
+            a4: u64,
+            s1: u64,
+            s2: u64,
+            s3: u64,
+            s4: u64,
+            s5: u64,
+            s6: u64,
+            s7: u64,
+            s8: u64,
+        ) -> u64 {
+            a1 + a2 * 2 + a3 * 3 + a4 * 4 + s1 * 5 + s2 * 6 + s3 * 7 + s4 * 8 + s5 * 9 + s6 * 10 + s7 * 11 + s8 * 12
+        }
+
+        // Set up 3 dirty rows with room for slot index + 1 (we use added byte 2 -> slot 3).
+        let row0: [AtomicU32; 8] = std::array::from_fn(|_| AtomicU32::new(0));
+        let row1: [AtomicU32; 8] = std::array::from_fn(|_| AtomicU32::new(0));
+        let row2: [AtomicU32; 8] = std::array::from_fn(|_| AtomicU32::new(0));
+        let prev_rows = [
+            DIRTY_ROWS[0].swap(row0.as_ptr() as usize, Ordering::Relaxed),
+            DIRTY_ROWS[1].swap(row1.as_ptr() as usize, Ordering::Relaxed),
+            DIRTY_ROWS[2].swap(row2.as_ptr() as usize, Ordering::Relaxed),
+        ];
+        let prev_added0 = ADDED[0].swap(2, Ordering::Relaxed);
+        let prev_count = ADDED_COUNT.swap(1, Ordering::Release);
+
+        let entry = Entry {
+            original: AtomicUsize::new(target as *const () as usize),
+            dirty: 0x000A_0005,
+        };
+
+        // Call `larp_replay_dirty_fast` via a tiny stub (`mov r11, &entry; jmp larp_replay_dirty_fast`).
+        unsafe extern "C" {
+            fn larp_replay_dirty_fast();
+        }
+        let result = unsafe {
+            let stub = VirtualAlloc(std::ptr::null(), 32, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) as usize;
+            assert_ne!(stub, 0);
+            let mut code = [0xCCu8; 32];
+            code[..2].copy_from_slice(&[0x49, 0xBB]);
+            code[2..10].copy_from_slice(&(&entry as *const Entry as u64).to_le_bytes());
+            code[10..12].copy_from_slice(&[0x48, 0xB8]);
+            code[12..20].copy_from_slice(&(larp_replay_dirty_fast as *const () as u64).to_le_bytes());
+            code[20..22].copy_from_slice(&[0xFF, 0xE0]);
+            std::ptr::copy_nonoverlapping(code.as_ptr(), stub as *mut u8, 32);
+            let mut old = 0u32;
+            assert_ne!(VirtualProtect(stub as *const _, 32, PAGE_EXECUTE_READ, &mut old), 0);
+            FlushInstructionCache(GetCurrentProcess(), stub as *const _, 32);
+
+            let f: extern "C" fn(u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64, u64) -> u64 =
+                std::mem::transmute(stub);
+            let out = f(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
+            windows_sys::Win32::System::Memory::VirtualFree(
+                stub as *mut _,
+                0,
+                windows_sys::Win32::System::Memory::MEM_RELEASE,
+            );
+            out
+        };
+
+        ADDED_COUNT.store(prev_count, Ordering::Release);
+        ADDED[0].store(prev_added0, Ordering::Relaxed);
+        DIRTY_ROWS[0].store(prev_rows[0], Ordering::Relaxed);
+        DIRTY_ROWS[1].store(prev_rows[1], Ordering::Relaxed);
+        DIRTY_ROWS[2].store(prev_rows[2], Ordering::Relaxed);
+
+        let expected = target(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12);
+        assert_eq!(result, expected);
+        assert_eq!(row0[3].load(Ordering::Relaxed), 0x000A_0005);
+        assert_eq!(row1[3].load(Ordering::Relaxed), 0x000A_0005);
+        assert_eq!(row2[3].load(Ordering::Relaxed), 0x000A_0005);
+        assert_eq!(row0[0].load(Ordering::Relaxed), 0);
     }
 }
