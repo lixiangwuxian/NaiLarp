@@ -1152,8 +1152,8 @@ impl ConstViewCache {
     }
 }
 
-/// Per-host-list-part cache deduplicating scratch-filled `Constants::At`
-/// entries (`defer_fill` and `piece_constants`) by
+/// Per-host-list-part cache deduplicating deferred CPU-filled `Constants::At`
+/// entries (`defer_fill` only — never `piece_constants`) by
 /// `(heap_key, title_address, size) -> dynamic slot`.
 #[derive(Default)]
 struct ConstFillCache {
@@ -2202,17 +2202,11 @@ fn entries_in(heap: &crate::descriptor::Heap, table: u64) -> u32 {
 /// None where a program was declared to write it (the card's bytes are not
 /// the system copy's) or with no scratch memory: the copy on the card is
 /// kept.
-fn piece_constants(
-    list: &HostList,
-    part: u64,
-    heap_key: usize,
-    const_fills: &ConstFillCache,
-    address: u64,
-    size: u32,
-) -> Option<Constants> {
-    if let Some(slot) = const_fills.get(list.id(), part, heap_key, address, size) {
-        return Some(Constants::CachedSlot(slot));
-    }
+/// `piece_constants` never consults or populates `ConstFillCache` and marks its
+/// view non-carriable (`carriable: false`) so a subsequent GPU write to the piece
+/// mid-part is always detected by `pieces::readable_unwritten` instead of serving
+/// a stale CPU snapshot.
+fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants> {
     let Some(from) = crate::pieces::readable_unwritten(address, u64::from(size), crate::pieces::Reader::Constants) else {
         crate::host::CARD_CONSTANTS[10].fetch_add(1, Ordering::Relaxed);
         return None;
@@ -2230,8 +2224,8 @@ fn piece_constants(
     Some(Constants::At {
         buffer: buffer.to_owned(),
         offset,
-        carriable: true,
-        fill_key: Some((address, size)),
+        carriable: false,
+        fill_key: None,
     })
 }
 
@@ -2330,7 +2324,7 @@ fn table_constants(
             // ([`piece_constants`]).
             if shadow.pieces_buffer() {
                 crate::host::CARD_CONSTANTS[8].fetch_add(1, Ordering::Relaxed);
-                if let Some(at) = piece_constants(list, part, heap_key, const_fills, address, size) {
+                if let Some(at) = piece_constants(list, address, size) {
                     crate::host::CARD_CONSTANTS[9].fetch_add(1, Ordering::Relaxed);
                     return Some(at);
                 }
@@ -10862,10 +10856,14 @@ mod recording_state_tests {
             larp_shader::emit::CONSTANTS_IN_HEAP | 12,
             false,
         ));
-        // Stable `Constants::At` (direct card buffer / piece / defer_fill / null) carries.
+        // Stable `Constants::At` (direct card buffer / defer_fill / null) carries.
         assert!(can_carry_entry(make(Own::Place, Lasts::List), 42, false));
-        // Point-in-time GPU snapshot (`card_constants_at` / `flights_write`) must NOT carry.
+        // Point-in-time snapshots (`card_constants_at` / `flights_write` / `piece_constants`)
+        // must NOT carry across transient table fills.
         assert!(!can_carry_entry(make(Own::Place, Lasts::Once), 42, false));
+        // `piece_constants` takes no `ConstFillCache` parameter (compile-time guarantee
+        // it can never bypass `pieces::readable_unwritten` via `const_fills`).
+        let _piece_fn: fn(&crate::host::HostList, u64, u32) -> Option<super::Constants> = super::piece_constants;
         // Single-slot views and refused entries never carry via `can_carry_entry`.
         assert!(!can_carry_entry(make(Own::View, Lasts::List), 42, false));
         assert!(!can_carry_entry(make(Own::Refused, Lasts::List), 42, false));

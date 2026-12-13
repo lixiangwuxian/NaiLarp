@@ -4274,15 +4274,17 @@ fn should_compact_rehydrated(source_size: u64, compacted_size: u64) -> Option<u6
 /// Enhanced-barrier `[SyncBefore, SyncAfter]` scopes for pre- and post-build
 /// barriers on `owned_title_buffer` shadows in [`record_jobs`].
 ///
-/// Pre-build syncs compute/copy/RTAS producers into compute/RTAS consumers;
-/// post-build closes written title scratch buffers into compute/copy/RTAS
-/// consumers so graphics stages (VS/MS/PS/OM) are not stalled.
+/// Pre-build waits on `SYNC_ALL` (covering graphics-stage VS/MS/PS/StreamOut,
+/// compute, raytracing, copy, and ClearUAV producers) into compute/RTAS build,
+/// and post-build releases compute/RTAS build back to `SYNC_ALL` so no
+/// raytracing, pixel, graphics, or copy consumer of reused title scratch
+/// buffers can race `BuildRTAS`.
 #[inline]
 fn rt_enhanced_sync_scopes() -> ([u32; 2], [u32; 2]) {
     let rt_sync =
         crate::barriers::SYNC_COMPUTE_SHADING | crate::barriers::SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
-    let before = [rt_sync | crate::barriers::SYNC_COPY, rt_sync];
-    let after = [rt_sync, rt_sync | crate::barriers::SYNC_COPY];
+    let before = [crate::barriers::SYNC_ALL, rt_sync];
+    let after = [rt_sync, crate::barriers::SYNC_ALL];
     (before, after)
 }
 
@@ -7436,18 +7438,22 @@ void main(uint3 id : SV_DispatchThreadID) {
     }
 
     #[test]
-    fn rt_enhanced_sync_scopes_narrow_sync_all_and_preserve_containment() {
+    fn rt_enhanced_sync_scopes_cover_graphics_and_rt_and_preserve_containment() {
         use super::rt_enhanced_sync_scopes;
         let (before, after) = rt_enhanced_sync_scopes();
-        assert_eq!(before[0] & crate::barriers::SYNC_ALL, 0);
-        assert_eq!(after[1] & crate::barriers::SYNC_ALL, 0);
-        // D3D12Core rejects `SYNC_CLEAR_UNORDERED_ACCESS_VIEW` paired with `ACCESS_COMMON`.
+        let rt_sync =
+            crate::barriers::SYNC_COMPUTE_SHADING | crate::barriers::SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
+        // Pre-build waits on all producers (including graphics VS/MS/PS/StreamOut & ClearUAV),
+        // and post-build releases to all consumers (including Raytracing & Pixel Shading).
+        assert_eq!(before[0], crate::barriers::SYNC_ALL);
+        assert_eq!(after[1], crate::barriers::SYNC_ALL);
+        // D3D12Core rejects `SYNC_CLEAR_UNORDERED_ACCESS_VIEW` paired with `ACCESS_COMMON`;
+        // `SYNC_ALL` alone is spec-valid with `ACCESS_COMMON`.
         assert_eq!(before[0] & crate::barriers::SYNC_CLEAR_UNORDERED_ACCESS_VIEW, 0);
         assert_eq!(after[1] & crate::barriers::SYNC_CLEAR_UNORDERED_ACCESS_VIEW, 0);
-        // Sequential containment: post-build `SyncBefore` matches pre-build `SyncAfter`,
-        // and next batch's `SyncBefore` covers previous batch's `SyncAfter`.
-        assert_eq!(before[1], after[0]);
-        assert_eq!(after[1] & !before[0], 0);
+        // Sequential containment: post-build `SyncBefore` matches pre-build `SyncAfter` (`rt_sync`).
+        assert_eq!(before[1], rt_sync);
+        assert_eq!(after[0], rt_sync);
     }
 
     #[test]
