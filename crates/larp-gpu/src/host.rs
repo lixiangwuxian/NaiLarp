@@ -6625,6 +6625,38 @@ struct Sent {
 /// A submission on the card that has not been waited for ([`late`]): its
 /// host lists, taken from the title's (which it may reset meanwhile), and
 /// what is to be done once it has run.
+/// Returns `D3D12_HEAP_FLAG_CREATE_NOT_ZEROED` when `device` supports it
+/// (WDDM 2.7+ / `ID3D12Device8`), or `D3D12_HEAP_FLAG_NONE` otherwise.
+///
+/// Only apply to strictly write-before-read upload/staging/readback heaps;
+/// keep UAV / RT / AS / general title heaps zeroed.
+pub(crate) fn not_zeroed_flag(device: &ID3D12Device) -> D3D12_HEAP_FLAGS {
+    if device.cast::<ID3D12Device8>().is_ok() {
+        D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
+    } else {
+        D3D12_HEAP_FLAG_NONE
+    }
+}
+
+/// Pure helper selecting heap flags for a committed resource: adds `not_zeroed`
+/// only when `write_before_read` is true.
+fn committed_heap_flags(write_before_read: bool, not_zeroed: D3D12_HEAP_FLAGS) -> D3D12_HEAP_FLAGS {
+    if write_before_read { not_zeroed } else { D3D12_HEAP_FLAG_NONE }
+}
+
+#[cfg(test)]
+mod heap_flag_tests {
+    use super::*;
+
+    #[test]
+    fn committed_heap_flags_only_sets_not_zeroed_on_write_before_read() {
+        let nz = D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
+        assert_eq!(committed_heap_flags(true, nz), nz);
+        assert_eq!(committed_heap_flags(false, nz), D3D12_HEAP_FLAG_NONE);
+        assert_eq!(committed_heap_flags(true, D3D12_HEAP_FLAG_NONE), D3D12_HEAP_FLAG_NONE);
+    }
+}
+
 struct Flight {
     number: u64,
     /// The host queue its lists run on (`crate::queues`), and the value
@@ -6637,6 +6669,10 @@ struct Flight {
     back: Vec<Declared>,
     closed: Vec<Closed>,
     backs: Vec<(usize, usize)>,
+    /// Deferred copyback completion handles carried by layer-owned flights
+    /// (e.g. Present or an explicit copyback flush), landed once the flight runs.
+    texture_backs: Vec<crate::copyback::Back>,
+    readback_backs: Vec<crate::copyback::readbacks::Back>,
     /// As [`Sent`]'s.
     touch: Option<FlightTouch>,
     /// As [`Sent`]'s, landed with its lists.
@@ -8535,6 +8571,7 @@ struct EmitPresent {
     whole: bool,
     read_barriers: SendBarriers,
     unread_barriers: SendBarriers,
+    copyback: Option<crate::copyback::Prepared>,
     objects: Option<CapturedObjects>,
     slot_guard: PresentSlotGuard,
 }
@@ -8546,6 +8583,7 @@ unsafe impl Send for EmitPresent {}
 enum EmitItem {
     Submit(EmitSubmit),
     Signal(crate::fence::FenceRef, u64),
+    FlushCopyback(u64, crate::copyback::Prepared),
     Present(EmitPresent),
 }
 
@@ -8723,6 +8761,7 @@ fn emit_worker() {
                     RELAY_MOVED.notify_one();
                 }
             }
+            EmitItem::FlushCopyback(number, prepared) => host.emit_flush_copyback(number, prepared),
             EmitItem::Present(packet) => host.emit_present(packet),
         }
         {
@@ -8969,6 +9008,7 @@ pub(crate) fn settle_now(why: usize) {
     if why == WHY_SYNC {
         drain_present();
     }
+    host.flush_pending_copyback();
     let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
     drop(locking);
@@ -12215,6 +12255,12 @@ impl Host {
                         crate::cardzones::landed(flight.queue, flight.lists[i].host(), flight.sent_at);
                     }
                     crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, flight.sent_at);
+                    if !flight.texture_backs.is_empty() {
+                        crate::copyback::ran(flight.texture_backs);
+                    }
+                    if !flight.readback_backs.is_empty() {
+                        crate::copyback::readbacks::land(flight.readback_backs);
+                    }
                     if let Some(card) = flight.card {
                         self.card_done(card);
                     }
@@ -13000,6 +13046,8 @@ impl Host {
                     back: sent.back,
                     closed: sent.closed,
                     backs: sent.backs,
+                    texture_backs: Vec::new(),
+                    readback_backs: Vec::new(),
                     touch: sent.touch,
                     layers: sent.layers,
                     sent_at: sent.sent_at,
@@ -13068,6 +13116,13 @@ impl Host {
             let behind = flying();
             crate::descriptor::make_waiting();
             crate::slotfree::send();
+            if (queue != crate::queues::GRAPHICS
+                || (crate::copyback::has_pending_readbacks() && crate::shadow::owned_sends_waiting()))
+                && let Some(prepared) = crate::copyback::prepare_pending()
+            {
+                let flush_number = enter_submit_guard().advance_started();
+                emit_enqueue(EmitItem::FlushCopyback(flush_number, prepared));
+            }
             let this_submission = active.advance_started();
             let setup = runs.iter().any(|r| r.repeat().syncs);
             for r in &runs {
@@ -13264,7 +13319,13 @@ impl Host {
                     }
                 }
             }
-            if let Some(behind_list) = crate::copyback::behind(self, &runs, this_submission, &mut noted.moves) {
+            if let Some(behind_list) = crate::copyback::behind_or_defer(
+                self,
+                &runs,
+                this_submission,
+                &mut noted.moves,
+                queue == crate::queues::GRAPHICS,
+            ) {
                 cmd_lists.push(Some(behind_list));
             }
             crate::submitzones::to(crate::submitzones::Place::Flush);
@@ -13594,6 +13655,8 @@ impl Host {
                 back: packet.back,
                 closed: packet.closed,
                 backs: packet.backs,
+                texture_backs: Vec::new(),
+                readback_backs: Vec::new(),
                 touch,
                 layers,
                 sent_at,
@@ -13616,13 +13679,78 @@ impl Host {
         self.settle(&mut submitted, why);
     }
 
+    /// Flushes a prepared copyback batch on the graphics queue from `larp-emit`
+    /// (used ahead of async-compute submissions or readback CPU-upload hazards).
+    fn emit_flush_copyback(&self, number: u64, prepared: crate::copyback::Prepared) {
+        let Ok(list) = self.new_list() else {
+            prepared.not_recorded();
+            let mut line = line();
+            line.line.push(Late::Finish(number));
+            drop(line);
+            RELAY_MOVED.notify_one();
+            LINE_MOVED.notify_one();
+            return;
+        };
+        crate::cardzones::layer(&list.list, false, "layer: copies back behind the lists");
+        let backs = prepared.record(&list.list);
+        crate::cardzones::layer_close(&list.list);
+        list.close();
+        let moved = backs.moved;
+        self.execute_own_with_number(
+            number,
+            &list,
+            moved,
+            None,
+            backs.texture_backs,
+            backs.readback_backs,
+        );
+        retire(list);
+    }
+
+    /// Flushes any deferred copyback batch on the title thread (e.g. before
+    /// `settle_now` or after `dlssfg::present`). Must be called under
+    /// `self.capture` or after `drain_emit()`.
+    fn flush_pending_copyback(&self) {
+        let Some(prepared) = crate::copyback::prepare_pending() else {
+            return;
+        };
+        let Ok(list) = self.new_list() else {
+            prepared.not_recorded();
+            return;
+        };
+        crate::cardzones::layer(&list.list, false, "layer: copies back behind the lists");
+        let backs = prepared.record(&list.list);
+        crate::cardzones::layer_close(&list.list);
+        list.close();
+        if late() {
+            let active = enter_submit_guard();
+            let number = active.advance_started();
+            let moved = backs.moved;
+            self.execute_own_with_number(
+                number,
+                &list,
+                moved,
+                None,
+                backs.texture_backs,
+                backs.readback_backs,
+            );
+            retire(list);
+        } else {
+            self.execute(&[&list]);
+            backs.land_now();
+        }
+    }
+
     /// Records the present copy list on `larp-emit`, submits it via
     /// `execute_own_with_number` strictly behind frame N's submissions and
     /// ahead of frame N+1's, and hands DXGI `Present` to `larp-present`.
-    fn emit_present(&self, packet: EmitPresent) {
+    fn emit_present(&self, mut packet: EmitPresent) {
         let _zone = larp_tracy::zone!("larp-emit: present copy");
         wait_present_worker_idle();
-        let finish_without_flight = |number: u64| {
+        let finish_without_flight = |number: u64, copyback: Option<crate::copyback::Prepared>| {
+            if let Some(cb) = copyback {
+                cb.not_recorded();
+            }
             let mut line = line();
             line.line.push(Late::Finish(number));
             drop(line);
@@ -13650,13 +13778,13 @@ impl Host {
                 Ok(p) => Some(p),
                 Err(e) => {
                     tracing::warn!(error = %e, "swap chain: not made");
-                    finish_without_flight(packet.number);
+                    finish_without_flight(packet.number, packet.copyback.take());
                     return;
                 }
             };
         }
         let Some(p) = presenter.as_mut() else {
-            finish_without_flight(packet.number);
+            finish_without_flight(packet.number, packet.copyback.take());
             return;
         };
         if (p.width, p.height, p.format) != (packet.width, packet.height, packet.format) {
@@ -13687,7 +13815,7 @@ impl Host {
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, width = packet.width, height = packet.height, "swap chain: not resized");
-                    finish_without_flight(packet.number);
+                    finish_without_flight(packet.number, packet.copyback.take());
                     return;
                 }
             }
@@ -13697,7 +13825,7 @@ impl Host {
         let (flown, air) = unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
-                finish_without_flight(packet.number);
+                finish_without_flight(packet.number, packet.copyback.take());
                 return;
             };
             let finished = FINISHED.load(Ordering::Acquire);
@@ -13709,13 +13837,14 @@ impl Host {
                 Some(p.ahead.len() - 1)
             });
             let Some(i) = slot else {
-                finish_without_flight(packet.number);
+                finish_without_flight(packet.number, packet.copyback.take());
                 return;
             };
             let copy = &p.ahead[i].0;
             copy.reset();
             let list = &copy.list;
             crate::cardzones::layer(list, false, "layer: the present's copy");
+            let cb_backs = packet.copyback.take().map(|cb| cb.record(list));
             crate::barriers::record_textures(list, &packet.read_barriers.0);
             let drawn = !packet.whole || !packet.over.is_empty();
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
@@ -13773,9 +13902,21 @@ impl Host {
             }
             crate::cardzones::layer_close(list);
             copy.close();
+            let (cb_moved, texture_backs, readback_backs) = match cb_backs {
+                Some(b) => (b.moved, b.texture_backs, b.readback_backs),
+                None => (Vec::new(), Vec::new(), Vec::new()),
+            };
             let textures = std::iter::once(std::sync::Arc::as_ptr(&packet.shown) as usize)
-                .chain(packet.over.iter().map(|plane| std::sync::Arc::as_ptr(&plane.0) as usize));
-            let flown = self.execute_own_with_number(packet.number, copy, textures, packet.objects);
+                .chain(packet.over.iter().map(|plane| std::sync::Arc::as_ptr(&plane.0) as usize))
+                .chain(cb_moved);
+            let flown = self.execute_own_with_number(
+                packet.number,
+                copy,
+                textures,
+                packet.objects,
+                texture_backs,
+                readback_backs,
+            );
             p.ahead[i].1 = flown;
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
@@ -13851,14 +13992,20 @@ impl Host {
     /// them finishes before the present copy runs. The caller keeps the
     /// list and does not reset it before the submission whose number comes
     /// back has finished ([`FINISHED`]).
-    fn execute_own(&self, list: &HostList, textures: impl IntoIterator<Item = usize>) -> u64 {
+    fn execute_own(
+        &self,
+        list: &HostList,
+        textures: impl IntoIterator<Item = usize>,
+        texture_backs: Vec<crate::copyback::Back>,
+        readback_backs: Vec<crate::copyback::readbacks::Back>,
+    ) -> u64 {
         late_threads();
         let _capture = self.capture.lock().unwrap_or_else(|e| e.into_inner());
         drain_emit();
         let objects = self.capture_objects();
         let active = enter_submit_guard();
         let number = active.advance_started();
-        self.execute_own_with_number(number, list, textures, objects)
+        self.execute_own_with_number(number, list, textures, objects, texture_backs, readback_backs)
     }
 
     fn execute_own_with_number(
@@ -13867,6 +14014,8 @@ impl Host {
         list: &HostList,
         textures: impl IntoIterator<Item = usize>,
         objects: Option<CapturedObjects>,
+        texture_backs: Vec<crate::copyback::Back>,
+        readback_backs: Vec<crate::copyback::readbacks::Back>,
     ) -> u64 {
         {
             let _sweep = crate::submitzones::enter(crate::submitzones::Place::Sweep);
@@ -13915,6 +14064,8 @@ impl Host {
                 back: Vec::new(),
                 closed: Vec::new(),
                 backs: Vec::new(),
+                texture_backs,
+                readback_backs,
                 touch: Some(FlightTouch::Ready(Box::new(touch))),
                 layers,
                 sent_at,
@@ -14303,7 +14454,10 @@ impl Host {
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
         if !own {
-            if let Some(behind) = crate::copyback::behind(self, runs, this_submission, &mut noted.moves) {
+            let defer_ok = late && queue == crate::queues::GRAPHICS;
+            if let Some(behind) =
+                crate::copyback::behind_or_defer(self, runs, this_submission, &mut noted.moves, defer_ok)
+            {
                 lists.push(Some(behind));
             }
         }
@@ -18059,7 +18213,7 @@ impl Host {
         let made = unsafe {
             self.device.CreateCommittedResource(
                 &heap,
-                D3D12_HEAP_FLAG_NONE,
+                committed_heap_flags(true, not_zeroed_flag(&self.device)),
                 &desc,
                 D3D12_RESOURCE_STATE_COPY_DEST,
                 None,
@@ -18127,7 +18281,7 @@ impl Host {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    D3D12_HEAP_FLAG_NONE,
+                    committed_heap_flags(true, not_zeroed_flag(&self.device)),
                     &desc,
                     D3D12_RESOURCE_STATE_GENERIC_READ,
                     None,
@@ -21534,6 +21688,7 @@ impl Host {
                     unread.extend(from);
                 }
                 let _ = crate::hudless::presented(&shown.texture);
+                let copyback = crate::copyback::prepare_pending();
                 let objects = self.capture_objects();
                 let number = enter_submit_guard().advance_started();
                 emit_enqueue(EmitItem::Present(EmitPresent {
@@ -21547,6 +21702,7 @@ impl Host {
                     whole,
                     read_barriers: SendBarriers(read),
                     unread_barriers: SendBarriers(unread),
+                    copyback,
                     objects,
                     slot_guard,
                 }));
@@ -21702,6 +21858,7 @@ impl Host {
         if !streamline
             && crate::dlssfg::present(self, &p.swap_chain, shown, &laid, [own.0, own.1], [width, height], format, read_now)
         {
+            self.flush_pending_copyback();
             p.meter.lock().unwrap_or_else(|e| e.into_inner()).frame(p.hwnd);
             return Some(false);
         }
@@ -21736,6 +21893,7 @@ impl Host {
             // Its card time under its own name; it goes with the
             // submission made of it below (`crate::cardzones::layer`).
             crate::cardzones::layer(list, false, "layer: the present's copy");
+            let cb_backs = crate::copyback::prepare_pending().map(|cb| cb.record(list));
             let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
             let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
             for plane in &over {
@@ -21797,14 +21955,22 @@ impl Host {
             copy.close();
             let flown = match slot {
                 Some(i) => {
+                    let (cb_moved, texture_backs, readback_backs) = match cb_backs {
+                        Some(b) => (b.moved, b.texture_backs, b.readback_backs),
+                        None => (Vec::new(), Vec::new(), Vec::new()),
+                    };
                     let textures = std::iter::once(std::ptr::from_ref(shown) as usize)
-                        .chain(over.iter().map(|plane| std::ptr::from_ref(plane.0) as usize));
-                    let flown = self.execute_own(copy, textures);
+                        .chain(over.iter().map(|plane| std::ptr::from_ref(plane.0) as usize))
+                        .chain(cb_moved);
+                    let flown = self.execute_own(copy, textures, texture_backs, readback_backs);
                     p.ahead[i].1 = flown;
                     flown
                 }
                 None => {
                     self.execute(&[copy]);
+                    if let Some(backs) = cb_backs {
+                        backs.land_now();
+                    }
                     0
                 }
             };
@@ -22533,7 +22699,7 @@ impl Host {
             let created = match kind {
                 Kind::GpuUpload => self.device.CreateCommittedResource(
                     &reported_heap,
-                    D3D12_HEAP_FLAG_NONE,
+                    committed_heap_flags(!uav, not_zeroed_flag(&self.device)),
                     &desc,
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
