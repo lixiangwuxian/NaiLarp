@@ -2839,12 +2839,16 @@ pub fn on_frame_thread(start: fn()) {
     let _ = ON_FRAME_THREAD.set(start);
 }
 
-/// Called first by each of the layer's frame threads: the relay, its
-/// helper and the lander, the memory value watcher, the shadow refresh
-/// workers, the texture thread, the frame pacer. The layer's other
-/// threads (pipeline compiles, writers, watchers, the window) do not call
-/// it.
+/// Called first by each of the layer's frame threads: the emit, relay, its
+/// helper, the lander, the present worker, the memory value watcher, the
+/// shadow refresh workers, the texture thread, the frame pacer. On multi-CCD
+/// hosts, binds to the secondary CCD (`bind_background_thread`) so LARP's
+/// runtime threads do not contend with the title's recording/update threads
+/// on the primary CCD; falls back to `ON_FRAME_THREAD` on single-CCD hosts.
 pub(crate) fn frame_thread() {
+    if larp_core::topology::bind_background_thread() {
+        return;
+    }
     if let Some(start) = ON_FRAME_THREAD.get() {
         start();
     }
@@ -3964,10 +3968,17 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
 const HELD_LATELY: usize = 32;
 /// Places of a list's `kept_lately`.
 const KEPT_LATELY: usize = 32;
+/// Places of a list's `named_lately`.
+const NAMED_LATELY: usize = 64;
 
 #[inline]
 fn kept_slot(id: usize) -> usize {
     (((id as u64) >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 59) as usize
+}
+
+#[inline]
+fn named_slot(ptr: usize) -> usize {
+    (((ptr as u64) >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize
 }
 
 /// A host command list, recorded from allocators of the threads that open
@@ -4006,6 +4017,11 @@ pub(crate) struct HostList {
     /// each at the slot its hash falls on, 0 for none: [`HostList::keep`] and
     /// [`HostList::keep2`] skip locking `deferred` on repeat binds.
     kept_lately: [std::sync::atomic::AtomicUsize; KEPT_LATELY],
+    /// Non-write, non-owned texture reads already recorded in `named` with
+    /// their last class (or `wanted` bitmask under `diagnostics`), each at the
+    /// slot its pointer hash falls on: [`HostList::uses`] skips locking
+    /// `named` on repeat reads. Written and cleared under `named`.
+    named_lately: [(std::sync::atomic::AtomicUsize, std::sync::atomic::AtomicU32); NAMED_LATELY],
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -8722,10 +8738,11 @@ fn emit_worker() {
     }
 }
 
-/// Dedicated ordered present worker (`larp-present`, intentionally NOT calling
-/// `frame_thread()` so it runs unpinned off CCD0): executes
-/// `IDXGISwapChain::Present` and updates `Meter` with max 1 in-flight present.
+/// Dedicated ordered present worker (`larp-present`, bound to secondary CCD on
+/// multi-CCD hosts via [`frame_thread`]): executes `IDXGISwapChain::Present`
+/// and updates `Meter` with max 1 in-flight present.
 fn present_worker() {
+    frame_thread();
     let Some(host) = host() else {
         return;
     };
@@ -9862,6 +9879,9 @@ impl Host {
                 is_released: std::sync::atomic::AtomicBool::new(lease.is_none()),
                 held_lately: Default::default(),
                 kept_lately: Default::default(),
+                named_lately: std::array::from_fn(|_| {
+                    (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicU32::new(0))
+                }),
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -15312,7 +15332,14 @@ impl HostList {
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
         self.zones.reset();
-        self.named.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        {
+            let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+            named.clear();
+            for (ptr, class) in &self.named_lately {
+                ptr.store(0, Ordering::Relaxed);
+                class.store(0, Ordering::Relaxed);
+            }
+        }
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.away.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_away.store(false, Ordering::Relaxed);
@@ -15376,8 +15403,25 @@ impl HostList {
     /// first ([`Named::last`]).
     #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uses(&self, resource: crate::object::This, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) -> bool {
+        let write = wanted & WRITE_STATES != 0;
+        let class = use_class(wanted);
+        let copy_ptr = std::sync::Arc::as_ptr(copy) as usize;
+        let slot = &self.named_lately[named_slot(copy_ptr)];
+        let is_own = copy.rest().is_some();
+        if !is_own && !write {
+            #[cfg(not(feature = "diagnostics"))]
+            let expected = class;
+            #[cfg(feature = "diagnostics")]
+            let expected = wanted;
+            if expected != 0
+                && slot.0.load(Ordering::Acquire) == copy_ptr
+                && slot.1.load(Ordering::Relaxed) == expected
+            {
+                return false;
+            }
+        }
         let legal = legal_for(copy.flags(), wanted);
-        if copy.rest().is_some() {
+        if is_own {
             self.own_use(copy, wanted);
         }
         if crate::copyback::writes(legal) {
@@ -15389,11 +15433,9 @@ impl HostList {
         }
         // (By what the title asks: unordered access to a depth texture,
         // which its host copy's flags do not allow, writes its twin.)
-        let write = wanted & WRITE_STATES != 0;
-        let class = use_class(wanted);
         let (before, _new) = {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
+            let n = named.entry(copy_ptr).or_insert_with(|| Named::of(copy));
             let before = std::mem::replace(&mut n.last, class);
             if before != class {
                 n.seen = 0;
@@ -15401,6 +15443,23 @@ impl HostList {
             let new = n.seen & wanted != wanted || wanted == 0 && before != class;
             n.seen |= wanted;
             n.write |= write;
+            if !is_own && !write {
+                #[cfg(not(feature = "diagnostics"))]
+                let tag = class;
+                #[cfg(feature = "diagnostics")]
+                let tag = wanted;
+                if tag != 0 {
+                    slot.0.store(0, Ordering::Relaxed);
+                    slot.1.store(tag, Ordering::Relaxed);
+                    slot.0.store(copy_ptr, Ordering::Release);
+                } else {
+                    slot.0.store(0, Ordering::Release);
+                    slot.1.store(0, Ordering::Relaxed);
+                }
+            } else {
+                slot.0.store(0, Ordering::Release);
+                slot.1.store(0, Ordering::Relaxed);
+            }
             (before, new)
         };
         // Diagnostics: what the title's barriers say of the texture where
@@ -24459,6 +24518,9 @@ pub(crate) mod pix_test_support {
             is_released: std::sync::atomic::AtomicBool::new(true),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             kept_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
+            named_lately: std::array::from_fn(|_| {
+                (std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicU32::new(0))
+            }),
             scratch: Mutex::default(),
             named: Mutex::default(),
             entries: Mutex::default(),
@@ -25152,6 +25214,54 @@ mod recording_overhead_tests {
         host_list.keep(&tex_a.texture);
         assert!(host_list.kept_for_test(&tex_a.texture));
         assert_eq!(host_list.deferred().kept.len(), 1);
+        log.assert_no_failures();
+    }
+
+    #[test]
+    fn host_list_named_lately_caches_reads_invalidates_on_write_and_resets_on_clear() {
+        use std::sync::atomic::Ordering;
+        let (host_list, log) = mock_host_list();
+        let tex = crate::resource::HostTexture::mock_for_test(0);
+        let ptr = std::sync::Arc::as_ptr(&tex) as usize;
+        let slot = &host_list.named_lately[super::named_slot(ptr)];
+        const PIXEL_SRV: u32 = 0x80;
+        const NON_PIXEL_SRV: u32 = 0x40;
+        const RENDER_TARGET: u32 = 0x4;
+
+        // First read misses named_lately, inserts into `named`, and populates the slot.
+        assert!(host_list.uses(std::ptr::null_mut(), &tex, PIXEL_SRV));
+        assert_eq!(host_list.uses_changed.load(Ordering::Relaxed), 1);
+        assert_eq!(host_list.texture_writes(), 0);
+        assert_eq!(slot.0.load(Ordering::Acquire), ptr);
+        assert_eq!(host_list.named.lock().unwrap().len(), 1);
+
+        // Repeat read hits named_lately without changing `uses_changed`.
+        assert!(!host_list.uses(std::ptr::null_mut(), &tex, PIXEL_SRV));
+        assert!(!host_list.uses(std::ptr::null_mut(), &tex, NON_PIXEL_SRV));
+        assert_eq!(host_list.uses_changed.load(Ordering::Relaxed), 1);
+        assert_eq!(host_list.texture_writes(), 0);
+
+        // A write must bypass and invalidate named_lately, incrementing both counters.
+        assert!(host_list.uses(std::ptr::null_mut(), &tex, RENDER_TARGET));
+        assert_eq!(host_list.uses_changed.load(Ordering::Relaxed), 2);
+        assert_eq!(host_list.texture_writes(), 1);
+        assert_eq!(slot.0.load(Ordering::Acquire), 0);
+
+        // Read after write must miss named_lately, observe `before != class`, and re-cache.
+        assert!(host_list.uses(std::ptr::null_mut(), &tex, PIXEL_SRV));
+        assert_eq!(host_list.uses_changed.load(Ordering::Relaxed), 3);
+        assert_eq!(slot.0.load(Ordering::Acquire), ptr);
+        assert!(!host_list.uses(std::ptr::null_mut(), &tex, PIXEL_SRV));
+        assert_eq!(host_list.uses_changed.load(Ordering::Relaxed), 3);
+
+        // clear() zeroes named_lately and clears `named`, so the next read is treated as first.
+        host_list.clear();
+        assert_eq!(slot.0.load(Ordering::Acquire), 0);
+        assert_eq!(slot.1.load(Ordering::Relaxed), 0);
+        assert!(host_list.named.lock().unwrap().is_empty());
+        assert!(host_list.uses(std::ptr::null_mut(), &tex, PIXEL_SRV));
+        assert_eq!(host_list.named.lock().unwrap().len(), 1);
+        assert_eq!(slot.0.load(Ordering::Acquire), ptr);
         log.assert_no_failures();
     }
 

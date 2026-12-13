@@ -1651,73 +1651,146 @@ pub fn try_written(address: usize, len: usize, event: Event) -> bool {
     if len == 0 || !on() {
         return true;
     }
-    let end = address.saturating_add(len);
-    // Outside the heap, once its range is known: no lock.
-    let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
-    if stop != 0 && (address >= stop || end <= start) {
+    try_written_batch(&[(address, len)], event)
+}
+
+/// Announces a batch of `(address, len)` title-memory writes under one `FEED`
+/// mutex acquisition in the common case, reserving all staging slots together
+/// and executing the CPU copies unlocked via [`PendingCopies`] / [`InFlight`].
+pub fn written_batch(ranges: &[(usize, usize)], event: Event) {
+    let _ = try_written_batch(ranges, event);
+}
+
+/// Returns whether any non-empty `(address, len)` range in `ranges` may lie
+/// inside the fed heap `[start, stop)` (or always `true` when `stop == 0`,
+/// i.e. before the heap range is known, as long as at least one range is
+/// non-empty).
+#[inline]
+fn any_range_in_bounds(ranges: &[(usize, usize)], start: usize, stop: usize) -> bool {
+    ranges.iter().any(|&(address, len)| {
+        if len == 0 {
+            return false;
+        }
+        if stop == 0 {
+            return true;
+        }
+        let end = address.saturating_add(len);
+        address < stop && end > start
+    })
+}
+
+/// Like [`written_batch`], returning `true` when every range was accepted (or
+/// dropped/outside the heap as normal) and `false` only if upload staging
+/// allocation failed so part of a range could not be queued.
+pub fn try_written_batch(ranges: &[(usize, usize)], event: Event) -> bool {
+    if ranges.is_empty() || !on() {
         return true;
     }
-    // Where the bytes not yet queued begin, and upload memory made for the
-    // range there.
-    let mut at = address;
+    // Outside the heap, once its range is known: no lock.
+    let (range_start, range_stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    if !any_range_in_bounds(ranges, range_start, range_stop) {
+        return true;
+    }
+    let mut idx = 0usize;
+    let mut at_override: Option<usize> = None;
     let mut made: Option<Made> = None;
-    // Whether this announcement is counted among those refused in part.
+    // Whether the current range `ranges[idx]` is counted among those refused in part.
     let mut refused = false;
     loop {
         let mut feed = feed();
+        #[cfg(feature = "diagnostics")]
         let held = std::time::Instant::now();
         let Some(heap) = &feed.heap else {
+            let mut dropped_count = 0u64;
+            let mut dropped_bytes = 0u64;
+            for (offset, &(address, len)) in ranges[idx..].iter().enumerate() {
+                if len == 0 {
+                    continue;
+                }
+                let rem = if offset == 0 {
+                    let end = address.saturating_add(len);
+                    let at = at_override.unwrap_or(address);
+                    end.saturating_sub(at)
+                } else {
+                    len
+                };
+                if rem > 0 {
+                    dropped_count += 1;
+                    dropped_bytes = dropped_bytes.saturating_add(rem as u64);
+                }
+            }
             drop(feed);
             drop(made);
-            count(DROPPED, 1);
-            count(DROPPED + 1, len as u64);
+            if dropped_count > 0 {
+                count(DROPPED, dropped_count);
+                count(DROPPED + 1, dropped_bytes);
+            }
             return true;
         };
-        let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
+        let (heap_start, heap_end) = (heap.start, heap.end);
         // The range that needs upload memory or a scratch-slab wait, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         let mut wait_slab: Option<(Arc<ScratchSlab>, usize)> = None;
         let mut copies = PendingCopies::new();
-        if from < to {
-            let pieces = outside(from, to, &feed.cards_own);
-            let mut kept = 0;
-            for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
-                    QueueOutcome::Done(opt_copy) => {
-                        if let Some(copy) = opt_copy {
-                            copies.push(copy);
+        while idx < ranges.len() {
+            let (address, len) = ranges[idx];
+            if len == 0 {
+                idx += 1;
+                at_override = None;
+                refused = false;
+                continue;
+            }
+            let end = address.saturating_add(len);
+            let at = at_override.unwrap_or(address);
+            let (from, to) = (at.max(heap_start), end.min(heap_end));
+            if from < to {
+                let pieces = outside(from, to, &feed.cards_own);
+                let mut kept = 0;
+                for (a, b) in pieces {
+                    match feed.queue(heap_start, a, b, &mut made) {
+                        QueueOutcome::Done(opt_copy) => {
+                            if let Some(copy) = opt_copy {
+                                copies.push(copy);
+                            }
+                            kept += b - a;
+                            count(2 * event as usize, 1);
+                            count(2 * event as usize + 1, (b - a) as u64);
+                            // With the check: the differing runs this covers are stated.
+                            #[cfg(feature = "diagnostics")]
+                            if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                                follow.stated(a, b, event, model, heap_start);
+                            }
                         }
-                        kept += b - a;
-                        count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, (b - a) as u64);
-                        // With the check: the differing runs this covers are stated.
-                        #[cfg(feature = "diagnostics")]
-                        if let Feed { follow, model: Some(model), .. } = &mut *feed {
-                            follow.stated(a, b, event, model, start);
+                        QueueOutcome::NeedWait(slab) => {
+                            wait_slab = Some((slab, a));
+                            break;
                         }
-                    }
-                    QueueOutcome::NeedWait(slab) => {
-                        wait_slab = Some((slab, a));
-                        break;
-                    }
-                    QueueOutcome::NeedMemory(want) => {
-                        wanted = Some((want, a));
-                        break;
+                        QueueOutcome::NeedMemory(want) => {
+                            wanted = Some((want, a));
+                            break;
+                        }
                     }
                 }
-            }
-            // The card's own bytes passed over in this section.
-            let stop_at = wanted.as_ref().map(|w| w.1).or_else(|| wait_slab.as_ref().map(|w| w.1)).unwrap_or(to);
-            let passed = stop_at - from;
-            if kept < passed {
-                if !refused {
-                    count(REFUSED, 1);
-                    refused = true;
+                // The card's own bytes passed over in this section.
+                let stop_at = wanted.as_ref().map(|w| w.1).or_else(|| wait_slab.as_ref().map(|w| w.1)).unwrap_or(to);
+                let passed = stop_at - from;
+                if kept < passed {
+                    if !refused {
+                        count(REFUSED, 1);
+                        refused = true;
+                    }
+                    count(REFUSED + 1, (passed - kept) as u64);
                 }
-                count(REFUSED + 1, (passed - kept) as u64);
+                if wait_slab.is_some() || wanted.is_some() {
+                    break;
+                }
             }
+            idx += 1;
+            at_override = None;
+            refused = false;
         }
         drop(feed);
+        #[cfg(feature = "diagnostics")]
         count(HELD_US, held.elapsed().as_micros() as u64);
         // Execute all reserved copies unlocked before waiting on any slab or
         // allocating staging memory, so this thread never waits on itself.
@@ -1726,7 +1799,7 @@ pub fn try_written(address: usize, len: usize, event: Event) -> bool {
         drop(made.take());
         if let Some((slab, a)) = wait_slab {
             slab.in_flight.wait_zero();
-            at = a;
+            at_override = Some(a);
             continue;
         }
         let Some((want, a)) = wanted else { return true };
@@ -1737,7 +1810,7 @@ pub fn try_written(address: usize, len: usize, event: Event) -> bool {
                 return false;
             }
         }
-        at = a;
+        at_override = Some(a);
     }
 }
 
@@ -4307,6 +4380,42 @@ mod tests {
         let (drained_blocks, drained_large) = drainer.join().unwrap();
         assert!(drained_blocks > 0);
         assert!(drained_large > 0);
+    }
+
+    #[test]
+    fn written_batch_bounds_and_pending_copies_execute_all_ranges() {
+        // 1. Lock-free range pre-check handles empty, zero-len, unknown range, and mixed bounds.
+        assert!(!any_range_in_bounds(&[], 0x1000, 0x2000));
+        assert!(!any_range_in_bounds(&[(0x1500, 0), (0x1800, 0)], 0x1000, 0x2000));
+        assert!(any_range_in_bounds(&[(0x1500, 64)], 0, 0));
+        assert!(!any_range_in_bounds(&[(0x0800, 0x800), (0x2000, 0x100)], 0x1000, 0x2000));
+        assert!(any_range_in_bounds(&[(0x0800, 0x800), (0x1F00, 0x200)], 0x1000, 0x2000));
+        assert!(try_written_batch(&[], Event::InstanceLists));
+
+        // 2. Reserving more than OUTSIDE_INLINE copies in a single PendingCopies
+        //    batch spills cleanly and executes every unlocked copy to completion,
+        //    releasing slab.in_flight back to zero.
+        let count = OUTSIDE_INLINE + 4;
+        let src: Vec<u8> = (0..count * 32).map(|i| (i & 0xFF) as u8).collect();
+        let slab = Arc::new(ScratchSlab::new(count * 32));
+        let mut copies = PendingCopies::new();
+        for i in 0..count {
+            let off = i * 32;
+            copies.push(PendingCopy::Small(DeferredSmall::new(
+                src.as_ptr() as usize + off,
+                off,
+                32,
+                Arc::clone(&slab),
+            )));
+        }
+        assert!(slab.in_flight.active());
+        assert_eq!(copies.inline_len, OUTSIDE_INLINE);
+        assert_eq!(copies.spilled.len(), 4);
+        copies.execute_all();
+        assert!(!slab.in_flight.active());
+        // SAFETY: all in-flight copies completed and we own `slab` exclusively.
+        let copied = unsafe { slab.as_slice(count * 32) };
+        assert_eq!(copied, src.as_slice());
     }
 
     #[test]
