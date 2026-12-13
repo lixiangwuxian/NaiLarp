@@ -6920,7 +6920,8 @@ impl<'a> Lower<'a> {
         let k3 = k(self, 3);
         let at = self.s.m.bin(c, Bin::Shl, page, k3);
         let directory = self.s.root_srv_handle(SLOT_MEMORY);
-        let entry = self.s.raw_buffer_load_i32(c, directory, at, 3, 4, false);
+        // `page <= MEMORY_PAGES - 1` (`0x1f_ffff`), so `at = page << 3 <= 0xff_fff8 <= 0x7fff_ffc0`.
+        let entry = self.s.raw_buffer_load_i32(c, directory, at, 3, 4, true);
         let (copy, start) = (self.s.m.extract(c, entry, 0), self.s.m.extract(c, entry, 1));
         // A page without a copy: its number, at a place by the number, for
         // lanes that run. Only those store: the faults are in the PC's
@@ -6959,6 +6960,11 @@ impl<'a> Lower<'a> {
         let base = self.host_word(RootType::Other(USER_MEMORY_BASE), 0, 0);
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
         let h = self.s.heap_handle(c, slot, false, true, (11 | 0x1000, 0));
+        // Clamp `start` once per page lookup (`<= 0x7ffe_ffc0`) so `start + (lo & 0xffff)`
+        // is statically proven `<= 0x7fff_ffbf <= 0x7fff_ffc0` for all callers without
+        // repeating per-access `UMin(0x7fff_ffc0)` clamps.
+        let max_start = k(self, 0x7ffe_ffc0);
+        let start = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[start, max_start]);
         let k64k = k(self, Self::MEMORY_PAGE_BYTES - 1);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
@@ -7044,7 +7050,9 @@ impl<'a> Lower<'a> {
             let count = words.end - words.start;
             let mask = (1u8 << count) - 1;
             let c = l.cur;
-            let r = l.s.raw_buffer_load_i32(c, handle, byte, mask, 4, false);
+            // `memory()` clamps `start <= 0x7ffe_ffc0` and `within <= 0xffff`,
+            // so `byte <= 0x7fff_ffbf <= 0x7fff_ffc0`.
+            let r = l.s.raw_buffer_load_i32(c, handle, byte, mask, 4, true);
             (0..count)
                 .map(|k| l.s.m.extract(c, r, u32::from(k)))
                 .collect()
@@ -7175,7 +7183,7 @@ impl<'a> Lower<'a> {
                 // between. Each failed pass means another one's succeeded;
                 // the limit only keeps a broken card from hanging.
                 let head = self.cur;
-                let first = self.s.raw_buffer_load_i32(head, h, byte, 1, 4, false);
+                let first = self.s.raw_buffer_load_i32(head, h, byte, 1, 4, true);
                 let first = self.s.m.extract(head, first, 0);
                 let (pass, done) = (self.s.m.new_block(), self.s.m.new_block());
                 self.s.m.terminate(head, Term::Br(pass));
@@ -12392,6 +12400,8 @@ impl<'a> Lower<'a> {
     /// `amdxc64` dereferences a null pointer (`0xC0000005` / `exit -1073741819`) during shader
     /// compilation when a buffer's `getDimensions` size query shares a uniform heap handle with
     /// the buffer's loads. Giving the size query its own non-uniform handle prevents merging.
+    /// Gated on `!host_nvidia()` so NVIDIA avoids redundant `nonUniformIndex=true` waterfalls
+    /// while AMD (and non-NVIDIA / default) keeps the `amdxc64` workaround active.
     fn size_view_handle(
         &mut self,
         site: Site,
@@ -12400,7 +12410,7 @@ impl<'a> Lower<'a> {
         props: (u32, u32),
         buffer: bool,
     ) -> Result<V, Why> {
-        if !buffer || self.x.res.waterfall.loads.contains(&site) {
+        if !buffer || host_nvidia() || self.x.res.waterfall.loads.contains(&site) {
             return self.handle(site, src, false, props);
         }
         let index = self.heap_index(site, first, false)?;
