@@ -44,6 +44,12 @@ tracy = ["larp-tracy/tracy"]
 # NVIDIA's Aftermath on Windows (`larp-gpu` `aftermath.rs`, `LARP_AFTERMATH`): built only
 # when asked for (`--features aftermath`).
 aftermath = ["larp-hle/aftermath"]
+# Compile out `tracing::debug!` and `tracing::trace!` callsites in release
+# builds (`cargo build --profile release-max -p larp --features strip-debug-logs`).
+# Kept opt-in (not in `default`) because Cargo features are additive and
+# `tracing` evaluates `release_max_level_info` ahead of `release_max_level_trace`,
+# so enabling it by default would strip debug/trace logs from `--features diagnostics`.
+strip-debug-logs = ["tracing/release_max_level_info"]
 
 [lints]
 workspace = true

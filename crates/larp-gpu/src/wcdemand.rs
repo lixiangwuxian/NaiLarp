@@ -68,10 +68,39 @@ static FIGURES_FRAME: AtomicU64 = AtomicU64::new(0);
 /// Minimum host memory required to skip on-demand `VirtualAlloc`/`VirtualFree`
 /// churn on the 3.75 GiB write-combined heap and let the title commit it whole:
 /// 30 GiB total RAM (matching 32 GB+ systems after BIOS/hardware reservation),
-/// 16 GiB currently available physical RAM, and 16 GiB free commit charge.
+/// 16 GiB currently available physical RAM, and 20 GiB free commit charge.
 const WHOLE_COMMIT_TOTAL_PHYS: u64 = 30 << 30;
-const WHOLE_COMMIT_AVAIL_PHYS: u64 = 24 << 30;
-const WHOLE_COMMIT_AVAIL_COMMIT: u64 = 36 << 30;
+const WHOLE_COMMIT_AVAIL_PHYS: u64 = 16 << 30;
+const WHOLE_COMMIT_AVAIL_COMMIT: u64 = 20 << 30;
+
+/// Minimum currently available physical RAM (16 GiB) for high-RAM memory-churn
+/// optimizations (warm committed pager pool, skipping `DiscardVirtualMemory`,
+/// longer spare staging arena retention).
+pub(crate) const HIGH_RAM_AVAIL_BYTES: u64 = 16 << 30;
+
+/// Whether `avail_phys` represents abundant free physical RAM (`>= 16 GiB`).
+#[inline]
+pub(crate) fn has_abundant_physical_ram(avail_phys: Option<u64>) -> bool {
+    avail_phys.is_some_and(|bytes| bytes >= HIGH_RAM_AVAIL_BYTES)
+}
+
+/// Cached (`1 s` TTL) check of `crate::host::available_physical_ram() >= 16 GiB`.
+/// Avoids per-allocation `GlobalMemoryStatusEx` syscalls on hot streaming paths
+/// while reacting promptly if system memory pressure rises.
+pub(crate) fn abundant_physical_ram() -> bool {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    // Packed `(next_refresh_ms << 1) | cached_flag`; 0 means uninitialized.
+    static CACHE: AtomicU64 = AtomicU64::new(0);
+    let now_ms = START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    let packed = CACHE.load(Relaxed);
+    if packed != 0 && now_ms < (packed >> 1) {
+        return (packed & 1) != 0;
+    }
+    let abundant = has_abundant_physical_ram(crate::host::available_physical_ram());
+    let next_ms = now_ms.saturating_add(1_000).max(1);
+    CACHE.store((next_ms << 1) | u64::from(abundant), Relaxed);
+    abundant
+}
 
 fn should_skip_on_demand(total_phys: u64, avail_phys: u64, avail_commit: u64) -> bool {
     total_phys >= WHOLE_COMMIT_TOTAL_PHYS
@@ -517,11 +546,23 @@ mod tests {
         // 16 GiB and 24 GiB systems must keep on-demand commit enabled.
         assert!(!should_skip_on_demand(gib(16), gib(14), gib(32)));
         assert!(!should_skip_on_demand(gib(24), gib(20), gib(32)));
-        // 32 GiB system under heavy memory or commit pressure keeps on-demand commit enabled.
-        assert!(!should_skip_on_demand(gib(32), gib(20), gib(40)));
-        assert!(!should_skip_on_demand(gib(32), gib(26), gib(28)));
-        // 32 GiB+ / 64 GiB system with ample RAM & commit headroom skips churn.
-        assert!(should_skip_on_demand(gib(31), gib(24), gib(36)));
+        assert!(!should_skip_on_demand(gib(30) - 1, gib(24), gib(36)));
+        // 32 GiB+ system under memory or commit pressure keeps on-demand commit enabled.
+        assert!(!should_skip_on_demand(gib(32), gib(16) - 1, gib(40)));
+        assert!(!should_skip_on_demand(gib(32), gib(20), gib(20) - 1));
+        // 32 GiB+ / 64 GiB system at or above 16 GiB avail phys and 20 GiB avail commit skips churn.
+        assert!(should_skip_on_demand(gib(30), gib(16), gib(20)));
+        assert!(should_skip_on_demand(gib(31), gib(16), gib(20)));
+        assert!(should_skip_on_demand(gib(64), gib(22), gib(28)));
         assert!(should_skip_on_demand(gib(64), gib(52), gib(60)));
+    }
+
+    #[test]
+    fn abundant_physical_ram_threshold_requires_16_gib_free() {
+        assert!(!has_abundant_physical_ram(None));
+        assert!(!has_abundant_physical_ram(Some(0)));
+        assert!(!has_abundant_physical_ram(Some(HIGH_RAM_AVAIL_BYTES - 1)));
+        assert!(has_abundant_physical_ram(Some(HIGH_RAM_AVAIL_BYTES)));
+        assert!(has_abundant_physical_ram(Some(48 << 30)));
     }
 }
