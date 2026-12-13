@@ -700,160 +700,209 @@ impl HostPipeline {
         // once per pipeline.
         static IS_AMD: OnceLock<bool> = OnceLock::new();
         let is_amd = *IS_AMD.get_or_init(|| host.is_amd());
+        let visible: Vec<D3D12_SHADER_VISIBILITY> = stages.iter().map(|&(_, v, _)| v).collect();
+        let deny_unused = deny_unused_stages(is_amd);
 
-        // The root signature the translated shaders' bindings define.
-        let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
-        // The ranges table parameters point at, alive until the root
-        // signature is made.
-        let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
-        let mut samplers = Vec::new();
-        let mut bound = Vec::new();
-        // Where the driver keeps the static samplers (`super::samplers`).
-        let mut places = Vec::new();
-        // On AMD, place every stage's user-data root constants ahead of all
-        // root views so hot per-draw constants stay in the first user-data
-        // SGPRs instead of spilling behind another stage's descriptors.
-        let user_data = if constants_first(is_amd) {
-            let wanted = stages
-                .iter()
-                .map(|&(shader, visibility, quad)| Some((translation(shader, quad)?.host.user_data_dwords(), visibility)))
-                .collect::<Option<Vec<_>>>()?;
-            hoist_user_data(&mut params, &wanted)
-        } else {
-            vec![None; stages.len()]
-        };
-        for (k, &(shader, visibility, quad)) in stages.iter().enumerate() {
-            let translated = translation(shader, quad)?;
-            let t = &translated.host;
-            let mut stage = Stage {
-                shader: shader.clone(),
-                user_data: user_data[k],
-                root_cbvs: Vec::new(),
-                root_srvs: Vec::new(),
-                root_uavs: Vec::new(),
-                walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
-                    && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
-                heap_structures: crate::shader_replace::heap_structures(&shader.hash),
-                quad,
-                plan: Plan::of(translated),
-            };
-            let dwords = t.user_data_dwords();
-            if dwords > 0 && stage.user_data.is_none() {
-                stage.user_data = Some((params.len() as u32, dwords));
-                params.push(user_data_param(dwords, visibility));
+        let canonical_topology = CanonicalTopology::of(&visible).filter(|&topology| {
+            stages.iter().all(|&(shader, visibility, quad)| {
+                translation(shader, quad)
+                    .is_some_and(|t| canonical_stage_eligible(topology, visibility, &t.host))
+            })
+        });
+
+        let (bound, root, mut root_blob, places) = if let Some(topology) = canonical_topology {
+            let mut bound = Vec::with_capacity(stages.len());
+            let mut places = Vec::new();
+            let mut stage_samplers: Vec<(D3D12_SHADER_VISIBILITY, Vec<larp_shader::emit::StaticSampler>)> =
+                Vec::with_capacity(stages.len());
+            for &(shader, visibility, quad) in &stages {
+                let translated = translation(shader, quad)?;
+                let t = &translated.host;
+                let dwords = t.user_data_dwords();
+                let user_data = (dwords > 0).then(|| {
+                    let param = canonical_user_data_param(topology, visibility)
+                        .expect("canonical stage has user_data param");
+                    (param, dwords)
+                });
+                let root_srvs = t
+                    .root_srvs
+                    .iter()
+                    .map(|&slot| {
+                        let param = canonical_srv_param(topology, visibility, slot)
+                            .expect("canonical stage SRV slot verified eligible");
+                        (slot, param)
+                    })
+                    .collect();
+                let canon_s = canonical_static_samplers(visibility, &t.static_samplers);
+                // Record NVIDIA primed sampler table order BEFORE creating the
+                // root signature so blob keys stay deterministic across runs.
+                places.extend(super::samplers::places(&host.device, canon_s.as_ref()));
+                stage_samplers.push((visibility, canon_s.into_owned()));
+                bound.push(Stage {
+                    shader: shader.clone(),
+                    user_data,
+                    root_cbvs: Vec::new(),
+                    root_srvs,
+                    root_uavs: Vec::new(),
+                    walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
+                        && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
+                    heap_structures: crate::shader_replace::heap_structures(&shader.hash),
+                    quad,
+                    plan: Plan::of(translated),
+                });
             }
-            for (slots, kind, out) in [
-                (
-                    &t.root_cbvs,
-                    D3D12_ROOT_PARAMETER_TYPE_CBV,
-                    &mut stage.root_cbvs,
-                ),
-                (
-                    &t.root_srvs,
-                    D3D12_ROOT_PARAMETER_TYPE_SRV,
-                    &mut stage.root_srvs,
-                ),
-                (
-                    &t.root_uavs,
-                    D3D12_ROOT_PARAMETER_TYPE_UAV,
-                    &mut stage.root_uavs,
-                ),
-            ] {
-                for &slot in slots {
-                    let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
-                    // A one-view table: the title's root UAVs, a view of
-                    // the buffer's host copy whose size bounds the shader's
-                    // writes, and our table lists (`SLOT_TABLES`), which the
-                    // view of the scratch chunk bounds. Everything else is a
-                    // root descriptor: the title's root SRVs and constant
-                    // views, at their bytes in the host copy
-                    // (`crate::draw`), and ours (the tables of strides and
-                    // of raw view shifts, the directory of title memory by
-                    // address and its fault notes, ray tracing's).
-                    let tabled = if uav {
-                        !(slot == larp_shader::emit::SLOT_FAULTS
-                            || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
-                            || crate::rt::is_positions_slot(slot))
-                    } else {
-                        kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
-                    };
-                    if tabled {
-                        ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
-                            RangeType: if uav {
-                                D3D12_DESCRIPTOR_RANGE_TYPE_UAV
-                            } else {
-                                D3D12_DESCRIPTOR_RANGE_TYPE_SRV
-                            },
-                            NumDescriptors: 1,
-                            BaseShaderRegister: u32::from(slot),
-                            RegisterSpace: ROOT_CBV_SPACE,
-                            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
-                                | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
-                            OffsetInDescriptorsFromTableStart: 0,
-                        }));
-                        let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+            let (root, root_blob) =
+                match canonical_root_signature(&host.device, topology, deny_unused, &stage_samplers) {
+                    Ok(root) => root,
+                    Err(e) => {
+                        tracing::warn!(error = %e, ?shaders, ?topology, "canonical host root signature: refused");
+                        return None;
+                    }
+                };
+            (bound, root, root_blob, places)
+        } else {
+            // The root signature the translated shaders' bindings define.
+            let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
+            // The ranges table parameters point at, alive until the root
+            // signature is made.
+            let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
+            let mut samplers = Vec::new();
+            let mut bound = Vec::new();
+            // Where the driver keeps the static samplers (`super::samplers`).
+            let mut places = Vec::new();
+            // On AMD, place every stage's user-data root constants ahead of all
+            // root views so hot per-draw constants stay in the first user-data
+            // SGPRs instead of spilling behind another stage's descriptors.
+            let user_data = if constants_first(is_amd) {
+                let wanted = stages
+                    .iter()
+                    .map(|&(shader, visibility, quad)| {
+                        Some((translation(shader, quad)?.host.user_data_dwords(), visibility))
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                hoist_user_data(&mut params, &wanted)
+            } else {
+                vec![None; stages.len()]
+            };
+            for (k, &(shader, visibility, quad)) in stages.iter().enumerate() {
+                let translated = translation(shader, quad)?;
+                let t = &translated.host;
+                let mut stage = Stage {
+                    shader: shader.clone(),
+                    user_data: user_data[k],
+                    root_cbvs: Vec::new(),
+                    root_srvs: Vec::new(),
+                    root_uavs: Vec::new(),
+                    walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
+                        && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
+                    heap_structures: crate::shader_replace::heap_structures(&shader.hash),
+                    quad,
+                    plan: Plan::of(translated),
+                };
+                let dwords = t.user_data_dwords();
+                if dwords > 0 && stage.user_data.is_none() {
+                    stage.user_data = Some((params.len() as u32, dwords));
+                    params.push(user_data_param(dwords, visibility));
+                }
+                for (slots, kind, out) in [
+                    (
+                        &t.root_cbvs,
+                        D3D12_ROOT_PARAMETER_TYPE_CBV,
+                        &mut stage.root_cbvs,
+                    ),
+                    (
+                        &t.root_srvs,
+                        D3D12_ROOT_PARAMETER_TYPE_SRV,
+                        &mut stage.root_srvs,
+                    ),
+                    (
+                        &t.root_uavs,
+                        D3D12_ROOT_PARAMETER_TYPE_UAV,
+                        &mut stage.root_uavs,
+                    ),
+                ] {
+                    for &slot in slots {
+                        let uav = kind == D3D12_ROOT_PARAMETER_TYPE_UAV;
+                        // A one-view table: the title's root UAVs, a view of
+                        // the buffer's host copy whose size bounds the shader's
+                        // writes, and our table lists (`SLOT_TABLES`), which the
+                        // view of the scratch chunk bounds. Everything else is a
+                        // root descriptor: the title's root SRVs and constant
+                        // views, at their bytes in the host copy
+                        // (`crate::draw`), and ours (the tables of strides and
+                        // of raw view shifts, the directory of title memory by
+                        // address and its fault notes, ray tracing's).
+                        let tabled = if uav {
+                            !(slot == larp_shader::emit::SLOT_FAULTS
+                                || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
+                                || crate::rt::is_positions_slot(slot))
+                        } else {
+                            kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
+                        };
+                        if tabled {
+                            ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                                RangeType: if uav {
+                                    D3D12_DESCRIPTOR_RANGE_TYPE_UAV
+                                } else {
+                                    D3D12_DESCRIPTOR_RANGE_TYPE_SRV
+                                },
+                                NumDescriptors: 1,
+                                BaseShaderRegister: u32::from(slot),
+                                RegisterSpace: ROOT_CBV_SPACE,
+                                Flags: tabled_descriptor_range_flags(uav, slot),
+                                OffsetInDescriptorsFromTableStart: 0,
+                            }));
+                            let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+                            out.push((slot, params.len() as u32));
+                            params.push(D3D12_ROOT_PARAMETER1 {
+                                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                                        NumDescriptorRanges: 1,
+                                        pDescriptorRanges: range,
+                                    },
+                                },
+                                ShaderVisibility: visibility,
+                            });
+                            continue;
+                        }
                         out.push((slot, params.len() as u32));
                         params.push(D3D12_ROOT_PARAMETER1 {
-                            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                            ParameterType: kind,
                             Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
-                                    NumDescriptorRanges: 1,
-                                    pDescriptorRanges: range,
+                                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                                    ShaderRegister: u32::from(slot),
+                                    RegisterSpace: ROOT_CBV_SPACE,
+                                    Flags: root_descriptor_flags(kind, slot),
                                 },
                             },
                             ShaderVisibility: visibility,
                         });
-                        continue;
                     }
-                    out.push((slot, params.len() as u32));
-                    params.push(D3D12_ROOT_PARAMETER1 {
-                        ParameterType: kind,
-                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
-                            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
-                                ShaderRegister: u32::from(slot),
-                                RegisterSpace: ROOT_CBV_SPACE,
-                                Flags: root_descriptor_flags(kind, slot),
-                            },
-                        },
-                        ShaderVisibility: visibility,
-                    });
                 }
+                places.extend(super::samplers::places(&host.device, &t.static_samplers));
+                for (n, s) in t.static_samplers.iter().enumerate() {
+                    samplers.push(static_sampler_desc(s, n as u32, visibility));
+                }
+                bound.push(stage);
             }
-            places.extend(super::samplers::places(&host.device, &t.static_samplers));
-            for (n, s) in t.static_samplers.iter().enumerate() {
-                samplers.push(D3D12_STATIC_SAMPLER_DESC {
-                    Filter: D3D12_FILTER(s.filter as i32),
-                    AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
-                    AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
-                    AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
-                    MipLODBias: s.mip_lod_bias,
-                    MaxAnisotropy: s.max_anisotropy,
-                    ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
-                    BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
-                    MinLOD: s.min_lod,
-                    MaxLOD: s.max_lod,
-                    ShaderRegister: n as u32,
-                    RegisterSpace: SAMPLER_SPACE,
-                    ShaderVisibility: visibility,
-                });
+            if is_amd {
+                note_root_cost(&params);
             }
-            bound.push(stage);
-        }
-        if is_amd {
-            note_root_cost(&params);
-        }
-        let visible: Vec<D3D12_SHADER_VISIBILITY> = stages.iter().map(|&(_, v, _)| v).collect();
-        let deny = if compute.is_some() || !deny_unused_stages(is_amd) {
-            D3D12_ROOT_SIGNATURE_FLAG_NONE
-        } else {
-            denied_stages(&visible)
-        };
-        let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some(), deny) {
-            Ok(root) => root,
-            Err(e) => {
-                tracing::warn!(error = %e, ?shaders, "host root signature: refused");
-                return None;
-            }
+            let deny = if compute.is_some() || !deny_unused {
+                D3D12_ROOT_SIGNATURE_FLAG_NONE
+            } else {
+                denied_stages(&visible)
+            };
+            let allow_ia = compute.is_none() && mesh.is_none();
+            let (root, root_blob) = match root_signature(&host.device, &params, &samplers, allow_ia, deny) {
+                Ok(root) => root,
+                Err(e) => {
+                    tracing::warn!(error = %e, ?shaders, "host root signature: refused");
+                    return None;
+                }
+            };
+            (bound, root, root_blob, places)
         };
         // Only names the cached blobs from here on.
         root_blob.extend(places);
@@ -1399,6 +1448,42 @@ fn root_descriptor_flags(
     }
 }
 
+/// Descriptor-range flags for one-view descriptor tables (`SLOT_TABLES` SRV
+/// and title root UAVs):
+/// - `SLOT_TABLES` (`t252`) reads a CPU-written scratch chunk whose bytes never
+///   mutate on the GPU while set at execute, matching `SLOT_STRIDES` / `SLOT_SHIFTS`.
+/// - Title root UAV tables remain `DATA_VOLATILE`.
+fn tabled_descriptor_range_flags(uav: bool, slot: u8) -> D3D12_DESCRIPTOR_RANGE_FLAGS {
+    let data = if !uav && slot == larp_shader::emit::SLOT_TABLES {
+        D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+    } else {
+        D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+    };
+    D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | data
+}
+
+fn static_sampler_desc(
+    s: &larp_shader::emit::StaticSampler,
+    register: u32,
+    visibility: D3D12_SHADER_VISIBILITY,
+) -> D3D12_STATIC_SAMPLER_DESC {
+    D3D12_STATIC_SAMPLER_DESC {
+        Filter: D3D12_FILTER(s.filter as i32),
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE(s.address[2] as i32),
+        MipLODBias: s.mip_lod_bias,
+        MaxAnisotropy: s.max_anisotropy,
+        ComparisonFunc: D3D12_COMPARISON_FUNC(s.comparison as i32),
+        BorderColor: D3D12_STATIC_BORDER_COLOR(s.border as i32),
+        MinLOD: s.min_lod,
+        MaxLOD: s.max_lod,
+        ShaderRegister: register,
+        RegisterSpace: SAMPLER_SPACE,
+        ShaderVisibility: visibility,
+    }
+}
+
 fn user_data_param(dwords: u32, visibility: D3D12_SHADER_VISIBILITY) -> D3D12_ROOT_PARAMETER1 {
     D3D12_ROOT_PARAMETER1 {
         ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
@@ -1441,13 +1526,13 @@ fn constants_first(is_amd: bool) -> bool {
     is_amd && !*DISABLED.get_or_init(|| std::env::var_os("LARP_ROOT_CONSTANTS_FIRST").is_some_and(|v| v == "0"))
 }
 
-/// On AMD (`is_amd()`), set `D3D12_ROOT_SIGNATURE_FLAG_DENY_*_SHADER_ROOT_ACCESS`
-/// for graphics stages absent from the pipeline. Temporary A/B kill-switch
-/// `LARP_ROOT_DENY_UNUSED=0` disables this for comparison; remove the env var
-/// once RX 9070 XT A/B confirms the win. Never enabled when `!is_amd`.
-fn deny_unused_stages(is_amd: bool) -> bool {
+/// Set `D3D12_ROOT_SIGNATURE_FLAG_DENY_*_SHADER_ROOT_ACCESS` for graphics
+/// stages absent from the pipeline on both AMD and NVIDIA (keeping geometry
+/// access for `rect_list_gs`). Temporary A/B kill-switch `LARP_ROOT_DENY_UNUSED=0`
+/// disables this for comparison.
+fn deny_unused_stages(_is_amd: bool) -> bool {
     static DISABLED: OnceLock<bool> = OnceLock::new();
-    is_amd && !*DISABLED.get_or_init(|| std::env::var_os("LARP_ROOT_DENY_UNUSED").is_some_and(|v| v == "0"))
+    !*DISABLED.get_or_init(|| std::env::var_os("LARP_ROOT_DENY_UNUSED").is_some_and(|v| v == "0"))
 }
 
 /// Root dwords one AMD graphics stage can take before the driver spills the
@@ -1531,18 +1616,443 @@ pub(crate) fn denied_stages(visible: &[D3D12_SHADER_VISIBILITY]) -> D3D12_ROOT_S
     deny
 }
 
-fn root_signature(
+/// Canonical stage-mask topologies for unified root signatures.
+///
+/// Grouping pipelines by stage topology + canonical parameter layout keeps
+/// exact per-topology `deny_unused_stages` and `ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT`
+/// flags while collapsing thousands of bespoke per-PSO root signatures into a
+/// compact palette so consecutive PSO switches preserve `Sent` root arguments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum CanonicalTopology {
+    VsPs,
+    VsOnly,
+    MsPs,
+    MsOnly,
+    Cs,
+}
+
+const CANONICAL_VS_USER_DATA: u32 = 24;
+const CANONICAL_MS_USER_DATA: u32 = 20;
+const CANONICAL_PS_USER_DATA: u32 = 24;
+const CANONICAL_CS_USER_DATA: u32 = 24;
+
+impl CanonicalTopology {
+    pub(crate) fn of(visible: &[D3D12_SHADER_VISIBILITY]) -> Option<Self> {
+        match visible {
+            [D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_PIXEL] => Some(Self::VsPs),
+            [D3D12_SHADER_VISIBILITY_VERTEX] => Some(Self::VsOnly),
+            [D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL] => Some(Self::MsPs),
+            [D3D12_SHADER_VISIBILITY_MESH] => Some(Self::MsOnly),
+            [D3D12_SHADER_VISIBILITY_ALL] => Some(Self::Cs),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn allow_ia(self) -> bool {
+        matches!(self, Self::VsPs | Self::VsOnly)
+    }
+
+    pub(crate) fn visibilities(self) -> &'static [D3D12_SHADER_VISIBILITY] {
+        match self {
+            Self::VsPs => &[D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_PIXEL],
+            Self::VsOnly => &[D3D12_SHADER_VISIBILITY_VERTEX],
+            Self::MsPs => &[D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL],
+            Self::MsOnly => &[D3D12_SHADER_VISIBILITY_MESH],
+            Self::Cs => &[D3D12_SHADER_VISIBILITY_ALL],
+        }
+    }
+
+    pub(crate) fn denied(self, deny_unused: bool) -> D3D12_ROOT_SIGNATURE_FLAGS {
+        if matches!(self, Self::Cs) || !deny_unused {
+            D3D12_ROOT_SIGNATURE_FLAG_NONE
+        } else {
+            denied_stages(self.visibilities())
+        }
+    }
+}
+
+pub(crate) fn canonical_user_data_limit(
+    topology: CanonicalTopology,
+    visibility: D3D12_SHADER_VISIBILITY,
+) -> Option<u32> {
+    match (topology, visibility) {
+        (CanonicalTopology::VsPs | CanonicalTopology::VsOnly, D3D12_SHADER_VISIBILITY_VERTEX) => {
+            Some(CANONICAL_VS_USER_DATA)
+        }
+        (CanonicalTopology::MsPs | CanonicalTopology::MsOnly, D3D12_SHADER_VISIBILITY_MESH) => {
+            Some(CANONICAL_MS_USER_DATA)
+        }
+        (CanonicalTopology::VsPs | CanonicalTopology::MsPs, D3D12_SHADER_VISIBILITY_PIXEL) => {
+            Some(CANONICAL_PS_USER_DATA)
+        }
+        (CanonicalTopology::Cs, D3D12_SHADER_VISIBILITY_ALL) => Some(CANONICAL_CS_USER_DATA),
+        _ => None,
+    }
+}
+
+pub(crate) fn canonical_user_data_param(
+    topology: CanonicalTopology,
+    visibility: D3D12_SHADER_VISIBILITY,
+) -> Option<u32> {
+    match (topology, visibility) {
+        (CanonicalTopology::VsPs, D3D12_SHADER_VISIBILITY_VERTEX)
+        | (CanonicalTopology::MsPs, D3D12_SHADER_VISIBILITY_MESH)
+        | (CanonicalTopology::VsOnly, D3D12_SHADER_VISIBILITY_VERTEX)
+        | (CanonicalTopology::MsOnly, D3D12_SHADER_VISIBILITY_MESH)
+        | (CanonicalTopology::Cs, D3D12_SHADER_VISIBILITY_ALL) => Some(0),
+        (CanonicalTopology::VsPs | CanonicalTopology::MsPs, D3D12_SHADER_VISIBILITY_PIXEL) => Some(1),
+        _ => None,
+    }
+}
+
+pub(crate) fn canonical_srv_param(
+    topology: CanonicalTopology,
+    visibility: D3D12_SHADER_VISIBILITY,
+    slot: u8,
+) -> Option<u32> {
+    use larp_shader::emit::{SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
+    match (topology, visibility, slot) {
+        // VsPs (60 DW total): 0=VS ud(24), 1=PS ud(24), 2=VS t252(1), 3=PS t252(1),
+        // 4=ALL t253(2), 5=ALL t255(2), 6=VS t3(2), 7=VS t2(2), 8=VS t0(2).
+        (CanonicalTopology::VsPs, D3D12_SHADER_VISIBILITY_VERTEX, SLOT_TABLES) => Some(2),
+        (CanonicalTopology::VsPs, D3D12_SHADER_VISIBILITY_PIXEL, SLOT_TABLES) => Some(3),
+        (CanonicalTopology::VsPs, D3D12_SHADER_VISIBILITY_VERTEX | D3D12_SHADER_VISIBILITY_PIXEL, SLOT_SHIFTS) => {
+            Some(4)
+        }
+        (CanonicalTopology::VsPs, D3D12_SHADER_VISIBILITY_VERTEX | D3D12_SHADER_VISIBILITY_PIXEL, SLOT_STRIDES) => {
+            Some(5)
+        }
+        (CanonicalTopology::VsPs, D3D12_SHADER_VISIBILITY_VERTEX, 3) => Some(6),
+        (CanonicalTopology::VsPs, D3D12_SHADER_VISIBILITY_VERTEX, 2) => Some(7),
+        (CanonicalTopology::VsPs, D3D12_SHADER_VISIBILITY_VERTEX, 0) => Some(8),
+
+        // MsPs (54 DW total, 29 DW max/stage): 0=MS ud(20), 1=PS ud(24), 2=MS t252(1),
+        // 3=PS t252(1), 4=ALL t253(2), 5=ALL t255(2), 6=MS t3(2), 7=MS t2(2).
+        (CanonicalTopology::MsPs, D3D12_SHADER_VISIBILITY_MESH, SLOT_TABLES) => Some(2),
+        (CanonicalTopology::MsPs, D3D12_SHADER_VISIBILITY_PIXEL, SLOT_TABLES) => Some(3),
+        (CanonicalTopology::MsPs, D3D12_SHADER_VISIBILITY_MESH | D3D12_SHADER_VISIBILITY_PIXEL, SLOT_SHIFTS) => {
+            Some(4)
+        }
+        (CanonicalTopology::MsPs, D3D12_SHADER_VISIBILITY_MESH | D3D12_SHADER_VISIBILITY_PIXEL, SLOT_STRIDES) => {
+            Some(5)
+        }
+        (CanonicalTopology::MsPs, D3D12_SHADER_VISIBILITY_MESH, 3) => Some(6),
+        (CanonicalTopology::MsPs, D3D12_SHADER_VISIBILITY_MESH, 2) => Some(7),
+
+        // VsOnly (35 DW total): 0=VS ud(24), 1=VS t252(1), 2=VS t253(2), 3=VS t255(2),
+        // 4=VS t3(2), 5=VS t2(2), 6=VS t0(2).
+        (CanonicalTopology::VsOnly, D3D12_SHADER_VISIBILITY_VERTEX, SLOT_TABLES) => Some(1),
+        (CanonicalTopology::VsOnly, D3D12_SHADER_VISIBILITY_VERTEX, SLOT_SHIFTS) => Some(2),
+        (CanonicalTopology::VsOnly, D3D12_SHADER_VISIBILITY_VERTEX, SLOT_STRIDES) => Some(3),
+        (CanonicalTopology::VsOnly, D3D12_SHADER_VISIBILITY_VERTEX, 3) => Some(4),
+        (CanonicalTopology::VsOnly, D3D12_SHADER_VISIBILITY_VERTEX, 2) => Some(5),
+        (CanonicalTopology::VsOnly, D3D12_SHADER_VISIBILITY_VERTEX, 0) => Some(6),
+
+        // MsOnly (29 DW total <= 32 DW): 0=MS ud(20), 1=MS t252(1), 2=MS t253(2),
+        // 3=MS t255(2), 4=MS t3(2), 5=MS t2(2).
+        (CanonicalTopology::MsOnly, D3D12_SHADER_VISIBILITY_MESH, SLOT_TABLES) => Some(1),
+        (CanonicalTopology::MsOnly, D3D12_SHADER_VISIBILITY_MESH, SLOT_SHIFTS) => Some(2),
+        (CanonicalTopology::MsOnly, D3D12_SHADER_VISIBILITY_MESH, SLOT_STRIDES) => Some(3),
+        (CanonicalTopology::MsOnly, D3D12_SHADER_VISIBILITY_MESH, 3) => Some(4),
+        (CanonicalTopology::MsOnly, D3D12_SHADER_VISIBILITY_MESH, 2) => Some(5),
+
+        // Cs (31 DW total <= 32 DW): 0=CS ud(24), 1=CS t252(1), 2=CS t253(2),
+        // 3=CS t255(2), 4=CS t3(2).
+        (CanonicalTopology::Cs, D3D12_SHADER_VISIBILITY_ALL, SLOT_TABLES) => Some(1),
+        (CanonicalTopology::Cs, D3D12_SHADER_VISIBILITY_ALL, SLOT_SHIFTS) => Some(2),
+        (CanonicalTopology::Cs, D3D12_SHADER_VISIBILITY_ALL, SLOT_STRIDES) => Some(3),
+        (CanonicalTopology::Cs, D3D12_SHADER_VISIBILITY_ALL, 3) => Some(4),
+
+        _ => None,
+    }
+}
+
+pub(crate) fn canonical_stage_eligible(
+    topology: CanonicalTopology,
+    visibility: D3D12_SHADER_VISIBILITY,
+    host: &larp_shader::emit::HostShader,
+) -> bool {
+    let Some(max_ud) = canonical_user_data_limit(topology, visibility) else {
+        return false;
+    };
+    host.root_cbvs.is_empty()
+        && host.root_uavs.is_empty()
+        && host.user_data_dwords() <= max_ud
+        && host
+            .root_srvs
+            .iter()
+            .all(|&slot| canonical_srv_param(topology, visibility, slot).is_some())
+}
+
+pub(crate) fn canonical_params(
+    topology: CanonicalTopology,
+    ranges: &mut Vec<Box<D3D12_DESCRIPTOR_RANGE1>>,
+) -> Vec<D3D12_ROOT_PARAMETER1> {
+    use larp_shader::emit::{SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
+    let mut params = Vec::with_capacity(9);
+    let mut push_tables = |params: &mut Vec<D3D12_ROOT_PARAMETER1>, visibility: D3D12_SHADER_VISIBILITY| {
+        ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 1,
+            BaseShaderRegister: u32::from(SLOT_TABLES),
+            RegisterSpace: ROOT_CBV_SPACE,
+            Flags: tabled_descriptor_range_flags(false, SLOT_TABLES),
+            OffsetInDescriptorsFromTableStart: 0,
+        }));
+        let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last().expect("pushed range");
+        params.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: range,
+                },
+            },
+            ShaderVisibility: visibility,
+        });
+    };
+    let push_srv = |params: &mut Vec<D3D12_ROOT_PARAMETER1>, slot: u8, visibility: D3D12_SHADER_VISIBILITY| {
+        params.push(D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                    ShaderRegister: u32::from(slot),
+                    RegisterSpace: ROOT_CBV_SPACE,
+                    Flags: root_descriptor_flags(D3D12_ROOT_PARAMETER_TYPE_SRV, slot),
+                },
+            },
+            ShaderVisibility: visibility,
+        });
+    };
+    match topology {
+        CanonicalTopology::VsPs => {
+            params.push(user_data_param(CANONICAL_VS_USER_DATA, D3D12_SHADER_VISIBILITY_VERTEX));
+            params.push(user_data_param(CANONICAL_PS_USER_DATA, D3D12_SHADER_VISIBILITY_PIXEL));
+            push_tables(&mut params, D3D12_SHADER_VISIBILITY_VERTEX);
+            push_tables(&mut params, D3D12_SHADER_VISIBILITY_PIXEL);
+            push_srv(&mut params, SLOT_SHIFTS, D3D12_SHADER_VISIBILITY_ALL);
+            push_srv(&mut params, SLOT_STRIDES, D3D12_SHADER_VISIBILITY_ALL);
+            push_srv(&mut params, 3, D3D12_SHADER_VISIBILITY_VERTEX);
+            push_srv(&mut params, 2, D3D12_SHADER_VISIBILITY_VERTEX);
+            push_srv(&mut params, 0, D3D12_SHADER_VISIBILITY_VERTEX);
+        }
+        CanonicalTopology::MsPs => {
+            params.push(user_data_param(CANONICAL_MS_USER_DATA, D3D12_SHADER_VISIBILITY_MESH));
+            params.push(user_data_param(CANONICAL_PS_USER_DATA, D3D12_SHADER_VISIBILITY_PIXEL));
+            push_tables(&mut params, D3D12_SHADER_VISIBILITY_MESH);
+            push_tables(&mut params, D3D12_SHADER_VISIBILITY_PIXEL);
+            push_srv(&mut params, SLOT_SHIFTS, D3D12_SHADER_VISIBILITY_ALL);
+            push_srv(&mut params, SLOT_STRIDES, D3D12_SHADER_VISIBILITY_ALL);
+            push_srv(&mut params, 3, D3D12_SHADER_VISIBILITY_MESH);
+            push_srv(&mut params, 2, D3D12_SHADER_VISIBILITY_MESH);
+        }
+        CanonicalTopology::VsOnly => {
+            params.push(user_data_param(CANONICAL_VS_USER_DATA, D3D12_SHADER_VISIBILITY_VERTEX));
+            push_tables(&mut params, D3D12_SHADER_VISIBILITY_VERTEX);
+            push_srv(&mut params, SLOT_SHIFTS, D3D12_SHADER_VISIBILITY_VERTEX);
+            push_srv(&mut params, SLOT_STRIDES, D3D12_SHADER_VISIBILITY_VERTEX);
+            push_srv(&mut params, 3, D3D12_SHADER_VISIBILITY_VERTEX);
+            push_srv(&mut params, 2, D3D12_SHADER_VISIBILITY_VERTEX);
+            push_srv(&mut params, 0, D3D12_SHADER_VISIBILITY_VERTEX);
+        }
+        CanonicalTopology::MsOnly => {
+            params.push(user_data_param(CANONICAL_MS_USER_DATA, D3D12_SHADER_VISIBILITY_MESH));
+            push_tables(&mut params, D3D12_SHADER_VISIBILITY_MESH);
+            push_srv(&mut params, SLOT_SHIFTS, D3D12_SHADER_VISIBILITY_MESH);
+            push_srv(&mut params, SLOT_STRIDES, D3D12_SHADER_VISIBILITY_MESH);
+            push_srv(&mut params, 3, D3D12_SHADER_VISIBILITY_MESH);
+            push_srv(&mut params, 2, D3D12_SHADER_VISIBILITY_MESH);
+        }
+        CanonicalTopology::Cs => {
+            params.push(user_data_param(CANONICAL_CS_USER_DATA, D3D12_SHADER_VISIBILITY_ALL));
+            push_tables(&mut params, D3D12_SHADER_VISIBILITY_ALL);
+            push_srv(&mut params, SLOT_SHIFTS, D3D12_SHADER_VISIBILITY_ALL);
+            push_srv(&mut params, SLOT_STRIDES, D3D12_SHADER_VISIBILITY_ALL);
+            push_srv(&mut params, 3, D3D12_SHADER_VISIBILITY_ALL);
+        }
+    }
+    params
+}
+
+/// First 12 entries of `super::samplers::TITLE` (already primed in fixed order
+/// on native Windows NVIDIA), used to prefix-merge static sampler sequences
+/// into canonical root signatures without introducing unlisted samplers.
+const CANONICAL_TITLE_SAMPLERS: [[u32; 10]; 12] = [
+    [0x15, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000], // 0
+    [0x15, 0x1, 0x1, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000], // 1
+    [0x0, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],  // 2
+    [0x14, 0x3, 0x3, 0x3, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000], // 3
+    [0x95, 0x4, 0x4, 0x3, 0x0, 0x1, 0x4, 0x2, 0x0, 0x41400000], // 4
+    [0x15, 0x4, 0x4, 0x3, 0x0, 0x1, 0x1, 0x2, 0x0, 0x41400000], // 5
+    [0x15, 0x4, 0x4, 0x4, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000], // 6
+    [0x0, 0x1, 0x1, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],  // 7
+    [0x95, 0x3, 0x3, 0x3, 0x0, 0x1, 0x4, 0x0, 0x0, 0x41400000], // 8
+    [0x14, 0x1, 0x1, 0x1, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000], // 9
+    [0x55, 0x1, 0x1, 0x1, 0x0, 0x4, 0x1, 0x0, 0x0, 0x41400000], // 10
+    [0x0, 0x4, 0x4, 0x4, 0x0, 0x1, 0x1, 0x0, 0x0, 0x41400000],  // 11
+];
+
+/// Dominant maximal static-sampler prefix sequences per stage (ordered by
+/// corpus frequency). Any shader whose `static_samplers` is a prefix of one of
+/// these sequences (including `[]`) shares its superset root signature at zero
+/// root-signature DWORD cost.
+const CANONICAL_VS_SAMPLER_SEQS: &[&[u8]] = &[
+    &[0, 9, 2, 7],
+    &[3, 8, 6, 0, 1],
+    &[2, 9, 0],
+    &[0, 9, 2, 1],
+];
+const CANONICAL_MS_SAMPLER_SEQS: &[&[u8]] = &[
+    &[0, 9, 2, 7, 3],
+    &[2, 0],
+    &[1, 7],
+    &[3],
+];
+const CANONICAL_PS_SAMPLER_SEQS: &[&[u8]] = &[
+    &[4, 5, 2],
+    &[7, 1, 0, 3, 8, 6, 2],
+    &[3, 8, 6, 0, 1, 2],
+    &[2, 0, 3, 8, 11, 6, 1],
+    &[3, 0, 1, 6, 2],
+    &[1, 3, 8, 6, 0, 2],
+    &[0, 9, 1, 4, 5, 3, 6],
+    &[1, 3, 0, 6, 2],
+    &[1, 3, 7, 8, 6, 0],
+    &[1, 7, 0, 3],
+];
+const CANONICAL_CS_SAMPLER_SEQS: &[&[u8]] = &[
+    &[4, 5, 3, 8, 2, 6, 0, 1],
+    &[3, 8, 2, 6, 0, 1],
+    &[2, 3, 1, 0],
+    &[9, 3, 1],
+    &[0, 2, 3, 6],
+    &[1, 3, 0, 6, 9, 8, 2],
+    &[7, 1, 0, 6, 3, 9, 8, 2],
+    &[3, 8, 2, 0, 1, 6],
+    &[1, 0, 6, 3, 9, 8, 2],
+    &[3, 2, 0, 1, 9],
+];
+
+fn sampler_words(s: &larp_shader::emit::StaticSampler) -> [u32; 10] {
+    [
+        s.filter,
+        s.address[0],
+        s.address[1],
+        s.address[2],
+        s.mip_lod_bias.to_bits(),
+        s.max_anisotropy,
+        s.comparison,
+        s.border,
+        s.min_lod.to_bits(),
+        s.max_lod.to_bits(),
+    ]
+}
+
+fn sampler_from_words(w: &[u32; 10]) -> larp_shader::emit::StaticSampler {
+    larp_shader::emit::StaticSampler {
+        filter: w[0],
+        address: [w[1], w[2], w[3]],
+        mip_lod_bias: f32::from_bits(w[4]),
+        max_anisotropy: w[5],
+        comparison: w[6],
+        border: w[7],
+        min_lod: f32::from_bits(w[8]),
+        max_lod: f32::from_bits(w[9]),
+    }
+}
+
+pub(crate) fn canonical_static_samplers(
+    visibility: D3D12_SHADER_VISIBILITY,
+    actual: &[larp_shader::emit::StaticSampler],
+) -> std::borrow::Cow<'_, [larp_shader::emit::StaticSampler]> {
+    let seqs = match visibility {
+        D3D12_SHADER_VISIBILITY_VERTEX => CANONICAL_VS_SAMPLER_SEQS,
+        D3D12_SHADER_VISIBILITY_MESH => CANONICAL_MS_SAMPLER_SEQS,
+        D3D12_SHADER_VISIBILITY_PIXEL => CANONICAL_PS_SAMPLER_SEQS,
+        D3D12_SHADER_VISIBILITY_ALL => CANONICAL_CS_SAMPLER_SEQS,
+        _ => return std::borrow::Cow::Borrowed(actual),
+    };
+    for &seq in seqs {
+        if actual.len() <= seq.len()
+            && actual
+                .iter()
+                .zip(seq)
+                .all(|(s, &idx)| sampler_words(s) == CANONICAL_TITLE_SAMPLERS[usize::from(idx)])
+        {
+            return std::borrow::Cow::Owned(
+                seq.iter()
+                    .map(|&idx| sampler_from_words(&CANONICAL_TITLE_SAMPLERS[usize::from(idx)]))
+                    .collect(),
+            );
+        }
+    }
+    std::borrow::Cow::Borrowed(actual)
+}
+
+type CanonicalBlobKey = (CanonicalTopology, bool, Vec<(i32, Vec<[u32; 10]>)>);
+
+pub(crate) fn serialize_canonical_root(
+    topology: CanonicalTopology,
+    deny_unused: bool,
+    stage_samplers: &[(D3D12_SHADER_VISIBILITY, Vec<larp_shader::emit::StaticSampler>)],
+) -> windows::core::Result<Vec<u8>> {
+    static SERIALIZED: LazyLock<RwLock<HashMap<CanonicalBlobKey, Vec<u8>>>> = LazyLock::new(Default::default);
+    let key: CanonicalBlobKey = (
+        topology,
+        deny_unused,
+        stage_samplers
+            .iter()
+            .map(|(vis, ss)| (vis.0, ss.iter().map(sampler_words).collect()))
+            .collect(),
+    );
+    if let Some(bytes) = SERIALIZED.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        return Ok(bytes.clone());
+    }
+    let mut ranges = Vec::with_capacity(2);
+    let params = canonical_params(topology, &mut ranges);
+    let mut samplers = Vec::new();
+    for (vis, ss) in stage_samplers {
+        for (n, s) in ss.iter().enumerate() {
+            samplers.push(static_sampler_desc(s, n as u32, *vis));
+        }
+    }
+    let bytes = serialize_root_signature(&params, &samplers, topology.allow_ia(), topology.denied(deny_unused))?;
+    SERIALIZED
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(key)
+        .or_insert_with(|| bytes.clone());
+    Ok(bytes)
+}
+
+fn canonical_root_signature(
     device: &ID3D12Device,
+    topology: CanonicalTopology,
+    deny_unused: bool,
+    stage_samplers: &[(D3D12_SHADER_VISIBILITY, Vec<larp_shader::emit::StaticSampler>)],
+) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+    let bytes = serialize_canonical_root(topology, deny_unused, stage_samplers)?;
+    Ok((cached_root(device, &bytes)?, bytes))
+}
+
+fn root_signature_flags(allow_ia: bool, deny: D3D12_ROOT_SIGNATURE_FLAGS) -> D3D12_ROOT_SIGNATURE_FLAGS {
+    let input = if allow_ia {
+        D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
+    } else {
+        D3D12_ROOT_SIGNATURE_FLAG_NONE
+    };
+    input
+        | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+        | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
+        | deny
+}
+
+fn serialize_root_signature(
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
-    compute: bool,
+    allow_ia: bool,
     deny: D3D12_ROOT_SIGNATURE_FLAGS,
-) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
-    let input = if compute {
-        D3D12_ROOT_SIGNATURE_FLAG_NONE
-    } else {
-        D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
-    };
+) -> windows::core::Result<Vec<u8>> {
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
         Version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1_1,
         Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
@@ -1551,10 +2061,7 @@ fn root_signature(
                 pParameters: params.as_ptr(),
                 NumStaticSamplers: samplers.len() as u32,
                 pStaticSamplers: samplers.as_ptr(),
-                Flags: input
-                    | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED
-                    | deny,
+                Flags: root_signature_flags(allow_ia, deny),
             },
         },
     };
@@ -1576,8 +2083,19 @@ fn root_signature(
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
         let bytes =
             std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((cached_root(device, bytes)?, bytes.to_vec()))
+        Ok(bytes.to_vec())
     }
+}
+
+fn root_signature(
+    device: &ID3D12Device,
+    params: &[D3D12_ROOT_PARAMETER1],
+    samplers: &[D3D12_STATIC_SAMPLER_DESC],
+    allow_ia: bool,
+    deny: D3D12_ROOT_SIGNATURE_FLAGS,
+) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+    let bytes = serialize_root_signature(params, samplers, allow_ia, deny)?;
+    Ok((cached_root(device, &bytes)?, bytes))
 }
 
 /// A root signature shared by every host pipeline whose serialized root

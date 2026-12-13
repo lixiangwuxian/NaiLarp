@@ -3092,20 +3092,30 @@ impl Sent {
 
     /// Update the same per-list state used by begin and forget, returning
     /// the word range the caller must write at this bind point.
+    ///
+    /// Under canonical root signatures, consecutive PSOs sharing one root
+    /// signature may declare different `user_data_dwords()` prefixes of the
+    /// same root-constants parameter. Preserve known words beyond `values.len()`
+    /// when a shorter shader binds, and only upload the newly required tail
+    /// (plus any changed prefix words) when a longer shader binds.
     fn update_constants(&mut self, compute: bool, param: u32, values: &[u32]) -> std::ops::Range<usize> {
         let had = self.at(compute, param);
-        let previous = (had.kind == Arg::Constants as u8).then_some(had.words.as_slice());
+        let was_known = had.kind == Arg::Constants as u8;
+        let previous = was_known.then_some(had.words.as_slice());
         let range = constant_span(previous, values);
         if range.is_empty() {
             return range;
         }
         had.kind = Arg::Constants as u8;
         let changed = &values[range.clone()];
-        if had.words.len() == values.len() {
-            had.words[range.clone()].copy_from_slice(changed);
-        } else {
+        if !was_known {
             had.words.clear();
             had.words.extend_from_slice(values);
+        } else {
+            if had.words.len() < values.len() {
+                had.words.resize(values.len(), 0);
+            }
+            had.words[range.clone()].copy_from_slice(changed);
         }
         range
     }
@@ -3138,12 +3148,23 @@ impl Sent {
     }
 }
 
-// D3D12 preserves untouched root constants. Keep one call even when
-// unchanged words separate the first and last changed word.
+// D3D12 preserves untouched root constants, including tail words when a
+// shorter shader binds against the same canonical root signature. Keep one
+// call even when unchanged words separate the first and last changed word.
 fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
-    let Some(old) = old.filter(|v| v.len() == new.len()) else {
+    let Some(old) = old else {
         return 0..new.len();
     };
+    let common = old.len().min(new.len());
+    if old.len() < new.len() {
+        let first = old[..common]
+            .iter()
+            .zip(&new[..common])
+            .position(|(a, b)| a != b)
+            .unwrap_or(common);
+        return first..new.len();
+    }
+    let old = &old[..common];
     if old == new {
         return 0..0;
     }
@@ -3340,9 +3361,67 @@ mod constant_span_tests {
         let a = [1, 2, 3, 4, 5, 6];
         let b = [1, 7, 3, 8, 5, 6];
         assert_eq!(constant_span(None, &a), 0..6);
-        assert_eq!(constant_span(Some(&a[..3]), &a), 0..6);
+        // Growing across PSOs on the same canonical root signature uploads only
+        // from the first differing word (or the unknown tail if prefix matches).
+        assert_eq!(constant_span(Some(&a[..3]), &a), 3..6);
+        assert_eq!(constant_span(Some(&[1, 9, 3]), &a), 1..6);
+        // Shrinking preserves tail words and skips unchanged prefixes completely.
+        assert_eq!(constant_span(Some(&a), &a[..3]), 0..0);
+        assert_eq!(constant_span(Some(&a), &[1, 7, 3]), 1..2);
         assert_eq!(constant_span(Some(&a), &a), 0..0);
         assert_eq!(constant_span(Some(&a), &b), 1..4);
+    }
+
+    #[test]
+    fn canonical_rootsig_preserves_sent_across_varying_user_data_and_views() {
+        use super::Arg;
+        let mut state = State::default();
+        // Bind canonical graphics root signature 42 once.
+        let mut root_binds = 0u32;
+        state.bind_root_if_changed(false, 42, || root_binds += 1);
+        assert_eq!(root_binds, 1);
+
+        // PSO A: 12-dword VS user_data at param 0, SLOT_TABLES at param 2, SLOT_SHIFTS at param 4.
+        let pso_a = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
+        assert_eq!(state.sent.update_constants(false, 0, &pso_a), 0..12);
+        let h2 = state.sent.at(false, 2);
+        (h2.kind, h2.value) = (Arg::Table as u8, 0x1000);
+        let h4 = state.sent.at(false, 4);
+        (h4.kind, h4.value) = (Arg::Srv as u8, 0x2000);
+
+        // Switch to PSO B sharing the SAME canonical root signature 42:
+        // root signature is NOT rebound, Sent views/tables stay intact, and
+        // 20-dword VS user_data uploads ONLY the 8 new tail words (12..20)!
+        state.bind_root_if_changed(false, 42, || root_binds += 1);
+        assert_eq!(root_binds, 1);
+        assert_eq!((state.sent.at(false, 2).kind, state.sent.at(false, 2).value), (Arg::Table as u8, 0x1000));
+        assert_eq!((state.sent.at(false, 4).kind, state.sent.at(false, 4).value), (Arg::Srv as u8, 0x2000));
+        let mut pso_b = [0u32; 20];
+        pso_b[..12].copy_from_slice(&pso_a);
+        pso_b[12..20].copy_from_slice(&[130, 140, 150, 160, 170, 180, 190, 200]);
+        assert_eq!(state.sent.update_constants(false, 0, &pso_b), 12..20);
+
+        // Switch back to PSO A (12 dwords, 1 word changed): uploads ONLY 1 word (3..4)
+        // AND preserves PSO B's tail words (12..20)!
+        let mut pso_a2 = pso_a;
+        pso_a2[3] = 999;
+        assert_eq!(state.sent.update_constants(false, 0, &pso_a2), 3..4);
+
+        // Switch back to PSO B with matching word 3 = 999: ZERO constant upload!
+        pso_b[3] = 999;
+        assert_eq!(state.sent.update_constants(false, 0, &pso_b), 0..0);
+
+        // Switching to a DIFFERENT canonical root signature (e.g. MsPs = 99) invalidates
+        // graphics Sent while leaving compute Sent untouched.
+        state.bind_root_if_changed(true, 77, || {});
+        assert_eq!(state.sent.update_constants(true, 0, &[1, 2, 3, 4]), 0..4);
+        state.bind_root_if_changed(false, 99, || root_binds += 1);
+        assert_eq!(root_binds, 2);
+        assert_eq!(state.sent.at(false, 2).kind, 0);
+        assert_eq!(state.sent.at(false, 4).kind, 0);
+        assert_eq!(state.sent.update_constants(false, 0, &pso_a2), 0..12);
+        // Compute bind point remained intact.
+        assert_eq!(state.sent.update_constants(true, 0, &[1, 2, 3, 4]), 0..0);
     }
 
     #[test]
