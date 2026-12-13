@@ -3423,6 +3423,18 @@ fn apply_driving_overrides(
     }
 }
 
+fn mouse_only_driving_active(mouse_only: bool, seat: crate::vehicle::Seat) -> bool {
+    mouse_only && seat == crate::vehicle::Seat::Driver
+}
+
+fn keyboard_driving_active(
+    mouse_only: bool,
+    keyboard_driving: bool,
+    seat: crate::vehicle::Seat,
+) -> bool {
+    !mouse_only && keyboard_driving && seat == crate::vehicle::Seat::Driver
+}
+
 /// Mouse-only + gamepad driving overrides: suppress LT/RT from mouse buttons so
 /// RMB/LMB never brake or accelerate, and map RMB -> LB (draw/aim/weapon wheel,
 /// never gated on `radial_wheel_active` so holding it does not strobe) and
@@ -3711,8 +3723,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else {
         crate::vehicle::Seat::None
     };
-    let mouse_only_driving = mouse_only && seat == crate::vehicle::Seat::Driver;
-    let driving = !mouse_only && crate::vehicle::keyboard_driving() && seat == crate::vehicle::Seat::Driver;
+    let mouse_only_driving = mouse_only_driving_active(mouse_only, seat);
+    let driving = keyboard_driving_active(mouse_only, crate::vehicle::keyboard_driving(), seat);
     let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
     let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
 
@@ -5001,6 +5013,35 @@ mod tests {
         let (mut buttons, mut lt, mut rt) = (0u32, 1.0, 1.0);
         apply_mouse_only_driving(MB_LEFT | MB_RIGHT, true, &mut buttons, &mut lt, &mut rt);
         assert_eq!((buttons, lt, rt), (LEFT_SHOULDER, 0.0, 0.0));
+    }
+
+    #[test]
+    fn wheelchair_seat_keeps_on_foot_triggers_and_skips_driving_overrides() {
+        use crate::vehicle::Seat;
+
+        // Only regular vehicle drivers enable mouse-only or keyboard driving overrides.
+        assert!(mouse_only_driving_active(true, Seat::Driver));
+        assert!(keyboard_driving_active(false, true, Seat::Driver));
+        for seat in [Seat::None, Seat::Wheelchair, Seat::Passenger, Seat::AircraftPilot] {
+            assert!(!mouse_only_driving_active(true, seat), "{seat:?} must not use mouse-only LB/RB");
+            assert!(!keyboard_driving_active(false, true, seat), "{seat:?} must not use keyboard driving");
+        }
+
+        // Simulate RMB + LMB trigger evaluation under mouse-only mode for Wheelchair vs Driver.
+        let cfg = default_bindings();
+        let mb = MB_RIGHT | MB_LEFT;
+        for (seat, expected) in [
+            (Seat::Wheelchair, (0u32, 1.0f32, 1.0f32)),
+            (Seat::Driver, (LEFT_SHOULDER | RIGHT_SHOULDER, 0.0f32, 0.0f32)),
+        ] {
+            let mut buttons = 0u32;
+            let mut lt = trigger_for_seat(&[], mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, false, &cfg.flight);
+            let mut rt = trigger_for_seat(&[], mb, cfg.right_trigger_vk, MB_LEFT, 0x01, false, &cfg.flight);
+            if mouse_only_driving_active(true, seat) {
+                apply_mouse_only_driving(mb, false, &mut buttons, &mut lt, &mut rt);
+            }
+            assert_eq!((buttons, lt, rt), expected, "unexpected mapping for {seat:?}");
+        }
     }
 
     #[test]
