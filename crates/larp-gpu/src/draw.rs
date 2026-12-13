@@ -1152,8 +1152,8 @@ impl ConstViewCache {
     }
 }
 
-/// Per-host-list-part cache deduplicating scratch-filled `Constants::At`
-/// entries (`defer_fill` and `piece_constants`) by
+/// Per-host-list-part cache deduplicating deferred CPU-filled `Constants::At`
+/// entries (`defer_fill` only — never `piece_constants`) by
 /// `(heap_key, title_address, size) -> dynamic slot`.
 #[derive(Default)]
 struct ConstFillCache {
@@ -2202,17 +2202,11 @@ fn entries_in(heap: &crate::descriptor::Heap, table: u64) -> u32 {
 /// None where a program was declared to write it (the card's bytes are not
 /// the system copy's) or with no scratch memory: the copy on the card is
 /// kept.
-fn piece_constants(
-    list: &HostList,
-    part: u64,
-    heap_key: usize,
-    const_fills: &ConstFillCache,
-    address: u64,
-    size: u32,
-) -> Option<Constants> {
-    if let Some(slot) = const_fills.get(list.id(), part, heap_key, address, size) {
-        return Some(Constants::CachedSlot(slot));
-    }
+/// `piece_constants` never consults or populates `ConstFillCache` and marks its
+/// view non-carriable (`carriable: false`) so a subsequent GPU write to the piece
+/// mid-part is always detected by `pieces::readable_unwritten` instead of serving
+/// a stale CPU snapshot.
+fn piece_constants(list: &HostList, address: u64, size: u32) -> Option<Constants> {
     let Some(from) = crate::pieces::readable_unwritten(address, u64::from(size), crate::pieces::Reader::Constants) else {
         crate::host::CARD_CONSTANTS[10].fetch_add(1, Ordering::Relaxed);
         return None;
@@ -2230,8 +2224,8 @@ fn piece_constants(
     Some(Constants::At {
         buffer: buffer.to_owned(),
         offset,
-        carriable: true,
-        fill_key: Some((address, size)),
+        carriable: false,
+        fill_key: None,
     })
 }
 
@@ -2330,7 +2324,7 @@ fn table_constants(
             // ([`piece_constants`]).
             if shadow.pieces_buffer() {
                 crate::host::CARD_CONSTANTS[8].fetch_add(1, Ordering::Relaxed);
-                if let Some(at) = piece_constants(list, part, heap_key, const_fills, address, size) {
+                if let Some(at) = piece_constants(list, address, size) {
                     crate::host::CARD_CONSTANTS[9].fetch_add(1, Ordering::Relaxed);
                     return Some(at);
                 }
@@ -3092,20 +3086,30 @@ impl Sent {
 
     /// Update the same per-list state used by begin and forget, returning
     /// the word range the caller must write at this bind point.
+    ///
+    /// Under canonical root signatures, consecutive PSOs sharing one root
+    /// signature may declare different `user_data_dwords()` prefixes of the
+    /// same root-constants parameter. Preserve known words beyond `values.len()`
+    /// when a shorter shader binds, and only upload the newly required tail
+    /// (plus any changed prefix words) when a longer shader binds.
     fn update_constants(&mut self, compute: bool, param: u32, values: &[u32]) -> std::ops::Range<usize> {
         let had = self.at(compute, param);
-        let previous = (had.kind == Arg::Constants as u8).then_some(had.words.as_slice());
+        let was_known = had.kind == Arg::Constants as u8;
+        let previous = was_known.then_some(had.words.as_slice());
         let range = constant_span(previous, values);
         if range.is_empty() {
             return range;
         }
         had.kind = Arg::Constants as u8;
         let changed = &values[range.clone()];
-        if had.words.len() == values.len() {
-            had.words[range.clone()].copy_from_slice(changed);
-        } else {
+        if !was_known {
             had.words.clear();
             had.words.extend_from_slice(values);
+        } else {
+            if had.words.len() < values.len() {
+                had.words.resize(values.len(), 0);
+            }
+            had.words[range.clone()].copy_from_slice(changed);
         }
         range
     }
@@ -3138,12 +3142,23 @@ impl Sent {
     }
 }
 
-// D3D12 preserves untouched root constants. Keep one call even when
-// unchanged words separate the first and last changed word.
+// D3D12 preserves untouched root constants, including tail words when a
+// shorter shader binds against the same canonical root signature. Keep one
+// call even when unchanged words separate the first and last changed word.
 fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
-    let Some(old) = old.filter(|v| v.len() == new.len()) else {
+    let Some(old) = old else {
         return 0..new.len();
     };
+    let common = old.len().min(new.len());
+    if old.len() < new.len() {
+        let first = old[..common]
+            .iter()
+            .zip(&new[..common])
+            .position(|(a, b)| a != b)
+            .unwrap_or(common);
+        return first..new.len();
+    }
+    let old = &old[..common];
     if old == new {
         return 0..0;
     }
@@ -3340,9 +3355,67 @@ mod constant_span_tests {
         let a = [1, 2, 3, 4, 5, 6];
         let b = [1, 7, 3, 8, 5, 6];
         assert_eq!(constant_span(None, &a), 0..6);
-        assert_eq!(constant_span(Some(&a[..3]), &a), 0..6);
+        // Growing across PSOs on the same canonical root signature uploads only
+        // from the first differing word (or the unknown tail if prefix matches).
+        assert_eq!(constant_span(Some(&a[..3]), &a), 3..6);
+        assert_eq!(constant_span(Some(&[1, 9, 3]), &a), 1..6);
+        // Shrinking preserves tail words and skips unchanged prefixes completely.
+        assert_eq!(constant_span(Some(&a), &a[..3]), 0..0);
+        assert_eq!(constant_span(Some(&a), &[1, 7, 3]), 1..2);
         assert_eq!(constant_span(Some(&a), &a), 0..0);
         assert_eq!(constant_span(Some(&a), &b), 1..4);
+    }
+
+    #[test]
+    fn canonical_rootsig_preserves_sent_across_varying_user_data_and_views() {
+        use super::Arg;
+        let mut state = State::default();
+        // Bind canonical graphics root signature 42 once.
+        let mut root_binds = 0u32;
+        state.bind_root_if_changed(false, 42, || root_binds += 1);
+        assert_eq!(root_binds, 1);
+
+        // PSO A: 12-dword VS user_data at param 0, SLOT_TABLES at param 2, SLOT_SHIFTS at param 4.
+        let pso_a = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
+        assert_eq!(state.sent.update_constants(false, 0, &pso_a), 0..12);
+        let h2 = state.sent.at(false, 2);
+        (h2.kind, h2.value) = (Arg::Table as u8, 0x1000);
+        let h4 = state.sent.at(false, 4);
+        (h4.kind, h4.value) = (Arg::Srv as u8, 0x2000);
+
+        // Switch to PSO B sharing the SAME canonical root signature 42:
+        // root signature is NOT rebound, Sent views/tables stay intact, and
+        // 20-dword VS user_data uploads ONLY the 8 new tail words (12..20)!
+        state.bind_root_if_changed(false, 42, || root_binds += 1);
+        assert_eq!(root_binds, 1);
+        assert_eq!((state.sent.at(false, 2).kind, state.sent.at(false, 2).value), (Arg::Table as u8, 0x1000));
+        assert_eq!((state.sent.at(false, 4).kind, state.sent.at(false, 4).value), (Arg::Srv as u8, 0x2000));
+        let mut pso_b = [0u32; 20];
+        pso_b[..12].copy_from_slice(&pso_a);
+        pso_b[12..20].copy_from_slice(&[130, 140, 150, 160, 170, 180, 190, 200]);
+        assert_eq!(state.sent.update_constants(false, 0, &pso_b), 12..20);
+
+        // Switch back to PSO A (12 dwords, 1 word changed): uploads ONLY 1 word (3..4)
+        // AND preserves PSO B's tail words (12..20)!
+        let mut pso_a2 = pso_a;
+        pso_a2[3] = 999;
+        assert_eq!(state.sent.update_constants(false, 0, &pso_a2), 3..4);
+
+        // Switch back to PSO B with matching word 3 = 999: ZERO constant upload!
+        pso_b[3] = 999;
+        assert_eq!(state.sent.update_constants(false, 0, &pso_b), 0..0);
+
+        // Switching to a DIFFERENT canonical root signature (e.g. MsPs = 99) invalidates
+        // graphics Sent while leaving compute Sent untouched.
+        state.bind_root_if_changed(true, 77, || {});
+        assert_eq!(state.sent.update_constants(true, 0, &[1, 2, 3, 4]), 0..4);
+        state.bind_root_if_changed(false, 99, || root_binds += 1);
+        assert_eq!(root_binds, 2);
+        assert_eq!(state.sent.at(false, 2).kind, 0);
+        assert_eq!(state.sent.at(false, 4).kind, 0);
+        assert_eq!(state.sent.update_constants(false, 0, &pso_a2), 0..12);
+        // Compute bind point remained intact.
+        assert_eq!(state.sent.update_constants(true, 0, &[1, 2, 3, 4]), 0..0);
     }
 
     #[test]
@@ -10783,10 +10856,14 @@ mod recording_state_tests {
             larp_shader::emit::CONSTANTS_IN_HEAP | 12,
             false,
         ));
-        // Stable `Constants::At` (direct card buffer / piece / defer_fill / null) carries.
+        // Stable `Constants::At` (direct card buffer / defer_fill / null) carries.
         assert!(can_carry_entry(make(Own::Place, Lasts::List), 42, false));
-        // Point-in-time GPU snapshot (`card_constants_at` / `flights_write`) must NOT carry.
+        // Point-in-time snapshots (`card_constants_at` / `flights_write` / `piece_constants`)
+        // must NOT carry across transient table fills.
         assert!(!can_carry_entry(make(Own::Place, Lasts::Once), 42, false));
+        // `piece_constants` takes no `ConstFillCache` parameter (compile-time guarantee
+        // it can never bypass `pieces::readable_unwritten` via `const_fills`).
+        let _piece_fn: fn(&crate::host::HostList, u64, u32) -> Option<super::Constants> = super::piece_constants;
         // Single-slot views and refused entries never carry via `can_carry_entry`.
         assert!(!can_carry_entry(make(Own::View, Lasts::List), 42, false));
         assert!(!can_carry_entry(make(Own::Refused, Lasts::List), 42, false));

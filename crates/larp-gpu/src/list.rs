@@ -1815,9 +1815,7 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     }
     if !enh {
         crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
-    } else {
-        // `from.buffer` was read-only when `!same`; only the written destination
-        // `to.buffer` needs a post-copy barrier back to `SYNC_ALL` / `ACCESS_COMMON`.
+    } else if same {
         crate::barriers::wait_buffers(
             list,
             crate::barriers::Wait::CopyAfter,
@@ -1827,8 +1825,41 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
                 [crate::barriers::ACCESS_COPY_DEST, crate::barriers::ACCESS_COMMON],
             )],
         );
+    } else {
+        // Close BOTH `from.buffer` (preventing a WAR hazard if a subsequent
+        // shader writes `from.buffer` without an explicit `SYNC_COPY` barrier)
+        // and `to.buffer` back to `SYNC_ALL` / `ACCESS_COMMON`.
+        let after = copy_owned_after_specs(false);
+        crate::barriers::wait_buffers(
+            list,
+            crate::barriers::Wait::CopyAfter,
+            &[
+                crate::barriers::Buffer::whole(&from.buffer, after[0].0, after[0].1),
+                crate::barriers::Buffer::whole(&to.buffer, after[1].0, after[1].1),
+            ],
+        );
     }
     true
+}
+
+/// Post-copy enhanced buffer barrier `(sync, access)` specs for [`copy_owned`]:
+/// one entry (`to`) when `same` (already transitioned `COPY_SOURCE -> COPY_DEST`
+/// by `CopyBetween`), and two entries (`from`, `to`) when `!same` so `from`
+/// cannot hit a WAR hazard against subsequent shader writes.
+fn copy_owned_after_specs(same: bool) -> Vec<([u32; 2], [u32; 2])> {
+    let to_spec = (
+        [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
+        [crate::barriers::ACCESS_COPY_DEST, crate::barriers::ACCESS_COMMON],
+    );
+    if same {
+        vec![to_spec]
+    } else {
+        let from_spec = (
+            [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
+            [crate::barriers::ACCESS_COPY_SOURCE, crate::barriers::ACCESS_COMMON],
+        );
+        vec![from_spec, to_spec]
+    }
 }
 
 /// Buffer to buffer: both are host memory, copied at submission (on the
@@ -4076,5 +4107,37 @@ mod legacy_barrier_tests {
 
         // `Detached` keeps `Option<Box<State>>` so moving it stays compact.
         assert!(std::mem::size_of::<Detached>() < std::mem::size_of::<crate::draw::State>());
+    }
+
+    #[test]
+    fn copy_owned_after_specs_closes_from_buffer_when_distinct() {
+        use super::copy_owned_after_specs;
+        let same_specs = copy_owned_after_specs(true);
+        assert_eq!(same_specs.len(), 1);
+        assert_eq!(
+            same_specs[0],
+            (
+                [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
+                [crate::barriers::ACCESS_COPY_DEST, crate::barriers::ACCESS_COMMON],
+            )
+        );
+
+        let distinct_specs = copy_owned_after_specs(false);
+        assert_eq!(distinct_specs.len(), 2);
+        // `from.buffer` must be closed back to `SYNC_ALL`/`ACCESS_COMMON` to prevent WAR hazards.
+        assert_eq!(
+            distinct_specs[0],
+            (
+                [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
+                [crate::barriers::ACCESS_COPY_SOURCE, crate::barriers::ACCESS_COMMON],
+            )
+        );
+        assert_eq!(
+            distinct_specs[1],
+            (
+                [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
+                [crate::barriers::ACCESS_COPY_DEST, crate::barriers::ACCESS_COMMON],
+            )
+        );
     }
 }
