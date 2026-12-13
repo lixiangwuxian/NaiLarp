@@ -171,6 +171,7 @@ pub(crate) enum Cast {
     UiToFp = 5,
     SiToFp = 6,
     FpTrunc = 7,
+    FpExt = 8,
     Bitcast = 11,
 }
 
@@ -404,6 +405,10 @@ impl Module {
         let t = self.int(1);
         self.int_const(t, -i64::from(v))
     }
+    pub fn f16(&mut self, bits: u16) -> V {
+        let t = self.half();
+        self.constant(t, Const::Float(u32::from(bits)))
+    }
     pub fn f32(&mut self, bits: u32) -> V {
         let t = self.float();
         self.constant(t, Const::Float(bits))
@@ -439,13 +444,10 @@ impl Module {
         loop {
             match v {
                 V::Const(i) => {
+                    let ty = &self.types[self.consts[i as usize].0.0 as usize];
                     return match self.consts[i as usize].1 {
-                        Const::Float(bits) => Some(f32::from_bits(bits)),
-                        Const::Int(bits)
-                            if matches!(self.types[self.consts[i as usize].0.0 as usize], TypeDef::Int(32)) =>
-                        {
-                            Some(f32::from_bits(bits as u32))
-                        }
+                        Const::Float(bits) if *ty == TypeDef::Float => Some(f32::from_bits(bits)),
+                        Const::Int(bits) if *ty == TypeDef::Int(32) => Some(f32::from_bits(bits as u32)),
                         _ => None,
                     };
                 }
@@ -628,9 +630,9 @@ impl Module {
                     }
                 } else if name == "dx.op.tertiary.i32"
                     && args.len() == 4
-                    && self.int_value(args[0]) == Some(51)
+                    && self.int_value(args[0]) == Some(52)
                 {
-                    // Ubfe (51): unsigned bitfield extract of `width` bits.
+                    // Ubfe (52): unsigned bitfield extract of `width` bits.
                     match self.int_k(args[1]) {
                         Some((_, 0)) => 0,
                         Some((_, w)) if w < 32 => (1u32 << (w as u32)) - 1,
@@ -655,6 +657,9 @@ impl Module {
                 {
                     // Countbits (31): popcount of a 32-bit integer is in 0..=32.
                     32
+                } else if name == "dx.op.legacyF32ToF16" && args.len() == 2 {
+                    // LegacyF32ToF16 returns a 16-bit half zero-extended to i32.
+                    0xFFFF
                 } else {
                     type_max
                 }
@@ -746,6 +751,16 @@ impl Module {
         if self
             .min_val_f32(v, 6, &mut min_vis)
             .is_some_and(|lo| lo >= 1e-30)
+        {
+            let mut max_vis = Vec::new();
+            if self.max_abs_f32(v, 6, &mut max_vis).is_some() {
+                return true;
+            }
+        }
+        let mut max_val_vis = Vec::new();
+        if self
+            .max_val_f32(v, 6, &mut max_val_vis)
+            .is_some_and(|hi| hi <= -1e-30)
         {
             let mut max_vis = Vec::new();
             if self.max_abs_f32(v, 6, &mut max_vis).is_some() {
@@ -1065,6 +1080,14 @@ impl Module {
                         }
                     }
                     None
+                } else if is_f32
+                    && (name.starts_with("dx.op.waveReadLaneFirst.")
+                        || name.starts_with("dx.op.waveReadLaneAt.")
+                        || name.starts_with("dx.op.quadReadLaneAt.")
+                        || name.starts_with("dx.op.quadOp."))
+                    && args.len() >= 2
+                {
+                    self.min_val_f32(args[1], next, visiting)
                 } else if is_f32 && self.is_sample_cmp_call(v) {
                     Some(0.0)
                 } else {
@@ -1149,15 +1172,47 @@ impl Module {
                     let mut min_vis = Vec::new();
                     return self.min_val_f32(*b, next, &mut min_vis).map(|lo| -lo);
                 }
+                if let Some(ha) = self.max_val_f32(*a, next, visiting) {
+                    let mut min_vis = Vec::new();
+                    if let Some(lb) = self.min_val_f32(*b, next, &mut min_vis) {
+                        let raw = ha - lb;
+                        let hi = if raw >= 0.0 {
+                            raw * ROUND_UP
+                        } else {
+                            raw * ROUND_DOWN
+                        };
+                        if hi.is_finite() && hi <= MAX_ARITH_BOUND {
+                            return Some(hi);
+                        }
+                    }
+                }
                 let mut max_vis = Vec::new();
                 self.max_abs_f32(v, depth, &mut max_vis)
             }
             Op::Call(f, args) => {
                 let name = self.funcs[*f as usize].name.as_str();
-                if name == "dx.op.unary.f32" && args.len() == 2 && self.int_value(args[0]) == Some(7)
-                {
-                    // Saturate: always <= 1.0.
-                    Some(1.0)
+                if name == "dx.op.unary.f32" && args.len() == 2 {
+                    match self.int_value(args[0]) {
+                        // Saturate: always <= 1.0.
+                        Some(7) => Some(1.0),
+                        // Cos, Sin, Frac of finite: always <= 1.0.
+                        Some(12 | 13 | 22) => {
+                            let mut max_vis = Vec::new();
+                            self.max_abs_f32(args[1], next, &mut max_vis).map(|_| 1.0)
+                        }
+                        // Log2 of positive finite: <= 128.0.
+                        Some(23) => {
+                            let mut min_vis = Vec::new();
+                            let lo = self.min_val_f32(args[1], next, &mut min_vis)?;
+                            if lo >= 1e-30 {
+                                let mut max_vis = Vec::new();
+                                self.max_abs_f32(args[1], next, &mut max_vis).map(|_| 128.0)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
                 } else if name == "dx.op.binary.f32" && args.len() == 3 {
                     match self.int_value(args[0]) {
                         // FMin (36): DXIL minNum(NaN, y) == y, so if EITHER arg has a sound
@@ -1180,6 +1235,14 @@ impl Module {
                         }
                         _ => None,
                     }
+                } else if is_f32
+                    && (name.starts_with("dx.op.waveReadLaneFirst.")
+                        || name.starts_with("dx.op.waveReadLaneAt.")
+                        || name.starts_with("dx.op.quadReadLaneAt.")
+                        || name.starts_with("dx.op.quadOp."))
+                    && args.len() >= 2
+                {
+                    self.max_val_f32(args[1], next, visiting)
                 } else {
                     let mut max_vis = Vec::new();
                     self.max_abs_f32(v, depth, &mut max_vis)
@@ -1226,6 +1289,29 @@ impl Module {
                 match self.types[self.type_of(*x).0 as usize] {
                     TypeDef::Int(b) if b <= 32 => Some(f64::from(u32::MAX)),
                     TypeDef::Int(b) if b <= 64 => Some(u64::MAX as f64),
+                    _ => None,
+                }
+            }
+            Op::Cast(Cast::FpExt, x) if is_f32 => {
+                // Only finite when `x` is a finite `half` constant or an `fptrunc` of an
+                // `f32` proven within `[-65504, 65504]` (so `fptrunc` never overflows to `±Inf`).
+                match *x {
+                    V::Const(ci) => match self.consts[ci as usize] {
+                        (ty, Const::Float(bits)) if self.types[ty.0 as usize] == TypeDef::Half => {
+                            let h = bits as u16;
+                            ((h & 0x7C00) != 0x7C00).then_some(65504.0)
+                        }
+                        _ => None,
+                    },
+                    V::Inst(xi) => match self.insts[xi as usize].op {
+                        Op::Cast(Cast::FpTrunc, f)
+                            if self.types[self.type_of(f).0 as usize] == TypeDef::Float =>
+                        {
+                            self.max_abs_f32(f, next, visiting)
+                                .filter(|&m| m <= 65504.0)
+                        }
+                        _ => None,
+                    },
                     _ => None,
                 }
             }
@@ -1291,6 +1377,8 @@ impl Module {
             }
             Op::Bin(Bin::SDiv, num, den) if is_f32 => {
                 // LLVM/DXIL FDiv is encoded as Bin::SDiv on Float types.
+                // Sound iff `|num| <= mn`, `|den| >= eps >= 1e-30` (never 0 or NaN),
+                // and `(mn / eps) * ROUND_SLACK <= MAX_ARITH_BOUND < f32::MAX`.
                 let mn = self.max_abs_f32(*num, next, visiting)?;
                 let eps = if let Some(k) = self.float_k(*den)
                     && k.is_finite()
@@ -1298,7 +1386,15 @@ impl Module {
                     f64::from(k).abs()
                 } else {
                     let mut min_vis = Vec::new();
-                    self.min_val_f32(*den, next, &mut min_vis)?
+                    if let Some(lo) = self.min_val_f32(*den, next, &mut min_vis)
+                        && lo >= 1e-30
+                    {
+                        lo
+                    } else {
+                        let mut max_vis = Vec::new();
+                        let hi = self.max_val_f32(*den, next, &mut max_vis)?;
+                        if hi <= -1e-30 { -hi } else { return None }
+                    }
                 };
                 if eps >= 1e-30 {
                     let bound = (mn / eps) * ROUND_SLACK;
@@ -1392,53 +1488,73 @@ impl Module {
                     }
                 } else if name == "dx.op.binary.f32" && args.len() == 3 {
                     match self.int_value(args[0]) {
-                        // FMax: finite if both finite, or one finite and the other has a finite upper bound.
+                        // FMax: finite if both finite, or one finite and the other has a finite
+                        // upper bound (or is `Log(y)` with `y` never `+Inf`, since `FMax` clamps
+                        // `-Inf`/`NaN` to the finite bound).
                         Some(35) => {
                             let fa = self.max_abs_f32(args[1], next, visiting);
                             let fb = self.max_abs_f32(args[2], next, visiting);
+                            let upper_for_fmax = |arg: V, visiting: &mut Vec<u32>| -> Option<f64> {
+                                if let Some(u) = self.fmin_operand_max_abs_f32(arg, next, visiting) {
+                                    return Some(u);
+                                }
+                                let mut max_vis = Vec::new();
+                                if let Some(hi) = self.max_val_f32(arg, next, &mut max_vis) {
+                                    return Some(hi.abs());
+                                }
+                                // `Log(y)` <= 128.0 (or `-Inf`/`NaN`, clamped by `FMax`) iff `y`
+                                // is provably never `+Inf`.
+                                if let V::Inst(li) = arg
+                                    && let Op::Call(lf, largs) = &self.insts[li as usize].op
+                                    && self.funcs[*lf as usize].name == "dx.op.unary.f32"
+                                    && largs.len() == 2
+                                    && self.int_value(largs[0]) == Some(23)
+                                {
+                                    let mut y_vis = Vec::new();
+                                    if self.max_val_f32(largs[1], next, &mut y_vis).is_some()
+                                        || self.fmin_operand_max_abs_f32(largs[1], next, visiting).is_some()
+                                    {
+                                        return Some(128.0);
+                                    }
+                                }
+                                None
+                            };
                             match (fa, fb) {
                                 (Some(ma), Some(mb)) => Some(ma.max(mb)),
-                                (None, Some(mb)) => self
-                                    .fmin_operand_max_abs_f32(args[1], next, visiting)
-                                    .or_else(|| {
-                                        let mut max_vis = Vec::new();
-                                        self.max_val_f32(args[1], next, &mut max_vis)
-                                            .map(f64::abs)
-                                    })
-                                    .map(|ua| mb.max(ua)),
-                                (Some(ma), None) => self
-                                    .fmin_operand_max_abs_f32(args[2], next, visiting)
-                                    .or_else(|| {
-                                        let mut max_vis = Vec::new();
-                                        self.max_val_f32(args[2], next, &mut max_vis)
-                                            .map(f64::abs)
-                                    })
-                                    .map(|ub| ma.max(ub)),
+                                (None, Some(mb)) => upper_for_fmax(args[1], visiting).map(|ua| mb.max(ua)),
+                                (Some(ma), None) => upper_for_fmax(args[2], visiting).map(|ub| ma.max(ub)),
                                 (None, None) => None,
                             }
                         }
-                        // FMin: finite if both finite, or one finite and the other has a finite lower bound.
+                        // FMin: finite if both finite, or one finite and the other has a finite
+                        // lower bound (or is `FAbs(6)`/`Exp(21)`/`Sqrt(24)`, which can NEVER be
+                        // `-Inf` for any IEEE-754 input; explicitly NOT `Rsqrt(25)` since
+                        // `Rsqrt(-0.0) == -Inf`).
                         Some(36) => {
                             let fa = self.max_abs_f32(args[1], next, visiting);
                             let fb = self.max_abs_f32(args[2], next, visiting);
+                            let lower_for_fmin = |arg: V, visiting: &mut Vec<u32>| -> Option<f64> {
+                                if let Some(l) = self.fmax_operand_max_abs_f32(arg, next, visiting) {
+                                    return Some(l);
+                                }
+                                let mut min_vis = Vec::new();
+                                if let Some(lo) = self.min_val_f32(arg, next, &mut min_vis) {
+                                    return Some(lo.abs());
+                                }
+                                if let V::Inst(ui) = arg
+                                    && let Op::Call(uf, uargs) = &self.insts[ui as usize].op
+                                    && self.funcs[*uf as usize].name == "dx.op.unary.f32"
+                                    && uargs.len() == 2
+                                    && matches!(self.int_value(uargs[0]), Some(6 | 21 | 24))
+                                {
+                                    return Some(0.0);
+                                }
+                                None
+                            };
                             match (fa, fb) {
                                 (Some(ma), Some(mb)) => Some(ma.max(mb)),
-                                (None, Some(mb)) => self
-                                    .fmax_operand_max_abs_f32(args[1], next, visiting)
-                                    .or_else(|| {
-                                        let mut min_vis = Vec::new();
-                                        self.min_val_f32(args[1], next, &mut min_vis)
-                                            .map(f64::abs)
-                                    })
-                                    .map(|la| mb.max(la)),
-                                (Some(ma), None) => self
-                                    .fmax_operand_max_abs_f32(args[2], next, visiting)
-                                    .or_else(|| {
-                                        let mut min_vis = Vec::new();
-                                        self.min_val_f32(args[2], next, &mut min_vis)
-                                            .map(f64::abs)
-                                    })
-                                    .map(|lb| ma.max(lb)),
+                                (None, Some(mb)) => lower_for_fmin(args[1], visiting).map(|la| mb.max(la)),
+                                (Some(ma), None) => lower_for_fmin(args[2], visiting).map(|lb| ma.max(lb)),
                                 (None, None) => None,
                             }
                         }
@@ -1473,6 +1589,65 @@ impl Module {
                     }
                     let bound = sum * ROUND_SLACK;
                     (bound.is_finite() && bound <= MAX_ARITH_BOUND).then_some(bound)
+                } else if is_f32
+                    && name == "dx.op.legacyF16ToF32"
+                    && args.len() == 2
+                {
+                    // Sound iff input is a finite f16 constant or a `legacyF32ToF16`/`fptrunc`
+                    // of a float proven within `[-65504, 65504]` (never unverified loads).
+                    let src = match args[1] {
+                        V::Inst(ai) => match self.insts[ai as usize].op {
+                            Op::Bin(Bin::And, a, b) => {
+                                if self.int_value(b).map(|x| x & 0xFFFF) == Some(0xFFFF) {
+                                    a
+                                } else if self.int_value(a).map(|x| x & 0xFFFF) == Some(0xFFFF) {
+                                    b
+                                } else {
+                                    args[1]
+                                }
+                            }
+                            _ => args[1],
+                        },
+                        other => other,
+                    };
+                    if let Some((_, k)) = self.int_k(src) {
+                        let h = (k as u32) & 0xFFFF;
+                        ((h & 0x7C00) != 0x7C00).then_some(65504.0)
+                    } else if let V::Inst(si) = src {
+                        match &self.insts[si as usize].op {
+                            Op::Call(cf, cargs)
+                                if self.funcs[*cf as usize].name == "dx.op.legacyF32ToF16"
+                                    && cargs.len() == 2 =>
+                            {
+                                self.max_abs_f32(cargs[1], next, visiting)
+                                    .filter(|&m| m <= 65504.0)
+                            }
+                            Op::Cast(Cast::ZExt, z) => {
+                                if let V::Inst(zi) = *z
+                                    && let Op::Cast(Cast::Bitcast, h_val) = self.insts[zi as usize].op
+                                    && let V::Inst(hi) = h_val
+                                    && let Op::Cast(Cast::FpTrunc, f) = self.insts[hi as usize].op
+                                    && self.types[self.type_of(f).0 as usize] == TypeDef::Float
+                                {
+                                    self.max_abs_f32(f, next, visiting)
+                                        .filter(|&m| m <= 65504.0)
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                } else if is_f32
+                    && (name.starts_with("dx.op.waveReadLaneFirst.")
+                        || name.starts_with("dx.op.waveReadLaneAt.")
+                        || name.starts_with("dx.op.quadReadLaneAt.")
+                        || name.starts_with("dx.op.quadOp."))
+                    && args.len() >= 2
+                {
+                    self.max_abs_f32(args[1], next, visiting)
                 } else if is_f32 && self.is_sample_cmp_call(v) {
                     Some(1.0)
                 } else {

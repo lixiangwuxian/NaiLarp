@@ -10,7 +10,7 @@ pub(crate) struct SigElement {
     pub index: u32,
     /// DXIL semantic kind (0 arbitrary, 1 vertex id, 3 position, 16 target...).
     pub kind: u8,
-    /// DXIL component type (4 i32, 5 u32, 9 f32, 1 i1).
+    /// DXIL component type (4 i32, 5 u32, 8 f16, 9 f32, 1 i1).
     pub comp: u8,
     /// DXIL interpolation mode (0 for none).
     pub interp: u8,
@@ -54,6 +54,7 @@ impl SigElement {
         match self.comp {
             1 | 5 => 1, // bool and u32
             4 => 2,
+            8 => 6, // f16 (D3D_REGISTER_COMPONENT_FLOAT16)
             9 => 3,
             _ => 0,
         }

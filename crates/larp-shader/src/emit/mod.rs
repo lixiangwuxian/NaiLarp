@@ -362,7 +362,7 @@ pub fn translate_quad_masked(container: &[u8]) -> Result<HostShader, ShaderError
 pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(first)?;
     let outputs = match c.part(FourCC::OSG1) {
-        Some(part) => signature(part.data)?,
+        Some(part) => signature(part.data, true)?,
         None => Vec::new(),
     };
     let mut position = outputs
@@ -974,15 +974,18 @@ fn emit_program(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
-    let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
+    let native_f16 = lower::host_native_16bit();
+    let sig = |fourcc, f16| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
-            Some(part) => signature(part.data),
+            Some(part) => signature(part.data, f16),
             None => Ok(Vec::new()),
         }
     };
     let pixel = native.stage == HwStage::Ps;
-    let mut inputs = sig(FourCC::ISG1)?;
-    let mut outputs = sig(FourCC::OSG1)?;
+    let in_f16 = native_f16 && matches!(native.stage, HwStage::Ps | HwStage::Gs);
+    let out_f16 = native_f16 && matches!(native.stage, HwStage::Ms | HwStage::Vs | HwStage::Gs);
+    let mut inputs = sig(FourCC::ISG1, in_f16)?;
+    let mut outputs = sig(FourCC::OSG1, out_f16)?;
     // Interpolation as the console container's PSV0 declares it, falling back
     // to DXC's defaults when no PSV0 is present; pixel inputs that are read
     // also get the mode their barycentrics say.
@@ -1005,7 +1008,7 @@ fn emit_program(
             (13, _) => 1,
             // Until a read says which mode (`lower`).
             (28, _) => 2,
-            (0 | 6 | 7, 9) => 2,
+            (0 | 6 | 7, 8 | 9) => 2,
             (0, _) => 1,
             _ => 0,
         });
@@ -1022,7 +1025,7 @@ fn emit_program(
     // Per-primitive outputs are constant. The console never exports a
     // primitive id or cull flag a mesh shader writes (it culls with the
     // primitive export), so those rows are left out.
-    let mut prims = sig(FourCC::PSG1)?;
+    let mut prims = sig(FourCC::PSG1, out_f16)?;
     prims.retain(|e| !matches!(e.kind, 10 | 30));
     for e in &mut prims {
         e.interp = 1;
@@ -1138,8 +1141,10 @@ fn psv_interps(
     Some(out)
 }
 
-/// The rows of an `ISG1`/`OSG1` part.
-fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
+/// The rows of an `ISG1`/`OSG1` part. When `native_f16` is true, arbitrary
+/// (`kind == 0`) 16-bit float elements (`raw == 6`) keep native SM 6.2 `f16`
+/// (`comp = 8`, `D3D_REGISTER_COMPONENT_FLOAT16 = 6`) instead of widening to f32.
+fn signature(part: &[u8], native_f16: bool) -> Result<Vec<container::SigElement>, ShaderError> {
     use crate::dxbc::u32_at;
     let count = u32_at(part, 0)? as usize;
     let base = u32_at(part, 4)? as usize;
@@ -1202,6 +1207,7 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
             (13, _) => 5,
             (_, 1 | 4) => 5,
             (_, 2 | 5) => 4,
+            (0, 6) if native_f16 => 8,
             (_, 3 | 6) => 9,
             (_, c) => {
                 return Err(ShaderError::Unsupported {

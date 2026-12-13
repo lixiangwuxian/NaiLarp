@@ -865,6 +865,12 @@ impl Shader {
             self.m.optimise(passes);
         }
         let used = self.m.usage();
+        let sig_f16 = self
+            .inputs
+            .iter()
+            .chain(&self.outputs)
+            .chain(&self.prims)
+            .any(|e| e.comp == 8);
         for (flag, used) in [
             (flags::WAVE_OPS, used.wave_ops),
             (flags::INT64, used.int64),
@@ -872,11 +878,23 @@ impl Shader {
             (flags::RESOURCE_HEAP, used.heap_views),
             (flags::SAMPLER_HEAP, used.heap_samplers),
             (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
-            (flags::LOW_PRECISION_PRESENT | flags::NATIVE_16BIT_OPS, used.native_16bit),
         ] {
             if !used {
                 self.flags &= !flag;
             }
+        }
+        // Native 16-bit shader flags (verified against DXC 1.8 / dxil.dll 1.6):
+        // - Any `half`/`i16` instruction in bitcode requires both `LOW_PRECISION_PRESENT`
+        //   and `NATIVE_16BIT_OPS`.
+        // - An unused `fp16` (`comp == 8`) signature element with no 16-bit bitcode ops
+        //   requires `NATIVE_16BIT_OPS` only (with `LOW_PRECISION_PRESENT` clear).
+        if used.native_16bit {
+            self.flags |= flags::LOW_PRECISION_PRESENT | flags::NATIVE_16BIT_OPS;
+        } else if sig_f16 {
+            self.flags |= flags::NATIVE_16BIT_OPS;
+            self.flags &= !flags::LOW_PRECISION_PRESENT;
+        } else {
+            self.flags &= !(flags::LOW_PRECISION_PRESENT | flags::NATIVE_16BIT_OPS);
         }
         let mut resources = None;
         let mut bindings = Vec::new();
@@ -1223,7 +1241,10 @@ impl Shader {
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
         }
-        if self.flags & flags::NATIVE_16BIT_OPS != 0 {
+        // SFI0 `NATIVE_16BIT_OPS` (`0x4_0000`) is only set when 16-bit bitcode ops
+        // are actually present (`LOW_PRECISION_PRESENT`), not for unused `fp16`
+        // signature elements (which set `NATIVE_16BIT_OPS` in `!dx.entryPoints` only).
+        if self.flags & flags::LOW_PRECISION_PRESENT != 0 {
             features |= 0x4_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
