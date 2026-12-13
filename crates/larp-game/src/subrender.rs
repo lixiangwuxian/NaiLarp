@@ -170,6 +170,9 @@ pub struct Subrender {
     /// `frame_run_render_phases(list)`: its first call makes the recording
     /// threads.
     pub run_phases: usize,
+    /// `frame_subrender_worker_main(worker_index)`: entry point of each
+    /// subrender recording worker thread.
+    pub worker_main: usize,
     /// `mov [count], 5`: the immediate is the instruction's last four bytes.
     pub count: Site,
     /// In `frame_subrender_worker_main`, `mov byte [rax + flag], 1` with the
@@ -236,6 +239,7 @@ pub(crate) const SUBRENDER: Subrender = Subrender {
     replay: REPLAY,
     dirty_words: DIRTY_TABLE,
     run_phases: 0x43C_38A0,
+    worker_main: 0x43C_4140,
     count: Site { rva: 0x43C_38DC, old: &[0xC7, 0x05, 0x7A, 0x9D, 0x87, 0x05, 0x05, 0x00, 0x00, 0x00] },
     index_store: Site { rva: 0x43C_41DB, old: &[0xC6, 0x80, 0x10, 0x11, 0x00, 0x00, 0x01] },
     tag_index: Site { rva: 0x3_7A5D, old: &[0x44, 0x0F, 0xB6, 0x90, 0x94, 0x12, 0x00, 0x00] },

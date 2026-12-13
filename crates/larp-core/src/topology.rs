@@ -210,6 +210,8 @@ mod os {
             system_affinity_mask: *mut usize,
         ) -> i32;
         fn SetThreadAffinityMask(thread: *mut c_void, thread_affinity_mask: usize) -> usize;
+        fn SetThreadIdealProcessor(thread: *mut c_void, dw_ideal_processor: u32) -> u32;
+        fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32;
     }
 
     /// The `n` bytes of `bytes` at `at` as a little-endian unsigned integer.
@@ -304,6 +306,20 @@ mod os {
         // is a non-empty subset of the process affinity mask.
         unsafe { SetThreadAffinityMask(GetCurrentThread(), mask) != 0 }
     }
+
+    /// Sets the calling thread's ideal processor to `cpu`.
+    pub(super) fn set_current_thread_ideal_processor(cpu: u32) {
+        // SAFETY: `GetCurrentThread()` returns a valid pseudo-handle.
+        unsafe {
+            let _ = SetThreadIdealProcessor(GetCurrentThread(), cpu);
+        }
+    }
+
+    /// Sets the calling thread's Win32 relative priority (`-2..=2`).
+    pub(super) fn set_current_thread_priority(priority: i32) -> bool {
+        // SAFETY: `GetCurrentThread()` returns a valid pseudo-handle.
+        unsafe { SetThreadPriority(GetCurrentThread(), priority) != 0 }
+    }
 }
 
 #[cfg(not(windows))]
@@ -323,6 +339,12 @@ mod os {
     }
 
     pub(super) fn set_current_thread_affinity(_mask: usize) -> bool {
+        false
+    }
+
+    pub(super) fn set_current_thread_ideal_processor(_cpu: u32) {}
+
+    pub(super) fn set_current_thread_priority(_priority: i32) -> bool {
         false
     }
 }
@@ -410,9 +432,144 @@ fn bind_mask_with(
     }
 }
 
-/// Binds the calling background worker thread (storage decompression, texture
-/// detiling) to the secondary CCD / non-primary L3 cache domain on multi-CCD
-/// hosts.
+/// Win32 `THREAD_PRIORITY_ABOVE_NORMAL` (+1, priority 14 in `HIGH_PRIORITY_CLASS`).
+const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+/// Number of physical cores reserved at the start of the secondary CCD
+/// exclusively for low-latency GPU runtime threads (`larp-emit`, `larp-present`,
+/// `larp-land`, `larp-relay`, `larp-late-wait`), `dwm.exe`, and GPU driver
+/// threads (`nvwgf2umx.dll`).
+const RESERVED_SECONDARY_CORES: usize = 2;
+/// Minimum physical cores on the secondary CCD required to carve out a disjoint
+/// worker mask (`>= 2` cores reserved + `>= 2` cores for offloaded workers).
+const MIN_SPLIT_SECONDARY_CORES: usize = 4;
+
+/// Partition of the secondary CCD / L3 domain (`masks().background`) separating
+/// low-latency GPU runtime / OS / driver cores from bulk worker cores.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SecondaryPartition {
+    /// First 2 physical cores of the secondary CCD (e.g. logical CPUs `16..19` =
+    /// `0x000F_0000` on 7950X3D) reserved for `larp-emit`, `larp-present`,
+    /// `larp-land`, `larp-relay`, `larp-late-wait`, `dwm.exe`, and `nvwgf2umx.dll`.
+    pub reserved: Option<usize>,
+    /// Remaining physical cores of the secondary CCD (e.g. 6 physical cores =
+    /// logical CPUs `20..31` = `0xFFF0_0000` on 7950X3D) for offloaded RAGE
+    /// job workers and bulk background workers. `None` when no secondary CCD
+    /// exists or when it has fewer than 4 physical cores.
+    pub workers: Option<usize>,
+}
+
+/// Splits `background` into `reserved` (first 2 physical cores) and `workers`
+/// (remaining physical cores) so heavy RAGE/background workers never contend
+/// with `larp-emit`, `larp-present`, `dwm.exe`, or `nvwgf2umx.dll`.
+pub fn split_secondary_cores(cores: &[(u8, u64)], background: u64) -> SecondaryPartition {
+    if background == 0 {
+        return SecondaryPartition { reserved: None, workers: None };
+    }
+    let mut core_masks: Vec<u64> = cores
+        .iter()
+        .map(|&(_, core_mask)| core_mask & background)
+        .filter(|&m| m != 0)
+        .collect();
+    core_masks.sort_unstable_by_key(|m| m.trailing_zeros());
+    core_masks.dedup();
+
+    if core_masks.len() >= MIN_SPLIT_SECONDARY_CORES {
+        let reserved = core_masks[..RESERVED_SECONDARY_CORES]
+            .iter()
+            .copied()
+            .fold(0u64, |acc, m| acc | m);
+        let workers = background & !reserved;
+        if reserved != 0 && workers != 0 {
+            return SecondaryPartition {
+                reserved: Some(reserved as usize),
+                workers: Some(workers as usize),
+            };
+        }
+    } else if core_masks.is_empty() && background.count_ones() >= 8 {
+        // Fallback when core topology is unavailable: reserve the lowest 4
+        // logical processors (~2 SMT cores) and give the rest to workers.
+        let mut rem = background;
+        let mut reserved = 0u64;
+        for _ in 0..4 {
+            let bit = 1u64 << rem.trailing_zeros();
+            reserved |= bit;
+            rem &= !bit;
+        }
+        if reserved != 0 && rem != 0 {
+            return SecondaryPartition {
+                reserved: Some(reserved as usize),
+                workers: Some(rem as usize),
+            };
+        }
+    }
+
+    SecondaryPartition { reserved: Some(background as usize), workers: None }
+}
+
+/// Returns `true` when `LARP_CORES=fast` is active and the host exposes a
+/// disjoint secondary L3 / CCD domain (e.g. CCD1 on a dual-CCD Ryzen 9
+/// 7950X3D/9950X3D/7900X3D/7950X).
+pub fn is_dual_ccd() -> bool {
+    masks().background.is_some()
+}
+
+/// Cached partition of the secondary CCD into reserved GPU-runtime cores and
+/// disjoint worker cores.
+pub fn secondary_partition() -> SecondaryPartition {
+    static PARTITION: OnceLock<SecondaryPartition> = OnceLock::new();
+    *PARTITION.get_or_init(|| {
+        let Some(background) = masks().background else {
+            return SecondaryPartition { reserved: None, workers: None };
+        };
+        let cores = os::classed_cores().unwrap_or_default();
+        split_secondary_cores(&cores, background as u64)
+    })
+}
+
+/// Affinity mask of the first 2 physical cores of the secondary CCD reserved
+/// for `larp-emit`, `larp-present`, `larp-land`, `larp-relay`, `dwm.exe`, and
+/// GPU driver threads (`0x000F_0000` = CPUs `16..19` on 7950X3D).
+pub fn secondary_reserved_mask() -> Option<usize> {
+    secondary_partition().reserved
+}
+
+/// Affinity mask of the remaining physical cores of the secondary CCD dedicated
+/// to offloaded RAGE job workers and bulk background workers (`0xFFF0_0000` =
+/// CPUs `20..31` on 7950X3D). `None` on single-CCD or small secondary domains.
+pub fn secondary_worker_mask() -> Option<usize> {
+    secondary_partition().workers
+}
+
+/// Secondary-CCD placement role for threads calling [`bind_background_thread`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackgroundRole {
+    /// Latency-critical GPU submit/present threads (`larp-emit`, `larp-present`):
+    /// pinned to `secondary_reserved_mask()` (`16..19`) at `ABOVE_NORMAL` (+1, Pri 14).
+    RuntimeHigh,
+    /// Latency-sensitive GPU runtime threads (`larp-land`, `larp-relay`,
+    /// `larp-late-wait`): pinned to `secondary_reserved_mask()` (`16..19`) at
+    /// normal priority (Pri 13).
+    RuntimeNormal,
+    /// Bulk background workers (storage decompression, texture detiling,
+    /// pipeline compilation, audio): pinned to `secondary_worker_mask()` (`20..31`).
+    BulkWorker,
+}
+
+fn classify_background_thread(name: Option<&str>) -> BackgroundRole {
+    match name {
+        Some("larp-emit" | "larp-present") => BackgroundRole::RuntimeHigh,
+        Some("larp-land" | "larp-relay" | "larp-late-wait") => BackgroundRole::RuntimeNormal,
+        _ => BackgroundRole::BulkWorker,
+    }
+}
+
+/// Binds the calling background or GPU-runtime thread to its designated
+/// secondary-CCD partition on multi-CCD hosts:
+/// - `larp-emit` / `larp-present` -> reserved cores `16..19` (`ABOVE_NORMAL`, Pri 14),
+/// - `larp-land` / `larp-relay` / `larp-late-wait` -> reserved cores `16..19` (Pri 13),
+/// - bulk workers (DirectStorage, detiling, pipeline compile, audio) -> worker
+///   cores `20..31` (falling back to `masks().background`),
+/// spreading ideal CPUs cleanly across each partition.
 ///
 /// Returns `true` only when a secondary-CCD affinity mask was actually applied
 /// to the calling thread, and `false` otherwise (single-CCD / single-L3 hosts,
@@ -420,15 +577,38 @@ fn bind_mask_with(
 /// refuses `SetThreadAffinityMask`, allowing callers like `texevents` to fall
 /// back cleanly to frame-thread placement).
 pub fn bind_background_thread() -> bool {
-    let Some(mask) = masks().background else {
-        return false;
+    let role = classify_background_thread(std::thread::current().name());
+    let (mask, ideal) = match role {
+        BackgroundRole::RuntimeHigh | BackgroundRole::RuntimeNormal => {
+            let Some(mask) = secondary_reserved_mask().or(masks().background) else {
+                return false;
+            };
+            let ideal = next_secondary_reserved_ideal_processor()
+                .or_else(next_background_ideal_processor);
+            (mask, ideal)
+        }
+        BackgroundRole::BulkWorker => {
+            let Some(mask) = secondary_worker_mask().or(masks().background) else {
+                return false;
+            };
+            let ideal = next_secondary_worker_ideal_processor()
+                .or_else(next_background_ideal_processor);
+            (mask, ideal)
+        }
     };
-    bind_mask_with(
+    if role == BackgroundRole::RuntimeHigh {
+        let _ = os::set_current_thread_priority(THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+    let bound = bind_mask_with(
         mask,
         &BACKGROUND_THREADS[0],
         &BACKGROUND_THREADS[1],
         os::set_current_thread_affinity,
-    )
+    );
+    if bound && let Some(cpu) = ideal {
+        os::set_current_thread_ideal_processor(cpu);
+    }
+    bound
 }
 
 /// Orders the logical processors in `mask` so physical cores come first
@@ -484,6 +664,82 @@ pub fn primary_ideal_processors() -> &'static [u32] {
 /// round-robin across physical cores first, then SMT siblings.
 pub fn next_primary_ideal_processor() -> Option<u32> {
     let order = primary_ideal_processors();
+    if order.is_empty() {
+        return None;
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let idx = (NEXT.fetch_add(1, Relaxed) as usize) % order.len();
+    Some(order[idx])
+}
+
+/// Ordered logical processors in the full secondary L3 domain (physical cores
+/// first, then SMT siblings), cached once. Empty on single-CCD / single-L3 hosts.
+pub fn background_ideal_processors() -> &'static [u32] {
+    static ORDER: OnceLock<Vec<u32>> = OnceLock::new();
+    ORDER.get_or_init(|| {
+        let Some(background) = masks().background else {
+            return Vec::new();
+        };
+        let cores = os::classed_cores().unwrap_or_default();
+        primary_ideal_order(&cores, background as u64)
+    })
+}
+
+/// Returns the next ideal logical processor in the full secondary L3 domain,
+/// round-robin across physical cores first, then SMT siblings.
+pub fn next_background_ideal_processor() -> Option<u32> {
+    let order = background_ideal_processors();
+    if order.is_empty() {
+        return None;
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let idx = (NEXT.fetch_add(1, Relaxed) as usize) % order.len();
+    Some(order[idx])
+}
+
+/// Ordered logical processors in `secondary_reserved_mask()` (physical cores
+/// first, then SMT siblings), cached once (e.g. `[16, 18, 17, 19]` on 7950X3D).
+pub fn secondary_reserved_ideal_processors() -> &'static [u32] {
+    static ORDER: OnceLock<Vec<u32>> = OnceLock::new();
+    ORDER.get_or_init(|| {
+        let Some(reserved) = secondary_reserved_mask() else {
+            return Vec::new();
+        };
+        let cores = os::classed_cores().unwrap_or_default();
+        primary_ideal_order(&cores, reserved as u64)
+    })
+}
+
+/// Returns the next ideal logical processor inside the secondary CCD's reserved
+/// runtime cores, using its own counter disjoint from bulk/RAGE workers.
+pub fn next_secondary_reserved_ideal_processor() -> Option<u32> {
+    let order = secondary_reserved_ideal_processors();
+    if order.is_empty() {
+        return None;
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let idx = (NEXT.fetch_add(1, Relaxed) as usize) % order.len();
+    Some(order[idx])
+}
+
+/// Ordered logical processors in `secondary_worker_mask()` (physical cores
+/// first, then SMT siblings), cached once (e.g. `[20, 22, 24, 26, 28, 30, 21,
+/// 23, 25, 27, 29, 31]` on 7950X3D).
+pub fn secondary_worker_ideal_processors() -> &'static [u32] {
+    static ORDER: OnceLock<Vec<u32>> = OnceLock::new();
+    ORDER.get_or_init(|| {
+        let Some(workers) = secondary_worker_mask() else {
+            return Vec::new();
+        };
+        let cores = os::classed_cores().unwrap_or_default();
+        primary_ideal_order(&cores, workers as u64)
+    })
+}
+
+/// Returns the next ideal logical processor inside `secondary_worker_mask()`,
+/// using its own counter disjoint from reserved GPU runtime threads.
+pub fn next_secondary_worker_ideal_processor() -> Option<u32> {
+    let order = secondary_worker_ideal_processors();
     if order.is_empty() {
         return None;
     }
@@ -818,11 +1074,93 @@ mod tests {
                 listed(primary as u64),
                 listed(bg as u64),
             );
+            assert!(super::is_dual_ccd());
+            let part = super::secondary_partition();
+            let reserved = part.reserved.expect("dual-CCD host has reserved secondary cores");
+            assert_eq!(reserved & !bg, 0, "reserved mask must lie inside background mask");
+            if let Some(workers) = part.workers {
+                assert_eq!(workers & !bg, 0, "worker mask must lie inside background mask");
+                assert_eq!(reserved & workers, 0, "reserved and worker masks must be strictly disjoint");
+                assert_eq!(reserved | workers, bg, "reserved + workers must partition background mask");
+                for &cpu in super::secondary_worker_ideal_processors() {
+                    assert_ne!((workers as u64) & (1u64 << cpu), 0, "worker cpu {cpu} outside worker mask");
+                }
+                assert!(super::next_secondary_worker_ideal_processor().is_some());
+            }
+            for &cpu in super::secondary_reserved_ideal_processors() {
+                assert_ne!((reserved as u64) & (1u64 << cpu), 0, "reserved cpu {cpu} outside reserved mask");
+            }
+            assert!(super::next_secondary_reserved_ideal_processor().is_some());
+        } else {
+            assert!(!super::is_dual_ccd());
+            assert_eq!(super::secondary_partition(), super::SecondaryPartition { reserved: None, workers: None });
+            assert!(super::secondary_worker_ideal_processors().is_empty());
+            assert!(super::secondary_reserved_ideal_processors().is_empty());
         }
         println!(
-            "host topology: primary={:?} background={:?}",
+            "host topology: primary={:?} background={:?} reserved={:?} workers={:?}",
             m.primary.map(|v| listed(v as u64)),
             m.background.map(|v| listed(v as u64)),
+            super::secondary_reserved_mask().map(|v| listed(v as u64)),
+            super::secondary_worker_mask().map(|v| listed(v as u64)),
         );
+    }
+
+    #[test]
+    fn split_secondary_cores_reserves_first_two_ccd1_physical_cores_on_dual_ccd_hosts() {
+        use super::{SecondaryPartition, split_secondary_cores};
+
+        let cores_16 = uniform_cores(16, 2);
+        let ccd1_8c = 0xFFFF_0000u64;
+        let part_8c = split_secondary_cores(&cores_16, ccd1_8c);
+        assert_eq!(
+            part_8c,
+            SecondaryPartition {
+                reserved: Some(0x000F_0000),
+                workers: Some(0xFFF0_0000),
+            }
+        );
+        assert_eq!(
+            primary_ideal_order(&cores_16, part_8c.reserved.unwrap() as u64),
+            vec![16, 18, 17, 19]
+        );
+        assert_eq!(
+            primary_ideal_order(&cores_16, part_8c.workers.unwrap() as u64),
+            vec![20, 22, 24, 26, 28, 30, 21, 23, 25, 27, 29, 31]
+        );
+
+        let cores_12 = uniform_cores(12, 2);
+        let ccd1_6c = 0x00FF_F000u64;
+        assert_eq!(
+            split_secondary_cores(&cores_12, ccd1_6c),
+            SecondaryPartition {
+                reserved: Some(0x0000_F000),
+                workers: Some(0x00FF_0000),
+            }
+        );
+
+        let cores_3 = uniform_cores(3, 2);
+        assert_eq!(
+            split_secondary_cores(&cores_3, 0x3F),
+            SecondaryPartition { reserved: Some(0x3F), workers: None }
+        );
+
+        assert_eq!(
+            split_secondary_cores(&cores_16, 0),
+            SecondaryPartition { reserved: None, workers: None }
+        );
+    }
+
+    #[test]
+    fn classify_background_thread_separates_reserved_runtime_from_bulk_workers() {
+        use super::{BackgroundRole, classify_background_thread};
+
+        assert_eq!(classify_background_thread(Some("larp-emit")), BackgroundRole::RuntimeHigh);
+        assert_eq!(classify_background_thread(Some("larp-present")), BackgroundRole::RuntimeHigh);
+        assert_eq!(classify_background_thread(Some("larp-land")), BackgroundRole::RuntimeNormal);
+        assert_eq!(classify_background_thread(Some("larp-relay")), BackgroundRole::RuntimeNormal);
+        assert_eq!(classify_background_thread(Some("larp-late-wait")), BackgroundRole::RuntimeNormal);
+        assert_eq!(classify_background_thread(Some("dstorage-0")), BackgroundRole::BulkWorker);
+        assert_eq!(classify_background_thread(None), BackgroundRole::BulkWorker);
     }
 }
