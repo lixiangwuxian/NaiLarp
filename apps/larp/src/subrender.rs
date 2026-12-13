@@ -50,6 +50,11 @@ use larp_game::subrender::{Act, By, Fill, Subrender, Table};
 
 /// The build's recording threads, and the elements it has by slot.
 const BUILT: usize = 5;
+/// Win32 `THREAD_PRIORITY_ABOVE_NORMAL` (+1 = Pri 14 in `HIGH_PRIORITY_CLASS`):
+/// keeps Main Render and Subrender Workers strictly above RAGE job workers
+/// (capped to `BELOW_NORMAL`, Pri 12) and normal OS/driver threads (Pri 13)
+/// without ever using `THREAD_PRIORITY_TIME_CRITICAL` (15).
+const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
 
 struct Live {
     table: &'static Subrender,
@@ -159,6 +164,10 @@ unsafe extern "system" {
     fn TlsAlloc() -> u32;
     fn TlsSetValue(dw_tls_index: u32, lp_tls_value: *mut std::ffi::c_void) -> i32;
     fn TlsFree(dw_tls_index: u32) -> i32;
+    fn GetCurrentThread() -> *mut std::ffi::c_void;
+    fn SetThreadPriority(h_thread: *mut std::ffi::c_void, n_priority: i32) -> i32;
+    fn SetThreadAffinityMask(h_thread: *mut std::ffi::c_void, dw_thread_affinity_mask: usize) -> usize;
+    fn SetThreadIdealProcessor(h_thread: *mut std::ffi::c_void, dw_ideal_processor: u32) -> u32;
 }
 
 /// Byte offset inside the Windows x64 TEB (`0x1480 + idx * 8`) for the
@@ -628,6 +637,59 @@ larp_track_clear_first:
 
 /// `frame_run_render_phases` as it was.
 static RUN_PHASES: AtomicUsize = AtomicUsize::new(0);
+/// `frame_subrender_worker_main` as it was.
+static WORKER_MAIN: AtomicUsize = AtomicUsize::new(0);
+
+/// Picks the physical-core-first ideal processor for subrender worker
+/// `worker_index` from `order` (wrapping cleanly on hosts with fewer cores).
+fn select_worker_ideal_processor(order: &[u32], worker_index: usize) -> Option<u32> {
+    if order.is_empty() {
+        None
+    } else {
+        Some(order[worker_index % order.len()])
+    }
+}
+
+/// Raises the calling thread (Main Render or a Subrender Worker) to
+/// `THREAD_PRIORITY_ABOVE_NORMAL` (+1 = Pri 14, NEVER `TIME_CRITICAL`) so
+/// RAGE job workers (capped to Pri 12) never preempt command-list recording.
+fn boost_render_thread_priority() {
+    // SAFETY: `GetCurrentThread()` returns a valid pseudo-handle.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
+}
+
+/// Applies `ABOVE_NORMAL` priority + primary-CCD affinity + physical-core-first
+/// ideal processor placement (CCD0 even physical cores `[0,2,4,6,8,10,12,14]`
+/// on 7950X3D) for Main Render (`slot = 0`) and Subrender Workers (`0..8`).
+fn configure_render_thread(slot: usize) {
+    boost_render_thread_priority();
+    if let Some(primary_mask) = larp_core::topology::masks().primary {
+        // SAFETY: `primary_mask` is a validated subset of the process affinity mask.
+        unsafe {
+            let thread = GetCurrentThread();
+            let _ = SetThreadAffinityMask(thread, primary_mask);
+            if let Some(cpu) = select_worker_ideal_processor(
+                larp_core::topology::primary_ideal_processors(),
+                slot,
+            ) {
+                let _ = SetThreadIdealProcessor(thread, cpu);
+            }
+        }
+    }
+}
+
+/// In place of `frame_subrender_worker_main(worker_index)`: configures this
+/// worker thread's priority and CCD0 physical-core ideal processor before
+/// entering the title's worker loop.
+extern "system" fn worker_main(worker_index: usize, b: usize, c: usize, d: usize) -> u64 {
+    configure_render_thread(worker_index);
+    // SAFETY: the address the detour stored, of the function's moved start.
+    let original: extern "system" fn(usize, usize, usize, usize) -> u64 =
+        unsafe { std::mem::transmute(WORKER_MAIN.load(Ordering::Acquire)) };
+    original(worker_index, b, c, d)
+}
 
 /// In place of `frame_run_render_phases(list)`, whose first call makes the
 /// recording threads: before that call, the added threads' elements of the
@@ -637,6 +699,7 @@ static RUN_PHASES: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 {
     static FIRST: std::sync::Once = std::sync::Once::new();
     FIRST.call_once(|| {
+        configure_render_thread(0);
         let Some(live) = LIVE.get() else { return };
         let s = live.table;
         for (i, t) in s.tables.iter().enumerate() {
@@ -1016,6 +1079,7 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     unsafe { larp_loader::call_after(base + s.track_made.rva, &s.track_made.bytes, track_made, 0) }
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
+    detour("frame_subrender_worker_main", s.worker_main, worker_main as *const () as usize, &WORKER_MAIN)?;
     detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
@@ -1194,5 +1258,20 @@ mod tests {
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn subrender_worker_ideal_processor_places_8_workers_on_ccd0_even_physical_cores_at_above_normal() {
+        assert_eq!(
+            THREAD_PRIORITY_ABOVE_NORMAL, 1,
+            "must use ABOVE_NORMAL (+1, Pri 14), never TIME_CRITICAL (15)"
+        );
+        let ccd0_order = [0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15];
+        let picked: Vec<u32> = (0..8)
+            .map(|w| select_worker_ideal_processor(&ccd0_order, w).unwrap())
+            .collect();
+        assert_eq!(picked, vec![0, 2, 4, 6, 8, 10, 12, 14]);
+        assert_eq!(select_worker_ideal_processor(&[0, 2, 4, 6], 5), Some(2));
+        assert_eq!(select_worker_ideal_processor(&[], 0), None);
     }
 }

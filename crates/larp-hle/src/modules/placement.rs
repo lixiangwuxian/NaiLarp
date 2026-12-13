@@ -145,9 +145,132 @@ enum Side {
     Layer,
 }
 
-/// Threads bound so far: the title's, the layer's frame threads; and binds
-/// the host refused.
-static BOUND_THREADS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Threads bound so far: the title's (primary), the layer's frame threads
+/// (primary), binds the host refused, and title job workers offloaded to the
+/// secondary CCD worker partition.
+static BOUND_THREADS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Win32 pseudo-handle returned by `GetCurrentThread()`.
+const CURRENT_THREAD_PSEUDO: isize = -2;
+/// `THREAD_PRIORITY_BELOW_NORMAL` (-1 = base priority 12 in `HIGH_PRIORITY_CLASS`):
+/// strictly below Main Render & Subrender Workers (Pri 14), `larp-emit` &
+/// `larp-present` (Pri 14), `larp-land`/`larp-relay` (Pri 13), and Windows
+/// `dwm.exe` / `nvwgf2umx.dll` threads (Pri 13+).
+const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+/// `THREAD_PRIORITY_HIGHEST` (+2 = base priority 15 in `HIGH_PRIORITY_CLASS`).
+const THREAD_PRIORITY_HIGHEST: i32 = 2;
+
+/// Title threads created via [`CreateThread`]: `(tid, offloaded_to_secondary_ccd)`.
+/// `title-main` is spawned by `larp_loader::spawn_main` (calls [`title_thread`],
+/// not `CreateThread`), so it is absent from this table and retains its full
+/// priority and primary-CCD affinity.
+static TITLE_CREATED_TIDS: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+
+fn record_title_created_tid(tid: u32) {
+    if tid == 0 {
+        return;
+    }
+    let mut tids = TITLE_CREATED_TIDS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = tids.iter_mut().find(|(t, _)| *t == tid) {
+        entry.1 = false;
+    } else {
+        tids.push((tid, false));
+    }
+}
+
+/// Looks up whether `tid` was created by title `CreateThread` and whether it
+/// has already been offloaded to the secondary CCD worker partition.
+fn lookup_title_created(tid: u32) -> Option<bool> {
+    if tid == 0 {
+        return None;
+    }
+    let tids = TITLE_CREATED_TIDS.lock().unwrap_or_else(|e| e.into_inner());
+    tids.iter().find(|&&(t, _)| t == tid).map(|&(_, offloaded)| offloaded)
+}
+
+/// Marks `tid` as offloaded to the secondary CCD worker partition; returns
+/// `true` on the first transition so ideal-processor slots and counters advance
+/// once per thread.
+fn mark_title_offloaded(tid: u32) -> bool {
+    let mut tids = TITLE_CREATED_TIDS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = tids.iter_mut().find(|(t, _)| *t == tid)
+        && !entry.1
+    {
+        entry.1 = true;
+        return true;
+    }
+    false
+}
+
+/// Priority & CCD scheduling decision for a title `SetThreadPriority` call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TitleThreadPolicy {
+    /// Effective Win32 thread priority passed to host `SetThreadPriority`.
+    priority: i32,
+    /// Whether to rebind this thread onto the secondary CCD worker partition
+    /// (`secondary_worker_mask`, disjoint from the 2 reserved GPU runtime cores).
+    offload_secondary_ccd: bool,
+}
+
+/// Classifies a title `SetThreadPriority(thread, asked_priority)` call.
+///
+/// Starvation-proof dual-CCD priority hierarchy:
+/// - `title-main` (not created via `CreateThread`): keeps requested priority on CCD0.
+/// - Main Render (+1 = Pri 14), Subrender Workers (boosted to +1 = Pri 14 by
+///   `subrender.rs`), and low-prio title threads (`< +2`): stay on CCD0 unchanged.
+/// - Title-created RAGE Update/Sim & DrawPacket job workers asking `>= +2`:
+///   capped to `THREAD_PRIORITY_BELOW_NORMAL` (-1 = Pri 12) and, on dual-CCD
+///   hosts with a disjoint worker partition (`secondary_worker_mask`, CPUs
+///   `20..31` on 7950X3D), offloaded onto those 6 physical worker cores,
+///   leaving CCD1 cores `16..19` reserved for `larp-emit`/`larp-present`/
+///   `larp-land`/`dwm.exe`/`nvwgf2umx.dll`.
+fn classify_title_priority(
+    is_title_created: bool,
+    asked_priority: i32,
+    has_secondary_worker_domain: bool,
+) -> TitleThreadPolicy {
+    if !is_title_created || asked_priority < THREAD_PRIORITY_HIGHEST {
+        return TitleThreadPolicy {
+            priority: asked_priority,
+            offload_secondary_ccd: false,
+        };
+    }
+    TitleThreadPolicy {
+        priority: THREAD_PRIORITY_BELOW_NORMAL,
+        offload_secondary_ccd: has_secondary_worker_domain,
+    }
+}
+
+/// Resolves the Win32 thread ID for a handle (including `GetCurrentThread()`).
+fn thread_id_of(thread: *mut c_void) -> u32 {
+    if thread as isize == CURRENT_THREAD_PSEUDO {
+        return host!("kernel32.dll", "GetCurrentThreadId": extern "system" fn() -> u32)();
+    }
+    if thread.is_null() {
+        return 0;
+    }
+    host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32)(thread)
+}
+
+/// Rebinds a title-created job worker `thread` onto the secondary CCD worker
+/// partition (`secondary_worker_mask`, excluding the first 2 reserved CCD1
+/// physical cores) with a physical-core-first ideal CPU.
+fn bind_secondary(thread: *mut c_void) -> bool {
+    let Some(mask) = larp_core::topology::secondary_worker_mask() else {
+        return false;
+    };
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    if set(thread, mask) == 0 {
+        BOUND_THREADS[2].fetch_add(1, Relaxed);
+        return false;
+    }
+    if let Some(ideal) = larp_core::topology::next_secondary_worker_ideal_processor() {
+        let set_ideal = host!("kernel32.dll", "SetThreadIdealProcessor": extern "system" fn(*mut c_void, u32) -> u32);
+        let _ = set_ideal(thread, ideal);
+    }
+    BOUND_THREADS[3].fetch_add(1, Relaxed);
+    true
+}
 
 /// Binds `thread` to [`bound_to`]'s processors, if any.
 fn bind(thread: *mut c_void, side: Side) {
@@ -196,12 +319,13 @@ pub fn background_thread() {
 /// The report's line, when threads were bound since the last one.
 #[cfg(feature = "diagnostics")]
 fn report() {
-    static SAID: Mutex<[u64; 4]> = Mutex::new([0; 4]);
+    static SAID: Mutex<[u64; 5]> = Mutex::new([0; 5]);
     let (bg_bound, bg_refused) = larp_core::topology::background_counts();
     let now = [
         BOUND_THREADS[0].load(Relaxed),
         BOUND_THREADS[1].load(Relaxed),
         bg_bound,
+        BOUND_THREADS[3].load(Relaxed),
         BOUND_THREADS[2].load(Relaxed) + bg_refused,
     ];
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
@@ -211,11 +335,12 @@ fn report() {
     *said = now;
     tracing::debug!(
         "thread placement: bound so far: {} title threads, {} frame threads (primary), \
-         {} background workers (secondary CCD); {} binds refused",
+         {} background/runtime threads + {} title job workers (secondary CCD); {} binds refused",
         now[0],
         now[1],
         now[2],
-        now[3]
+        now[3],
+        now[4]
     );
 }
 
@@ -251,13 +376,22 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
+    let mut local_tid = 0u32;
+    let tid_out = if id.is_null() { &mut local_tid } else { id };
     if bound_to().is_none() {
-        return create(attributes, stack, start, parameter, flags, id);
+        let thread = create(attributes, stack, start, parameter, flags, tid_out);
+        if !thread.is_null() {
+            // SAFETY: `tid_out` is either `&mut local_tid` or the title's valid non-null `id` pointer.
+            record_title_created_tid(unsafe { *tid_out });
+        }
+        return thread;
     }
-    let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
+    let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, tid_out);
     if thread.is_null() {
         return thread;
     }
+    // SAFETY: `tid_out` is either `&mut local_tid` or the title's valid non-null `id` pointer.
+    record_title_created_tid(unsafe { *tid_out });
     bind(thread, Side::Title);
     if !resume_created_thread(
         thread,
@@ -271,6 +405,26 @@ pub extern "system" fn CreateThread(
         return std::ptr::null_mut();
     }
     thread
+}
+
+/// Intercepts the title's `SetThreadPriority` so RAGE Update/Sim and
+/// DrawPacket/Culling job workers (`THREAD_PRIORITY_HIGHEST` = `Pr 15`) are
+/// capped to `THREAD_PRIORITY_BELOW_NORMAL` (`-1` = `Pr 12`) — strictly below
+/// Main Render/Subrender (`Pr 14`), `larp-emit`/`larp-present` (`Pr 14`),
+/// `larp-land`/`dwm.exe`/`nvwgf2umx.dll` (`Pr 13`) — and on dual-CCD hosts
+/// offloaded onto `secondary_worker_mask()` (disjoint from CCD1's first 2
+/// reserved GPU/DWM/driver cores).
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
+    let tid = thread_id_of(thread);
+    let created = lookup_title_created(tid);
+    let has_worker_domain = larp_core::topology::is_dual_ccd()
+        && larp_core::topology::secondary_worker_mask().is_some();
+    let policy = classify_title_priority(created.is_some(), priority, has_worker_domain);
+    if policy.offload_secondary_ccd && created == Some(false) && mark_title_offloaded(tid) {
+        let _ = bind_secondary(thread);
+    }
+    set(thread, policy.priority)
 }
 
 /// A title image's mask for a thread: in [`Mode::Fast`] not passed on (the
@@ -396,7 +550,12 @@ pub(crate) fn module() -> HleModule {
             "api-ms-win-core-processtopology-*",
             "api-ms-win-core-processthreads-*",
         ],
-        exports: vec![hle_export!(SetThreadGroupAffinity), hle_export!(SetThreadAffinityMask), hle_export!(CreateThread)],
+        exports: vec![
+            hle_export!(SetThreadGroupAffinity),
+            hle_export!(SetThreadAffinityMask),
+            hle_export!(CreateThread),
+            hle_export!(SetThreadPriority),
+        ],
     }
 }
 
@@ -526,5 +685,67 @@ mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
+    }
+
+    #[test]
+    fn classify_title_priority_caps_rage_workers_to_below_normal_and_offloads_to_worker_partition() {
+        use super::{
+            THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_HIGHEST, TitleThreadPolicy,
+            classify_title_priority,
+        };
+
+        // 1. `title-main` (not created via `CreateThread`) keeps its priority and stays on CCD0.
+        assert_eq!(
+            classify_title_priority(false, THREAD_PRIORITY_HIGHEST, true),
+            TitleThreadPolicy { priority: THREAD_PRIORITY_HIGHEST, offload_secondary_ccd: false }
+        );
+        assert_eq!(
+            classify_title_priority(false, 15, true),
+            TitleThreadPolicy { priority: 15, offload_secondary_ccd: false }
+        );
+
+        // 2. Main Render (+1), Subrender Workers (0), and low-prio title threads (-1/-2) stay on CCD0 unchanged.
+        for asked in [-2, -1, 0, 1] {
+            assert_eq!(
+                classify_title_priority(true, asked, true),
+                TitleThreadPolicy { priority: asked, offload_secondary_ccd: false },
+                "asked={asked}"
+            );
+        }
+
+        // 3. Title-created RAGE job workers (>= +2):
+        //    - Capped strictly to BELOW_NORMAL (-1 = Pri 12).
+        //    - Offloaded onto CCD1's worker partition ONLY when a disjoint worker partition exists.
+        for asked in [THREAD_PRIORITY_HIGHEST, 15] {
+            assert_eq!(
+                classify_title_priority(true, asked, true),
+                TitleThreadPolicy {
+                    priority: THREAD_PRIORITY_BELOW_NORMAL,
+                    offload_secondary_ccd: true,
+                },
+                "dual-ccd asked={asked}"
+            );
+            assert_eq!(
+                classify_title_priority(true, asked, false),
+                TitleThreadPolicy {
+                    priority: THREAD_PRIORITY_BELOW_NORMAL,
+                    offload_secondary_ccd: false,
+                },
+                "single-ccd asked={asked}"
+            );
+        }
+    }
+
+    #[test]
+    fn title_created_tid_tracking_records_and_offloads_once_per_thread() {
+        use super::{lookup_title_created, mark_title_offloaded, record_title_created_tid};
+
+        let tid = 0x7FFF_1234u32;
+        assert_eq!(lookup_title_created(tid), None);
+        record_title_created_tid(tid);
+        assert_eq!(lookup_title_created(tid), Some(false));
+        assert!(mark_title_offloaded(tid), "first offload marks transition");
+        assert_eq!(lookup_title_created(tid), Some(true));
+        assert!(!mark_title_offloaded(tid), "second offload must be a no-op");
     }
 }
