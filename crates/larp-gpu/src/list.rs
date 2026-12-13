@@ -1316,20 +1316,49 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        let mut host: Vec<Barrier> = barriers
-            .iter()
-            .filter_map(|b| host_barrier(list, b))
-            .collect();
+        let mut stack = [UAV_BARRIER; 16];
+        let mut n = 0usize;
+        let mut spilled: Vec<Barrier> = Vec::new();
+        let mut has_buffer = false;
+        for b in barriers {
+            if !has_buffer
+                && b.kind != 1
+                && !b.first.is_null()
+                && crate::resource::buffer_bytes(b.first).is_some()
+            {
+                has_buffer = true;
+            }
+            if let Some(hb) = host_barrier(list, b) {
+                if spilled.is_empty() && n < stack.len() {
+                    stack[n] = hb;
+                    n += 1;
+                } else {
+                    if spilled.is_empty() {
+                        spilled.reserve(n + 2);
+                        spilled.extend_from_slice(&stack[..n]);
+                    }
+                    spilled.push(hb);
+                }
+            }
+        }
         // Buffers have host copies, not resources the barrier can name:
         // a barrier on one waits for every shader write before it.
-        if barriers.iter().any(|b| {
-            b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-        }) {
-            host.push(UAV_BARRIER);
+        if has_buffer {
+            if spilled.is_empty() && n < stack.len() {
+                stack[n] = UAV_BARRIER;
+                n += 1;
+            } else {
+                if spilled.is_empty() {
+                    spilled.reserve(n + 1);
+                    spilled.extend_from_slice(&stack[..n]);
+                }
+                spilled.push(UAV_BARRIER);
+            }
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
-        if !host.is_empty() {
+        let slice = if spilled.is_empty() { &stack[..n] } else { spilled.as_slice() };
+        if !slice.is_empty() {
             list.noted_barrier();
             #[cfg(feature = "diagnostics")]
             crate::barriers::other_barrier(list);
@@ -1339,8 +1368,8 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             // released through this slice.
             let host = unsafe {
                 std::slice::from_raw_parts(
-                    host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
-                    host.len(),
+                    slice.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
+                    slice.len(),
                 )
             };
             // SAFETY: an open list and live resources.

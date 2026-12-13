@@ -22,6 +22,15 @@ use stripes::Stripes;
 #[repr(align(64))]
 struct MadeStripe(Mutex<()>);
 
+/// Fast-path predicate for `mirror_written_placed_buffer`: true when a slot
+/// already holds a matching null descriptor with no `texevents` tracking, so
+/// `null_for`, `keep(None)`, and `texevents` cleanup can be skipped under the
+/// stripe lock.
+#[inline]
+fn can_skip_null_rewrite(opt: bool, prev_made: u64, nk_raw: u8, wanted: u8) -> bool {
+    opt && prev_made == 0 && nk_raw == wanted && wanted != NULL_KIND_OTHER
+}
+
 /// Compact tag for the null descriptor kind currently resident in a title slot
 /// (`0` = non-null or texture-specific null, `1` = null CBV, `2` = null buffer
 /// SRV, `3` = null typed buffer UAV of unsigned channels, `4` = default null
@@ -2333,9 +2342,11 @@ impl HostHeap {
         let idx = index as usize;
         let prev_made = self.made[idx].load(std::sync::atomic::Ordering::Relaxed);
         let nk_raw = self.null_kind[idx].load(std::sync::atomic::Ordering::Relaxed);
-        if prev_made == 0 && nk_raw == wanted && wanted != NULL_KIND_OTHER && opt {
+        if can_skip_null_rewrite(opt, prev_made, nk_raw, wanted) {
             self.note_buffer_precomputed(index, is_buf_stride, stride_val, opt);
-            self.set_shift(index, 0);
+            if self.shift_of(index) != 0 {
+                self.set_shift(index, 0);
+            }
             #[cfg(feature = "diagnostics")]
             self.set_null_why(index, 0);
             return;
@@ -6560,5 +6571,20 @@ mod tests {
                 barrier.wait();
             }
         });
+    }
+
+    #[test]
+    fn can_skip_null_rewrite_requires_opt_zero_made_and_exact_non_other_null_kind() {
+        assert!(can_skip_null_rewrite(true, 0, NULL_KIND_BUF_SRV, NULL_KIND_BUF_SRV));
+        assert!(!can_skip_null_rewrite(false, 0, NULL_KIND_BUF_SRV, NULL_KIND_BUF_SRV));
+        assert!(!can_skip_null_rewrite(true, 1, NULL_KIND_BUF_SRV, NULL_KIND_BUF_SRV));
+        assert!(!can_skip_null_rewrite(
+            true,
+            0,
+            NULL_KIND_BUF_SRV | NULL_KIND_TEXEVENT,
+            NULL_KIND_BUF_SRV,
+        ));
+        assert!(!can_skip_null_rewrite(true, 0, NULL_KIND_OTHER, NULL_KIND_OTHER));
+        assert!(!can_skip_null_rewrite(true, 0, NULL_KIND_BUF_UAV, NULL_KIND_BUF_SRV));
     }
 }

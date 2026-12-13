@@ -1754,6 +1754,9 @@ pub(crate) extern "system" fn create_placed_srv(
     const BUFFER: u32 = 1;
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        if resource[0] == BUFFER && handle == 0 {
+            return;
+        }
         let resource = crate::resource::placed_desc_key(&resource);
         let desc = normalize_placed_desc(false, &desc);
         let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
@@ -1776,7 +1779,7 @@ pub(crate) extern "system" fn create_placed_srv(
             }
             crate::texevents::left(&view);
         }
-        placed_record_normalized(handle, view, false, address);
+        placed_record_normalized(handle, &view, false, address);
     }
 }
 
@@ -1867,7 +1870,8 @@ pub(crate) extern "system" fn create_placed_uav(
         let resource = crate::resource::placed_desc_key(&resource);
         let desc = normalize_placed_desc(true, &desc);
         let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-        placed_record_normalized(handle, View::Placed(true, resource, desc), true, address);
+        let view = View::Placed(true, resource, desc);
+        placed_record_normalized(handle, &view, true, address);
     }
 }
 
@@ -1875,26 +1879,26 @@ pub(crate) extern "system" fn create_placed_uav(
 /// per-frame memory has its host view made now, by the calling thread, and its
 /// record carries the slot, or it reads bytes of the fed heap and its record
 /// carries their place ([`Record::carried`], `stage::carry`).
-fn placed_record_normalized(handle: u64, view: View, unordered: bool, address: u64) {
+fn placed_record_normalized(handle: u64, view: &View, unordered: bool, address: u64) {
     const BUFFER: u32 = 1;
     if handle == 0 {
         return;
     }
-    let View::Placed(_, ref resource, ref desc) = view else {
+    let View::Placed(_, resource, desc) = view else {
         unreachable!("placed_record_normalized called with non-placed view");
     };
     let is_buffer = unordered || resource[0] == BUFFER;
-    let [i, generation] = placed_words_for_normalized(&view, unordered, resource, desc, address);
-    let carried = stage::carry(&view, i, generation);
+    let [i, generation] = placed_words_for_normalized(view, unordered, resource, desc, address);
+    let carried = stage::carry(view, i, generation);
     // Fast path for placed buffer views (and placed texture UAVs, which
     // `View::is_buffer` also defers) written into an initialized shader-visible
-    // heap: writes the record under the slot's stripe lock and updates host
-    // metadata directly without re-reading the record or reconstructing `View`.
+    // heap: writes the record and updates host metadata directly without
+    // re-reading the record or reconstructing `View`.
     if is_buffer
         && let Some((heap, index)) = shader_slot(handle)
         && let Some(Some(host)) = heap.host.get()
     {
-        host.mirror_written_placed_buffer(index, handle, &view, i, generation, carried);
+        host.mirror_written_placed_buffer(index, handle, view, i, generation, carried);
         return;
     }
     write_words(handle, i, generation, Some(carried));

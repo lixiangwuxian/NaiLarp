@@ -3753,10 +3753,17 @@ fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, Buffers> {
 /// ([`buffers_mut`]).
 static OPENED: AtomicU64 = AtomicU64::new(0);
 
+/// Current [`OPENED`] generation for callers caching non-overlapping spans
+/// returned by [`find_span`].
+#[inline]
+pub(crate) fn opened() -> u64 {
+    OPENED.load(Ordering::Acquire)
+}
+
 /// An answer of [`lookup`] a thread keeps: while the table is as it was
-/// (`opened`), every ask `[address, end)` with `from <= address < until` and
-/// `end <= self.end` finds the same buffer, whose copy is `copy`, the fed
-/// heap's.
+/// (`opened`) and any [`bufobj::Object`] remains in its class, every ask
+/// `[address, end)` with `from <= address < until` and `end <= self.end`
+/// finds the same buffer, whose copy is `copy`.
 ///
 /// The answer holds the copy (`copy`, counted on this thread alone): an ask
 /// it answers takes a count of the thread's and writes nothing another
@@ -3770,12 +3777,59 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 /// `from` to `until` the buffers that start at or below the address are the
 /// same ones in the same order, and those passed over before the holder end
 /// at or below `from`, so they hold no ask that begins there.
+/// Copy reference held inside a thread-local [`Kept`] entry:
+/// - `Fed` holds an `Rc<Arc<Shadow>>` for the permanent fed-heap copy (zero
+///   cross-thread atomic refcount churn).
+/// - `Weak` holds a `Weak<Shadow>` for all non-fed buffers so parked worker
+///   threads never pin retired GPU allocations or card-budget charges.
+enum KeptCopy {
+    Fed(std::rc::Rc<Arc<Shadow>>),
+    Weak(std::sync::Weak<Shadow>),
+}
+
+impl KeptCopy {
+    fn from_shadow(shadow: &Arc<Shadow>) -> Self {
+        if shadow.fed {
+            Self::Fed(std::rc::Rc::new(Arc::clone(shadow)))
+        } else {
+            Self::Weak(Arc::downgrade(shadow))
+        }
+    }
+
+    fn found(&self, note: bool) -> Option<Found> {
+        match self {
+            Self::Fed(copy) => Some(Found::Kept(std::rc::Rc::clone(copy))),
+            Self::Weak(weak) => {
+                let s = weak.upgrade()?;
+                if note {
+                    note_small(&s);
+                }
+                Some(Found::Shared(s))
+            }
+        }
+    }
+
+    fn shared(&self, note: bool) -> Option<Arc<Shadow>> {
+        match self {
+            Self::Fed(copy) => Some(Arc::clone(copy)),
+            Self::Weak(weak) => {
+                let s = weak.upgrade()?;
+                if note {
+                    note_small(&s);
+                }
+                Some(s)
+            }
+        }
+    }
+}
+
 struct Kept {
     opened: u64,
     from: u64,
     until: u64,
     end: u64,
-    copy: std::rc::Rc<Arc<Shadow>>,
+    object: Option<Arc<crate::bufobj::Object>>,
+    copy: KeptCopy,
 }
 
 /// A copy [`found`] gives. One a thread's kept answer gives ([`Kept`]) is
@@ -3810,8 +3864,9 @@ impl Found {
     }
 }
 
-/// Answers a thread keeps at a time.
-const KEPT: usize = 4;
+/// Answers a thread keeps at a time (fed, mirrored, owned, and in-class
+/// buffer objects).
+const KEPT: usize = 16;
 
 thread_local! {
     /// The thread's kept answers and the place of the next one.
@@ -3843,23 +3898,49 @@ pub(crate) fn kept_report(frames: f64) {
     );
 }
 
-/// `f` of the copy a kept answer of the calling thread gives for `[address,
-/// end)`, if one does.
-fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> R) -> Option<R> {
+#[inline]
+fn kept_entry_valid(
+    entry_opened: u64,
+    cur_opened: u64,
+    from: u64,
+    until: u64,
+    entry_end: u64,
+    address: u64,
+    end: u64,
+    object: Option<&crate::bufobj::Object>,
+) -> bool {
+    entry_opened == cur_opened
+        && from <= address
+        && address < until
+        && end <= entry_end
+        && object.is_none_or(crate::bufobj::Object::in_class)
+}
+
+/// `f` of the kept answer of the calling thread for `[address, end)`, if one
+/// stands and its copy is still alive.
+fn kept<R>(address: u64, end: u64, f: impl FnOnce(&Kept) -> Option<R>) -> Option<R> {
     let opened = OPENED.load(Ordering::Acquire);
     KEPT_ANSWERS.with_borrow(|(kept, _)| {
-        kept.iter()
-            .find(|k| k.opened == opened && k.from <= address && address < k.until && end <= k.end)
-            .map(|k| f(&k.copy))
+        let entry = kept.iter().find(|k| {
+            kept_entry_valid(k.opened, opened, k.from, k.until, k.end, address, end, k.object.as_deref())
+        })?;
+        f(entry)
     })
 }
 
 /// The calling thread keeps `answer`, and lets go the answers the table's
-/// change has ended, with their copies; with none ended and no place free,
-/// in the place of the oldest.
+/// change (or a buffer object leaving its class) has ended, with their copies;
+/// with none ended and no place free, in the place of the oldest.
 fn keep(answer: Kept) {
     KEPT_ANSWERS.with_borrow_mut(|(kept, next)| {
-        kept.retain(|k| k.opened == answer.opened);
+        kept.retain(|k| k.opened == answer.opened && k.object.as_ref().is_none_or(|o| o.in_class()));
+        if let Some(existing) = kept
+            .iter_mut()
+            .find(|k| k.from == answer.from && k.until == answer.until && k.end == answer.end)
+        {
+            *existing = answer;
+            return;
+        }
         if kept.len() < KEPT {
             kept.push(answer);
         } else {
@@ -4479,6 +4560,48 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
     found(address, len).map(Found::shared)
 }
 
+/// Answer of [`find_span`]: the host copy plus, when backed by a `BUFFERS`
+/// entry, its non-overlapping validity span `(opened, from, until, end, object)`
+/// so per-list caches (`draw::Memo`) can reuse it across distinct offsets
+/// without hitting `BUFFERS` or cloning `Arc<Shadow>`.
+pub(crate) struct SpanHit {
+    pub(crate) shadow: Arc<Shadow>,
+    pub(crate) span: Option<(u64, u64, u64, u64, Option<Arc<crate::bufobj::Object>>)>,
+}
+
+/// [`find`], also returning the non-overlapping validity span when available.
+#[track_caller]
+pub(crate) fn find_span(address: u64, len: u64) -> Option<SpanHit> {
+    let end = address.checked_add(len.max(1))?;
+    if crate::pieces::holds(address, len) {
+        return crate::pieces::answer(address).map(|shadow| SpanHit { shadow, span: None });
+    }
+    #[cfg(feature = "diagnostics")]
+    if crate::pager::in_arena(address as usize, 1) {
+        crate::pieces::arena_asked(address, std::panic::Location::caller());
+    }
+    if let Some(hit) = kept(address, end, |k| {
+        let shadow = k.copy.shared(k.object.is_none())?;
+        Some(SpanHit {
+            shadow,
+            span: Some((k.opened, k.from, k.until, k.end, k.object.clone())),
+        })
+    }) {
+        #[cfg(feature = "diagnostics")]
+        KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
+        return Some(hit);
+    }
+    let opened = OPENED.load(Ordering::Acquire);
+    KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
+        if kept.iter().any(|k| k.opened != opened || k.object.as_ref().is_some_and(|o| !o.in_class())) {
+            kept.retain(|k| k.opened == opened && k.object.as_ref().is_none_or(|o| o.in_class()));
+        }
+    });
+    let shadow = lookup(address, len, end)?;
+    let span = kept(address, end, |k| Some((k.opened, k.from, k.until, k.end, k.object.clone())));
+    Some(SpanHit { shadow, span })
+}
+
 /// [`find`], with the copy as the calling thread has it ([`Found`]): for an
 /// ask that uses the copy and lets it go.
 #[track_caller]
@@ -4494,19 +4617,20 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     if crate::pager::in_arena(address as usize, 1) {
         crate::pieces::arena_asked(address, std::panic::Location::caller());
     }
-    // The fed heap, asked about by the thread before, the table as it was
-    // then: the same copy, with no lock taken.
-    if let Some(copy) = kept(address, end, std::rc::Rc::clone) {
+    // A title buffer asked about by the thread before, the table as it was
+    // then (and any buffer object still in its class): the same copy, with no
+    // lock taken.
+    if let Some(found) = kept(address, end, |k| k.copy.found(k.object.is_none())) {
         #[cfg(feature = "diagnostics")]
         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
-        return Some(Found::Kept(copy));
+        return Some(found);
     }
-    // Not answered: the answers the table's change has ended go, with
-    // their copies, whatever this ask finds.
+    // Not answered: the answers the table's change (or a buffer object leaving
+    // its class) has ended go, with their copies, whatever this ask finds.
     let opened = OPENED.load(Ordering::Acquire);
     KEPT_ANSWERS.with_borrow_mut(|(kept, _)| {
-        if kept.iter().any(|k| k.opened != opened) {
-            kept.retain(|k| k.opened == opened);
+        if kept.iter().any(|k| k.opened != opened || k.object.as_ref().is_some_and(|o| !o.in_class())) {
+            kept.retain(|k| k.opened == opened && k.object.as_ref().is_none_or(|o| o.in_class()));
         }
     });
     lookup(address, len, end).map(Found::Shared)
@@ -4660,7 +4784,7 @@ pub(crate) fn view_extent(base: u64, width: u64, read_end: u64) -> u64 {
     }
     let Some(end) = base.checked_add(width) else { return width };
     // (A kept answer: a registered buffer holds it.)
-    if kept(base, end, |_| ()).is_some() {
+    if kept(base, end, |_| Some(())).is_some() {
         return width;
     }
     let map = buffers();
@@ -4926,27 +5050,39 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
             };
             let entry = &map[&key];
             if let Some(shadow) = &entry.shadow {
-                // The fed heap, which is no buffer object's: its copy stands
-                // until the table is opened, and the thread keeps the answer
-                // (under the read lock: the count is the table's as read).
-                if entry.object.is_none() && shadow.fed {
-                    #[cfg(feature = "diagnostics")]
-                    KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
-                    keep(Kept {
-                        opened: OPENED.load(Ordering::Acquire),
-                        from,
-                        until,
-                        end: entry.end,
-                        copy: std::rc::Rc::new(shadow.clone()),
-                    });
-                }
                 match &entry.object {
-                    // A buffer object in its class: its copy as made.
-                    Some(object) if object.in_class() => return Some(shadow.clone()),
+                    // A buffer object in its class: its copy stands while
+                    // `OPENED` is unchanged and `object.in_class()` stays true.
+                    Some(object) if object.in_class() => {
+                        #[cfg(feature = "diagnostics")]
+                        KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
+                        keep(Kept {
+                            opened: OPENED.load(Ordering::Acquire),
+                            from,
+                            until,
+                            end: entry.end,
+                            object: Some(object.clone()),
+                            copy: KeptCopy::from_shadow(shadow),
+                        });
+                        return Some(shadow.clone());
+                    }
                     // One that left its class: once its uploaded copy is
                     // replaced (below), the mirrored copy.
                     Some(_) if shadow.uploaded.is_some() => {}
+                    // Non-object buffer (fed, mirrored, owned) or an object
+                    // that already left its class and holds a mirrored copy:
+                    // stands until the table is opened.
                     _ => {
+                        #[cfg(feature = "diagnostics")]
+                        KEPT_ASKS[1].fetch_add(1, Ordering::Relaxed);
+                        keep(Kept {
+                            opened: OPENED.load(Ordering::Acquire),
+                            from,
+                            until,
+                            end: entry.end,
+                            object: None,
+                            copy: KeptCopy::from_shadow(shadow),
+                        });
                         note_small(shadow);
                         return Some(shadow.clone());
                     }
@@ -6406,5 +6542,37 @@ mod carded_tests {
         hb.join().unwrap();
         assert_eq!(*log.lock().unwrap(), vec![0, 1]);
         assert_eq!(done.load(Ordering::Acquire), 2);
+    }
+
+    #[test]
+    fn kept_answers_range_matching_and_invalidation_on_opened_and_bufobj_leave() {
+        use std::sync::atomic::Ordering;
+
+        use super::{OPENED, kept_entry_valid, opened};
+        use crate::bufobj::{Heap, Leave, Object};
+
+        let gen0 = opened();
+        // Non-object buffer spanning [0x1000, 0x3000) with next buffer starting at 0x2000.
+        assert!(kept_entry_valid(gen0, gen0, 0x1000, 0x2000, 0x3000, 0x1000, 0x1040, None));
+        assert!(kept_entry_valid(gen0, gen0, 0x1000, 0x2000, 0x3000, 0x1F00, 0x3000, None));
+        // Outside [from, until) or past entry_end must miss.
+        assert!(!kept_entry_valid(gen0, gen0, 0x1000, 0x2000, 0x3000, 0x0FF0, 0x1040, None));
+        assert!(!kept_entry_valid(gen0, gen0, 0x1000, 0x2000, 0x3000, 0x2000, 0x2040, None));
+        assert!(!kept_entry_valid(gen0, gen0, 0x1000, 0x2000, 0x3000, 0x1F00, 0x3001, None));
+
+        // Any `buffers_mut()` / `forget` / unmap / remap increments `OPENED`, invalidating the entry.
+        let gen1 = OPENED.fetch_add(1, Ordering::Release) + 1;
+        assert_ne!(gen0, gen1);
+        assert!(!kept_entry_valid(gen0, gen1, 0x1000, 0x2000, 0x3000, 0x1000, 0x1040, None));
+
+        // Buffer object cached while `in_class()` hits across offsets, and immediately
+        // invalidates when `object.leave(...)` is called (even without `OPENED` moving).
+        let obj = Object::new(0x4000, 0x1000, 0, 0, Heap::WcHeap, false, false);
+        assert!(obj.in_class());
+        assert!(kept_entry_valid(gen1, gen1, 0x4000, 0x5000, 0x5000, 0x4000, 0x4100, Some(&obj)));
+        assert!(kept_entry_valid(gen1, gen1, 0x4000, 0x5000, 0x5000, 0x4F00, 0x5000, Some(&obj)));
+        obj.leave(Leave::ShaderWrites);
+        assert!(!obj.in_class());
+        assert!(!kept_entry_valid(gen1, gen1, 0x4000, 0x5000, 0x5000, 0x4000, 0x4100, Some(&obj)));
     }
 }
