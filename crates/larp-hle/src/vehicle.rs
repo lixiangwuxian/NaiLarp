@@ -65,11 +65,25 @@ const ENTITY_TYPE_VEHICLE: u8 = 2;
 const ENTITY_TYPE_PED: u8 = 3;
 const INVALID_HANDLE_IDX: u32 = 0x0001_ffff;
 /// The vehicle's model info (`[veh + 0x20]`): `(u8 [+0x99] & 7) == 5` is a
-/// vehicle's; `u32 [+0x1dc]` its type (1 plane, 5 helicopter, 6 blimp).
+/// vehicle's; `u64 [+0x60]` its 64-bit model key (`MurmurHash3_x64_128`, seed 0,
+/// low 64 bits; verified at `0x140083493`, `0x140512e2e`, `0x140c5166f`);
+/// `u32 [+0x1dc]` its type (1 plane, 5 helicopter, 6 blimp).
 const MODEL_TYPE_MASK: u8 = 0x07;
 const MODEL_TYPE_VEHICLE: u8 = 5;
+const MODEL_KEY_OFF: u64 = 0x60;
+/// `MurmurHash3_x64_128(seed = 0)` low 64 bits of `"wheelchair"`.
+const MODEL_KEY_WHEELCHAIR: u64 = 0x7f65_8022_2551_992e;
 const VEH_MODEL_TYPE_OFF: u64 = 0x1dc;
 const VEH_TYPE_AIRCRAFT_MASK: u32 = 0x62;
+/// The vehicles' ECS component table (`0x144db6340`): stride (`u32`), map (`*u16`), pools.
+const VEH_COMP_STRIDE: usize = 0x0abb_dfe4;
+const VEH_COMP_MAP: usize = 0x0abb_dff0;
+const VEH_COMP_POOLS: usize = 0x0abb_e000;
+const VEH_COMP_TAGS: usize = 0x0d;
+const VEH_TAG_BITSET_OFF: u64 = 0x680;
+/// Vehicle metadata tag registry (`0x1401a2a90`) and `joaat("wheelchair")` (`0x144efb349`).
+const VEH_TAG_REGISTRY: usize = 0x0856_6280;
+const TAG_WHEELCHAIR_HASH: u32 = 0xb9c8_d333;
 /// The peds' component table: stride (u32), map (*u16), pools.
 const PED_COMP_STRIDE: usize = 0x0abb_eecc;
 const PED_COMP_MAP: usize = 0x0abb_eed8;
@@ -178,6 +192,9 @@ pub enum Seat {
     Driver,
     AircraftPilot,
     Passenger,
+    /// Seated in a wheelchair, which uses on-foot `LT / RT` aiming and shooting
+    /// rather than vehicle `LB / RB` (`0x140b26196`, `0x14204503c`).
+    Wheelchair,
 }
 
 fn ptr_ok(at: u64) -> bool {
@@ -413,17 +430,9 @@ pub fn seat() -> Seat {
                     }
                     Some(veh) => {
                         vehicle_handle = ((veh + 0x9c) as *const u32).read_unaligned();
-                        if is_driver_of(base, veh, player) {
-                            reason = "driver";
-                            if is_aircraft(veh) {
-                                Seat::AircraftPilot
-                            } else {
-                                Seat::Driver
-                            }
-                        } else {
-                            reason = "not_driver_or_seat_component_unavailable";
-                            Seat::Passenger
-                        }
+                        let (r, s) = classify_vehicle_seat(base, veh, player);
+                        reason = r;
+                        s
                     }
                 }
             }
@@ -680,21 +689,139 @@ unsafe fn is_driver_of(base: usize, veh: u64, player: u64) -> bool {
 
 /// # Safety
 /// `veh` may be any value.
-unsafe fn is_aircraft(veh: u64) -> bool {
+unsafe fn vehicle_model_info(veh: u64) -> Option<u64> {
     let veh = veh & !0x0f;
     if !ptr_ok(veh) {
-        return false;
+        return None;
     }
     // SAFETY: the vehicle's model info, pointer-checked.
     unsafe {
         let model_info = ((veh + 0x20) as *const u64).read_unaligned();
-        if !ptr_ok(model_info)
-            || ((model_info + 0x99) as *const u8).read() & MODEL_TYPE_MASK != MODEL_TYPE_VEHICLE
-        {
+        (ptr_ok(model_info)
+            && ((model_info + 0x99) as *const u8).read() & MODEL_TYPE_MASK == MODEL_TYPE_VEHICLE)
+            .then_some(model_info)
+    }
+}
+
+/// # Safety
+/// `veh` may be any value.
+unsafe fn is_aircraft(veh: u64) -> bool {
+    // SAFETY: `vehicle_model_info` validates both pointers and `MODEL_TYPE_VEHICLE`.
+    let Some(model_info) = (unsafe { vehicle_model_info(veh) }) else {
+        return false;
+    };
+    // SAFETY: `model_info` is a validated `CVehicleModelInfo`.
+    let veh_type = unsafe { ((model_info + VEH_MODEL_TYPE_OFF) as *const u32).read_unaligned() };
+    veh_type <= 6 && (VEH_TYPE_AIRCRAFT_MASK >> veh_type) & 1 != 0
+}
+
+/// Returns `true` when `veh`'s `CBaseModelInfo` 64-bit model key (`+0x60`) matches
+/// `"wheelchair"` (`0x7f65_8022_2551_992e`).
+///
+/// # Safety
+/// `veh` may be any value.
+unsafe fn is_wheelchair_model(veh: u64) -> bool {
+    // SAFETY: `vehicle_model_info` validates both pointers and `MODEL_TYPE_VEHICLE`.
+    let Some(model_info) = (unsafe { vehicle_model_info(veh) }) else {
+        return false;
+    };
+    // SAFETY: `model_info` is a validated `CVehicleModelInfo`; `+0x60` holds the
+    // 64-bit `MurmurHash3_x64_128` (low 64) model key (`0x140083493`, `0x140512e2e`, `0x140c5166f`).
+    unsafe { ((model_info + MODEL_KEY_OFF) as *const u64).read_unaligned() == MODEL_KEY_WHEELCHAIR }
+}
+
+/// Mirrors build 1.0.2.1's `IsVehicleWheelchair` (`0x144efb330`): checks vehicle
+/// ECS component `0x0d` (`0x144db6340`) tag bitset (`+0x680`) for `joaat("wheelchair")`
+/// (`0xb9c8_d333`, resolved through `VEH_TAG_REGISTRY` at `0x1401a2a90`).
+///
+/// # Safety
+/// `base` is the 1.0.2.1 image (or a test arena covering `VEH_TAG_REGISTRY` and `VEH_COMP_*`);
+/// `veh` may be any value.
+unsafe fn veh_has_wheelchair_tag(base: usize, veh: u64) -> bool {
+    let veh = veh & !0x0f;
+    if !ptr_ok(veh) {
+        return false;
+    }
+    // SAFETY: `veh` is pointer-checked; `.data` globals and every chased pointer are validated.
+    unsafe {
+        let veh_handle = ((veh + 0x9c) as *const u32).read_unaligned();
+        if (veh_handle & 0x003e_0000) != 0x0004_0000 {
             return false;
         }
-        let veh_type = ((model_info + VEH_MODEL_TYPE_OFF) as *const u32).read_unaligned();
-        veh_type <= 6 && (VEH_TYPE_AIRCRAFT_MASK >> veh_type) & 1 != 0
+        let stride = ((base + VEH_COMP_STRIDE) as *const u32).read_unaligned() as usize;
+        let map = ((base + VEH_COMP_MAP) as *const u64).read_unaligned();
+        let pools = ((base + VEH_COMP_POOLS) as *const u64).read_unaligned();
+        let Some((comp, elem_size)) = ecs_slot_ptr_with_size(
+            (veh_handle & INVALID_HANDLE_IDX) as usize,
+            stride,
+            map,
+            pools,
+            VEH_COMP_TAGS,
+        ) else {
+            return false;
+        };
+        let mgr = ((base + VEH_TAG_REGISTRY) as *const u64).read_unaligned();
+        if !ptr_ok(mgr) {
+            return false;
+        }
+        let arr_obj = ((mgr + 0x10) as *const u64).read_unaligned();
+        let max_bits = ((mgr + 0x3c) as *const i32).read_unaligned();
+        if !ptr_ok(arr_obj) || max_bits <= 0 {
+            return false;
+        }
+        let count = ((arr_obj + 0x14) as *const u32).read_unaligned() as usize;
+        let hashes_ptr = ((arr_obj + 0x18) as *const u64).read_unaligned();
+        if !(1..=4096).contains(&count) || !ptr_ok(hashes_ptr) {
+            return false;
+        }
+        let mut bit_idx = None;
+        for i in 0..count {
+            let hash = ((hashes_ptr + (i * 4) as u64) as *const u32).read_unaligned();
+            if hash == TAG_WHEELCHAIR_HASH {
+                if (i as i32) < max_bits {
+                    bit_idx = Some(i as u32);
+                }
+                break;
+            }
+        }
+        let Some(bit) = bit_idx else {
+            return false;
+        };
+        let word_off = VEH_TAG_BITSET_OFF + u64::from(bit >> 5) * 4;
+        if word_off + 4 > elem_size {
+            return false;
+        }
+        let word = ((comp + word_off) as *const u32).read_unaligned();
+        (word >> (bit & 31)) & 1 != 0
+    }
+}
+
+/// Returns `true` when `veh` is a wheelchair (either by 64-bit model key or by the
+/// engine's `"wheelchair"` vehicle metadata tag).
+///
+/// # Safety
+/// `base` is the 1.0.2.1 image (or synthetic arena); `veh` may be any value.
+unsafe fn is_wheelchair(base: usize, veh: u64) -> bool {
+    // SAFETY: both helpers validate all pointers before dereference.
+    unsafe { is_wheelchair_model(veh) || veh_has_wheelchair_tag(base, veh) }
+}
+
+/// # Safety
+/// `base` is the 1.0.2.1 image (or synthetic arena); `veh` and `player` are checked pointers.
+unsafe fn classify_vehicle_seat(base: usize, veh: u64, player: u64) -> (&'static str, Seat) {
+    // SAFETY: `base`, `veh`, and `player` are validated by the caller and helpers.
+    unsafe {
+        if is_wheelchair(base, veh) {
+            ("wheelchair", Seat::Wheelchair)
+        } else if is_driver_of(base, veh, player) {
+            if is_aircraft(veh) {
+                ("aircraft_pilot", Seat::AircraftPilot)
+            } else {
+                ("driver", Seat::Driver)
+            }
+        } else {
+            ("not_driver_or_seat_component_unavailable", Seat::Passenger)
+        }
     }
 }
 
@@ -894,6 +1021,219 @@ mod tests {
             assert_eq!(equipped_weapon_hash_in(base), Some(WEAPON_UNARMED_HASH));
             write_u32(&mut comp_pool, PED_WEAPON_HASH_OFF as usize, 0xd5dc_4865);
             assert_eq!(equipped_weapon_hash_in(base), Some(0xd5dc_4865));
+        }
+    }
+
+    fn test_murmur3_x64_128_lo64(name: &str) -> u64 {
+        fn fmix64(mut k: u64) -> u64 {
+            k ^= k >> 33;
+            k = k.wrapping_mul(0xff51_afd7_ed55_8ccd);
+            k ^= k >> 33;
+            k = k.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+            k ^= k >> 33;
+            k
+        }
+        let s = name.to_ascii_lowercase();
+        let data = s.as_bytes();
+        let len = data.len();
+        let nblocks = len / 16;
+        let (mut h1, mut h2) = (0u64, 0u64);
+        const C1: u64 = 0x87c3_7b91_1142_53d5;
+        const C2: u64 = 0x4cf5_ad43_2745_937f;
+        for i in 0..nblocks {
+            let mut k1 = u64::from_le_bytes(data[i * 16..i * 16 + 8].try_into().unwrap());
+            let mut k2 = u64::from_le_bytes(data[i * 16 + 8..i * 16 + 16].try_into().unwrap());
+            k1 = k1.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
+            h1 ^= k1;
+            h1 = h1
+                .rotate_left(27)
+                .wrapping_add(h2)
+                .wrapping_mul(5)
+                .wrapping_add(0x52dc_e729);
+            k2 = k2.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
+            h2 ^= k2;
+            h2 = h2
+                .rotate_left(31)
+                .wrapping_add(h1)
+                .wrapping_mul(5)
+                .wrapping_add(0x3849_5ab5);
+        }
+        let tail = &data[nblocks * 16..];
+        let (mut k1, mut k2) = (0u64, 0u64);
+        let rem = len & 15;
+        for j in (8..rem).rev() {
+            k2 ^= u64::from(tail[j]) << ((j - 8) * 8);
+        }
+        if rem >= 9 {
+            k2 = k2.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
+            h2 ^= k2;
+        }
+        for j in (0..rem.min(8)).rev() {
+            k1 ^= u64::from(tail[j]) << (j * 8);
+        }
+        if rem >= 1 {
+            k1 = k1.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
+            h1 ^= k1;
+        }
+        h1 ^= len as u64;
+        h2 ^= len as u64;
+        h1 = h1.wrapping_add(h2);
+        h2 = h2.wrapping_add(h1);
+        h1 = fmix64(h1);
+        h2 = fmix64(h2);
+        h1.wrapping_add(h2)
+    }
+
+    fn test_joaat(name: &str) -> u32 {
+        let mut h = 0u32;
+        for b in name.to_ascii_lowercase().bytes() {
+            h = h.wrapping_add(u32::from(b));
+            h = h.wrapping_add(h << 10);
+            h ^= h >> 6;
+        }
+        h = h.wrapping_add(h << 3);
+        h ^= h >> 11;
+        h.wrapping_add(h << 15)
+    }
+
+    #[test]
+    fn wheelchair_model_key_and_tag_hash_match_reference_algorithms() {
+        assert_eq!(test_murmur3_x64_128_lo64("player_story000_00"), 0x6b13_b6b4_3f95_9856);
+        assert_eq!(test_murmur3_x64_128_lo64("forklift"), 0x1e24_e10b_aa8f_013a);
+        assert_eq!(test_murmur3_x64_128_lo64("mobilityscooter"), 0x3cbd_42c5_0f14_6e14);
+        assert_eq!(test_murmur3_x64_128_lo64("wheelchair"), MODEL_KEY_WHEELCHAIR);
+        assert_eq!(test_joaat("wheelchair"), TAG_WHEELCHAIR_HASH);
+    }
+
+    #[test]
+    fn wheelchair_model_and_tag_classify_as_wheelchair_while_normal_cars_stay_driver() {
+        #[repr(align(16))]
+        struct AlignedEntity([u8; 0x100]);
+
+        let arena_len = GLOBAL_COMP_REGISTRY + 3 * GLOBAL_COMP_REG_STRIDE + 0x100;
+        let mut arena = vec![0u8; arena_len];
+
+        // Synthetic local player ped in ped pool index 1.
+        let mut ped_storage = vec![0u8; 0x200];
+        ped_storage[0x100 + 0x30] = ENTITY_TYPE_PED;
+        let player_ptr = ped_storage.as_ptr() as u64 + 0x100;
+        let ped_ref = 0x0002_0001u32; // idx=1, gen=0x00020000
+        let mut ped_flags = vec![0u32; 4];
+        ped_flags[1] = 0x0002_0001; // occ_mask=1, gen bits match ped_ref & 0xfffe_0000
+        let mut ped_pool = vec![0u8; 0x40];
+        write_u64(&mut ped_pool, 0x00, ped_storage.as_ptr() as u64);
+        write_u32(&mut ped_pool, 0x08, 0x100);
+        write_u64(&mut ped_pool, 0x28, ped_flags.as_ptr() as u64);
+        write_u32(&mut ped_pool, 0x30, 0x1);
+        write_u64(&mut arena, PED_POOL, ped_pool.as_ptr() as u64);
+
+        // Synthetic vehicle + model info.
+        let mut vehicle = AlignedEntity([0; 0x100]);
+        vehicle.0[0x30] = ENTITY_TYPE_VEHICLE;
+        let veh_idx = 2usize;
+        let veh_handle = 0x0004_0000 | veh_idx as u32;
+        write_u32(&mut vehicle.0, 0x9c, veh_handle);
+
+        let mut model = vec![0u8; 0x200];
+        model[0x99] = MODEL_TYPE_VEHICLE;
+        let banshee_key = test_murmur3_x64_128_lo64("banshee");
+        write_u64(&mut model, MODEL_KEY_OFF as usize, banshee_key);
+        write_u32(&mut model, VEH_MODEL_TYPE_OFF as usize, 0);
+        write_u64(&mut vehicle.0, 0x20, model.as_ptr() as u64);
+
+        // Vehicle seat component (slot 1 in GLOBAL_COMP_REGISTRY[type_idx=2]) with driver=player.
+        let seat_stride = 4usize;
+        let seat_slot = 1usize;
+        let mut seat_map = vec![0xffffu16; (veh_idx + 1) * seat_stride];
+        seat_map[veh_idx * seat_stride + seat_slot] = 0;
+        let mut seat_comp = vec![0u8; 0x100];
+        seat_comp[0x40] = 0; // driver_seat = 0
+        write_u32(&mut seat_comp, 0x40 + 0x44, ped_ref);
+        let mut seat_pools = vec![0u64; seat_stride * 2];
+        seat_pools[seat_slot * 2] = seat_comp.as_ptr() as u64;
+        seat_pools[seat_slot * 2 + 1] = seat_comp.len() as u64;
+        let reg_off = GLOBAL_COMP_REGISTRY + 2 * GLOBAL_COMP_REG_STRIDE;
+        write_u32(&mut arena, reg_off + 0x14, seat_stride as u32);
+        arena[reg_off + VEH_SEAT_COMP_SLOT_OFF] = seat_slot as u8;
+        write_u64(&mut arena, reg_off + 0x20, seat_map.as_ptr() as u64);
+        write_u64(&mut arena, reg_off + 0x30, seat_pools.as_ptr() as u64);
+
+        // Vehicle tag component (0x0d) + tag registry with wheelchair tag at bit 37.
+        let tag_stride = VEH_COMP_TAGS + 2;
+        let mut tag_map = vec![0xffffu16; (veh_idx + 1) * tag_stride];
+        tag_map[veh_idx * tag_stride + VEH_COMP_TAGS] = 0;
+        let mut tag_comp = vec![0u8; 0x700];
+        let mut tag_pools = vec![0u64; tag_stride * 2];
+        tag_pools[VEH_COMP_TAGS * 2] = tag_comp.as_ptr() as u64;
+        tag_pools[VEH_COMP_TAGS * 2 + 1] = tag_comp.len() as u64;
+        write_u32(&mut arena, VEH_COMP_STRIDE, tag_stride as u32);
+        write_u64(&mut arena, VEH_COMP_MAP, tag_map.as_ptr() as u64);
+        write_u64(&mut arena, VEH_COMP_POOLS, tag_pools.as_ptr() as u64);
+
+        let mut tag_hashes = vec![0u32; 40];
+        let wheelchair_bit = 37usize;
+        tag_hashes[wheelchair_bit] = TAG_WHEELCHAIR_HASH;
+        let mut tag_arr_obj = vec![0u8; 0x30];
+        write_u32(&mut tag_arr_obj, 0x14, tag_hashes.len() as u32);
+        write_u64(&mut tag_arr_obj, 0x18, tag_hashes.as_ptr() as u64);
+        let mut tag_mgr = vec![0u8; 0x48];
+        write_u64(&mut tag_mgr, 0x10, tag_arr_obj.as_ptr() as u64);
+        write_u32(&mut tag_mgr, 0x3c, 64);
+        write_u64(&mut arena, VEH_TAG_REGISTRY, tag_mgr.as_ptr() as u64);
+
+        let base = arena.as_ptr() as usize;
+        let veh_ptr = vehicle.0.as_ptr() as u64;
+
+        // SAFETY: all synthetic structures cover every offset read by the helpers.
+        unsafe {
+            // 1. Normal car in driver seat -> Seat::Driver.
+            assert!(!is_wheelchair_model(veh_ptr));
+            assert!(!veh_has_wheelchair_tag(base, veh_ptr));
+            assert_eq!(classify_vehicle_seat(base, veh_ptr, player_ptr), ("driver", Seat::Driver));
+
+            // 2. Wheelchair by 64-bit model key (including tagged low pointer bits) -> Seat::Wheelchair.
+            write_u64(&mut model, MODEL_KEY_OFF as usize, MODEL_KEY_WHEELCHAIR);
+            assert!(is_wheelchair_model(veh_ptr | 0x3));
+            assert_eq!(
+                classify_vehicle_seat(base, veh_ptr, player_ptr),
+                ("wheelchair", Seat::Wheelchair)
+            );
+
+            // Non-vehicle model type must not match model key check.
+            model[0x99] = 1;
+            assert!(!is_wheelchair_model(veh_ptr));
+            model[0x99] = MODEL_TYPE_VEHICLE;
+
+            // 3. Different model key with engine "wheelchair" tag bit set -> Seat::Wheelchair.
+            write_u64(&mut model, MODEL_KEY_OFF as usize, banshee_key);
+            let word_off = VEH_TAG_BITSET_OFF as usize + (wheelchair_bit >> 5) * 4;
+            write_u32(&mut tag_comp, word_off, 1u32 << (wheelchair_bit & 31));
+            assert!(!is_wheelchair_model(veh_ptr));
+            assert!(veh_has_wheelchair_tag(base, veh_ptr));
+            assert_eq!(
+                classify_vehicle_seat(base, veh_ptr, player_ptr),
+                ("wheelchair", Seat::Wheelchair)
+            );
+
+            // Clearing tag bit restores normal Seat::Driver.
+            write_u32(&mut tag_comp, word_off, 0);
+            assert!(!veh_has_wheelchair_tag(base, veh_ptr));
+            assert_eq!(classify_vehicle_seat(base, veh_ptr, player_ptr), ("driver", Seat::Driver));
+
+            // 4. Helicopter in driver seat -> Seat::AircraftPilot.
+            write_u32(&mut model, VEH_MODEL_TYPE_OFF as usize, 5);
+            assert_eq!(
+                classify_vehicle_seat(base, veh_ptr, player_ptr),
+                ("aircraft_pilot", Seat::AircraftPilot)
+            );
+
+            // 5. Non-driver in normal vehicle -> Seat::Passenger.
+            write_u32(&mut model, VEH_MODEL_TYPE_OFF as usize, 0);
+            write_u32(&mut seat_comp, 0x40 + 0x44, INVALID_HANDLE_IDX);
+            assert_eq!(
+                classify_vehicle_seat(base, veh_ptr, player_ptr),
+                ("not_driver_or_seat_component_unavailable", Seat::Passenger)
+            );
         }
     }
 }
