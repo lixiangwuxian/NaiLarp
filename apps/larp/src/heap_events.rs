@@ -125,6 +125,8 @@ fn unpack_mark(raw: u64) -> (u32, u32) {
 /// lifetime of the same page.
 struct Pool {
     base: usize,
+    /// Exclusive upper bound (`base + pool_size`) of the title's `TRANSIENT_POOL`.
+    end: usize,
     page: usize,
     /// `Some(page.trailing_zeros())` when `page` is a power of two (the common
     /// 64 KiB pool), replacing two 64-bit integer divisions in [`Pool::mark`]
@@ -134,10 +136,23 @@ struct Pool {
 }
 
 impl Pool {
+    #[cfg(test)]
     fn new(base: usize, page: usize, count: usize) -> Self {
+        Self::with_size(base, page.saturating_mul(count), page, count)
+    }
+
+    fn with_size(base: usize, pool_size: usize, page: usize, count: usize) -> Self {
         let marks = (0..count).map(|_| AtomicU64::new(pack_mark(0, MARK_UNSET))).collect();
         let page_shift = page.is_power_of_two().then(|| page.trailing_zeros());
-        Self { base, page, page_shift, marks }
+        let size = if pool_size != 0 { pool_size } else { page.saturating_mul(count) };
+        let end = base.saturating_add(size);
+        Self { base, end, page, page_shift, marks }
+    }
+
+    /// Exact `[pool_lo, pool_hi)` byte bounds of `TRANSIENT_POOL`.
+    #[inline]
+    fn bounds(&self) -> (usize, usize) {
+        (self.base, self.end)
     }
 
     /// The packed `(generation, offset)` word of the page at `memory`, if it is
@@ -759,6 +774,120 @@ mod tests {
     }
 
     #[test]
+    fn enqueue_transient_batch_defers_only_in_pool_spans_in_one_call_and_lowers_retired_marks() {
+        use super::{
+            Event, collect_retire_left_page, collect_retire_page, flush_enqueue_transient_spans,
+            release_page_span,
+        };
+
+        let pool = test_pool(0x400_0000, 0x1_0000, 6);
+        let (pool_lo, pool_hi) = pool.bounds();
+        assert_eq!((pool_lo, pool_hi), (0x400_0000, 0x406_0000));
+
+        // Simulate a single `enqueueing_lists` combining:
+        // 1. kept_at_enqueue kick on page 0: [0x400_8000, 0x401_0000)
+        // 2. Pass 1 release on adjacent page 1: [0x401_0000, 0x402_0000)
+        // 3. Pass 2 retire on page 3 (whole) and page 4 (held.left up to +0x4000)
+        // 4. An out-of-pool span [0x900_0000, 0x901_0000) that must stay immediate.
+        let (gen4, _) = pool.swap_offset(0x404_0000, 0x4000).unwrap();
+        let mut raw_spans = Vec::new();
+        let mut immediate_spans = Vec::new();
+        let mut retire_marks = Vec::new();
+
+        raw_spans.push((0x400_8000, 0x401_0000)); // kept_at_enqueue kick
+        if let Some(span) = release_page_span(Some(&pool), 0x401_0000, 0x1_0000) {
+            raw_spans.push(span);
+        }
+        collect_retire_page(Some(&pool), 0x403_0000, 0x1_0000, &mut raw_spans, &mut retire_marks);
+        collect_retire_left_page(Some(&pool), 0x404_0000, 0x404_4000, gen4, &mut raw_spans, &mut retire_marks);
+        raw_spans.push((0x900_0000, 0x901_0000)); // outside TRANSIENT_POOL
+
+        let mut deferred_calls: Vec<(Vec<(usize, usize)>, usize, usize)> = Vec::new();
+        let mut immediate_calls: Vec<(Vec<(usize, usize)>, Event)> = Vec::new();
+        flush_enqueue_transient_spans(
+            Some(&pool),
+            &mut raw_spans,
+            &mut immediate_spans,
+            &mut retire_marks,
+            None,
+            |spans, lo, hi| {
+                deferred_calls.push((spans.to_vec(), lo, hi));
+                true
+            },
+            |spans, ev| {
+                immediate_calls.push((spans.to_vec(), ev));
+                true
+            },
+        );
+
+        // Exactly ONE deferred call with coalesced half-open `[start, end)` spans strictly inside TRANSIENT_POOL:
+        // [0x400_8000, 0x401_0000) + [0x401_0000, 0x402_0000) merged -> (0x400_8000, 0x402_0000)
+        // [0x403_0000, 0x404_0000) + [0x404_0000, 0x404_4000) merged -> (0x403_0000, 0x404_4000)
+        assert_eq!(deferred_calls.len(), 1);
+        assert_eq!(
+            deferred_calls[0],
+            (
+                vec![(0x400_8000, 0x402_0000), (0x403_0000, 0x404_4000)],
+                pool_lo,
+                pool_hi,
+            )
+        );
+        // Out-of-pool span was NEVER deferred; routed to immediate path.
+        assert_eq!(
+            immediate_calls,
+            vec![(vec![(0x900_0000, 0x1_0000)], Event::TransientRelease)]
+        );
+        // Retired page marks were lowered to 0 after the deferred batch was submitted.
+        assert_eq!(unpack_mark(pool.mark(0x403_0000).unwrap().load(Ordering::Acquire)), (0, 0));
+        assert_eq!(unpack_mark(pool.mark(0x404_0000).unwrap().load(Ordering::Acquire)), (gen4, 0));
+        assert!(raw_spans.is_empty());
+        assert!(immediate_spans.is_empty());
+        assert!(retire_marks.is_empty());
+
+        // Staging OOM on deferred path MUST NOT lower in-pool retirement marks,
+        // and MUST restore any kept-page mark AND LAST_KEPT cursor advanced ahead of submission.
+        let (gen5, prev5) = pool.swap_offset(0x405_0000, 0x8000).unwrap();
+        let (gen2_old, _) = pool.swap_offset(0x402_0000, 0x8000).unwrap();
+        let (gen2, prev2) = pool.swap_offset(0x402_0000, 0x6000).unwrap();
+        assert_eq!(gen2, gen2_old);
+        assert_eq!(prev2, 0x8000);
+        let test_cmdbuf = 0xDEAD_BEEF_1234usize;
+        let prev_saved = (0x402_0000usize, 0x402_8000usize, gen2);
+        let new_saved = (0x402_0000usize, 0x402_6000usize, gen2);
+        {
+            let mut last = super::LAST_KEPT[super::last_kept_shard(test_cmdbuf)].lock().unwrap();
+            last.push((test_cmdbuf, new_saved));
+        }
+        let kept_rb = Some(super::KeptRollback {
+            memory: 0x402_0000,
+            expected_new: super::pack_mark(gen2, 0x6000),
+            restore_old: super::pack_mark(gen2, prev2),
+            cmdbuf: test_cmdbuf,
+            saved_value: new_saved,
+        });
+        let _ = prev5;
+        collect_retire_page(Some(&pool), 0x405_0000, 0x1_0000, &mut raw_spans, &mut retire_marks);
+        raw_spans.push((0x402_6000, 0x403_0000));
+        flush_enqueue_transient_spans(
+            Some(&pool),
+            &mut raw_spans,
+            &mut immediate_spans,
+            &mut retire_marks,
+            kept_rb,
+            |_spans, _lo, _hi| false,
+            |_spans, _ev| true,
+        );
+        assert_eq!(unpack_mark(pool.mark(0x405_0000).unwrap().load(Ordering::Acquire)), (gen5, 0x8000));
+        assert_eq!(unpack_mark(pool.mark(0x402_0000).unwrap().load(Ordering::Acquire)), (gen2, prev2));
+        {
+            let mut last = super::LAST_KEPT[super::last_kept_shard(test_cmdbuf)].lock().unwrap();
+            let pos = last.iter().position(|&(k, _)| k == test_cmdbuf).expect("LAST_KEPT must be restored");
+            assert_eq!(last[pos].1, prev_saved);
+            last.swap_remove(pos);
+        }
+    }
+
+    #[test]
     fn ensure_drawpacket_worker_placed_runs_once_and_respects_render_thread_guard() {
         use super::{DRAWPACKET_WORKER_PLACED, ensure_drawpacket_worker_placed};
 
@@ -812,9 +941,10 @@ impl Marks {
         let tp = &t.transient;
         // SAFETY: the title's globals, aligned, in its mapped image; written
         // once by `transient_pool_init` before any page is handed out.
-        let (base, page, count) = unsafe {
+        let (base, size, page, count) = unsafe {
             (
                 global::<usize>(image + tp.pool_base),
+                global::<u64>(image + tp.pool_size) as usize,
                 global::<u32>(image + tp.page_size) as usize,
                 global::<u32>(image + tp.page_count) as usize,
             )
@@ -822,7 +952,7 @@ impl Marks {
         if base == 0 || page == 0 || count == 0 {
             return None;
         }
-        let _ = self.pool.set(Pool::new(base, page, count));
+        let _ = self.pool.set(Pool::with_size(base, size, page, count));
         self.pool.get()
     }
 }
@@ -846,15 +976,17 @@ thread_local! {
     static DRAWPACKET_BATCH: RefCell<DrawPacketBatch> = const {
         RefCell::new(DrawPacketBatch { depth: 0, ranges: Vec::new() })
     };
-    /// One-time guard so each DrawPacket worker thread performs its dual-CCD
-    /// offload to `secondary_worker_mask()` at most once.
+    /// One-time guard so each DrawPacket worker thread verifies its unified
+    /// dual-CCD placement onto `masks().background` at most once.
     static DRAWPACKET_WORKER_PLACED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Performs the one-time dual-CCD offload of a DrawPacket worker thread onto
-/// `secondary_worker_mask()` (`THREAD_PRIORITY_NORMAL`, physical-core-first
-/// ideal CPU). No-op on single-CCD hosts and on protected CCD0 render/main
-/// threads (`is_render_or_main_thread()`).
+/// Ensures a DrawPacket worker thread is placed onto the unified full
+/// secondary CCD (`masks().background`, `0xFFFF_0000` on 7950X3D,
+/// `THREAD_PRIORITY_NORMAL`, physical-core ideal CPU `[16..=30]`) alongside
+/// Pool 0 (Sim). Preserves existing 1:1 physical-core placement from
+/// `placement.rs::SetThreadPriority`, and is a no-op on single-CCD hosts and
+/// on protected CCD0 render/main threads (`is_render_or_main_thread()`).
 #[inline]
 fn ensure_drawpacket_worker_placed() {
     if !DRAWPACKET_WORKER_PLACED.get() {
@@ -1181,7 +1313,8 @@ thread_local! {
     /// Reusable per-thread scratch buffers for coalescing transient page
     /// releases and retirements before submitting in one `heapfeed` batch.
     static RELEASE_RANGES: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
-    static RETIRE_RANGES: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
+    static ENQUEUE_DEFERRED: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
+    static ENQUEUE_IMMEDIATE: RefCell<Vec<(usize, usize)>> = const { RefCell::new(Vec::new()) };
     static RETIRE_MARKS: RefCell<Vec<(usize, u64, u32)>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -1290,32 +1423,20 @@ impl FreedSet {
     }
 }
 
-/// The pages a batch of the graphics queue names, at its enqueue. Its freed
-/// pages are final ([`release_freed`]). So are the pages its context
-/// retired and still holds: a context changes page when the current one is
-/// full and drops only its own reference to the old one
-/// (`transient_alloc_new_page`), while every constants block bound from it
-/// keeps one until its slot is bound again or the context closes
-/// (`gctx_release_slot_page_refs`, which no kick calls). Such a page is on
-/// no freed chain and is not the kept page, and the lists a kick enqueues
-/// read it: with the map on screen the post-processing chain's constants
-/// lie at the top of a task's first page, the map's draws fill the pages
-/// after it, and the kick that follows posts the chain's lists, whose
-/// constants the card then read as the page's earlier lifetime had left
-/// them (one run: in 174 of 299 map frames, the title's bytes right at
-/// the bind and at the submission). The title names those pages at the
-/// enqueue: every page first taken since the context's enqueue before is
-/// on a chain of the batch's entries (`transient_page_take`), and the one
-/// other page written since then is the page kept there, which the layer
-/// knows by its mark. Each that is neither freed nor kept goes up, whole,
-/// or below its mark: nothing but the CPU writes a page of the pool, and
-/// below a retired page's last cursor lie bytes no list of this lifetime
-/// reads. Storing `mark = memory` after the upload lets its later release
-/// skip re-sending those same bytes and clear the mark back to 0.
+/// Collects all graphics-queue `enqueueing_lists` transient spans from `batch`
+/// (Pass 1 freed pages + Pass 2 non-zero taken chains + `held.left`) into
+/// `spans` (`[start, end)`) and retired CAS targets into `retire_marks`.
 ///
 /// # Safety
 /// As [`walk_freed`].
-unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) {
+unsafe fn collect_enqueue_pages(
+    t: &HeapEvents,
+    image: usize,
+    batch: usize,
+    held: Held,
+    spans: &mut Vec<(usize, usize)>,
+    retire_marks: &mut Vec<(usize, u64, u32)>,
+) {
     let tp = &t.transient;
     let pool = MARKS.pool(t, image);
     // SAFETY: by the contract, the title's global.
@@ -1328,119 +1449,193 @@ unsafe fn enqueue_pages(t: &HeapEvents, image: usize, batch: usize, held: Held) 
         let mut taken_overflow: Vec<usize> = Vec::new();
         let mut stopped = false;
 
-        // Pass 1: walk entries ONCE, collecting freed pages (for batched
-        // TransientRelease) and recording non-zero `entry_taken_at` heads so
-        // pass 2 skips entries with empty taken chains completely.
-        RELEASE_RANGES.with_borrow_mut(|release_ranges| {
-            release_ranges.clear();
-            let (mut entries, mut pages) = (0usize, 0usize);
-            // SAFETY: by the contract: the batch's entries and their freed page
-            // chains, each ending at 0, every link read only when not 0.
-            unsafe {
-                let mut entry: usize = load(batch + tp.batch_entries_at);
-                while entry != 0 {
-                    entries += 1;
-                    if entries > WALK_GUARD {
+        // Pass 1: walk entries ONCE, collecting freed pages and recording
+        // non-zero `entry_taken_at` heads so Pass 2 skips empty taken chains.
+        let (mut entries, mut pages) = (0usize, 0usize);
+        // SAFETY: by the contract: the batch's entries and their freed page
+        // chains, each ending at 0, every link read only when not 0.
+        unsafe {
+            let mut entry: usize = load(batch + tp.batch_entries_at);
+            while entry != 0 {
+                entries += 1;
+                if entries > WALK_GUARD {
+                    seen(WALK_STOPPED, 1);
+                    break;
+                }
+                let mut record: usize = load(entry + tp.entry_freed_at);
+                while record != 0 {
+                    pages += 1;
+                    if pages > most {
                         seen(WALK_STOPPED, 1);
                         stopped = true;
                         break;
                     }
-                    let mut record: usize = load(entry + tp.entry_freed_at);
-                    while record != 0 {
-                        pages += 1;
-                        if pages > most {
-                            seen(WALK_STOPPED, 1);
-                            stopped = true;
-                            break;
-                        }
-                        let memory: usize = load(record + tp.page_memory_at);
-                        freed.push(memory);
-                        if let Some((start, end)) = release_page_span(pool, memory, page) {
-                            release_ranges.push((start, end));
-                        }
-                        record = load(record + tp.page_next_at);
+                    let memory: usize = load(record + tp.page_memory_at);
+                    freed.push(memory);
+                    if let Some((start, end)) = release_page_span(pool, memory, page) {
+                        spans.push((start, end));
                     }
-                    if stopped {
-                        break;
-                    }
-                    let taken_head: usize = load(entry + tp.entry_taken_at);
-                    if taken_head != 0 {
-                        if taken_inline_len < taken_inline.len() {
-                            taken_inline[taken_inline_len] = taken_head;
-                            taken_inline_len += 1;
-                        } else {
-                            taken_overflow.push(taken_head);
-                        }
-                    }
-                    entry = load(entry + tp.entry_next_at);
+                    record = load(record + tp.page_next_at);
                 }
+                if stopped {
+                    break;
+                }
+                let taken_head: usize = load(entry + tp.entry_taken_at);
+                if taken_head != 0 {
+                    if taken_inline_len < taken_inline.len() {
+                        taken_inline[taken_inline_len] = taken_head;
+                        taken_inline_len += 1;
+                    } else {
+                        taken_overflow.push(taken_head);
+                    }
+                }
+                entry = load(entry + tp.entry_next_at);
             }
-            submit_coalesced_spans(release_ranges, Event::TransientRelease, heapfeed::try_written_batch);
-        });
+        }
 
-        // Pass 2: walk only non-zero taken chains (plus `held.left`), batching
-        // and coalescing all retired pages into a single `try_written_batch`
-        // call and lowering their marks only when the batch succeeds.
+        // Pass 2: walk only non-zero taken chains (plus `held.left`),
+        // collecting retired pages and their mark-lowering CAS targets.
         if taken_inline_len != 0 || !taken_overflow.is_empty() || held.left.is_some() {
             freed.finish_inserts();
-            RETIRE_RANGES.with_borrow_mut(|retire_ranges| {
-                RETIRE_MARKS.with_borrow_mut(|retire_marks| {
-                    retire_ranges.clear();
-                    retire_marks.clear();
-                    let mut pages = 0usize;
-                    let mut walk_taken = |mut record: usize| -> bool {
-                        while record != 0 {
-                            pages += 1;
-                            if pages > most {
-                                seen(WALK_STOPPED, 1);
-                                return false;
-                            }
-                            // SAFETY: by the contract: `record` is a page record on the taken chain.
-                            let memory: usize = unsafe { load(record + tp.page_memory_at) };
-                            if memory != 0 && memory != held.kept && !freed.contains(memory) {
-                                collect_retire_page(pool, memory, page, retire_ranges, retire_marks);
-                            }
-                            // SAFETY: by the contract: `page_next_taken_at` link.
-                            record = unsafe { load(record + tp.page_next_taken_at) };
-                        }
-                        true
-                    };
-                    let mut ok = true;
-                    for &head in &taken_inline[..taken_inline_len] {
-                        if !walk_taken(head) {
-                            ok = false;
-                            break;
-                        }
+            let mut pages = 0usize;
+            let mut walk_taken = |mut record: usize| -> bool {
+                while record != 0 {
+                    pages += 1;
+                    if pages > most {
+                        seen(WALK_STOPPED, 1);
+                        return false;
                     }
-                    if ok {
-                        for &head in &taken_overflow {
-                            if !walk_taken(head) {
-                                break;
-                            }
-                        }
+                    // SAFETY: by the contract: `record` is a page record on the taken chain.
+                    let memory: usize = unsafe { load(record + tp.page_memory_at) };
+                    if memory != 0 && memory != held.kept && !freed.contains(memory) {
+                        collect_retire_page(pool, memory, page, spans, retire_marks);
                     }
-                    // The page kept at the keep-enqueue before, left since and not
-                    // released with this batch (its generation and cursor still match).
-                    if let Some((memory, cursor, epoch)) = held.left {
-                        collect_retire_left_page(pool, memory, cursor, epoch, retire_ranges, retire_marks);
+                    // SAFETY: by the contract: `page_next_taken_at` link.
+                    record = unsafe { load(record + tp.page_next_taken_at) };
+                }
+                true
+            };
+            let mut ok = true;
+            for &head in &taken_inline[..taken_inline_len] {
+                if !walk_taken(head) {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                for &head in &taken_overflow {
+                    if !walk_taken(head) {
+                        break;
                     }
-                    commit_retire_batch(pool, retire_ranges, retire_marks, heapfeed::try_written_batch);
-                });
-            });
+                }
+            }
+            // The page kept at the keep-enqueue before, left since and not
+            // released with this batch (its generation and cursor still match).
+            if let Some((memory, cursor, epoch)) = held.left {
+                collect_retire_left_page(pool, memory, cursor, epoch, spans, retire_marks);
+            }
         }
         return;
     }
     // Even if `batch == 0`, handle `held.left` if present.
     if let Some((memory, cursor, epoch)) = held.left {
-        RETIRE_RANGES.with_borrow_mut(|retire_ranges| {
-            RETIRE_MARKS.with_borrow_mut(|retire_marks| {
-                retire_ranges.clear();
-                retire_marks.clear();
-                collect_retire_left_page(pool, memory, cursor, epoch, retire_ranges, retire_marks);
-                commit_retire_batch(pool, retire_ranges, retire_marks, heapfeed::try_written_batch);
-            });
-        });
+        collect_retire_left_page(pool, memory, cursor, epoch, spans, retire_marks);
     }
+}
+
+/// State needed to roll back a kept-page mark AND its matching `LAST_KEPT`
+/// cursor if deferred staging fails on upload-memory OOM.
+#[derive(Clone, Copy)]
+struct KeptRollback {
+    memory: usize,
+    expected_new: u64,
+    restore_old: u64,
+    cmdbuf: usize,
+    saved_value: (usize, usize, u32),
+}
+
+/// Partitions graphics-queue `enqueueing_lists` `[start, end)` spans so every
+/// span strictly inside `TRANSIENT_POOL` `[pool_lo, pool_hi)` is coalesced and
+/// submitted in ONE call to `submit_deferred` (`written_transient_batch`),
+/// while any span outside `TRANSIENT_POOL` is submitted immediately (never
+/// deferred). Lowers recorded `retire_marks` to offset `0` after submission,
+/// and rolls back `kept_rollback` (both mark and `LAST_KEPT`) on failure.
+fn flush_enqueue_transient_spans(
+    pool: Option<&Pool>,
+    raw_spans: &mut Vec<(usize, usize)>,
+    immediate_spans: &mut Vec<(usize, usize)>,
+    retire_marks: &mut Vec<(usize, u64, u32)>,
+    kept_rollback: Option<KeptRollback>,
+    submit_deferred: impl FnOnce(&[(usize, usize)], usize, usize) -> bool,
+    submit_immediate: impl FnOnce(&[(usize, usize)], Event) -> bool,
+) {
+    immediate_spans.clear();
+    let (pool_lo, pool_hi) = pool.map_or((0, 0), Pool::bounds);
+    let has_pool = pool_lo < pool_hi;
+    let mut write = 0usize;
+    for read in 0..raw_spans.len() {
+        let (start, end) = raw_spans[read];
+        if end <= start {
+            continue;
+        }
+        if has_pool && start >= pool_lo && end <= pool_hi {
+            raw_spans[write] = (start, end);
+            write += 1;
+        } else {
+            immediate_spans.push((start, end));
+        }
+    }
+    raw_spans.truncate(write);
+
+    let deferred_ok = if !raw_spans.is_empty() {
+        coalesce_ranges(raw_spans);
+        // `heapfeed::written_transient_batch` expects half-open `[start, end)` spans.
+        let ok = submit_deferred(raw_spans.as_slice(), pool_lo, pool_hi);
+        raw_spans.clear();
+        ok
+    } else {
+        true
+    };
+
+    let imm_ok = if !immediate_spans.is_empty() {
+        submit_coalesced_spans(immediate_spans, Event::TransientRelease, submit_immediate)
+    } else {
+        true
+    };
+
+    if let Some(pool) = pool {
+        if let Some(rb) = kept_rollback {
+            let in_pool = has_pool && rb.memory >= pool_lo && rb.memory.saturating_add(pool.page) <= pool_hi;
+            let ok = if in_pool { deferred_ok } else { imm_ok };
+            if !ok {
+                if let Some(slot) = pool.mark(rb.memory) {
+                    let _ = slot.compare_exchange(rb.expected_new, rb.restore_old, Ordering::AcqRel, Ordering::Acquire);
+                }
+                let mut last = LAST_KEPT[last_kept_shard(rb.cmdbuf)]
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if let Some(pos) = last.iter().position(|&(k, v)| k == rb.cmdbuf && v == rb.saved_value) {
+                    let (epoch, prev_off) = unpack_mark(rb.restore_old);
+                    let restored_cursor = if prev_off == MARK_UNSET {
+                        rb.memory.saturating_add(pool.page)
+                    } else {
+                        rb.memory.saturating_add((prev_off as usize).min(pool.page))
+                    };
+                    // Keep `rb.memory` tracked at its restored cursor so a subsequent
+                    // page switch still retires the failed span via `held.left`.
+                    last[pos].1 = (rb.memory, restored_cursor, epoch);
+                }
+            }
+        }
+        for &(memory, expected, epoch) in retire_marks.iter() {
+            let in_pool = has_pool && memory >= pool_lo && memory.saturating_add(pool.page) <= pool_hi;
+            let ok = if in_pool { deferred_ok } else { imm_ok };
+            if ok && let Some(slot) = pool.mark(memory) {
+                let _ = slot.compare_exchange(expected, pack_mark(epoch, 0), Ordering::AcqRel, Ordering::Acquire);
+            }
+        }
+    }
+    retire_marks.clear();
 }
 
 /// Computes the unsent `[memory, top)` span of a retired page and records its
@@ -1504,6 +1699,7 @@ fn collect_retire_left_page(
 
 /// Coalesces and submits `ranges` via `send`; lowers each recorded page mark
 /// to offset `0` ONLY when `send` succeeds (preserving OOM retry semantics).
+#[cfg(test)]
 fn commit_retire_batch(
     pool: Option<&Pool>,
     ranges: &mut Vec<(usize, usize)>,
@@ -1622,14 +1818,19 @@ fn trimmed(t: &HeapEvents, state: PageState) -> usize {
     state.cursor - (state.cursor % t.transient.trim).min(state.left)
 }
 
-/// The kept page of `cmdbuf` as it stands: from its cursor up to its mark,
-/// or to its end without one, is final, and the mark moves to the cursor.
-/// Returns the state read and the page's lifetime generation, if the context
-/// has a page in the pool.
+/// Computes the unsent `[cursor, top)` span of `cmdbuf`'s kept page and moves
+/// the page's mark to `cursor`, returning `(state, epoch, span, rollback_mark)`
+/// where `rollback_mark = Some((memory, expected_new_raw, restore_old_raw))`
+/// restores the mark via generation-checked CAS if deferred staging fails on OOM.
 ///
 /// # Safety
 /// As [`page_state`]; `t` is the table of the image at `image`.
-unsafe fn kept(t: &HeapEvents, image: usize, cmdbuf: usize) -> Option<(PageState, Option<u32>)> {
+#[allow(clippy::type_complexity)]
+unsafe fn kept_span(
+    t: &HeapEvents,
+    image: usize,
+    cmdbuf: usize,
+) -> Option<(PageState, Option<u32>, Option<(usize, usize)>, Option<(usize, u64, u64)>)> {
     // SAFETY: by the contract.
     let state = unsafe { page_state(t, cmdbuf) };
     if state.record == 0 {
@@ -1659,8 +1860,25 @@ unsafe fn kept(t: &HeapEvents, image: usize, cmdbuf: usize) -> Option<(PageState
             end
         }
     };
-    if top > state.cursor {
-        heapfeed::written(state.cursor, top - state.cursor, Event::TransientKick);
+    let span = (top > state.cursor).then_some((state.cursor, top));
+    let rollback = match (epoch, span) {
+        (Some(epoch), Some(_)) => Some((state.memory, pack_mark(epoch, cursor_off), pack_mark(epoch, previous_off))),
+        _ => None,
+    };
+    Some((state, epoch, span, rollback))
+}
+
+/// Immediate announcement of `cmdbuf`'s kept page (used by [`kicking_async`],
+/// which MUST remain immediate because async compute kicks can be discarded
+/// before `ExecuteCommandLists`).
+///
+/// # Safety
+/// As [`page_state`]; `t` is the table of the image at `image`.
+unsafe fn kept(t: &HeapEvents, image: usize, cmdbuf: usize) -> Option<(PageState, Option<u32>)> {
+    // SAFETY: by the contract.
+    let (state, epoch, span, _rollback) = unsafe { kept_span(t, image, cmdbuf) }?;
+    if let Some((start, end)) = span {
+        heapfeed::written(start, end - start, Event::TransientKick);
     }
     Some((state, epoch))
 }
@@ -1706,40 +1924,51 @@ unsafe fn keep_note(t: &HeapEvents, cmdbuf: usize, below_trim: usize) -> KeepNot
 }
 
 /// At the nested enqueue of a keep-enqueue on this thread (after the list
-/// close and the trim, before anything is posted): the kept page from the
-/// cursor as it stands now, and how far the cursor fell beyond the trim
-/// since the outer entry, on the same page. What the context holds, for
-/// [`enqueue_pages`].
+/// close and the trim, before anything is posted): collects the kept page's
+/// `[cursor, top)` span into `spans` for single-lock deferred submission in
+/// [`enqueueing_lists`], tracks `LAST_KEPT`, and returns what the context holds
+/// for [`collect_enqueue_pages`].
 ///
 /// # Safety
-/// As [`kept`]; the note's page state is the title's, alive while the
+/// As [`kept_span`]; the note's page state is the title's, alive while the
 /// outer function runs.
-unsafe fn kept_at_enqueue(t: &HeapEvents, image: usize, keeping: Keeping) -> Held {
+unsafe fn kept_at_enqueue(
+    t: &HeapEvents,
+    image: usize,
+    keeping: Keeping,
+    spans: &mut Vec<(usize, usize)>,
+) -> (Held, Option<KeptRollback>) {
     // SAFETY: by the contract.
-    let now = unsafe { kept(t, image, keeping.cmdbuf) };
+    let now = unsafe { kept_span(t, image, keeping.cmdbuf) };
     let mut last = LAST_KEPT[last_kept_shard(keeping.cmdbuf)]
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    let Some((now, epoch)) = now else {
+    let Some((now, epoch, span, rollback)) = now else {
         if let Some(i) = last.iter().position(|&(k, _)| k == keeping.cmdbuf) {
             last.swap_remove(i);
         }
-        return Held::default();
+        return (Held::default(), None);
     };
-    let before = match epoch {
+    if let Some(span) = span {
+        spans.push(span);
+    }
+    let (before, saved_value) = match epoch {
         Some(epoch) => {
             let value = (now.memory, now.cursor, epoch);
-            if let Some(entry) = last.iter_mut().find(|(k, _)| *k == keeping.cmdbuf) {
+            let prev = if let Some(entry) = last.iter_mut().find(|(k, _)| *k == keeping.cmdbuf) {
                 Some(std::mem::replace(&mut entry.1, value))
             } else {
                 last.push((keeping.cmdbuf, value));
                 None
-            }
+            };
+            (prev, Some(value))
         }
-        None => last
-            .iter()
-            .position(|&(k, _)| k == keeping.cmdbuf)
-            .map(|i| last.swap_remove(i).1),
+        None => (
+            last.iter()
+                .position(|&(k, _)| k == keeping.cmdbuf)
+                .map(|i| last.swap_remove(i).1),
+            None,
+        ),
     };
     drop(last);
     if now.record == keeping.entry.record {
@@ -1748,13 +1977,24 @@ unsafe fn kept_at_enqueue(t: &HeapEvents, image: usize, keeping: Keeping) -> Hel
             seen(keeping.below_trim, (expected - now.cursor) as u64);
         }
     }
-    Held { kept: now.memory, left: before.filter(|b| b.0 != now.memory) }
+    let kept_rb = match (rollback, saved_value) {
+        (Some((memory, expected_new, restore_old)), Some(saved_value)) => Some(KeptRollback {
+            memory,
+            expected_new,
+            restore_old,
+            cmdbuf: keeping.cmdbuf,
+            saved_value,
+        }),
+        _ => None,
+    };
+    (Held { kept: now.memory, left: before.filter(|b| b.0 != now.memory) }, kept_rb)
 }
 
-/// In place of `frame_gpuqueue_enqueue_lists(batch, ...)`: a keep-enqueue
-/// this thread is in reports its context's kept page; the batch's freed
-/// pages are final, and the pages its context retired and still holds
-/// ([`enqueue_pages`]); then the function.
+/// In place of `frame_gpuqueue_enqueue_lists(batch, ...)`: collects every
+/// graphics-queue transient span (`kept_at_enqueue` + freed release pages +
+/// retired taken pages) into one coalesced batch and submits all in-pool
+/// `TRANSIENT_POOL` spans in a single `written_transient_batch` call; then
+/// runs the original function.
 extern "system" fn enqueueing_lists(batch: usize, b: usize, c: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, usize) -> u64 = unsafe { original(ENQUEUE_LISTS) };
@@ -1762,11 +2002,34 @@ extern "system" fn enqueueing_lists(batch: usize, b: usize, c: usize) -> u64 {
         return original(batch, b, c);
     }
     if let Some((t, image)) = TABLE.get() {
-        // SAFETY: the context of the keep-enqueue this call is nested in,
-        // on this thread.
-        let held = KEEPING.take().map_or_else(Held::default, |keeping| unsafe { kept_at_enqueue(t, *image, keeping) });
-        // SAFETY: the batch the title passed, alive for this call.
-        unsafe { enqueue_pages(t, *image, batch, held) };
+        let keeping = KEEPING.take();
+        ENQUEUE_DEFERRED.with_borrow_mut(|spans| {
+            ENQUEUE_IMMEDIATE.with_borrow_mut(|immediate| {
+                RETIRE_MARKS.with_borrow_mut(|retire_marks| {
+                    spans.clear();
+                    immediate.clear();
+                    retire_marks.clear();
+                    // SAFETY: the context of the keep-enqueue this call is nested in,
+                    // on this thread.
+                    let (held, kept_rollback) = keeping.map_or_else(
+                        || (Held::default(), None),
+                        |keeping| unsafe { kept_at_enqueue(t, *image, keeping, spans) },
+                    );
+                    // SAFETY: the batch the title passed, alive for this call.
+                    unsafe { collect_enqueue_pages(t, *image, batch, held, spans, retire_marks) };
+                    let pool = MARKS.pool(t, *image);
+                    flush_enqueue_transient_spans(
+                        pool,
+                        spans,
+                        immediate,
+                        retire_marks,
+                        kept_rollback,
+                        larp_gpu::heapfeed::written_transient_batch,
+                        heapfeed::try_written_batch,
+                    );
+                });
+            });
+        });
     }
     original(batch, b, c)
 }
@@ -2480,11 +2743,11 @@ extern "system" fn record_rebuilt(set: usize) -> u64 {
 }
 
 /// In place of `drawpacket_build(item, model, a, b, e)` (the fifth on the
-/// stack, passed on there): performs the one-time DrawPacket worker offload
-/// onto CCD1 (`secondary_worker_mask()`), accumulates every `written_back`
-/// range announced during the call plus the item's 92-byte draw record into
-/// the active per-thread batch (nesting inside [`drawpacket_chunk_a`] /
-/// [`drawpacket_chunk_b`] or flushing directly on standalone calls).
+/// stack, passed on there): ensures unified CCD1 placement (`masks().background`),
+/// accumulates every `written_back` range announced during the call plus the
+/// item's 92-byte draw record into the active per-thread batch (nesting inside
+/// [`drawpacket_chunk_a`] / [`drawpacket_chunk_b`] or flushing directly on
+/// standalone calls).
 extern "system" fn drawpacket_built(item: usize, model: usize, a: u64, b: u64, e: u64) -> u64 {
     ensure_drawpacket_worker_placed();
     // SAFETY: the function as it was.

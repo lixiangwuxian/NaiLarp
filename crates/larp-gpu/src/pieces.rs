@@ -323,14 +323,35 @@ fn state() -> std::sync::MutexGuard<'static, Option<State>> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Authoritative piece-slot table paired with a `Weak` snapshot published under
-/// [`SHADOWS_GEN`]. Readers (`pieces::answer`) check `SHADOWS_GEN` lock-free and
-/// index a thread-local `Arc<Vec<Option<Weak<Shadow>>>>`, eliminating shared
-/// `RwLock` cache-line contention across Subrender recording workers while
-/// ensuring stale TLS snapshots never retain freed `Rest::Own` buffers.
+/// Snapshot entry published under [`SHADOWS_GEN`]. Permanent 256 MiB large
+/// buffers use a strong [`Arc`] so steady-state `pieces::answer` lookups clone
+/// with a single increment instead of contending on `Weak::upgrade` CAS loops;
+/// transient `Rest::Own` buffers stay [`Weak`] so stale TLS snapshots never
+/// retain retired own buffers.
+enum SlotSnap<T> {
+    Large(Arc<T>),
+    Own(Weak<T>),
+}
+
+impl<T> SlotSnap<T> {
+    #[inline]
+    fn get(&self) -> Option<Arc<T>> {
+        match self {
+            Self::Large(s) => Some(Arc::clone(s)),
+            Self::Own(w) => w.upgrade(),
+        }
+    }
+}
+
+/// Authoritative piece-slot table paired with a [`SlotSnap`] snapshot published
+/// under [`SHADOWS_GEN`]. Readers (`pieces::answer`) check `SHADOWS_GEN`
+/// lock-free and index a thread-local `Arc<Vec<Option<SlotSnap<Shadow>>>>`,
+/// eliminating shared `RwLock` cache-line contention across Subrender recording
+/// workers while ensuring stale TLS snapshots never retain freed `Rest::Own`
+/// buffers.
 struct ShadowTable<T> {
-    slots: Vec<Option<Arc<T>>>,
-    snapshot: Arc<Vec<Option<Weak<T>>>>,
+    slots: Vec<Option<(Arc<T>, bool)>>,
+    snapshot: Arc<Vec<Option<SlotSnap<T>>>>,
 }
 
 impl<T> ShadowTable<T> {
@@ -343,10 +364,17 @@ impl<T> ShadowTable<T> {
         self.publish(generation);
     }
 
-    fn set_range(&mut self, range: std::ops::Range<usize>, value: Option<Arc<T>>, generation: &AtomicU64) {
+    fn set_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        value: Option<Arc<T>>,
+        large: bool,
+        generation: &AtomicU64,
+    ) {
+        let entry = value.map(|arc| (arc, large));
         for s in range {
             if let Some(e) = self.slots.get_mut(s) {
-                *e = value.clone();
+                *e = entry.clone();
             }
         }
         self.publish(generation);
@@ -356,7 +384,15 @@ impl<T> ShadowTable<T> {
         self.snapshot = Arc::new(
             self.slots
                 .iter()
-                .map(|slot| slot.as_ref().map(Arc::downgrade))
+                .map(|slot| {
+                    slot.as_ref().map(|(arc, large)| {
+                        if *large {
+                            SlotSnap::Large(Arc::clone(arc))
+                        } else {
+                            SlotSnap::Own(Arc::downgrade(arc))
+                        }
+                    })
+                })
                 .collect(),
         );
         generation.fetch_add(1, Ordering::Release);
@@ -368,12 +404,18 @@ impl<T> ShadowTable<T> {
 /// [`answer`] performs zero shared locks or atomic RMWs on steady-state reads.
 static SHADOWS_GEN: AtomicU64 = AtomicU64::new(0);
 
+/// Current [`SHADOWS_GEN`] epoch for per-list piece-slot caches (`draw::Memo`).
+#[inline]
+pub(crate) fn generation() -> u64 {
+    SHADOWS_GEN.load(Ordering::Acquire)
+}
+
 /// The host copy object of each slot (an own buffer's in each of its
 /// slots), mutated only on range init, buffer creation, and own-buffer retirement.
 static SHADOWS: Mutex<Option<ShadowTable<Shadow>>> = Mutex::new(None);
 
 thread_local! {
-    static LOCAL_SHADOWS: RefCell<(u64, Arc<Vec<Option<Weak<Shadow>>>>)> =
+    static LOCAL_SHADOWS: RefCell<(u64, Arc<Vec<Option<SlotSnap<Shadow>>>>)> =
         RefCell::new((u64::MAX, Arc::new(Vec::new())));
 }
 
@@ -387,12 +429,21 @@ fn shadow_at(slot: usize) -> Option<Arc<Shadow>> {
             let snap = guard.as_ref().map_or_else(|| Arc::new(Vec::new()), |t| Arc::clone(&t.snapshot));
             *cache = (refreshed, snap);
         }
-        cache.1.get(slot)?.as_ref()?.upgrade()
+        cache.1.get(slot)?.as_ref()?.get()
     })
 }
 
-fn slot_of(address: u64) -> u32 {
-    ((address - RANGE[0].load(Relaxed)) / LARGE) as u32
+#[inline]
+fn slot_in_range(address: u64, base: u64, size: u64) -> Option<usize> {
+    let off = address.wrapping_sub(base);
+    (off < size).then_some((off / LARGE) as usize)
+}
+
+/// Slot index of `address` within the reserved pieces address range, or `None`
+/// if `address` is outside the range (or the range is not reserved).
+#[inline]
+pub(crate) fn slot_of(address: u64) -> Option<usize> {
+    slot_in_range(address, RANGE[0].load(Relaxed), RANGE[1].load(Relaxed))
 }
 
 fn slot_address(slot: u32) -> u64 {
@@ -442,7 +493,7 @@ impl State {
                         {
                             let mut shadows = SHADOWS.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(table) = shadows.as_mut() {
-                                table.set_range(slot as usize..(slot + b.slots) as usize, None, &SHADOWS_GEN);
+                                table.set_range(slot as usize..(slot + b.slots) as usize, None, false, &SHADOWS_GEN);
                             }
                         }
                         // Views staged there answer no more.
@@ -523,7 +574,7 @@ impl State {
             let mut shadows = SHADOWS.lock().unwrap_or_else(|e| e.into_inner());
             shadows
                 .get_or_insert_with(ShadowTable::new)
-                .set_range(slot as usize..(slot + slots) as usize, Some(shadow), &SHADOWS_GEN);
+                .set_range(slot as usize..(slot + slots) as usize, Some(shadow), large, &SHADOWS_GEN);
         }
         crate::descriptor::stage::changed(start, start + u64::from(slots) * LARGE);
         let free = large.then(|| BTreeMap::from([(0, UNITS)]));
@@ -1004,10 +1055,8 @@ pub(crate) fn released(system: usize, len: usize) {
 /// range or in a slot with no buffer.
 #[track_caller]
 pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
-    if !holds(address, 1) {
-        return None;
-    }
-    let shadow = shadow_at(slot_of(address) as usize);
+    let slot = slot_of(address)?;
+    let shadow = shadow_at(slot);
     #[cfg(feature = "diagnostics")]
     if shadow.is_some() {
         ANSWERED.note(std::panic::Location::caller(), 1);
@@ -1624,12 +1673,12 @@ pub(crate) fn report(frames: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::ShadowTable;
+    use super::{LARGE, ShadowTable, SlotSnap, slot_in_range};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Weak};
 
     #[test]
-    fn shadow_table_publishes_weak_snapshots_and_never_leaks_cleared_own_slots() {
+    fn shadow_table_publishes_large_strong_and_own_weak_snapshots_without_leaking_own_slots() {
         let generation = AtomicU64::new(0);
         let mut table = ShadowTable::<u32>::new();
         table.reset(8, &generation);
@@ -1637,40 +1686,58 @@ mod tests {
         assert_eq!(table.snapshot.len(), 8);
         assert!(table.snapshot.iter().all(Option::is_none));
 
-        // Install a large-buffer shadow in slot 1 and a 2-slot own buffer in slots 3..5.
+        // Install a permanent large-buffer shadow in slot 1 and a 2-slot own buffer in slots 3..5.
         let large = Arc::new(10u32);
         let own = Arc::new(20u32);
         let own_weak: Weak<u32> = Arc::downgrade(&own);
-        table.set_range(1..2, Some(Arc::clone(&large)), &generation);
-        table.set_range(3..5, Some(own), &generation);
+        table.set_range(1..2, Some(Arc::clone(&large)), true, &generation);
+        table.set_range(3..5, Some(own), false, &generation);
         assert_eq!(generation.load(Ordering::Acquire), 3);
 
         // Simulate a worker thread caching the snapshot at generation 3.
         let cached_gen = generation.load(Ordering::Acquire);
         let stale_snap = Arc::clone(&table.snapshot);
-        assert_eq!(stale_snap[1].as_ref().and_then(Weak::upgrade).as_deref(), Some(&10));
-        assert_eq!(stale_snap[3].as_ref().and_then(Weak::upgrade).as_deref(), Some(&20));
-        assert_eq!(stale_snap[4].as_ref().and_then(Weak::upgrade).as_deref(), Some(&20));
-        assert!(stale_snap[0].as_ref().and_then(Weak::upgrade).is_none());
+        assert!(matches!(stale_snap[1], Some(SlotSnap::Large(_))));
+        assert!(matches!(stale_snap[3], Some(SlotSnap::Own(_))));
+        assert!(matches!(stale_snap[4], Some(SlotSnap::Own(_))));
+        assert_eq!(stale_snap[1].as_ref().and_then(SlotSnap::get).as_deref(), Some(&10));
+        assert_eq!(stale_snap[3].as_ref().and_then(SlotSnap::get).as_deref(), Some(&20));
+        assert_eq!(stale_snap[4].as_ref().and_then(SlotSnap::get).as_deref(), Some(&20));
+        assert!(stale_snap[0].as_ref().and_then(SlotSnap::get).is_none());
 
         // Retire `Rest::Own` across slots 3..5 while the worker still holds `stale_snap`:
-        // `Weak` entries MUST NOT keep `own` alive!
-        table.set_range(3..5, None, &generation);
+        // `SlotSnap::Own(Weak)` entries MUST NOT keep `own` alive!
+        table.set_range(3..5, None, false, &generation);
         assert_eq!(generation.load(Ordering::Acquire), 4);
         assert_ne!(cached_gen, generation.load(Ordering::Acquire));
         assert!(own_weak.upgrade().is_none(), "stale TLS Weak snapshot must never retain retired own buffer");
-        assert!(stale_snap[3].as_ref().and_then(Weak::upgrade).is_none());
-        assert!(stale_snap[4].as_ref().and_then(Weak::upgrade).is_none());
+        assert!(stale_snap[3].as_ref().and_then(SlotSnap::get).is_none());
+        assert!(stale_snap[4].as_ref().and_then(SlotSnap::get).is_none());
 
-        // Refreshed snapshot reflects cleared own slots and still serves slot 1.
+        // Refreshed snapshot reflects cleared own slots and still serves slot 1 via `SlotSnap::Large`.
         let fresh_snap = Arc::clone(&table.snapshot);
-        assert_eq!(fresh_snap[1].as_ref().and_then(Weak::upgrade).as_deref(), Some(&10));
+        assert!(matches!(fresh_snap[1], Some(SlotSnap::Large(_))));
+        assert_eq!(fresh_snap[1].as_ref().and_then(SlotSnap::get).as_deref(), Some(&10));
         assert!(fresh_snap[3].is_none());
         assert!(fresh_snap[4].is_none());
 
         // Out-of-bounds range end is safely ignored without panicking.
-        table.set_range(7..12, Some(Arc::clone(&large)), &generation);
+        table.set_range(7..12, Some(Arc::clone(&large)), true, &generation);
         assert_eq!(generation.load(Ordering::Acquire), 5);
-        assert_eq!(table.snapshot[7].as_ref().and_then(Weak::upgrade).as_deref(), Some(&10));
+        assert_eq!(table.snapshot[7].as_ref().and_then(SlotSnap::get).as_deref(), Some(&10));
+    }
+
+    #[test]
+    fn slot_in_range_matches_reserved_range_boundaries() {
+        let base = 0x10_0000_0000u64;
+        let size = 4 * LARGE;
+
+        assert_eq!(slot_in_range(base, 0, 0), None);
+        assert_eq!(slot_in_range(base - 1, base, size), None);
+        assert_eq!(slot_in_range(base, base, size), Some(0));
+        assert_eq!(slot_in_range(base + LARGE - 1, base, size), Some(0));
+        assert_eq!(slot_in_range(base + LARGE, base, size), Some(1));
+        assert_eq!(slot_in_range(base + 3 * LARGE + 0x1000, base, size), Some(3));
+        assert_eq!(slot_in_range(base + 4 * LARGE, base, size), None);
     }
 }

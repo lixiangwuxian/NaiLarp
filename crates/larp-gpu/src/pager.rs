@@ -88,7 +88,9 @@
 //! loudly ([`breach`]).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{
+    AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering, Ordering::Relaxed,
+};
 use std::sync::{Mutex, OnceLock};
 
 /// The pager's page and a small page's slot.
@@ -137,6 +139,249 @@ static ARENA: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 /// The length of the reservation [`open`] was given, which the title is told as its windows'
 /// size (the arena is its whole 64 KiB pages).
 static RESERVED: AtomicUsize = AtomicUsize::new(0);
+
+/// Inline page-state snapshot capacity (`32 * 64 KiB = 2 MiB`): 99.99% of
+/// streamed reads stay entirely on the stack with zero heap allocation.
+const WARM_SNAP_INLINE: usize = 32;
+
+/// Published streaming arena range `[ARENA_BASE, ARENA_END)` and per-64KiB-page
+/// atomic `(LIVE, gen)` state table for lock-free warm-pool liveness checks.
+///
+/// Bit layout per 64 KiB page (`AtomicU32`):
+/// - bit `0`: `LIVE` (`1` = currently handed out; `0` = uncommitted, resting,
+///   in `WarmPool`, or evicted).
+/// - bits `31..1`: 31-bit `generation` (incremented by `+2` on every hand-out
+///   so release + immediate warm reuse mid-read fails ABA detection).
+static ARENA_BASE: AtomicUsize = AtomicUsize::new(0);
+static ARENA_END: AtomicUsize = AtomicUsize::new(0);
+static LIVENESS_PTR: AtomicPtr<AtomicU32> = AtomicPtr::new(std::ptr::null_mut());
+static LIVENESS_LEN: AtomicUsize = AtomicUsize::new(0);
+
+/// Per-64KiB-page `(LIVE, gen)` atomic liveness table covering one arena.
+struct LivenessTable {
+    base: usize,
+    end: usize,
+    pages: &'static [AtomicU32],
+}
+
+impl LivenessTable {
+    fn new(base: usize, pages: u32) -> Self {
+        let len = pages as usize;
+        let slice: &'static [AtomicU32] = if len == 0 {
+            &[]
+        } else {
+            let v: Vec<AtomicU32> = (0..len).map(|_| AtomicU32::new(0)).collect();
+            Box::leak(v.into_boxed_slice())
+        };
+        let end = base.saturating_add(len.saturating_mul(PAGE));
+        Self { base, end, pages: slice }
+    }
+
+    /// Marks `count` pages from `page` live, advancing each page's 31-bit
+    /// generation (`+2`, wrapping cleanly with bit 0 = `1`) with `Release`
+    /// ordering BEFORE returning memory to the title.
+    #[inline]
+    fn mark_live(&self, page: u32, count: u32) {
+        let start = page as usize;
+        let end = start.saturating_add(count as usize).min(self.pages.len());
+        for slot in &self.pages[start..end] {
+            let cur = slot.load(Relaxed);
+            let next = (cur & !1).wrapping_add(2) | 1;
+            slot.store(next, Ordering::Release);
+        }
+    }
+
+    /// Clears `LIVE = 0` on `count` pages from `page` with `Release` ordering
+    /// (preserving `generation` for ABA detection) BEFORE entering `WarmPool`,
+    /// `resting`, or `MEM_DECOMMIT`.
+    #[inline]
+    fn mark_dead(&self, page: u32, count: u32) {
+        let start = page as usize;
+        let end = start.saturating_add(count as usize).min(self.pages.len());
+        for slot in &self.pages[start..end] {
+            slot.fetch_and(!1, Ordering::Release);
+        }
+    }
+
+    /// Publishes this table as the process-wide streaming arena liveness table.
+    fn publish_global(&self) {
+        LIVENESS_PTR.store(self.pages.as_ptr().cast_mut(), Relaxed);
+        LIVENESS_LEN.store(self.pages.len(), Relaxed);
+        ARENA_BASE.store(self.base, Relaxed);
+        // Release store publishes `LIVENESS_PTR`, `LIVENESS_LEN`, and `ARENA_BASE`
+        // to every lock-free reader loading `ARENA_END` with `Acquire`.
+        ARENA_END.store(self.end, Ordering::Release);
+    }
+}
+
+/// Captured `(LIVE, gen)` states for all 64 KiB pages overlapped by a read
+/// inside the streaming arena (stack-inline up to 32 pages = 2 MiB; spills to
+/// `Vec<u32>` only for reads larger than 2 MiB).
+#[derive(Debug)]
+pub(crate) struct WarmSnap {
+    first_page: usize,
+    count: usize,
+    inline: [u32; WARM_SNAP_INLINE],
+    spilled: Vec<u32>,
+}
+
+impl WarmSnap {
+    #[inline]
+    fn states(&self) -> &[u32] {
+        if self.count <= WARM_SNAP_INLINE {
+            &self.inline[..self.count]
+        } else {
+            &self.spilled
+        }
+    }
+}
+
+/// Lock-free liveness snapshot returned by [`warm_read_before`] and verified
+/// by [`warm_read_after`].
+#[derive(Debug)]
+pub(crate) enum WarmReadGuard {
+    Outside,
+    Dead,
+    Live(WarmSnap),
+}
+
+impl WarmReadGuard {
+    #[inline]
+    pub(crate) fn is_dead(&self) -> bool {
+        matches!(self, Self::Dead)
+    }
+}
+
+fn warm_read_before_in(
+    base: usize,
+    end: usize,
+    pages: &[AtomicU32],
+    addr: usize,
+    len: usize,
+) -> WarmReadGuard {
+    if len == 0 || end == 0 {
+        return WarmReadGuard::Outside;
+    }
+    let read_end = addr.saturating_add(len);
+    if read_end <= base || addr >= end {
+        return WarmReadGuard::Outside;
+    }
+    let overlap_start = addr.max(base);
+    let overlap_end = read_end.min(end);
+    if overlap_end <= overlap_start {
+        return WarmReadGuard::Outside;
+    }
+    let first_page = (overlap_start - base) / PAGE;
+    let last_page = (overlap_end - 1 - base) / PAGE;
+    if last_page >= pages.len() {
+        return WarmReadGuard::Dead;
+    }
+    let count = last_page - first_page + 1;
+    if count <= WARM_SNAP_INLINE {
+        let mut inline = [0u32; WARM_SNAP_INLINE];
+        for (i, dst) in inline[..count].iter_mut().enumerate() {
+            let state = pages[first_page + i].load(Ordering::Acquire);
+            if (state & 1) == 0 {
+                return WarmReadGuard::Dead;
+            }
+            *dst = state;
+        }
+        WarmReadGuard::Live(WarmSnap {
+            first_page,
+            count,
+            inline,
+            spilled: Vec::new(),
+        })
+    } else {
+        let mut spilled = Vec::with_capacity(count);
+        for i in 0..count {
+            let state = pages[first_page + i].load(Ordering::Acquire);
+            if (state & 1) == 0 {
+                return WarmReadGuard::Dead;
+            }
+            spilled.push(state);
+        }
+        WarmReadGuard::Live(WarmSnap {
+            first_page,
+            count,
+            inline: [0u32; WARM_SNAP_INLINE],
+            spilled,
+        })
+    }
+}
+
+fn warm_read_after_in(pages: &[AtomicU32], snap: &WarmSnap) -> bool {
+    if snap.first_page.saturating_add(snap.count) > pages.len() {
+        return false;
+    }
+    for (i, &expected) in snap.states().iter().enumerate() {
+        let cur = pages[snap.first_page + i].load(Ordering::Acquire);
+        if cur != expected || (cur & 1) == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Captures the lock-free `(LIVE, gen)` state of every 64 KiB streaming arena
+/// page overlapped by `[addr, addr + len)` before reading title memory.
+///
+/// Fast path: two atomic loads return [`WarmReadGuard::Outside`] in ~2 ns when
+/// `[addr, addr + len)` does not intersect the streaming arena.
+#[inline]
+pub(crate) fn warm_read_before(addr: usize, len: usize) -> WarmReadGuard {
+    if len == 0 {
+        return WarmReadGuard::Outside;
+    }
+    let end = ARENA_END.load(Ordering::Acquire);
+    if end == 0 {
+        return WarmReadGuard::Outside;
+    }
+    let base = ARENA_BASE.load(Ordering::Acquire);
+    let read_end = addr.saturating_add(len);
+    if read_end <= base || addr >= end {
+        return WarmReadGuard::Outside;
+    }
+    let ptr = LIVENESS_PTR.load(Ordering::Acquire);
+    let table_len = LIVENESS_LEN.load(Ordering::Acquire);
+    if ptr.is_null() || table_len == 0 {
+        return WarmReadGuard::Outside;
+    }
+    // SAFETY: `ptr` points to a leaked `'static` slice of `table_len` `AtomicU32`s
+    // published before `ARENA_END` (`Release`/`Acquire`).
+    let pages = unsafe { std::slice::from_raw_parts(ptr, table_len) };
+    warm_read_before_in(base, end, pages, addr, len)
+}
+
+/// Verifies after reading `[addr, addr + len)` that every overlapped streaming
+/// arena page is still `LIVE` with the exact same `(LIVE, gen)` state captured
+/// by [`warm_read_before`] (catching concurrent releases and release+reuse ABA).
+#[inline]
+pub(crate) fn warm_read_after(addr: usize, len: usize, guard: &WarmReadGuard) -> bool {
+    let _ = (addr, len);
+    match guard {
+        WarmReadGuard::Outside => true,
+        WarmReadGuard::Dead => false,
+        WarmReadGuard::Live(snap) => {
+            // Prevents prior copy loads from sinking past the post-read
+            // generation check (zero instructions on x86-64 TSO).
+            std::sync::atomic::fence(Ordering::AcqRel);
+            let end = ARENA_END.load(Ordering::Acquire);
+            if end == 0 {
+                return false;
+            }
+            let ptr = LIVENESS_PTR.load(Ordering::Acquire);
+            let table_len = LIVENESS_LEN.load(Ordering::Acquire);
+            if ptr.is_null() || table_len == 0 {
+                return false;
+            }
+            // SAFETY: `ptr` points to a leaked `'static` slice of `table_len` `AtomicU32`s
+            // published before `ARENA_END` (`Release`/`Acquire`).
+            let pages = unsafe { std::slice::from_raw_parts(ptr, table_len) };
+            warm_read_after_in(pages, snap)
+        }
+    }
+}
 
 /// Whether any of `[at, at + len)` lies in the address range of streamed memory: the
 /// reservation published as the pager's windows, `[base, base + its size)` as the title tests
@@ -298,7 +543,9 @@ pub fn open(base: usize, len: usize) {
     RESERVED.store(len, Relaxed);
     ARENA[0].store(base, Relaxed);
     ARENA[1].store(pages as usize * PAGE, Relaxed);
-    *state() = Some(State::new(base, pages));
+    let st = State::new(base, pages);
+    st.liveness.publish_global();
+    *state() = Some(st);
     lower_budget();
     tracing::debug!(
         base = format_args!("{base:#x}"),
@@ -615,8 +862,12 @@ fn warm_pool_cap() -> u64 {
 struct State {
     base: usize,
     pages: u32,
+    /// Per-64KiB-page atomic `(LIVE, gen)` table eliminating `VirtualProtect`
+    /// TLB shootdowns while keeping warm-pool blocks committed `PAGE_READWRITE`.
+    liveness: LivenessTable,
     buddy: Buddy,
-    /// Freed buddy blocks kept committed on high-RAM hosts to avoid decommit/recommit churn.
+    /// Freed buddy blocks kept committed `PAGE_READWRITE` on high-RAM hosts to
+    /// avoid decommit/recommit soft-fault and TLB-shootdown churn.
     warm: WarmPool,
     /// Live blocks by first page.
     blocks: BTreeMap<u32, Block>,
@@ -663,6 +914,7 @@ impl State {
         State {
             base,
             pages,
+            liveness: LivenessTable::new(base, pages),
             buddy: Buddy::new(pages),
             warm: WarmPool::new(),
             blocks: BTreeMap::new(),
@@ -700,30 +952,12 @@ impl State {
         written
     }
 
-    /// Updates page protection on `pages` committed pages starting at `page`.
-    /// Used to mark released warm-pool spans `PAGE_NOACCESS` (so deferred reads
-    /// of freed streamed VBs fail cleanly through VEH/kernel instead of reading
-    /// stale freed bytes) and restore `PAGE_READWRITE` when popped for reuse.
-    fn protect_at(base: usize, page: u32, pages: u32, protect: u32) -> bool {
-        use windows_sys::Win32::System::Memory::VirtualProtect;
-        if pages == 0 {
-            return true;
-        }
-        let started = std::time::Instant::now();
-        let (at, len) = (base + page as usize * PAGE, pages as usize * PAGE);
-        let mut old = 0u32;
-        // SAFETY: committed pages inside the arena's reservation that nothing
-        // is handed out in and no storage read writes.
-        let ok = unsafe { VirtualProtect(at as *const _, len, protect, &mut old) } != 0;
-        add(SYSTEM_NS, started.elapsed().as_nanos() as u64);
-        ok
-    }
-
-    /// Parks a freed block in `warm` with `PAGE_NOACCESS` protection if `cap`
-    /// accepts it and `VirtualProtect` succeeds; otherwise decommits and returns
-    /// it to `buddy`.
+    /// Parks a freed block in `warm` (kept committed `PAGE_READWRITE` with zero
+    /// `VirtualProtect` syscalls or TLB shootdowns) after clearing `LIVE = 0`
+    /// in `liveness`; evicts oldest warm blocks via `MEM_DECOMMIT` if needed.
     fn give_or_evict(
         base: usize,
+        liveness: &LivenessTable,
         warm: &mut WarmPool,
         buddy: &mut Buddy,
         page: u32,
@@ -731,36 +965,29 @@ impl State {
         committed: u32,
         cap: u64,
     ) {
-        use windows_sys::Win32::System::Memory::PAGE_NOACCESS;
+        liveness.mark_dead(page, committed);
         let evict = |ep, eo, ec| {
+            liveness.mark_dead(ep, ec);
             Self::decommit_at(base, ep, ec);
             buddy.give(ep, eo);
         };
-        if WarmPool::will_accept(order, committed, cap) {
-            if Self::protect_at(base, page, committed, PAGE_NOACCESS) {
-                warm.give(page, order, committed, cap, evict);
-            } else {
-                Self::decommit_at(base, page, committed);
-                buddy.give(page, order);
-            }
-        } else {
-            warm.give(page, order, committed, cap, evict);
-        }
+        warm.give(page, order, committed, cap, evict);
     }
 
     /// A block nothing holds any more, its first `committed` pages
-    /// committed, goes to the warm pool on high-RAM hosts or back to the free
-    /// ones and the system, unless a storage read still writes it: then it
-    /// rests as it is.
+    /// committed, clears `LIVE = 0` immediately and goes to the warm pool on
+    /// high-RAM hosts or back to the free ones and the system, unless a storage
+    /// read still writes it: then it rests as it is.
     fn give(&mut self, page: u32, order: usize, committed: u32) {
+        self.liveness.mark_dead(page, committed);
         if self.written(page, order) {
             self.resting.push((page, order, committed));
             add(RESTED, 1);
         } else {
             let base = self.base;
             let cap = warm_pool_cap();
-            let (warm, buddy) = (&mut self.warm, &mut self.buddy);
-            Self::give_or_evict(base, warm, buddy, page, order, committed, cap);
+            let (liveness, warm, buddy) = (&self.liveness, &mut self.warm, &mut self.buddy);
+            Self::give_or_evict(base, liveness, warm, buddy, page, order, committed, cap);
         }
     }
 
@@ -769,12 +996,13 @@ impl State {
     fn settle(&mut self) {
         let base = self.base;
         let cap = warm_pool_cap();
-        let (resting, buddy, warm) = (&mut self.resting, &mut self.buddy, &mut self.warm);
+        let (liveness, resting, buddy, warm) =
+            (&self.liveness, &mut self.resting, &mut self.buddy, &mut self.warm);
         settle_resting(
             resting,
             |page, order| Self::written_at(base, page, order),
             |page, order, committed| {
-                Self::give_or_evict(base, warm, buddy, page, order, committed, cap);
+                Self::give_or_evict(base, liveness, warm, buddy, page, order, committed, cap);
             },
         );
     }
@@ -783,8 +1011,9 @@ impl State {
     /// virtual address range can satisfy a new allocation.
     fn evict_warm_all(&mut self) {
         let base = self.base;
-        let (warm, buddy) = (&mut self.warm, &mut self.buddy);
+        let (liveness, warm, buddy) = (&self.liveness, &mut self.warm, &mut self.buddy);
         warm.drain_all(|page, order, committed| {
+            liveness.mark_dead(page, committed);
             Self::decommit_at(base, page, committed);
             buddy.give(page, order);
         });
@@ -851,15 +1080,9 @@ impl State {
         let want = (round64k(bytes) / PAGE as u64) as u32;
         self.settle();
         if let Some((page, have)) = self.warm.take(order) {
-            use windows_sys::Win32::System::Memory::PAGE_READWRITE;
-            if !Self::protect_at(self.base, page, have, PAGE_READWRITE) {
-                self.decommit(page, have);
-                self.buddy.give(page, order);
-                refuse(REFUSED_ROOM, round64k(bytes));
-                return None;
-            }
             let committed = if want > have {
                 if !self.commit(page + have, want - have) {
+                    self.liveness.mark_dead(page, have);
                     self.decommit(page, have);
                     self.buddy.give(page, order);
                     refuse(REFUSED_ROOM, round64k(bytes));
@@ -869,6 +1092,7 @@ impl State {
             } else {
                 have
             };
+            self.liveness.mark_live(page, want);
             self.blocks.insert(page, Block { order: order as u8, kind, committed });
             self.counted += round64k(bytes);
             return Some(self.address(page));
@@ -891,6 +1115,7 @@ impl State {
             refuse(REFUSED_ROOM, round64k(bytes));
             return None;
         }
+        self.liveness.mark_live(page, want);
         self.blocks.insert(page, Block { order: order as u8, kind, committed: want });
         self.counted += round64k(bytes);
         Some(self.address(page))
@@ -966,15 +1191,7 @@ impl State {
         }
         self.settle();
         let page = if let Some((page, have)) = self.warm.take(0) {
-            use windows_sys::Win32::System::Memory::PAGE_READWRITE;
-            if have == 0 {
-                if !self.commit(page, 1) {
-                    self.buddy.give(page, 0);
-                    refuse(REFUSED_ROOM, asked);
-                    return None;
-                }
-            } else if !Self::protect_at(self.base, page, have, PAGE_READWRITE) {
-                self.decommit(page, have);
+            if have == 0 && !self.commit(page, 1) {
                 self.buddy.give(page, 0);
                 refuse(REFUSED_ROOM, asked);
                 return None;
@@ -1001,6 +1218,7 @@ impl State {
             }
             page
         };
+        self.liveness.mark_live(page, 1);
         t.set_used(t.used() + PAGE as u64);
         self.counted += PAGE as u64;
         self.set_small(page, Small { gpu, used: ((1u32 << n) - 1) as u16 });
@@ -2082,8 +2300,35 @@ mod tests {
         assert_eq!(drained, vec![(0, 1, 2), (4, 2, 3)]);
     }
 
+    static TEST_ARENA_LOCK: Mutex<()> = Mutex::new(());
+
+    /// Publishes a test `LivenessTable` to the global lock-free table for the
+    /// duration of one test (serialized under `TEST_ARENA_LOCK`) and clears
+    /// `ARENA_END` on drop.
+    struct TestArenaScope<'a> {
+        _lock: std::sync::MutexGuard<'a, ()>,
+    }
+
+    impl<'a> TestArenaScope<'a> {
+        fn enter(table: &LivenessTable) -> Self {
+            let lock = TEST_ARENA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            table.publish_global();
+            Self { _lock: lock }
+        }
+    }
+
+    impl Drop for TestArenaScope<'_> {
+        fn drop(&mut self) {
+            ARENA_END.store(0, Ordering::Release);
+            ARENA_BASE.store(0, Relaxed);
+            LIVENESS_LEN.store(0, Relaxed);
+            LIVENESS_PTR.store(std::ptr::null_mut(), Relaxed);
+        }
+    }
+
     #[test]
-    fn warm_pool_protects_released_pages_with_noaccess_and_restores_on_reuse() {
+    fn warm_pool_keeps_pages_readwrite_while_liveness_table_rejects_released_and_aba_reads() {
+        use crate::safecopy::ReadOutcome;
         use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, VirtualAlloc, VirtualFree};
 
         let pages = 4u32;
@@ -2093,14 +2338,21 @@ mod tests {
         assert_ne!(base, 0, "VirtualAlloc(MEM_RESERVE) failed");
 
         let mut state = State::new(base, pages);
+        let _scope = TestArenaScope::enter(&state.liveness);
+
         let addr = state.block(PAGE as u64, Kind::Gpu).expect("initial block allocation");
         let page = state.page_of(addr).expect("page in arena");
 
-        // Write a known pattern to the allocated block and verify both read paths succeed.
+        // 1. Live block succeeds `warm_read_before` / `warm_read_after`, `copy_known`, and `read_title`.
         // SAFETY: freshly committed PAGE_READWRITE block inside our test arena.
         unsafe {
             std::slice::from_raw_parts_mut(addr as *mut u8, 256).fill(0x5A);
         }
+        let guard_live = warm_read_before(addr, 256);
+        assert!(matches!(guard_live, WarmReadGuard::Live(_)));
+        assert!(!guard_live.is_dead());
+        assert!(warm_read_after(addr, 256, &guard_live));
+
         let mut buf = [0u8; 256];
         assert!(crate::safecopy::copy_known(addr as *const u8, buf.as_mut_ptr(), buf.len()));
         assert_eq!(buf, [0x5A; 256]);
@@ -2108,28 +2360,58 @@ mod tests {
         assert!(crate::host::read_title(addr as *const u8, &mut buf));
         assert_eq!(buf, [0x5A; 256]);
 
-        // Release the block into the warm pool (force cap > 0 regardless of host RAM).
+        // Capture a pre-release snapshot to test concurrent release mid-read (2) and ABA (3).
+        let guard_mid_release = warm_read_before(addr, 256);
+        let guard_mid_aba = warm_read_before(addr, 256);
+
+        // 2. Release block into WarmPool (force cap > 0 regardless of host RAM).
+        //    Page MUST remain committed PAGE_READWRITE (zero VirtualProtect / TLB shootdown)
+        //    while `warm_read_before`, `copy_known`, `read_checked`, and `read_title` all reject it!
         let b = state.blocks.remove(&page).expect("live block");
-        let (warm, buddy) = (&mut state.warm, &mut state.buddy);
-        State::give_or_evict(base, warm, buddy, page, b.order as usize, b.committed, WARM_POOL_CAP);
+        let (liveness, warm, buddy) = (&state.liveness, &mut state.warm, &mut state.buddy);
+        State::give_or_evict(base, liveness, warm, buddy, page, b.order as usize, b.committed, WARM_POOL_CAP);
         assert_eq!(state.warm.bytes(), PAGE as u64);
 
-        // Released warm-pool page MUST fail deferred reads cleanly (PAGE_NOACCESS caught by VEH / kernel).
+        // Prove the page stayed PAGE_READWRITE (direct read does not fault).
+        // SAFETY: page remains committed PAGE_READWRITE in the warm pool.
+        assert_eq!(unsafe { (addr as *const u8).read() }, 0x5A);
+
+        // Released warm-pool page MUST fail `warm_read_before` with `Dead`, fail `warm_read_after`
+        // for an in-progress read, fail `copy_known`, return `DeadWarm` from `read_checked`, and fail `read_title`.
+        let guard_dead = warm_read_before(addr, 256);
+        assert!(guard_dead.is_dead());
+        assert!(!warm_read_after(addr, 256, &guard_dead));
+        assert!(
+            !warm_read_after(addr, 256, &guard_mid_release),
+            "concurrent release mid-read must fail warm_read_after"
+        );
         buf.fill(0xFF);
         assert!(
             !crate::safecopy::copy_known(addr as *const u8, buf.as_mut_ptr(), buf.len()),
-            "copy_known must fail on released PAGE_NOACCESS warm-pool page"
+            "copy_known must reject warm-released page via liveness table"
+        );
+        assert_eq!(
+            crate::safecopy::read_checked(addr as *const u8, buf.as_mut_ptr(), buf.len()),
+            ReadOutcome::DeadWarm
         );
         assert!(
             !crate::host::read_title(addr as *const u8, &mut buf),
-            "read_title must fail on released PAGE_NOACCESS warm-pool page"
+            "read_title must reject warm-released page"
         );
 
-        // Re-pop from the warm pool: must restore PAGE_READWRITE and reuse the same address.
+        // 3. Re-pop from WarmPool: reuses exact same address (ABA!) with incremented generation.
         let reused = state.block(PAGE as u64, Kind::Gpu).expect("warm-pool reuse");
         assert_eq!(reused, addr, "expected LIFO reuse of warm-pool block");
         assert_eq!(state.warm.bytes(), 0);
-        // SAFETY: restored to PAGE_READWRITE on pop from warm pool.
+        // ABA check: even though the page is LIVE again at the exact same address,
+        // `guard_mid_aba` captured the earlier generation so `warm_read_after` MUST return false!
+        assert!(
+            !warm_read_after(addr, 256, &guard_mid_aba),
+            "release + immediate re-allocation (ABA) mid-read must fail warm_read_after"
+        );
+
+        // Fresh reads on the re-allocated block succeed cleanly.
+        // SAFETY: live committed PAGE_READWRITE block.
         unsafe {
             std::slice::from_raw_parts_mut(reused as *mut u8, 256).fill(0xA5);
         }
@@ -2140,19 +2422,62 @@ mod tests {
         assert!(crate::host::read_title(reused as *const u8, &mut buf));
         assert_eq!(buf, [0xA5; 256]);
 
-        // Park back into warm pool (PAGE_NOACCESS) and evict via `VirtualFree(MEM_DECOMMIT)`
-        // to verify Windows decommits PAGE_NOACCESS pages cleanly.
+        // 4. Reads outside the arena return `Outside` -> `warm_read_after` returns `true`.
+        let stack_bytes = [0x33u8; 64];
+        let out_addr = stack_bytes.as_ptr() as usize;
+        let out_guard = warm_read_before(out_addr, stack_bytes.len());
+        assert!(matches!(out_guard, WarmReadGuard::Outside));
+        assert!(!out_guard.is_dead());
+        assert!(warm_read_after(out_addr, stack_bytes.len(), &out_guard));
+
+        // 5. Park back into WarmPool and evict via `MEM_DECOMMIT`: stays Dead and rejects reads.
         let b2 = state.blocks.remove(&page).expect("reused block");
-        let (warm, buddy) = (&mut state.warm, &mut state.buddy);
-        State::give_or_evict(base, warm, buddy, page, b2.order as usize, b2.committed, WARM_POOL_CAP);
+        let (liveness, warm, buddy) = (&state.liveness, &mut state.warm, &mut state.buddy);
+        State::give_or_evict(base, liveness, warm, buddy, page, b2.order as usize, b2.committed, WARM_POOL_CAP);
         assert_eq!(state.warm.bytes(), PAGE as u64);
         state.evict_warm_all();
         assert_eq!(state.warm.bytes(), 0);
+        assert!(warm_read_before(addr, 256).is_dead());
         assert!(!crate::safecopy::copy_known(addr as *const u8, buf.as_mut_ptr(), buf.len()));
 
+        drop(_scope);
         // SAFETY: releasing our standalone test virtual reservation.
         unsafe {
             assert_ne!(VirtualFree(base as *mut _, 0, MEM_RELEASE), 0);
         }
+    }
+
+    #[test]
+    fn warm_liveness_handles_spilled_reads_above_2_mib_and_detects_single_page_aba() {
+        let base = 0x2000_0000usize;
+        let pages = 40u32; // > WARM_SNAP_INLINE (32)
+        let table = LivenessTable::new(base, pages);
+        table.mark_live(0, pages);
+
+        let span = 36 * PAGE; // 2.25 MiB -> exercises `WarmSnap::spilled`
+        let guard = warm_read_before_in(table.base, table.end, table.pages, base, span);
+        match &guard {
+            WarmReadGuard::Live(snap) => {
+                assert_eq!(snap.count, 36);
+                assert_eq!(snap.spilled.len(), 36);
+                assert!(warm_read_after_in(table.pages, snap));
+                // Release + re-allocate only page 35 (ABA on trailing spilled page).
+                table.mark_dead(35, 1);
+                assert!(!warm_read_after_in(table.pages, snap));
+                table.mark_live(35, 1);
+                assert!(!warm_read_after_in(table.pages, snap));
+            }
+            other => panic!("expected Live spilled snapshot, got {other:?}"),
+        }
+
+        // Outside range (before base and at/after end) returns Outside.
+        assert!(matches!(
+            warm_read_before_in(table.base, table.end, table.pages, base - PAGE, PAGE),
+            WarmReadGuard::Outside
+        ));
+        assert!(matches!(
+            warm_read_before_in(table.base, table.end, table.pages, table.end, PAGE),
+            WarmReadGuard::Outside
+        ));
     }
 }

@@ -1052,29 +1052,39 @@ fn layout_name(layout: u32) -> String {
     if layout == u32::MAX { "UNDEFINED".to_owned() } else { layout.to_string() }
 }
 
-/// Resolves a title `ID3D12Resource` buffer object to a single unambiguous
-/// Enhanced-Barriers host shadow (`is_enhanced_shadow(&shadow)`), returning
-/// `None` on any legacy buffer (`heapfeed`, `pieces`, mirrored/legacy shadows)
-/// or ambiguity so callers safely fall back to a `Global` barrier.
-fn resolve_enhanced_buffer(resource: usize) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
-    if resource == 0 {
-        return None;
-    }
-    let (data, len) = crate::resource::buffer_bytes(resource as crate::object::This)?;
-    if len == 0 {
-        return None;
-    }
-    let base = data as u64;
-    if !(crate::regions::in_taken(base as usize, len as usize)
-        || crate::bufobj::in_one(base as usize, len as usize))
-    {
-        return None;
-    }
-    let shadow = crate::shadow::find(base, len)?;
-    if !is_enhanced_shadow(&shadow) || shadow.left(base) < len {
-        return None;
-    }
-    Some(shadow)
+/// Number of direct-mapped cache slots for [`Read::resolve_enhanced_buffer`].
+const ENHANCED_BUF_CACHE_SLOTS: usize = 16;
+
+#[inline]
+fn enhanced_cache_slot(base: u64, len: u64) -> usize {
+    (((base >> 6) ^ len).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 60) as usize
+}
+
+/// One direct-mapped TLS cache entry for [`Read::resolve_enhanced_buffer`].
+/// Stores `Weak` references so parked worker threads never pin retired GPU
+/// buffers or buffer objects.
+#[derive(Default)]
+struct EnhancedBufEntry {
+    base: u64,
+    len: u64,
+    opened: u64,
+    taken_now: [u64; 2],
+    object: Option<std::sync::Weak<crate::bufobj::Object>>,
+    shadow: Option<std::sync::Weak<crate::shadow::Shadow>>,
+}
+
+#[inline]
+fn enhanced_cache_epoch_matches(
+    entry_base: u64,
+    entry_len: u64,
+    entry_opened: u64,
+    entry_taken_now: [u64; 2],
+    base: u64,
+    len: u64,
+    opened: u64,
+    taken_now: [u64; 2],
+) -> bool {
+    entry_base == base && entry_len == len && entry_opened == opened && entry_taken_now == taken_now
 }
 
 /// One texture entry passed to [`HostList::stated_many`]: pointer to the
@@ -1133,6 +1143,11 @@ pub(crate) struct Read {
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
+    /// Persistent per-thread 16-entry direct-mapped cache for
+    /// [`Read::resolve_enhanced_buffer`], validated against
+    /// `(shadow::opened(), regions::taken_now(), bufobj::Object::in_class())`.
+    /// Not cleared between calls to [`read`].
+    enhanced_cache: [EnhancedBufEntry; ENHANCED_BUF_CACHE_SLOTS],
     /// Diagnostics: what the call's texture entries that name a whole
     /// texture state of its layout, one entry a texture in the title's
     /// order: the resource and the layout its last entry goes to; and the
@@ -1473,6 +1488,66 @@ impl Read {
     /// unambiguously to a single Enhanced-Barriers host shadow
     /// (`is_enhanced_shadow`), otherwise falls back to a normalized global
     /// barrier.
+    /// Resolves a title `ID3D12Resource` buffer object to a single unambiguous
+    /// Enhanced-Barriers host shadow (`is_enhanced_shadow(&shadow)`), returning
+    /// `None` on any legacy buffer (`heapfeed`, `pieces`, mirrored/legacy shadows)
+    /// or ambiguity so callers safely fall back to a `Global` barrier.
+    fn resolve_enhanced_buffer(&mut self, resource: usize) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+        if resource == 0 {
+            return None;
+        }
+        let (data, len) = crate::resource::buffer_bytes(resource as crate::object::This)?;
+        if len == 0 {
+            return None;
+        }
+        let base = data as u64;
+        // Fast-reject fed-heap buffers in 2 atomic loads without touching the cache.
+        if crate::heapfeed::in_fed_heap(base as usize) {
+            return None;
+        }
+        let opened = crate::shadow::opened();
+        let taken_now = crate::regions::taken_now();
+        let idx = enhanced_cache_slot(base, len);
+        {
+            let slot = &mut self.enhanced_cache[idx];
+            if enhanced_cache_epoch_matches(slot.base, slot.len, slot.opened, slot.taken_now, base, len, opened, taken_now)
+                && let Some(ref weak_shadow) = slot.shadow
+            {
+                let obj_ok = match &slot.object {
+                    Some(w) => w.upgrade().is_some_and(|o| o.in_class()),
+                    None => true,
+                };
+                if obj_ok && let Some(shadow) = weak_shadow.upgrade() {
+                    return Some(shadow);
+                }
+                slot.shadow = None;
+                slot.object = None;
+            }
+        }
+        if !(crate::regions::in_taken(base as usize, len as usize)
+            || crate::bufobj::in_one(base as usize, len as usize))
+        {
+            return None;
+        }
+        let hit = crate::shadow::find_span(base, len)?;
+        if !is_enhanced_shadow(&hit.shadow) || hit.shadow.left(base) < len {
+            return None;
+        }
+        if let Some((span_opened, _, _, _, object)) = hit.span {
+            let now_taken = crate::regions::taken_now();
+            if crate::shadow::opened() == span_opened {
+                let slot = &mut self.enhanced_cache[idx];
+                slot.base = base;
+                slot.len = len;
+                slot.opened = span_opened;
+                slot.taken_now = now_taken;
+                slot.object = object.as_ref().map(std::sync::Arc::downgrade);
+                slot.shadow = Some(std::sync::Arc::downgrade(&hit.shadow));
+            }
+        }
+        Some(hit.shadow)
+    }
+
     fn take_buffer(&mut self, resource: usize, g: Global) {
         if !g.known() {
             #[cfg(feature = "diagnostics")]
@@ -1483,7 +1558,7 @@ impl Read {
         } else if g.sync[1] == SYNC_NONE {
             self.dropped[1] += 1;
         } else if g.buffer_takes()
-            && let Some(shadow) = resolve_enhanced_buffer(resource)
+            && let Some(shadow) = self.resolve_enhanced_buffer(resource)
         {
             let raw = shadow.buffer.as_raw();
             if !self.buffer_copies.iter().any(|s| std::sync::Arc::ptr_eq(s, &shadow)) {
@@ -1653,12 +1728,22 @@ impl Wait {
     }
 }
 
+/// Maps a raw COM resource pointer to a 2-bit mask inside a 64-bit bloom
+/// filter (zero false negatives; O(1) rejection on disjoint resources).
+#[inline]
+fn resource_bloom_bits(ptr: *mut core::ffi::c_void) -> u64 {
+    let h = (ptr as usize as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (1u64 << ((h >> 58) & 63)) | (1u64 << ((h >> 52) & 63))
+}
+
 /// A single D3D12 `Barrier()` call's merged global, buffer, and texture barriers.
 #[derive(Default)]
 pub(crate) struct BarrierBatch {
     pub(crate) globals: Vec<Global>,
     pub(crate) buffers: Vec<Buffer>,
     pub(crate) textures: Vec<Texture>,
+    buf_bloom: u64,
+    tex_bloom: u64,
 }
 
 /// Ordered sequence of Enhanced Barrier batches accumulated on an unopened
@@ -1797,7 +1882,13 @@ impl BarrierBatch {
     }
 
     fn push_buffer(&mut self, b: Buffer) {
-        merge_buffer_barrier(&mut self.buffers, b);
+        let mask = resource_bloom_bits(b.resource);
+        if (self.buf_bloom & mask) == mask {
+            merge_buffer_barrier(&mut self.buffers, b);
+        } else {
+            self.buf_bloom |= mask;
+            self.buffers.push(b);
+        }
     }
 }
 
@@ -1814,8 +1905,7 @@ impl CoalescedBarriers {
         Self {
             batches: vec![BarrierBatch {
                 globals: vec![FULL],
-                buffers: Vec::new(),
-                textures: Vec::new(),
+                ..BarrierBatch::default()
             }],
         }
     }
@@ -1828,12 +1918,15 @@ impl CoalescedBarriers {
             return;
         }
         let needs_split = self.batches.last().is_some_and(|cur| {
-            textures.iter().enumerate().any(|(i, t)| {
-                cur.textures.iter().find(|prev| prev.resource == t.resource).is_some_and(|prev| {
-                    !can_peephole_fold_texture(prev, t)
-                        || textures[..i].iter().any(|earlier| earlier.resource == t.resource)
+            cur.tex_bloom != 0
+                && textures.iter().enumerate().any(|(i, t)| {
+                    let mask = resource_bloom_bits(t.resource);
+                    (cur.tex_bloom & mask) == mask
+                        && cur.textures.iter().find(|prev| prev.resource == t.resource).is_some_and(|prev| {
+                            !can_peephole_fold_texture(prev, t)
+                                || textures[..i].iter().any(|earlier| earlier.resource == t.resource)
+                        })
                 })
-            })
         });
         if self.batches.is_empty() || needs_split {
             self.batches.push(BarrierBatch::default());
@@ -1848,8 +1941,11 @@ impl CoalescedBarriers {
             }
         }
         for &t in textures {
+            let mask = resource_bloom_bits(t.resource);
             let cur = self.batches.last_mut().unwrap();
-            if let Some(existing) = cur.textures.iter_mut().find(|prev| prev.resource == t.resource) {
+            if (cur.tex_bloom & mask) == mask
+                && let Some(existing) = cur.textures.iter_mut().find(|prev| prev.resource == t.resource)
+            {
                 if can_peephole_fold_texture(existing, &t) {
                     existing.sync[1] = t.sync[1];
                     existing.access[1] = t.access[1];
@@ -1857,9 +1953,11 @@ impl CoalescedBarriers {
                     continue;
                 }
                 let mut next = BarrierBatch::default();
+                next.tex_bloom = mask;
                 next.textures.push(t);
                 self.batches.push(next);
             } else {
+                cur.tex_bloom |= mask;
                 cur.textures.push(t);
             }
         }
@@ -2012,8 +2110,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if !read.stated.is_empty() {
             list.stated_many(&read.stated);
         }
-        for shadow in &read.buffer_copies {
-            list.keep(&shadow.buffer);
+        if !read.buffer_copies.is_empty() {
+            list.keep_shadows(&read.buffer_copies);
         }
         let has_twins = !read.twins.is_empty() || !read.twin_uavs.is_empty();
         if !has_twins && list.can_defer_barriers() {
@@ -4280,5 +4378,152 @@ mod tests {
             flags: 0,
         };
         assert!(can_peephole_fold_texture(&t_narrow_rt, &t_no_wait));
+    }
+
+    #[test]
+    fn coalesced_barriers_bloom_filter_matches_linear_reference_bit_for_bit() {
+        // Pure un-bloomed linear reference matching the original `CoalescedBarriers::push_group`.
+        #[derive(Default)]
+        struct RefBatch {
+            globals: Vec<Global>,
+            buffers: Vec<Buffer>,
+            textures: Vec<Texture>,
+        }
+        fn ref_push(batches: &mut Vec<RefBatch>, globals: &[Global], buffers: &[Buffer], textures: &[Texture]) {
+            if globals.is_empty() && buffers.is_empty() && textures.is_empty() {
+                return;
+            }
+            let needs_split = batches.last().is_some_and(|cur| {
+                textures.iter().enumerate().any(|(i, t)| {
+                    cur.textures.iter().find(|prev| prev.resource == t.resource).is_some_and(|prev| {
+                        !can_peephole_fold_texture(prev, t)
+                            || textures[..i].iter().any(|earlier| earlier.resource == t.resource)
+                    })
+                })
+            });
+            if batches.is_empty() || needs_split {
+                batches.push(RefBatch::default());
+            }
+            {
+                let cur = batches.last_mut().unwrap();
+                for &g in globals {
+                    if cur.globals.first() == Some(&FULL) {
+                        continue;
+                    }
+                    if g == FULL {
+                        cur.globals.clear();
+                        cur.globals.push(FULL);
+                        continue;
+                    }
+                    if cur.globals.iter().any(|prev| prev.subsumes(g)) {
+                        continue;
+                    }
+                    cur.globals.retain(|prev| !g.subsumes(*prev));
+                    cur.globals.push(g);
+                }
+                for &b in buffers {
+                    merge_buffer_barrier(&mut cur.buffers, b);
+                }
+            }
+            for &t in textures {
+                let cur = batches.last_mut().unwrap();
+                if let Some(existing) = cur.textures.iter_mut().find(|prev| prev.resource == t.resource) {
+                    if can_peephole_fold_texture(existing, &t) {
+                        existing.sync[1] = t.sync[1];
+                        existing.access[1] = t.access[1];
+                        existing.layout[1] = t.layout[1];
+                        continue;
+                    }
+                    let mut next = RefBatch::default();
+                    next.textures.push(t);
+                    batches.push(next);
+                } else {
+                    cur.textures.push(t);
+                }
+            }
+        }
+
+        let mut cb = CoalescedBarriers::default();
+        let mut ref_batches: Vec<RefBatch> = Vec::new();
+        // Exercise 80 distinct + repeated buffers and textures (forcing bloom saturation & false positives).
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        let mut next_u64 = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let syncs = [SYNC_ALL, SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING, SYNC_COPY, SYNC_RENDER_TARGET];
+        let buf_accesses = [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE];
+        let layouts = [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE, LAYOUT_UNORDERED_ACCESS];
+        let tex_accesses = [ACCESS_COMMON, ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE, ACCESS_UNORDERED_ACCESS];
+
+        for _step in 0..80 {
+            let nb = (next_u64() % 5) as usize;
+            let nt = (next_u64() % 5) as usize;
+            let mut bufs = Vec::with_capacity(nb);
+            for _ in 0..nb {
+                let id = ((next_u64() % 24) + 1) as usize * 0x100;
+                bufs.push(Buffer {
+                    sync: [syncs[(next_u64() as usize) % 4], syncs[(next_u64() as usize) % 4]],
+                    access: [buf_accesses[(next_u64() as usize) % 5], buf_accesses[(next_u64() as usize) % 5]],
+                    resource: id as *mut core::ffi::c_void,
+                    offset: 0,
+                    size: u64::MAX,
+                });
+            }
+            let mut texs = Vec::with_capacity(nt);
+            for _ in 0..nt {
+                let id = ((next_u64() % 18) + 1) as usize * 0x1000;
+                let l0 = (next_u64() as usize) % layouts.len();
+                let l1 = (next_u64() as usize) % layouts.len();
+                texs.push(Texture {
+                    sync: [syncs[(next_u64() as usize) % syncs.len()], syncs[(next_u64() as usize) % syncs.len()]],
+                    access: [tex_accesses[l0], tex_accesses[l1]],
+                    layout: [layouts[l0], layouts[l1]],
+                    resource: id as *mut core::ffi::c_void,
+                    sub: if next_u64() % 5 == 0 { [0, 1, 0, 1, 0, 1] } else { WHOLE },
+                    flags: 0,
+                });
+            }
+            let globs = if next_u64() % 7 == 0 {
+                vec![Global {
+                    sync: [syncs[(next_u64() as usize) % 4], syncs[(next_u64() as usize) % 4]],
+                    access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                }]
+            } else {
+                Vec::new()
+            };
+            cb.push_group(&globs, &bufs, &texs);
+            ref_push(&mut ref_batches, &globs, &bufs, &texs);
+        }
+
+        assert_eq!(cb.batches.len(), ref_batches.len());
+        for (got, exp) in cb.batches.iter().zip(ref_batches.iter()) {
+            assert_eq!(got.globals, exp.globals);
+            assert_eq!(got.buffers.len(), exp.buffers.len());
+            for (gb, eb) in got.buffers.iter().zip(exp.buffers.iter()) {
+                assert_eq!((gb.resource, gb.sync, gb.access, gb.offset, gb.size), (eb.resource, eb.sync, eb.access, eb.offset, eb.size));
+            }
+            assert_eq!(got.textures.len(), exp.textures.len());
+            for (gt, et) in got.textures.iter().zip(exp.textures.iter()) {
+                assert_eq!((gt.resource, gt.sync, gt.access, gt.layout, gt.sub, gt.flags), (et.resource, et.sync, et.access, et.layout, et.sub, et.flags));
+            }
+        }
+    }
+
+    #[test]
+    fn enhanced_buffer_cache_epoch_validation_and_slot_bounds() {
+        for i in 0u64..128 {
+            let slot = enhanced_cache_slot(0x1_0000_0000 + i * 0x1000, 0x400 + i * 16);
+            assert!(slot < ENHANCED_BUF_CACHE_SLOTS);
+        }
+        assert!(enhanced_cache_epoch_matches(0x1000, 0x400, 7, [3, 4096], 0x1000, 0x400, 7, [3, 4096]));
+        // Rejects any mismatch in base, len, shadow::opened(), or regions::taken_now().
+        assert!(!enhanced_cache_epoch_matches(0x1000, 0x400, 7, [3, 4096], 0x2000, 0x400, 7, [3, 4096]));
+        assert!(!enhanced_cache_epoch_matches(0x1000, 0x400, 7, [3, 4096], 0x1000, 0x800, 7, [3, 4096]));
+        assert!(!enhanced_cache_epoch_matches(0x1000, 0x400, 7, [3, 4096], 0x1000, 0x400, 8, [3, 4096]));
+        assert!(!enhanced_cache_epoch_matches(0x1000, 0x400, 7, [3, 4096], 0x1000, 0x400, 7, [2, 4096]));
+        assert!(!enhanced_cache_epoch_matches(0x1000, 0x400, 7, [3, 4096], 0x1000, 0x400, 7, [3, 2048]));
     }
 }

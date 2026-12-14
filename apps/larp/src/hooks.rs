@@ -3,7 +3,7 @@
 //! what a hook learns goes to the graphics side.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 static FENCE_WAIT_ORIG: AtomicUsize = AtomicUsize::new(0);
 static DEFAULT_COMPARE: AtomicUsize = AtomicUsize::new(0);
@@ -1494,88 +1494,229 @@ pub fn reflex(blake3_hex: &str, base: usize) {
 
 /// The two functions that bind a global block's shared table, as they
 /// were; where the title's byte per block is and how many blocks there are;
-/// the lock one thread holds while a block's table is rewritten; first
-/// binds that took the lock, and those of them that found another thread
-/// holding it.
+/// a cache-line-isolated broadcast gate per shard so Worker 0 rewrites the
+/// block's table once while all 7 waiting Subrender workers wake in parallel
+/// once `written` is set (zero 7-way Mutex serial convoy); first binds that
+/// took the gate, and those that found another thread active.
 /// 64 cache-line-isolated shards cover all 62 title global blocks 1:1 with
-/// zero false lock collisions or cache-line bouncing across Subrender workers.
+/// zero false collisions or cache-line bouncing across Subrender workers.
 const GLOBAL_TABLE_SHARDS: usize = 64;
+const GLOBAL_TABLE_SPIN_ITERS: usize = 64;
+
 #[repr(align(64))]
-struct GlobalTableLock(std::sync::Mutex<()>);
+struct GlobalTableGate {
+    /// Seqlock state: bit 0 = active writer, bits 63..1 = monotonic release epoch.
+    /// Even = inactive, odd = active. A reader observing identical even `state`
+    /// before and after `is_written()` proves no writer held the gate during the
+    /// check and establishes a Release->Acquire happens-before with the prior writer.
+    state: AtomicU64,
+    waiters: AtomicU32,
+    lock: std::sync::Mutex<()>,
+    cv: std::sync::Condvar,
+}
+
+impl GlobalTableGate {
+    const fn new() -> Self {
+        Self {
+            state: AtomicU64::new(0),
+            waiters: AtomicU32::new(0),
+            lock: std::sync::Mutex::new(()),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn is_active(&self) -> bool {
+        (self.state.load(Ordering::Acquire) & 1) != 0
+    }
+
+    #[inline]
+    fn check_written_synchronized(&self, is_written: &impl Fn() -> bool) -> bool {
+        let s1 = self.state.load(Ordering::Acquire);
+        if (s1 & 1) != 0 {
+            return false;
+        }
+        if !is_written() {
+            return false;
+        }
+        std::sync::atomic::fence(Ordering::Acquire);
+        self.state.load(Ordering::Acquire) == s1
+    }
+
+    #[inline]
+    fn try_acquire(&self) -> bool {
+        let mut s = self.state.load(Ordering::Relaxed);
+        loop {
+            if (s & 1) != 0 {
+                return false;
+            }
+            match self.state.compare_exchange_weak(s, s + 1, Ordering::Acquire, Ordering::Relaxed) {
+                Ok(_) => return true,
+                Err(cur) => s = cur,
+            }
+        }
+    }
+
+    #[inline]
+    fn release(&self) {
+        // SeqCst fetch_add(1) transitions odd -> next even epoch and forms the
+        // Dekker barrier paired with `wait_until_inactive`'s `waiters.fetch_add(1, SeqCst)`
+        // + `state.load(SeqCst)` under `self.lock`.
+        self.state.fetch_add(1, Ordering::SeqCst);
+        if self.waiters.load(Ordering::SeqCst) != 0 {
+            let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.cv.notify_all();
+        }
+    }
+
+    fn wait_until_inactive(&self) {
+        for _ in 0..GLOBAL_TABLE_SPIN_ITERS {
+            if (self.state.load(Ordering::Acquire) & 1) == 0 {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+        struct WaiterDrop<'a>(&'a AtomicU32);
+        impl Drop for WaiterDrop<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.waiters.fetch_add(1, Ordering::SeqCst);
+        let _waiter = WaiterDrop(&self.waiters);
+        while (self.state.load(Ordering::SeqCst) & 1) != 0 {
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
 static GLOBAL_TABLE_BINDS: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static GLOBAL_TABLE_WRITTEN: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
-static GLOBAL_TABLE_LOCKS: [GlobalTableLock; GLOBAL_TABLE_SHARDS] =
-    [const { GlobalTableLock(std::sync::Mutex::new(())) }; GLOBAL_TABLE_SHARDS];
-static GLOBAL_TABLE_COUNTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static GLOBAL_TABLE_GATES: [GlobalTableGate; GLOBAL_TABLE_SHARDS] =
+    [const { GlobalTableGate::new() }; GLOBAL_TABLE_SHARDS];
+static GLOBAL_TABLE_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 thread_local! {
-    /// Bitmask of `GLOBAL_TABLE_LOCKS` shard indices currently held by this
+    /// Bitmask of `GLOBAL_TABLE_GATES` shard indices currently held by this
     /// thread (a block's setter may nested-bind another block).
     static GLOBAL_TABLE_HELD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Core broadcast-gate coordination for a global table bind on `gates[index & 63]`:
+/// - Fast path: if `is_written()` is set or this thread already holds the shard,
+///   runs `run_original()` immediately with no synchronization.
+/// - Contention path: preserves the ascending-shard nested-bind deadlock guard,
+///   spins briefly polling `is_written()` and `!active`, then parks on `cv`.
+/// - On spin exit or `notify_all()` wake, re-checks `is_written()` BEFORE trying
+///   to acquire `active`, so all waiting workers wake in parallel and execute
+///   `run_original()` concurrently once the first writer sets `written`.
+fn global_table_bound_with<R>(
+    gates: &[GlobalTableGate; GLOBAL_TABLE_SHARDS],
+    index: usize,
+    is_written: impl Fn() -> bool,
+    on_contention: impl FnOnce(),
+    run_original: impl FnOnce() -> R,
+) -> R {
+    let shard = index & (GLOBAL_TABLE_SHARDS - 1);
+    let bit = 1u64 << shard;
+    let held_mask = GLOBAL_TABLE_HELD.get();
+    if (held_mask & bit) != 0 {
+        return run_original();
+    }
+    let gate = &gates[shard];
+    // Seqlock-bracketed fast path: observing the same even `state` before and
+    // after reading `written` proves no writer held the gate during the check
+    // and establishes a strict Release->Acquire happens-before with the prior writer.
+    if gate.check_written_synchronized(&is_written) {
+        return run_original();
+    }
+    let mut on_contention = Some(on_contention);
+    loop {
+        if gate.try_acquire() {
+            break;
+        }
+        // If this thread already holds a higher-or-equal shard, blocking on
+        // a lower shard could form an AB-BA wait cycle; only block when
+        // outer (`held_mask == 0`) or strictly ascending in shard order.
+        let can_block = held_mask == 0 || shard > (63 - held_mask.leading_zeros() as usize);
+        if !can_block {
+            return run_original();
+        }
+        if let Some(report) = on_contention.take() {
+            report();
+        }
+        gate.wait_until_inactive();
+        // Seqlock-bracketed post-wake check: once Worker 0 finishes filling the
+        // block, sets `written = 1`, and releases the gate with `notify_all()`,
+        // all waiting workers wake in parallel, observe the same even epoch
+        // before and after `is_written() == true`, take no lock, and run
+        // `original()` concurrently.
+        if gate.check_written_synchronized(&is_written) {
+            return run_original();
+        }
+    }
+    if is_written() {
+        gate.release();
+        return run_original();
+    }
+    struct GateGuard<'a> {
+        gate: &'a GlobalTableGate,
+        prev_held: u64,
+    }
+    impl Drop for GateGuard<'_> {
+        fn drop(&mut self) {
+            GLOBAL_TABLE_HELD.set(self.prev_held);
+            self.gate.release();
+        }
+    }
+    GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+    GLOBAL_TABLE_HELD.set(held_mask | bit);
+    let _guard = GateGuard { gate, prev_held: held_mask };
+    run_original()
 }
 
 /// In place of `desc_global_table_bind_gfx_q(context, block)` and
 /// `desc_global_table_bind_compute_q(context, block)`: the function, with
 /// one thread at a time in it while the block's byte says its table is not
 /// written this frame. The first thread rewrites the table and sets the
-/// byte; the others wait, find the byte set and bind the address alone, so
-/// no thread rewrites a table that another already records draws from
-/// (`larp_game::hooks::GlobalTables`). A bind that finds the byte set
-/// takes no lock: the byte is set after the last entry is written.
-///
-/// The title takes no lock here: two threads that find the byte clear both
-/// rewrite the table, and a rewrite first writes the entry of the render
-/// slot's state as the null view and then puts a view of a fresh copy
-/// there. The console's card reads the entries when the lists run, after
-/// every rewrite; the layer reads them as each draw is recorded
-/// (`larp_gpu` `table_lists`), where a draw on one thread met another
-/// thread's rewrite and read that entry as null for one frame.
+/// byte; the others wait on a broadcast gate, wake in parallel, find the
+/// byte set and bind the address concurrently with no lock convoy
+/// (`larp_game::hooks::GlobalTables`).
 fn global_table_bound<const N: usize>(context: u64, block: u64) -> u64 {
     // SAFETY: the function as it was, two integer arguments.
     let original: extern "system" fn(u64, u64) -> u64 =
         unsafe { std::mem::transmute(GLOBAL_TABLE_BINDS[N].load(Ordering::Acquire)) };
     let index = block as u32 as usize;
-    let written = index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
-        // SAFETY: the title's array of a byte per block, in its image.
-        && unsafe { ((GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *const u8).read_volatile() } & 1 != 0;
-    let shard = index & (GLOBAL_TABLE_SHARDS - 1);
-    let bit = 1u64 << shard;
-    let held_mask = GLOBAL_TABLE_HELD.get();
-    if written || (held_mask & bit) != 0 {
-        return original(context, block);
-    }
-    let lock = &GLOBAL_TABLE_LOCKS[shard].0;
-    let held = match lock.try_lock() {
-        Ok(held) => Some(held),
-        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
-        Err(std::sync::TryLockError::WouldBlock) => {
-            // If this thread already holds a higher-or-equal shard, blocking on
-            // a lower shard could form an AB-BA lock cycle; only block when
-            // outer (`held_mask == 0`) or strictly ascending in shard order.
-            let can_block = held_mask == 0 || shard > (63 - held_mask.leading_zeros() as usize);
-            if !can_block {
-                None
-            } else {
-                let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
-                if waited.is_power_of_two() {
-                    tracing::debug!(
-                        "global tables: a frame's first bind found another thread in one {waited} times so far, of {} \
-                         first binds",
-                        GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
-                    );
-                }
-                Some(lock.lock().unwrap_or_else(|e| e.into_inner()))
+    let is_written = || {
+        index < GLOBAL_TABLE_WRITTEN[1].load(Ordering::Relaxed)
+            // SAFETY: the title's array of a byte per block, in its image; atomic
+            // byte load avoids Rust data-race UB if a writer concurrently acquires
+            // the gate (in which case the surrounding seqlock rejects the read).
+            && unsafe {
+                std::sync::atomic::AtomicU8::from_ptr(
+                    (GLOBAL_TABLE_WRITTEN[0].load(Ordering::Relaxed) + index) as *mut u8,
+                )
+                .load(Ordering::Acquire)
+            } & 1
+                != 0
+    };
+    global_table_bound_with(
+        &GLOBAL_TABLE_GATES,
+        index,
+        is_written,
+        || {
+            let waited = GLOBAL_TABLE_COUNTS[1].fetch_add(1, Ordering::Relaxed) + 1;
+            if waited.is_power_of_two() {
+                tracing::debug!(
+                    "global tables: a frame's first bind found another thread in one {waited} times so far, of {} \
+                     first binds",
+                    GLOBAL_TABLE_COUNTS[0].load(Ordering::Relaxed) + 1
+                );
             }
-        }
-    };
-    let Some(held) = held else {
-        return original(context, block);
-    };
-    GLOBAL_TABLE_COUNTS[0].fetch_add(1, Ordering::Relaxed);
-    GLOBAL_TABLE_HELD.set(held_mask | bit);
-    let result = original(context, block);
-    GLOBAL_TABLE_HELD.set(held_mask);
-    drop(held);
-    result
+        },
+        || original(context, block),
+    )
 }
 
 extern "system" fn global_table_bound_gfx(context: u64, block: u64) -> u64 {
@@ -3151,5 +3292,164 @@ mod tests {
             assert_eq!(map_upscaler_mode(mode, 0x40, false), mode);
             assert_eq!(map_upscaler_mode(mode, 0x40, true), mode);
         }
+    }
+
+    #[test]
+    fn global_table_gate_wakes_all_waiters_in_parallel_without_serial_convoy() {
+        use super::{GLOBAL_TABLE_SHARDS, GlobalTableGate, global_table_bound_with};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+        use std::time::{Duration, Instant};
+
+        assert_eq!(std::mem::align_of::<GlobalTableGate>(), 64);
+        let gates: Arc<[GlobalTableGate; GLOBAL_TABLE_SHARDS]> =
+            Arc::new(std::array::from_fn(|_| GlobalTableGate::new()));
+        let written = Arc::new(AtomicBool::new(false));
+        let waiters_entered = Arc::new(AtomicUsize::new(0));
+        let writer_ready = Arc::new(Barrier::new(8));
+        // All 7 waking waiters MUST reach this barrier simultaneously inside
+        // `run_original()`; a serialized Mutex convoy would deadlock here!
+        let parallel_run = Arc::new(Barrier::new(7));
+        let block = 7usize;
+
+        let g0 = Arc::clone(&gates);
+        let w0 = Arc::clone(&written);
+        let ready0 = Arc::clone(&writer_ready);
+        let writer = std::thread::spawn(move || {
+            global_table_bound_with(
+                &g0,
+                block,
+                || w0.load(Ordering::Acquire),
+                || panic!("writer must acquire gate uncontended"),
+                || {
+                    ready0.wait();
+                    // Wait until all 7 waiters are parked on `cv` so we test broadcast wake.
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while g0[block].waiters.load(Ordering::Acquire) < 7 {
+                        assert!(Instant::now() < deadline, "waiters did not park on condvar");
+                        std::hint::spin_loop();
+                    }
+                    w0.store(true, Ordering::Release);
+                    1u64
+                },
+            )
+        });
+
+        let mut threads = Vec::new();
+        for _ in 0..7 {
+            let g = Arc::clone(&gates);
+            let w = Arc::clone(&written);
+            let ready = Arc::clone(&writer_ready);
+            let par = Arc::clone(&parallel_run);
+            let entered = Arc::clone(&waiters_entered);
+            threads.push(std::thread::spawn(move || {
+                ready.wait();
+                global_table_bound_with(
+                    &g,
+                    block,
+                    || w.load(Ordering::Acquire),
+                    || {
+                        entered.fetch_add(1, Ordering::Relaxed);
+                    },
+                    || {
+                        assert!(w.load(Ordering::Acquire), "waiter ran before written was set");
+                        par.wait();
+                        2u64
+                    },
+                )
+            }));
+        }
+
+        assert_eq!(writer.join().unwrap(), 1);
+        for t in threads {
+            assert_eq!(t.join().unwrap(), 2);
+        }
+        assert_eq!(waiters_entered.load(Ordering::Relaxed), 7);
+        assert!(!gates[block].is_active());
+        assert_eq!(gates[block].waiters.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn global_table_gate_preserves_nested_deadlock_guard_and_releases_on_unwind() {
+        use super::{GLOBAL_TABLE_HELD, GLOBAL_TABLE_SHARDS, GlobalTableGate, global_table_bound_with};
+        use std::sync::{Arc, Barrier};
+
+        let gates: Arc<[GlobalTableGate; GLOBAL_TABLE_SHARDS]> =
+            Arc::new(std::array::from_fn(|_| GlobalTableGate::new()));
+
+        // 1. Nested ascending indices (2 -> 10) both acquire cleanly and restore `GLOBAL_TABLE_HELD`.
+        let out = global_table_bound_with(
+            &gates,
+            2,
+            || false,
+            || {},
+            || {
+                assert_eq!(GLOBAL_TABLE_HELD.get(), 1u64 << 2);
+                global_table_bound_with(
+                    &gates,
+                    10,
+                    || false,
+                    || {},
+                    || {
+                        assert_eq!(GLOBAL_TABLE_HELD.get(), (1u64 << 2) | (1u64 << 10));
+                        42u64
+                    },
+                )
+            },
+        );
+        assert_eq!(out, 42);
+        assert_eq!(GLOBAL_TABLE_HELD.get(), 0);
+        assert!(!gates[2].is_active());
+        assert!(!gates[10].is_active());
+
+        // 2. Nested descending index (holding 10, requesting busy 2) must NOT block/deadlock.
+        let holder_entered = Arc::new(Barrier::new(2));
+        let holder_release = Arc::new(Barrier::new(2));
+        let gh = Arc::clone(&gates);
+        let he = Arc::clone(&holder_entered);
+        let hr = Arc::clone(&holder_release);
+        let holder = std::thread::spawn(move || {
+            global_table_bound_with(
+                &gh,
+                2,
+                || false,
+                || {},
+                || {
+                    he.wait();
+                    hr.wait();
+                },
+            );
+        });
+        holder_entered.wait();
+        let nested_res = global_table_bound_with(
+            &gates,
+            10,
+            || false,
+            || {},
+            || {
+                // While holding 10 and another thread holds 2, descending bind of 2 falls through unlocked.
+                global_table_bound_with(&gates, 2, || false, || panic!("must not block on descending shard"), || 99u64)
+            },
+        );
+        assert_eq!(nested_res, 99);
+        holder_release.wait();
+        holder.join().unwrap();
+
+        // 3. Panic unwind inside `run_original()` must clear `active` and restore `GLOBAL_TABLE_HELD`.
+        let g_panic = Arc::clone(&gates);
+        let res = std::thread::spawn(move || {
+            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                global_table_bound_with(&g_panic, 5, || false, || {}, || -> u64 {
+                    panic!("simulated unwind")
+                })
+            }));
+            assert!(caught.is_err());
+            assert_eq!(GLOBAL_TABLE_HELD.get(), 0);
+        })
+        .join();
+        res.unwrap();
+        assert!(!gates[5].is_active());
+        // Subsequent acquire on shard 5 must succeed immediately.
+        assert_eq!(global_table_bound_with(&gates, 5, || false, || {}, || 7u64), 7);
     }
 }

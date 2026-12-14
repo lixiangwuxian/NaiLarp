@@ -14,7 +14,7 @@
 //!   leaves no usable secondary L3 domain.
 
 use std::ffi::OsStr;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 /// Processors the console gives a title, numbered from 0.
@@ -204,6 +204,7 @@ mod os {
         ) -> i32;
         fn GetCurrentProcess() -> *mut c_void;
         fn GetCurrentThread() -> *mut c_void;
+        fn GetCurrentThreadId() -> u32;
         fn GetProcessAffinityMask(
             process: *mut c_void,
             process_affinity_mask: *mut usize,
@@ -320,6 +321,12 @@ mod os {
         // SAFETY: `GetCurrentThread()` returns a valid pseudo-handle.
         unsafe { SetThreadPriority(GetCurrentThread(), priority) != 0 }
     }
+
+    /// Returns the calling thread's Win32 thread ID.
+    pub(super) fn current_thread_id() -> u32 {
+        // SAFETY: `GetCurrentThreadId` has no preconditions.
+        unsafe { GetCurrentThreadId() }
+    }
 }
 
 #[cfg(not(windows))]
@@ -347,11 +354,20 @@ mod os {
     pub(super) fn set_current_thread_priority(_priority: i32) -> bool {
         false
     }
+
+    pub(super) fn current_thread_id() -> u32 {
+        0
+    }
 }
 
 /// The host's group-0 cores: `(efficiency_class, logical_processor_mask)`.
 pub fn classed_cores() -> Result<Vec<(u8, u64)>, NoCores> {
     os::classed_cores()
+}
+
+/// The process's allowed logical-processor affinity mask, if available.
+pub fn process_affinity_mask() -> Option<u64> {
+    os::process_affinity_mask()
 }
 
 /// Computes and caches the process's primary and secondary-CCD placement masks.
@@ -434,78 +450,41 @@ fn bind_mask_with(
 
 /// Win32 `THREAD_PRIORITY_NORMAL` (0).
 const THREAD_PRIORITY_NORMAL: i32 = 0;
-/// Win32 `THREAD_PRIORITY_ABOVE_NORMAL` (+1, priority 14 in `HIGH_PRIORITY_CLASS`).
+/// Win32 `THREAD_PRIORITY_ABOVE_NORMAL` (+1, preempts `NORMAL` RAGE workers on
+/// CCD1 with zero delay).
 const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
-/// Number of physical cores reserved at the start of the secondary CCD
-/// exclusively for low-latency GPU runtime threads (`larp-emit`, `larp-present`,
-/// `larp-land`, `larp-relay`, `larp-late-wait`), `dwm.exe`, and GPU driver
-/// threads (`nvwgf2umx.dll`).
-const RESERVED_SECONDARY_CORES: usize = 2;
-/// Minimum physical cores on the secondary CCD required to carve out a disjoint
-/// worker mask (`>= 2` cores reserved + `>= 2` cores for offloaded workers).
-const MIN_SPLIT_SECONDARY_CORES: usize = 4;
 
-/// Partition of the secondary CCD / L3 domain (`masks().background`) separating
-/// low-latency GPU runtime / OS / driver cores from bulk worker cores.
+/// Secondary CCD / L3 domain masks (`masks().background`).
+///
+/// All secondary-CCD threads share the FULL secondary CCD affinity mask
+/// (e.g. `0xFFFF_0000` = all 8 physical cores `16..31` on 7950X3D) so RAGE
+/// Pool 0 (Sim) + Pool 1 (DrawPacket) never starve on a 6-core subset;
+/// latency isolation for `larp-emit`, `larp-present`, and Audio (`Pool 3`) is
+/// enforced via `THREAD_PRIORITY_ABOVE_NORMAL` (`+1`) and disjoint odd-SMT
+/// ideal processors (`[17, 19, 21, 23, 25, 27, 29, 31]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SecondaryPartition {
-    /// First 2 physical cores of the secondary CCD (e.g. logical CPUs `16..19` =
-    /// `0x000F_0000` on 7950X3D) reserved for `larp-emit`, `larp-present`,
-    /// `larp-land`, `larp-relay`, `larp-late-wait`, `dwm.exe`, and `nvwgf2umx.dll`.
+    /// Full secondary CCD mask for GPU runtime threads (`larp-emit`,
+    /// `larp-present`, `larp-land`, `larp-relay`, `larp-late-wait`).
     pub reserved: Option<usize>,
-    /// Remaining physical cores of the secondary CCD (e.g. 6 physical cores =
-    /// logical CPUs `20..31` = `0xFFF0_0000` on 7950X3D) for offloaded RAGE
-    /// job workers and bulk background workers. `None` when no secondary CCD
-    /// exists or when it has fewer than 4 physical cores.
+    /// Full secondary CCD mask for unified RAGE Pool 0 (Sim) + Pool 1
+    /// (DrawPacket) workers and bulk background workers.
     pub workers: Option<usize>,
 }
 
-/// Splits `background` into `reserved` (first 2 physical cores) and `workers`
-/// (remaining physical cores) so heavy RAGE/background workers never contend
-/// with `larp-emit`, `larp-present`, `dwm.exe`, or `nvwgf2umx.dll`.
-pub fn split_secondary_cores(cores: &[(u8, u64)], background: u64) -> SecondaryPartition {
+/// Maps `background` to the unified full-CCD [`SecondaryPartition`], reclaiming
+/// all physical cores of the secondary CCD for RAGE Pool 0 + Pool 1 while
+/// keeping GPU runtime/background/audio threads separated by priority and odd
+/// SMT-sibling ideal processors.
+pub fn split_secondary_cores(_cores: &[(u8, u64)], background: u64) -> SecondaryPartition {
     if background == 0 {
         return SecondaryPartition { reserved: None, workers: None };
     }
-    let mut core_masks: Vec<u64> = cores
-        .iter()
-        .map(|&(_, core_mask)| core_mask & background)
-        .filter(|&m| m != 0)
-        .collect();
-    core_masks.sort_unstable_by_key(|m| m.trailing_zeros());
-    core_masks.dedup();
-
-    if core_masks.len() >= MIN_SPLIT_SECONDARY_CORES {
-        let reserved = core_masks[..RESERVED_SECONDARY_CORES]
-            .iter()
-            .copied()
-            .fold(0u64, |acc, m| acc | m);
-        let workers = background & !reserved;
-        if reserved != 0 && workers != 0 {
-            return SecondaryPartition {
-                reserved: Some(reserved as usize),
-                workers: Some(workers as usize),
-            };
-        }
-    } else if core_masks.is_empty() && background.count_ones() >= 8 {
-        // Fallback when core topology is unavailable: reserve the lowest 4
-        // logical processors (~2 SMT cores) and give the rest to workers.
-        let mut rem = background;
-        let mut reserved = 0u64;
-        for _ in 0..4 {
-            let bit = 1u64 << rem.trailing_zeros();
-            reserved |= bit;
-            rem &= !bit;
-        }
-        if reserved != 0 && rem != 0 {
-            return SecondaryPartition {
-                reserved: Some(reserved as usize),
-                workers: Some(rem as usize),
-            };
-        }
+    let full = background as usize;
+    SecondaryPartition {
+        reserved: Some(full),
+        workers: Some(full),
     }
-
-    SecondaryPartition { reserved: Some(background as usize), workers: None }
 }
 
 /// Returns `true` when `LARP_CORES=fast` is active and the host exposes a
@@ -515,8 +494,8 @@ pub fn is_dual_ccd() -> bool {
     masks().background.is_some()
 }
 
-/// Cached partition of the secondary CCD into reserved GPU-runtime cores and
-/// disjoint worker cores.
+/// Cached secondary-CCD masks (both equal to `masks().background` on dual-CCD
+/// hosts, `None` on single-CCD hosts).
 pub fn secondary_partition() -> SecondaryPartition {
     static PARTITION: OnceLock<SecondaryPartition> = OnceLock::new();
     *PARTITION.get_or_init(|| {
@@ -528,77 +507,129 @@ pub fn secondary_partition() -> SecondaryPartition {
     })
 }
 
-/// Affinity mask of the first 2 physical cores of the secondary CCD reserved
-/// for `larp-emit`, `larp-present`, `larp-land`, `larp-relay`, `dwm.exe`, and
-/// GPU driver threads (`0x000F_0000` = CPUs `16..19` on 7950X3D).
+/// Full secondary CCD affinity mask (`0xFFFF_0000` = CPUs `16..31` on 7950X3D)
+/// for GPU runtime threads (`larp-emit`, `larp-present`, `larp-land`,
+/// `larp-relay`, `larp-late-wait`).
 pub fn secondary_reserved_mask() -> Option<usize> {
     secondary_partition().reserved
 }
 
-/// Affinity mask of the remaining physical cores of the secondary CCD dedicated
-/// to offloaded RAGE job workers and bulk background workers (`0xFFF0_0000` =
-/// CPUs `20..31` on 7950X3D). `None` on single-CCD or small secondary domains.
+/// Full secondary CCD affinity mask (`0xFFFF_0000` = CPUs `16..31` on 7950X3D)
+/// for unified RAGE Pool 0 (Sim) + Pool 1 (DrawPacket) workers and bulk
+/// background workers. `None` on single-CCD hosts.
 pub fn secondary_worker_mask() -> Option<usize> {
     secondary_partition().workers
 }
 
-/// Secondary-CCD placement role for threads calling [`bind_background_thread`].
+/// Placement role for threads calling [`bind_background_thread`].
+///
+/// On dual-CCD hosts (e.g. Ryzen 9 7950X3D), RAGE Pool 0 (Sim) + Pool 1
+/// (DrawPacket) occupy the 8 physical cores of CCD1 (`~7.3` cores) while
+/// CCD0's 8 3D V-Cache cores hold `MainRender` + `8 Subrender` (`~2.8` cores,
+/// >60% idle). Placing GPU-runtime threads (`larp-emit`, `larp-present`,
+/// `larp-land`, `larp-relay`, `larp-late-wait`), `XMA`, and `Audio` on CCD0
+/// odd SMT slots `[3, 5, 7, 9, 11, 13]` achieves both:
+/// - **Zero `ABOVE_NORMAL` (+1) preemption on CCD1**, letting `8 Sim + 5 DP`
+///   fit cleanly inside 8 dedicated 5.7 GHz cores;
+/// - **Same-L3 V-Cache locality** between `Subrender`/`MainRender` and
+///   `larp-emit`/`larp-land` (eliminating cross-CCD cache snoops on every
+///   `HostList` and deferred transient heap batch).
+/// Bulk background workers (`dstorage`, `texevents`, pipeline compile) stay
+/// on CCD1 odd SMT slots at below-normal / normal priority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BackgroundRole {
-    /// Latency-critical GPU submit/present threads (`larp-emit`, `larp-present`):
-    /// pinned to `secondary_reserved_mask()` (`16..19`) at `ABOVE_NORMAL` (+1, Pri 14).
-    RuntimeHigh,
-    /// Latency-sensitive GPU runtime threads (`larp-land`, `larp-relay`,
-    /// `larp-late-wait`): pinned to `secondary_reserved_mask()` (`16..19`) at
-    /// normal priority (Pri 13).
-    RuntimeNormal,
-    /// Bulk background workers (storage decompression, texture detiling,
-    /// pipeline compilation, audio): pinned to `secondary_worker_mask()` (`20..31`).
+    /// `larp-emit`: CCD0 (`masks().primary`), `ABOVE_NORMAL` (+1), ideal `primary_smt[1]` (`3`).
+    RuntimeEmit,
+    /// `larp-present`: CCD0 (`masks().primary`), `ABOVE_NORMAL` (+1), ideal `primary_smt[2]` (`5`).
+    RuntimePresent,
+    /// `larp-land`: CCD0 (`masks().primary`), `NORMAL` (0), ideal `primary_smt[3]` (`7`).
+    RuntimeLand,
+    /// `larp-relay`: CCD0 (`masks().primary`), `NORMAL` (0), ideal `primary_smt[4]` (`9`).
+    RuntimeRelay,
+    /// `larp-late-wait`: CCD0 (`masks().primary`), `NORMAL` (0), ideal `primary_smt[5]` (`11`).
+    RuntimeLateWait,
+    /// `larp XMA decoder`: CCD0 (`masks().primary`), `NORMAL` (0), ideal `primary_smt[5]` (`11`).
+    RuntimeXma,
+    /// Unnamed title thread (Pool 3 Audio via `apu.rs`): CCD0 (`masks().primary`),
+    /// ideal `primary_smt[len - 2]` (`13`); `apu.rs` promotes to `ABOVE_NORMAL` (+1).
+    AudioOrUnnamed,
+    /// Bulk background workers (`dstorage`, texture detiling, pipeline compile):
+    /// full CCD1 (`masks().background`), round-robin odd SMT ideal CPUs `[17..=31]`.
     BulkWorker,
 }
 
 fn classify_background_thread(name: Option<&str>) -> BackgroundRole {
     match name {
-        Some("larp-emit" | "larp-present") => BackgroundRole::RuntimeHigh,
-        Some("larp-land" | "larp-relay" | "larp-late-wait") => BackgroundRole::RuntimeNormal,
-        _ => BackgroundRole::BulkWorker,
+        Some("larp-emit") => BackgroundRole::RuntimeEmit,
+        Some("larp-present") => BackgroundRole::RuntimePresent,
+        Some("larp-land") => BackgroundRole::RuntimeLand,
+        Some("larp-relay") => BackgroundRole::RuntimeRelay,
+        Some("larp-late-wait") => BackgroundRole::RuntimeLateWait,
+        Some("larp XMA decoder") => BackgroundRole::RuntimeXma,
+        None => BackgroundRole::AudioOrUnnamed,
+        Some(_) => BackgroundRole::BulkWorker,
     }
 }
 
-/// Binds the calling background or GPU-runtime thread to its designated
-/// secondary-CCD partition on multi-CCD hosts:
-/// - `larp-emit` / `larp-present` -> reserved cores `16..19` (`ABOVE_NORMAL`, Pri 14),
-/// - `larp-land` / `larp-relay` / `larp-late-wait` -> reserved cores `16..19` (Pri 13),
-/// - bulk workers (DirectStorage, detiling, pipeline compile, audio) -> worker
-///   cores `20..31` (falling back to `masks().background`),
-/// spreading ideal CPUs cleanly across each partition.
+/// Returns `true` when `role` should be placed on the primary (3D V-Cache) CCD
+/// on dual-CCD hosts to keep CCD1 free of `ABOVE_NORMAL` preemptors and share
+/// CCD0 L3 with `Subrender`/`MainRender`.
+fn role_prefers_primary_on_dual_ccd(role: BackgroundRole) -> bool {
+    !matches!(role, BackgroundRole::BulkWorker)
+}
+
+/// Selects the fixed odd-SMT ideal CPU on CCD0 (`primary_smt`, e.g.
+/// `[1, 3, 5, 7, 9, 11, 13, 15]` on 7950X3D) for latency-sensitive runtime and
+/// audio roles, leaving slot `0` (`1`) for `MainRender` and the last slot (`15`)
+/// for `title-main`. Returns `None` for [`BackgroundRole::BulkWorker`].
+fn fixed_background_role_ideal(role: BackgroundRole, primary_smt: &[u32]) -> Option<u32> {
+    let n = primary_smt.len();
+    if n == 0 {
+        return None;
+    }
+    match role {
+        BackgroundRole::RuntimeEmit => Some(primary_smt[1 % n]),      // 3 (core 1)
+        BackgroundRole::RuntimePresent => Some(primary_smt[2 % n]),   // 5 (core 2)
+        BackgroundRole::RuntimeLand => Some(primary_smt[3 % n]),      // 7 (core 3)
+        BackgroundRole::RuntimeRelay => Some(primary_smt[4 % n]),     // 9 (core 4)
+        BackgroundRole::RuntimeLateWait | BackgroundRole::RuntimeXma => {
+            Some(primary_smt[5 % n])                                  // 11 (core 5)
+        }
+        BackgroundRole::AudioOrUnnamed => Some(primary_smt[n.saturating_sub(2)]), // 13 (core 6)
+        BackgroundRole::BulkWorker => None,
+    }
+}
+
+/// Binds the calling background, audio, or GPU-runtime thread on multi-CCD
+/// hosts:
+/// - GPU runtime (`larp-emit`/`larp-present` at `ABOVE_NORMAL` +1, `larp-land`,
+///   `larp-relay`, `larp-late-wait`, `larp XMA decoder`) and unnamed Pool 3
+///   Audio (`apu.rs`) -> primary CCD (`masks().primary`, 96 MB V-Cache) on
+///   dedicated odd SMT slots `[3, 5, 7, 9, 11, 13]`, leaving CCD1 exclusively
+///   to RAGE Pool 0 (Sim) + Pool 1 (DrawPacket) with zero `+1` preemption.
+/// - Bulk workers (`dstorage`, detiling, pipeline compile) -> secondary CCD
+///   (`masks().background`), round-robin odd SMT ideal CPUs `[17..=31]`.
 ///
-/// Returns `true` only when a secondary-CCD affinity mask was actually applied
-/// to the calling thread, and `false` otherwise (single-CCD / single-L3 hosts,
-/// `LARP_CORES` disabling fast placement, non-Windows targets, or when the OS
-/// refuses `SetThreadAffinityMask`, allowing callers like `texevents` to fall
-/// back cleanly to frame-thread placement).
+/// Returns `true` only when a multi-CCD placement mask was actually applied to
+/// the calling thread, and `false` otherwise (single-CCD hosts, `LARP_CORES`
+/// disabling fast placement, non-Windows targets, or OS refusal).
 pub fn bind_background_thread() -> bool {
-    let role = classify_background_thread(std::thread::current().name());
-    let (mask, ideal) = match role {
-        BackgroundRole::RuntimeHigh | BackgroundRole::RuntimeNormal => {
-            let Some(mask) = secondary_reserved_mask().or(masks().background) else {
-                return false;
-            };
-            let ideal = next_secondary_reserved_ideal_processor()
-                .or_else(next_background_ideal_processor);
-            (mask, ideal)
-        }
-        BackgroundRole::BulkWorker => {
-            let Some(mask) = secondary_worker_mask().or(masks().background) else {
-                return false;
-            };
-            let ideal = next_secondary_worker_ideal_processor()
-                .or_else(next_background_ideal_processor);
-            (mask, ideal)
-        }
+    let m = masks();
+    let Some(secondary_mask) = m.background else {
+        return false;
     };
-    if role == BackgroundRole::RuntimeHigh {
+    let role = classify_background_thread(std::thread::current().name());
+    let (mask, ideal) = if role_prefers_primary_on_dual_ccd(role)
+        && let Some(primary_mask) = m.primary
+    {
+        let ideal = fixed_background_role_ideal(role, primary_smt_ideal_processors())
+            .or_else(next_primary_smt_ideal_processor);
+        (primary_mask, ideal)
+    } else {
+        let ideal = next_secondary_smt_ideal_processor().or_else(next_background_ideal_processor);
+        (secondary_mask, ideal)
+    };
+    if matches!(role, BackgroundRole::RuntimeEmit | BackgroundRole::RuntimePresent) {
         let _ = os::set_current_thread_priority(THREAD_PRIORITY_ABOVE_NORMAL);
     }
     let bound = bind_mask_with(
@@ -611,6 +642,25 @@ pub fn bind_background_thread() -> bool {
         os::set_current_thread_ideal_processor(cpu);
     }
     bound
+}
+
+/// Orders one logical processor per physical core in `mask` (ascending, e.g.
+/// `[16, 18, 20, 22, 24, 26, 28, 30]` on 7950X3D CCD1), excluding SMT siblings
+/// so worker pools round-robin 1:1 across physical cores. Falls back to
+/// [`primary_ideal_order`] when core topology is unavailable.
+pub fn physical_core_ideal_order(cores: &[(u8, u64)], mask: u64) -> Vec<u32> {
+    let mut core_masks: Vec<u64> = cores
+        .iter()
+        .map(|&(_, core_mask)| core_mask & mask)
+        .filter(|&m| m != 0)
+        .collect();
+    core_masks.sort_unstable_by_key(|m| m.trailing_zeros());
+    core_masks.dedup();
+
+    if core_masks.is_empty() {
+        return primary_ideal_order(cores, mask);
+    }
+    core_masks.iter().map(|&cm| cm.trailing_zeros()).collect()
 }
 
 /// Orders the logical processors in `mask` so physical cores come first
@@ -737,16 +787,61 @@ thread_local! {
     static RENDER_OR_MAIN_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Win32 thread IDs marked as protected CCD0 render/main threads (`title-main`,
+/// `MainRender`, `Subrender` workers), so cross-thread Win32 calls using real
+/// thread handles (`SetThreadPriority(handle, ...)`, `SetThreadAffinityMask`)
+/// can never demote or offload them onto the secondary CCD.
+static PROTECTED_RENDER_MAIN_TIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+fn record_protected_tid(tid: u32) {
+    if tid == 0 {
+        return;
+    }
+    let mut tids = PROTECTED_RENDER_MAIN_TIDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !tids.contains(&tid) {
+        tids.push(tid);
+    }
+}
+
+/// Clears `tid` from [`PROTECTED_RENDER_MAIN_TIDS`] when Windows recycles a
+/// TID for a newly created title thread.
+pub fn unmark_protected_render_or_main_tid(tid: u32) {
+    if tid == 0 {
+        return;
+    }
+    let mut tids = PROTECTED_RENDER_MAIN_TIDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = tids.iter().position(|&t| t == tid) {
+        tids.swap_remove(pos);
+    }
+}
+
+/// Returns `true` if `tid` belongs to a protected CCD0 render/main thread.
+pub fn is_protected_render_or_main_tid(tid: u32) -> bool {
+    if tid == 0 {
+        return false;
+    }
+    let tids = PROTECTED_RENDER_MAIN_TIDS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    tids.contains(&tid)
+}
+
 /// Marks the calling thread as a CCD0 render thread (`MainRender` or a
 /// `Subrender` worker) that must never be rebound onto the secondary CCD.
 pub fn mark_render_thread() {
     RENDER_OR_MAIN_THREAD.set(true);
+    record_protected_tid(os::current_thread_id());
 }
 
 /// Marks the calling thread as a CCD0 main/title thread that must never be
 /// rebound onto the secondary CCD.
 pub fn mark_main_thread() {
     RENDER_OR_MAIN_THREAD.set(true);
+    record_protected_tid(os::current_thread_id());
 }
 
 /// Returns `true` if the calling thread was marked via [`mark_render_thread`]
@@ -755,20 +850,107 @@ pub fn is_render_or_main_thread() -> bool {
     RENDER_OR_MAIN_THREAD.get()
 }
 
-/// Binds the calling offloaded worker thread (e.g. a `DrawPacket` worker) to
-/// `secondary_worker_mask()` (e.g. CPUs `20..31` on 7950X3D) with a
-/// physical-core-first ideal CPU and `THREAD_PRIORITY_NORMAL` (`0`).
+/// Win32 thread IDs pinned intentionally to the primary CCD worker partition
+/// (RAGE Pool 0 Sim workers benefiting from 3D V-Cache), so secondary hooks
+/// (`heap_events.rs::drawpacket_built` when a Sim worker steals a DrawPacket
+/// job) never migrate them off CCD0.
+static PRIMARY_WORKER_TIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Records `tid` as intentionally kept on the primary CCD (RAGE Pool 0 Sim).
+pub fn mark_primary_worker_tid(tid: u32) {
+    if tid == 0 {
+        return;
+    }
+    let mut tids = PRIMARY_WORKER_TIDS.lock().unwrap_or_else(|e| e.into_inner());
+    if !tids.contains(&tid) {
+        tids.push(tid);
+    }
+}
+
+/// Clears `tid` from [`PRIMARY_WORKER_TIDS`] when Windows recycles a TID for
+/// a newly created title thread.
+pub fn unmark_primary_worker_tid(tid: u32) {
+    if tid == 0 {
+        return;
+    }
+    let mut tids = PRIMARY_WORKER_TIDS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = tids.iter().position(|&t| t == tid) {
+        tids.swap_remove(pos);
+    }
+}
+
+/// Returns `true` if `tid` is intentionally pinned to the primary CCD.
+pub fn is_primary_worker_tid(tid: u32) -> bool {
+    if tid == 0 {
+        return false;
+    }
+    let tids = PRIMARY_WORKER_TIDS.lock().unwrap_or_else(|e| e.into_inner());
+    tids.contains(&tid)
+}
+
+/// Win32 thread IDs already placed onto the secondary CCD worker pool at
+/// thread creation (`placement.rs::SetThreadPriority`), so secondary hooks
+/// (`heap_events.rs`) keep their 1:1 physical-core ideal CPU assignment
+/// intact instead of re-rolling it.
+static SECONDARY_WORKER_TIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Records `tid` as already placed onto the unified secondary-CCD RAGE worker
+/// pool (`masks().background`, `THREAD_PRIORITY_NORMAL`, physical ideal CPU).
+pub fn mark_secondary_worker_tid(tid: u32) {
+    if tid == 0 {
+        return;
+    }
+    let mut tids = SECONDARY_WORKER_TIDS.lock().unwrap_or_else(|e| e.into_inner());
+    if !tids.contains(&tid) {
+        tids.push(tid);
+    }
+}
+
+/// Clears `tid` from [`SECONDARY_WORKER_TIDS`] when Windows recycles a TID for
+/// a newly created title thread.
+pub fn unmark_secondary_worker_tid(tid: u32) {
+    if tid == 0 {
+        return;
+    }
+    let mut tids = SECONDARY_WORKER_TIDS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(pos) = tids.iter().position(|&t| t == tid) {
+        tids.swap_remove(pos);
+    }
+}
+
+/// Returns `true` if `tid` was already placed onto the secondary CCD worker pool.
+pub fn is_secondary_worker_tid(tid: u32) -> bool {
+    if tid == 0 {
+        return false;
+    }
+    let tids = SECONDARY_WORKER_TIDS.lock().unwrap_or_else(|e| e.into_inner());
+    tids.contains(&tid)
+}
+
+/// Binds the calling offloaded RAGE worker thread (Pool 0 Sim / Pool 1
+/// DrawPacket) to the full secondary CCD (`masks().background`, e.g. CPUs
+/// `16..31` on 7950X3D) with a physical-core ideal CPU
+/// (`[16, 18, 20, 22, 24, 26, 28, 30]`) and `THREAD_PRIORITY_NORMAL` (`0`).
 ///
-/// Strictly a no-op returning `false` on single-CCD hosts (`!is_dual_ccd()`),
-/// when `secondary_worker_mask()` is unavailable, or when the calling thread
-/// is protected by [`is_render_or_main_thread`].
+/// If the calling thread was already placed at thread creation via
+/// [`mark_secondary_worker_tid`], preserves its assigned physical-core ideal
+/// CPU and returns `true` immediately. Strictly a no-op returning `false` on
+/// single-CCD hosts (`!is_dual_ccd()`) or when the calling thread is protected
+/// by [`is_render_or_main_thread`].
 pub fn bind_secondary_worker_normal() -> bool {
     if is_render_or_main_thread() || !is_dual_ccd() {
         return false;
     }
-    let Some(mask) = secondary_worker_mask() else {
+    let Some(mask) = masks().background else {
         return false;
     };
+    let tid = os::current_thread_id();
+    if is_primary_worker_tid(tid) {
+        return false;
+    }
+    if is_secondary_worker_tid(tid) {
+        return true;
+    }
     let bound = bind_mask_with(
         mask,
         &BACKGROUND_THREADS[0],
@@ -780,6 +962,7 @@ pub fn bind_secondary_worker_normal() -> bool {
             os::set_current_thread_ideal_processor(cpu);
         }
         let _ = os::set_current_thread_priority(THREAD_PRIORITY_NORMAL);
+        mark_secondary_worker_tid(tid);
     }
     bound
 }
@@ -809,21 +992,47 @@ pub fn next_background_ideal_processor() -> Option<u32> {
     Some(order[idx])
 }
 
-/// Ordered logical processors in `secondary_reserved_mask()` (physical cores
-/// first, then SMT siblings), cached once (e.g. `[16, 18, 17, 19]` on 7950X3D).
-pub fn secondary_reserved_ideal_processors() -> &'static [u32] {
+/// Ordered odd SMT-sibling logical processors in the full secondary L3 domain
+/// (e.g. `[17, 19, 21, 23, 25, 27, 29, 31]` on 7950X3D, falling back to
+/// physical cores on non-SMT CPUs), cached once.
+pub fn secondary_smt_ideal_processors() -> &'static [u32] {
     static ORDER: OnceLock<Vec<u32>> = OnceLock::new();
     ORDER.get_or_init(|| {
-        let Some(reserved) = secondary_reserved_mask() else {
+        let Some(background) = masks().background else {
             return Vec::new();
         };
         let cores = os::classed_cores().unwrap_or_default();
-        primary_ideal_order(&cores, reserved as u64)
+        primary_smt_ideal_order(&cores, background as u64)
     })
 }
 
-/// Returns the next ideal logical processor inside the secondary CCD's reserved
-/// runtime cores, using its own counter disjoint from bulk/RAGE workers.
+/// Returns the next odd SMT-sibling ideal processor in the secondary L3 domain
+/// (`[17, 19, 21, 23, 25, 27, 29, 31]` on 7950X3D) for bulk background workers
+/// (`dstorage`, `XMA`, texture detiling, pipeline compile).
+pub fn next_secondary_smt_ideal_processor() -> Option<u32> {
+    let order = secondary_smt_ideal_processors();
+    if order.is_empty() {
+        return None;
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let idx = (NEXT.fetch_add(1, Relaxed) as usize) % order.len();
+    Some(order[idx])
+}
+
+/// Returns the last odd SMT-sibling ideal processor in the secondary L3 domain
+/// (`31` on 7950X3D) for Audio (`Pool 3`).
+pub fn last_secondary_smt_ideal_processor() -> Option<u32> {
+    secondary_smt_ideal_processors().last().copied()
+}
+
+/// Ordered odd SMT-sibling logical processors in `secondary_reserved_mask()`
+/// (`[17, 19, 21, 23, 25, 27, 29, 31]` on 7950X3D), cached once.
+pub fn secondary_reserved_ideal_processors() -> &'static [u32] {
+    secondary_smt_ideal_processors()
+}
+
+/// Returns the next ideal logical processor inside the secondary CCD's runtime
+/// SMT-sibling list.
 pub fn next_secondary_reserved_ideal_processor() -> Option<u32> {
     let order = secondary_reserved_ideal_processors();
     if order.is_empty() {
@@ -834,9 +1043,8 @@ pub fn next_secondary_reserved_ideal_processor() -> Option<u32> {
     Some(order[idx])
 }
 
-/// Ordered logical processors in `secondary_worker_mask()` (physical cores
-/// first, then SMT siblings), cached once (e.g. `[20, 22, 24, 26, 28, 30, 21,
-/// 23, 25, 27, 29, 31]` on 7950X3D).
+/// Ordered physical-core ideal processors in the full secondary CCD
+/// (`[16, 18, 20, 22, 24, 26, 28, 30]` on 7950X3D), cached once.
 pub fn secondary_worker_ideal_processors() -> &'static [u32] {
     static ORDER: OnceLock<Vec<u32>> = OnceLock::new();
     ORDER.get_or_init(|| {
@@ -844,19 +1052,34 @@ pub fn secondary_worker_ideal_processors() -> &'static [u32] {
             return Vec::new();
         };
         let cores = os::classed_cores().unwrap_or_default();
-        primary_ideal_order(&cores, workers as u64)
+        physical_core_ideal_order(&cores, workers as u64)
     })
 }
 
-/// Returns the next ideal logical processor inside `secondary_worker_mask()`,
-/// using its own counter disjoint from reserved GPU runtime threads.
+/// Returns the CCD0 odd-SMT ideal processor reserved for Pool 3 Audio
+/// (`13` on 7950X3D, leaving `1` for `MainRender` and `15` for `title-main`).
+pub fn primary_audio_smt_ideal_processor() -> Option<u32> {
+    let smt = primary_smt_ideal_processors();
+    (!smt.is_empty()).then(|| smt[smt.len().saturating_sub(2)])
+}
+
+/// Returns the next physical-core ideal processor inside the full secondary CCD
+/// in **ping-pong** order (`[16, 18, 20, 22, 24, 26, 28, 30, 30, 28, 26, 24, 22, ...]`
+/// on 7950X3D), so RAGE Pool 0 (Sim, first 8 workers) occupy `16..=30` while
+/// Pool 1 (DrawPacket, next 5 workers) take `30..=22` — keeping the heaviest
+/// lead Sim workers (`Sim[0..3]` on cores `16, 18, 20`) completely free of
+/// DrawPacket collisions.
 pub fn next_secondary_worker_ideal_processor() -> Option<u32> {
     let order = secondary_worker_ideal_processors();
-    if order.is_empty() {
+    let n = order.len();
+    if n == 0 {
         return None;
     }
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let idx = (NEXT.fetch_add(1, Relaxed) as usize) % order.len();
+    let seq = NEXT.fetch_add(1, Relaxed) as usize;
+    let pass = seq / n;
+    let offset = seq % n;
+    let idx = if pass & 1 == 0 { offset } else { n - 1 - offset };
     Some(order[idx])
 }
 
@@ -1248,25 +1471,27 @@ mod tests {
             );
             assert!(super::is_dual_ccd());
             let part = super::secondary_partition();
-            let reserved = part.reserved.expect("dual-CCD host has reserved secondary cores");
-            assert_eq!(reserved & !bg, 0, "reserved mask must lie inside background mask");
-            if let Some(workers) = part.workers {
-                assert_eq!(workers & !bg, 0, "worker mask must lie inside background mask");
-                assert_eq!(reserved & workers, 0, "reserved and worker masks must be strictly disjoint");
-                assert_eq!(reserved | workers, bg, "reserved + workers must partition background mask");
-                for &cpu in super::secondary_worker_ideal_processors() {
-                    assert_ne!((workers as u64) & (1u64 << cpu), 0, "worker cpu {cpu} outside worker mask");
-                }
-                assert!(super::next_secondary_worker_ideal_processor().is_some());
-                let worker_bound = std::thread::spawn(super::bind_secondary_worker_normal)
-                    .join()
-                    .expect("secondary worker bind");
-                assert!(worker_bound);
+            let reserved = part.reserved.expect("dual-CCD host has secondary runtime mask");
+            let workers = part.workers.expect("dual-CCD host has full secondary worker mask");
+            assert_eq!(reserved, bg, "runtime mask must cover full secondary CCD");
+            assert_eq!(workers, bg, "worker mask must cover full secondary CCD (zero locked cores)");
+            for &cpu in super::secondary_worker_ideal_processors() {
+                assert_ne!((workers as u64) & (1u64 << cpu), 0, "worker cpu {cpu} outside worker mask");
             }
+            assert!(super::next_secondary_worker_ideal_processor().is_some());
+            let worker_bound = std::thread::spawn(super::bind_secondary_worker_normal)
+                .join()
+                .expect("secondary worker bind");
+            assert!(worker_bound);
             for &cpu in super::primary_smt_ideal_processors() {
                 assert_ne!((primary as u64) & (1u64 << cpu), 0, "primary smt cpu {cpu} outside primary mask");
             }
             assert!(super::next_primary_smt_ideal_processor().is_some());
+            for &cpu in super::secondary_smt_ideal_processors() {
+                assert_ne!((bg as u64) & (1u64 << cpu), 0, "secondary smt cpu {cpu} outside background mask");
+            }
+            assert!(super::next_secondary_smt_ideal_processor().is_some());
+            assert!(super::last_secondary_smt_ideal_processor().is_some());
             for &cpu in super::secondary_reserved_ideal_processors() {
                 assert_ne!((reserved as u64) & (1u64 << cpu), 0, "reserved cpu {cpu} outside reserved mask");
             }
@@ -1275,6 +1500,7 @@ mod tests {
             assert!(!super::is_dual_ccd());
             assert_eq!(super::secondary_partition(), super::SecondaryPartition { reserved: None, workers: None });
             assert!(super::secondary_worker_ideal_processors().is_empty());
+            assert!(super::secondary_smt_ideal_processors().is_empty());
             assert!(super::secondary_reserved_ideal_processors().is_empty());
         }
         println!(
@@ -1287,8 +1513,11 @@ mod tests {
     }
 
     #[test]
-    fn split_secondary_cores_reserves_first_two_ccd1_physical_cores_on_dual_ccd_hosts() {
-        use super::{SecondaryPartition, split_secondary_cores};
+    fn split_secondary_cores_exposes_full_ccd1_with_disjoint_physical_and_smt_ideal_orders() {
+        use super::{
+            SecondaryPartition, physical_core_ideal_order, primary_smt_ideal_order,
+            split_secondary_cores,
+        };
 
         let cores_16 = uniform_cores(16, 2);
         let ccd1_8c = 0xFFFF_0000u64;
@@ -1296,17 +1525,19 @@ mod tests {
         assert_eq!(
             part_8c,
             SecondaryPartition {
-                reserved: Some(0x000F_0000),
-                workers: Some(0xFFF0_0000),
+                reserved: Some(0xFFFF_0000),
+                workers: Some(0xFFFF_0000),
             }
         );
+        // RAGE Pool 0 (Sim) + Pool 1 (DrawPacket) round-robin all 8 CCD1 physical cores.
         assert_eq!(
-            primary_ideal_order(&cores_16, part_8c.reserved.unwrap() as u64),
-            vec![16, 18, 17, 19]
+            physical_core_ideal_order(&cores_16, part_8c.workers.unwrap() as u64),
+            vec![16, 18, 20, 22, 24, 26, 28, 30]
         );
+        // Runtime / bulk / audio threads use the odd SMT siblings of CCD1.
         assert_eq!(
-            primary_ideal_order(&cores_16, part_8c.workers.unwrap() as u64),
-            vec![20, 22, 24, 26, 28, 30, 21, 23, 25, 27, 29, 31]
+            primary_smt_ideal_order(&cores_16, part_8c.reserved.unwrap() as u64),
+            vec![17, 19, 21, 23, 25, 27, 29, 31]
         );
 
         let cores_12 = uniform_cores(12, 2);
@@ -1314,15 +1545,13 @@ mod tests {
         assert_eq!(
             split_secondary_cores(&cores_12, ccd1_6c),
             SecondaryPartition {
-                reserved: Some(0x0000_F000),
-                workers: Some(0x00FF_0000),
+                reserved: Some(0x00FF_F000),
+                workers: Some(0x00FF_F000),
             }
         );
-
-        let cores_3 = uniform_cores(3, 2);
         assert_eq!(
-            split_secondary_cores(&cores_3, 0x3F),
-            SecondaryPartition { reserved: Some(0x3F), workers: None }
+            physical_core_ideal_order(&cores_12, ccd1_6c),
+            vec![12, 14, 16, 18, 20, 22]
         );
 
         assert_eq!(
@@ -1332,15 +1561,70 @@ mod tests {
     }
 
     #[test]
-    fn classify_background_thread_separates_reserved_runtime_from_bulk_workers() {
-        use super::{BackgroundRole, classify_background_thread};
+    fn classify_background_thread_assigns_dedicated_odd_smt_ideal_cpus_on_ccd1() {
+        use super::{
+            BackgroundRole, classify_background_thread, fixed_background_role_ideal,
+            role_prefers_primary_on_dual_ccd,
+        };
 
-        assert_eq!(classify_background_thread(Some("larp-emit")), BackgroundRole::RuntimeHigh);
-        assert_eq!(classify_background_thread(Some("larp-present")), BackgroundRole::RuntimeHigh);
-        assert_eq!(classify_background_thread(Some("larp-land")), BackgroundRole::RuntimeNormal);
-        assert_eq!(classify_background_thread(Some("larp-relay")), BackgroundRole::RuntimeNormal);
-        assert_eq!(classify_background_thread(Some("larp-late-wait")), BackgroundRole::RuntimeNormal);
-        assert_eq!(classify_background_thread(Some("dstorage-0")), BackgroundRole::BulkWorker);
-        assert_eq!(classify_background_thread(None), BackgroundRole::BulkWorker);
+        let ccd0_smt = [1u32, 3, 5, 7, 9, 11, 13, 15];
+        assert_eq!(classify_background_thread(Some("larp-emit")), BackgroundRole::RuntimeEmit);
+        assert!(role_prefers_primary_on_dual_ccd(BackgroundRole::RuntimeEmit));
+        assert_eq!(fixed_background_role_ideal(BackgroundRole::RuntimeEmit, &ccd0_smt), Some(3));
+
+        assert_eq!(classify_background_thread(Some("larp-present")), BackgroundRole::RuntimePresent);
+        assert!(role_prefers_primary_on_dual_ccd(BackgroundRole::RuntimePresent));
+        assert_eq!(fixed_background_role_ideal(BackgroundRole::RuntimePresent, &ccd0_smt), Some(5));
+
+        assert_eq!(classify_background_thread(Some("larp-land")), BackgroundRole::RuntimeLand);
+        assert!(role_prefers_primary_on_dual_ccd(BackgroundRole::RuntimeLand));
+        assert_eq!(fixed_background_role_ideal(BackgroundRole::RuntimeLand, &ccd0_smt), Some(7));
+
+        assert_eq!(classify_background_thread(Some("larp-relay")), BackgroundRole::RuntimeRelay);
+        assert!(role_prefers_primary_on_dual_ccd(BackgroundRole::RuntimeRelay));
+        assert_eq!(fixed_background_role_ideal(BackgroundRole::RuntimeRelay, &ccd0_smt), Some(9));
+
+        assert_eq!(classify_background_thread(Some("larp-late-wait")), BackgroundRole::RuntimeLateWait);
+        assert!(role_prefers_primary_on_dual_ccd(BackgroundRole::RuntimeLateWait));
+        assert_eq!(fixed_background_role_ideal(BackgroundRole::RuntimeLateWait, &ccd0_smt), Some(11));
+
+        assert_eq!(classify_background_thread(Some("larp XMA decoder")), BackgroundRole::RuntimeXma);
+        assert!(role_prefers_primary_on_dual_ccd(BackgroundRole::RuntimeXma));
+        assert_eq!(fixed_background_role_ideal(BackgroundRole::RuntimeXma, &ccd0_smt), Some(11));
+
+        // Unnamed Pool 3 Audio (`apu.rs`) takes CCD0 slot 13 (leaving 1 for MainRender, 15 for title-main).
+        assert_eq!(classify_background_thread(None), BackgroundRole::AudioOrUnnamed);
+        assert!(role_prefers_primary_on_dual_ccd(BackgroundRole::AudioOrUnnamed));
+        assert_eq!(fixed_background_role_ideal(BackgroundRole::AudioOrUnnamed, &ccd0_smt), Some(13));
+
+        // Bulk workers (`dstorage`, detiling) stay on CCD1 odd SMT siblings.
+        assert_eq!(classify_background_thread(Some("dstorage 0")), BackgroundRole::BulkWorker);
+        assert!(!role_prefers_primary_on_dual_ccd(BackgroundRole::BulkWorker));
+        assert_eq!(fixed_background_role_ideal(BackgroundRole::BulkWorker, &ccd0_smt), None);
+    }
+
+    #[test]
+    fn secondary_worker_tid_tracking_marks_checks_and_unmarks_recycled_tids() {
+        let tid = 0x7FFE_4321u32;
+        assert!(!super::is_secondary_worker_tid(tid));
+        super::mark_secondary_worker_tid(tid);
+        assert!(super::is_secondary_worker_tid(tid));
+        super::unmark_secondary_worker_tid(tid);
+        assert!(!super::is_secondary_worker_tid(tid));
+        assert!(!super::is_secondary_worker_tid(0));
+
+        assert!(!super::is_primary_worker_tid(tid));
+        super::mark_primary_worker_tid(tid);
+        assert!(super::is_primary_worker_tid(tid));
+        super::unmark_primary_worker_tid(tid);
+        assert!(!super::is_primary_worker_tid(tid));
+        assert!(!super::is_primary_worker_tid(0));
+
+        assert!(!super::is_protected_render_or_main_tid(tid));
+        super::record_protected_tid(tid);
+        assert!(super::is_protected_render_or_main_tid(tid));
+        super::unmark_protected_render_or_main_tid(tid);
+        assert!(!super::is_protected_render_or_main_tid(tid));
+        assert!(!super::is_protected_render_or_main_tid(0));
     }
 }

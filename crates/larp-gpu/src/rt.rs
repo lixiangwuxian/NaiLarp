@@ -902,13 +902,15 @@ struct Structure {
     /// `PERFORM_UPDATE`s skip cloning `job.geometries` and re-querying
     /// `ID3D12Device5::GetRaytracingAccelerationStructurePrebuildInfo`.
     prebuild_info: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO,
-    /// A top level: the bottom levels alive when it was built (what its instances may name).
+    /// A top level: the bottom levels alive when it was built (their buffers,
+    /// leases, and spans — passed to `Shown` descriptors without pinning position ranges).
     holds: Option<Arc<Holds>>,
     /// A bottom level's copy of its positions, a top level's instance
     /// array (none for a bottom level whose copy was refused, or with no triangles).
     range: Option<Arc<Range>>,
-    /// A top level: the copies of the bottom levels alive when it was built.
-    ranges: Option<Arc<Vec<Arc<Range>>>>,
+    /// A top level: sharded position-pool ranges of the bottom levels alive when
+    /// it was built (held only by the TLAS `Structure` and active lists, never `Shown`).
+    ranges: Option<Arc<RangeHolds>>,
     /// Built with `ALLOW_COMPACTION` (a clone keeps the flag; a compacted structure is not
     /// compacted again).
     compactable: bool,
@@ -1021,6 +1023,22 @@ fn map_read() -> std::sync::RwLockReadGuard<'static, Option<BTreeMap<u64, Struct
 /// table again only after one.
 static BOTTOMS: AtomicU64 = AtomicU64::new(1);
 
+/// Live bottom-level count in [`MAP`], maintained under `MAP` write lock so
+/// [`live`] pre-sizes `table`/`offsets` without a redundant full `BTreeMap` pass.
+static BOTTOM_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of hold shards partitioning bottom-level `(Lease, Span, Range)` Arcs
+/// inside [`Holds`] so [`live`] clones ~64 shard `Arc`s instead of ~60,000 per-BLAS `Arc`s.
+const HOLD_SHARDS: usize = 64;
+
+/// Bitmask of [`HOLD_SHARDS`] dirty since the last [`live`] snapshot.
+static HOLD_DIRTY: AtomicU64 = AtomicU64::new(u64::MAX);
+
+#[inline]
+fn hold_shard(address: u64) -> usize {
+    ((address >> 8) as usize) & (HOLD_SHARDS - 1)
+}
+
 /// What the instance pass reads of a bottom level, with the chunks of its span (what a top
 /// level built over it holds of its memory); `None` for a top level.
 #[allow(clippy::type_complexity)]
@@ -1039,9 +1057,19 @@ fn bottom(s: &Structure) -> Option<(u64, usize, usize, Option<(u64, u32, u32)>)>
 /// Maps `s` at `at`.
 fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
     let new = bottom(&s);
+    let new_is_bottom = !s.top;
     #[cfg(feature = "diagnostics")]
     with(&ENDED, |e| e.remove(&at));
     let old = m.insert(at, s);
+    let old_is_bottom = old.as_ref().is_some_and(|s| !s.top);
+    if new_is_bottom && !old_is_bottom {
+        BOTTOM_COUNT.fetch_add(1, Ordering::Relaxed);
+    } else if !new_is_bottom && old_is_bottom {
+        BOTTOM_COUNT.fetch_sub(1, Ordering::Relaxed);
+    }
+    if new_is_bottom || old_is_bottom {
+        HOLD_DIRTY.fetch_or(1u64 << hold_shard(at), Ordering::Release);
+    }
     if new != old.as_ref().and_then(bottom) {
         BOTTOMS.fetch_add(1, Ordering::Relaxed);
     }
@@ -1051,17 +1079,37 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
 fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     let old = m.remove(&at);
     if old.as_ref().is_some_and(|s| !s.top) {
+        BOTTOM_COUNT.fetch_sub(1, Ordering::Relaxed);
+        HOLD_DIRTY.fetch_or(1u64 << hold_shard(at), Ordering::Release);
         BOTTOMS.fetch_add(1, Ordering::Relaxed);
     }
     old
 }
 
-/// Appends bottom-level entries and their optional holds. The table and offsets have one
-/// item per bottom level; the hold lists and ranges contain only present values.
-fn live_parts<'a, I, B, L, S, R>(
+/// Generic per-shard holds bucket rebuilt by [`live_parts_sharded`] only for dirty shards.
+struct ShardSlot<L, S, R> {
+    leases: Vec<L>,
+    spans: Vec<S>,
+    ranges: Vec<R>,
+}
+
+impl<L, S, R> Default for ShardSlot<L, S, R> {
+    fn default() -> Self {
+        Self { leases: Vec::new(), spans: Vec::new(), ranges: Vec::new() }
+    }
+}
+
+/// Appends bottom-level `(table, offsets)`, deduplicates `buffers` by `buf_key`
+/// using a 32-entry stack table (spilling to `FastSet` only past 32 unique buffers)
+/// BEFORE cloning `B`, and collects `(lease, span, range)` ONLY for entries whose
+/// shard bit is set in `dirty_mask`.
+#[allow(clippy::type_complexity)]
+fn live_parts_sharded<'a, I, B, L, S, R>(
     items: I,
     count: usize,
-) -> (Vec<u64>, Vec<u32>, Vec<B>, Vec<L>, Vec<S>, Vec<R>)
+    dirty_mask: u64,
+    mut buf_key: impl FnMut(&B) -> usize,
+) -> (Vec<u64>, Vec<u32>, Vec<B>, [Option<ShardSlot<L, S, R>>; HOLD_SHARDS])
 where
     I: IntoIterator<
         Item = (
@@ -1082,28 +1130,42 @@ where
 {
     let mut table = Vec::with_capacity(count * 2);
     let mut offsets = Vec::with_capacity(count);
-    let mut buffers = Vec::with_capacity(count);
-    let mut leases = Vec::with_capacity(count);
-    let mut spans = Vec::with_capacity(count);
-    let mut ranges = Vec::with_capacity(count);
+    let mut buffers = Vec::with_capacity(16);
+    let mut seen_inline = [0usize; 32];
+    let mut seen_len = 0usize;
+    let mut seen_overflow: Option<crate::host::FastSet<usize>> = None;
+    let mut shards: [Option<ShardSlot<L, S, R>>; HOLD_SHARDS] = [const { None }; HOLD_SHARDS];
     for (top, address, gpu, offset, buffer, lease, span, range) in items {
         if top {
             continue;
         }
         table.extend_from_slice(&[address, gpu]);
         offsets.push(offset);
-        buffers.push(buffer.clone());
-        if let Some(lease) = lease {
-            leases.push(lease.clone());
+        let key = buf_key(buffer);
+        if !seen_inline[..seen_len].contains(&key) {
+            if seen_len < seen_inline.len() {
+                seen_inline[seen_len] = key;
+                seen_len += 1;
+                buffers.push(buffer.clone());
+            } else if seen_overflow.get_or_insert_with(crate::host::FastSet::default).insert(key) {
+                buffers.push(buffer.clone());
+            }
         }
-        if let Some(span) = span {
-            spans.push(span.clone());
-        }
-        if let Some(range) = range {
-            ranges.push(range.clone());
+        let s_idx = hold_shard(address);
+        if dirty_mask & (1u64 << s_idx) != 0 && (lease.is_some() || span.is_some() || range.is_some()) {
+            let slot = shards[s_idx].get_or_insert_with(ShardSlot::default);
+            if let Some(lease) = lease {
+                slot.leases.push(lease.clone());
+            }
+            if let Some(span) = span {
+                slot.spans.push(span.clone());
+            }
+            if let Some(range) = range {
+                slot.ranges.push(range.clone());
+            }
         }
     }
-    (table, offsets, buffers, leases, spans, ranges)
+    (table, offsets, buffers, shards)
 }
 
 /// Computes the packed VRAM layout `(table_bytes, offsets_at, total_bytes)` for
@@ -1295,7 +1357,7 @@ struct Live {
     table: Vec<u64>,
     offsets: Vec<u32>,
     holds: Arc<Holds>,
-    ranges: Arc<Vec<Arc<Range>>>,
+    ranges: Arc<RangeHolds>,
     vram: Mutex<LiveVramState>,
 }
 // SAFETY: D3D12 objects are free-threaded.
@@ -1417,74 +1479,194 @@ impl Live {
 /// [`Live`]s made, for the report.
 static TABLES: AtomicU64 = AtomicU64::new(0);
 
-/// The last [`Live`] made and the count of [`BOTTOMS`] it was made at.
-static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
+/// Cached [`Live`] snapshot plus its 64 immutable [`HoldShard`] buckets so
+/// rebuilding [`Live`] only touches shards dirtied since the previous snapshot.
+struct LiveCache {
+    made_at: u64,
+    live: Arc<Live>,
+    shards: Box<[Arc<HoldShard>; HOLD_SHARDS]>,
+    empty_shard: Arc<HoldShard>,
+    range_shards: Box<[Arc<RangeHoldShard>; HOLD_SHARDS]>,
+    empty_range_shard: Arc<RangeHoldShard>,
+}
+
+/// The last [`Live`] made and its sharded holds cache.
+static LIVE: Mutex<Option<LiveCache>> = Mutex::new(None);
 
 /// The bottom levels alive now ([`Live`]): the one made last while no bottom level changed
 /// since, else made here (the map is locked for the reading of its entries only).
 fn live() -> Arc<Live> {
-    let mut kept = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let (at, table, offsets, mut buffers, leases, spans, ranges) = {
-        let m = map_read();
-        let at = BOTTOMS.load(Ordering::Relaxed);
-        if let Some((made_at, live)) = kept.as_ref()
-            && *made_at == at
-        {
-            return live.clone();
+    let old_live: Option<Arc<Live>>;
+    let mut old_shards: Vec<Arc<HoldShard>> = Vec::new();
+    let mut old_range_shards: Vec<Arc<RangeHoldShard>> = Vec::new();
+    let live = {
+        let mut kept = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let (at, dirty, table, offsets, buffers, rebuilt) = {
+            let m = map_read();
+            let at = BOTTOMS.load(Ordering::Relaxed);
+            if let Some(cache) = kept.as_ref()
+                && cache.made_at == at
+            {
+                return cache.live.clone();
+            }
+            let dirty = if kept.is_none() {
+                HOLD_DIRTY.swap(0, Ordering::AcqRel);
+                u64::MAX
+            } else {
+                HOLD_DIRTY.swap(0, Ordering::AcqRel)
+            };
+            let count = BOTTOM_COUNT.load(Ordering::Relaxed);
+            let items = m
+                .as_ref()
+                .into_iter()
+                .flat_map(|m| m.iter())
+                .map(|(&address, s)| {
+                    (
+                        s.top,
+                        address,
+                        s.gpu,
+                        s.range.as_ref().map_or(NONE, |r| r.at as u32),
+                        &s.resource,
+                        s.lease.as_ref(),
+                        s.span.as_ref(),
+                        s.range.as_ref(),
+                    )
+                });
+            let (table, offsets, buffers, rebuilt) =
+                live_parts_sharded(items, count, dirty, |r| r.as_raw() as usize);
+            (at, dirty, table, offsets, buffers, rebuilt)
+        };
+        let cache = match kept.as_mut() {
+            Some(c) => c,
+            None => {
+                let empty_shard = Arc::new(HoldShard::default());
+                let shards = Box::new(std::array::from_fn(|_| Arc::clone(&empty_shard)));
+                let empty_range_shard = Arc::new(RangeHoldShard::default());
+                let range_shards = Box::new(std::array::from_fn(|_| Arc::clone(&empty_range_shard)));
+                let placeholder = Arc::new(Live {
+                    version: 0,
+                    table: Vec::new(),
+                    offsets: Vec::new(),
+                    holds: Arc::new(Holds {
+                        buffers: Vec::new(),
+                        shards: Box::new(std::array::from_fn(|_| Arc::clone(&empty_shard))),
+                    }),
+                    ranges: Arc::new(RangeHolds {
+                        shards: Box::new(std::array::from_fn(|_| Arc::clone(&empty_range_shard))),
+                    }),
+                    vram: Mutex::new(LiveVramState::Pending),
+                });
+                kept.insert(LiveCache {
+                    made_at: 0,
+                    live: placeholder,
+                    shards,
+                    empty_shard,
+                    range_shards,
+                    empty_range_shard,
+                })
+            }
+        };
+        // Move dirty rebuilt shard vectors into fresh `Arc<HoldShard>` / `Arc<RangeHoldShard>`s.
+        for (i, slot) in rebuilt.into_iter().enumerate() {
+            if dirty & (1u64 << i) == 0 {
+                continue;
+            }
+            let (next_hold, next_range) = match slot {
+                Some(s) => {
+                    let h = if s.leases.is_empty() && s.spans.is_empty() {
+                        Arc::clone(&cache.empty_shard)
+                    } else {
+                        Arc::new(HoldShard { leases: s.leases, spans: s.spans })
+                    };
+                    let r = if s.ranges.is_empty() {
+                        Arc::clone(&cache.empty_range_shard)
+                    } else {
+                        Arc::new(RangeHoldShard { ranges: s.ranges })
+                    };
+                    (h, r)
+                }
+                None => (Arc::clone(&cache.empty_shard), Arc::clone(&cache.empty_range_shard)),
+            };
+            old_shards.push(std::mem::replace(&mut cache.shards[i], next_hold));
+            old_range_shards.push(std::mem::replace(&mut cache.range_shards[i], next_range));
         }
-        // Build the persistent arrays directly from the map. The old
-        // intermediate tuple Vec cloned every resource and Arc, then
-        // cloned the Arcs again into the arrays below.
-        let count = m.as_ref().map_or(0, |m| m.values().filter(|s| !s.top).count());
-        let items = m
-            .as_ref()
-            .into_iter()
-            .flat_map(|m| m.iter())
-            .map(|(&address, s)| {
-                (
-                    s.top,
-                    address,
-                    s.gpu,
-                    s.range.as_ref().map_or(NONE, |r| r.at as u32),
-                    &s.resource,
-                    s.lease.as_ref(),
-                    s.span.as_ref(),
-                    s.range.as_ref(),
-                )
-            });
-        let (table, offsets, buffers, leases, spans, ranges) = live_parts(items, count);
-        (at, table, offsets, buffers, leases, spans, ranges)
+        let holds = Arc::new(Holds {
+            buffers,
+            shards: Box::new(std::array::from_fn(|i| Arc::clone(&cache.shards[i]))),
+        });
+        let ranges = Arc::new(RangeHolds {
+            shards: Box::new(std::array::from_fn(|i| Arc::clone(&cache.range_shards[i]))),
+        });
+        let live = Arc::new(Live {
+            version: at,
+            table,
+            offsets,
+            holds,
+            ranges,
+            vram: Mutex::new(LiveVramState::Pending),
+        });
+        TABLES.fetch_add(1, Ordering::Relaxed);
+        old_live = Some(std::mem::replace(&mut cache.live, live.clone()));
+        cache.made_at = at;
+        live
     };
-    // (in the order of the title addresses: the map's)
-    buffers.sort_unstable_by_key(|r| r.as_raw() as usize);
-    buffers.dedup_by_key(|r| r.as_raw() as usize);
-    let live = Arc::new(Live {
-        version: at,
-        table,
-        offsets,
-        ranges: Arc::new(ranges),
-        holds: Arc::new(Holds { buffers, leases, spans }),
-        vram: Mutex::new(LiveVramState::Pending),
-    });
-    TABLES.fetch_add(1, Ordering::Relaxed);
-    *kept = Some((at, live.clone()));
+    // Drop retired `Live` and dirty shards strictly outside `LIVE` and `MAP` locks.
+    drop(old_live);
+    drop(old_shards);
+    drop(old_range_shards);
     live
 }
 
-/// What a top level holds of the bottom levels alive when it was built ([`Live`]): the buffers
-/// they lie in, each once (the arena's [`Block`], the [`Slab`]s), the prebuilt ones'
-/// ranges ([`Lease`]) and the spans of the others' bytes in a reserved block ([`Span`]), so
-/// that no buffer a top level's instances may name is released, no slab range is another
-/// structure's, and no chunk of a bottom level's memory is unmapped, while the top level stands
-/// or a list that built or used it is not reset (a top-level build may read its bottom levels).
-/// (A range of the arena is the title's to hand out again, by its own order.)
-struct Holds {
-    #[allow(dead_code)]
-    buffers: Vec<ID3D12Resource>,
+/// One of [`HOLD_SHARDS`] immutable hold buckets retaining bottom-level leases
+/// and reserved-block spans for a partition of `MAP` (without pinning position ranges).
+#[derive(Default)]
+struct HoldShard {
     #[allow(dead_code)]
     leases: Vec<Arc<Lease>>,
     #[allow(dead_code)]
     spans: Vec<Arc<Span>>,
+}
+// SAFETY: `Lease` and `Span` are free-threaded.
+unsafe impl Send for HoldShard {}
+unsafe impl Sync for HoldShard {}
+
+/// One of [`HOLD_SHARDS`] immutable hold buckets retaining bottom-level
+/// position-pool [`Range`]s separately from [`Holds`] so descriptor-only
+/// `Shown` snapshots never pin the fixed 512 MiB position pool.
+#[derive(Default)]
+struct RangeHoldShard {
+    #[allow(dead_code)]
+    ranges: Vec<Arc<Range>>,
+}
+// SAFETY: `Range` is free-threaded.
+unsafe impl Send for RangeHoldShard {}
+unsafe impl Sync for RangeHoldShard {}
+
+struct RangeHolds {
+    #[allow(dead_code)]
+    shards: Box<[Arc<RangeHoldShard>; HOLD_SHARDS]>,
+}
+// SAFETY: `RangeHoldShard` is free-threaded.
+unsafe impl Send for RangeHolds {}
+unsafe impl Sync for RangeHolds {}
+
+fn keep_ranges(list: &HostList, ranges: &Arc<RangeHolds>) {
+    if list.first(Arc::as_ptr(ranges) as usize) {
+        list.hold(Box::new(ranges.clone()));
+    }
+}
+
+/// What a top level holds of the bottom levels alive when it was built ([`Live`]): the buffers
+/// they lie in, each once (the arena's [`Block`], the [`Slab`]s), and 64 sharded hold buckets
+/// keeping their [`Lease`]s, [`Span`]s, and position-pool [`Range`]s alive so that no buffer a
+/// top level's instances may name is released, no slab range is another structure's, no chunk
+/// of a bottom level's memory is unmapped, and no position-pool range is reused while the top
+/// level stands or a list that built or used it is not reset.
+struct Holds {
+    #[allow(dead_code)]
+    buffers: Vec<ID3D12Resource>,
+    #[allow(dead_code)]
+    shards: Box<[Arc<HoldShard>; HOLD_SHARDS]>,
 }
 // SAFETY: D3D12 objects are free-threaded.
 unsafe impl Send for Holds {}
@@ -1610,7 +1792,7 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
             keep_holds(list, holds);
         }
         if let Some(r) = &s.ranges {
-            list.hold(Box::new(r.clone()));
+            keep_ranges(list, r);
         }
         let array = match &s.range {
             Some(r) => {
@@ -2078,8 +2260,49 @@ struct Shown {
 #[derive(Default)]
 struct Slots {
     by_handle: HashMap<u64, (u64, Option<Shown>)>,
+    /// Secondary index: top-level title address -> handles in `by_handle` pointing to it,
+    /// giving O(handles-for-dest) lookup in [`shown_built`] and [`Remake::drop`].
+    by_dest: HashMap<u64, Vec<u64>>,
     /// By title address, the newest top level whose build has finished: what a slot shows.
     built: HashMap<u64, Shown>,
+}
+
+impl Slots {
+    fn set_handle(&mut self, handle: u64, title: u64, shown: Option<Shown>) -> Option<Shown> {
+        match self.by_handle.insert(handle, (title, shown)) {
+            Some((old_title, old_shown)) => {
+                if old_title != title {
+                    if let Some(handles) = self.by_dest.get_mut(&old_title) {
+                        if let Some(pos) = handles.iter().position(|&h| h == handle) {
+                            handles.swap_remove(pos);
+                        }
+                        if handles.is_empty() {
+                            self.by_dest.remove(&old_title);
+                        }
+                    }
+                    self.by_dest.entry(title).or_default().push(handle);
+                }
+                old_shown
+            }
+            None => {
+                self.by_dest.entry(title).or_default().push(handle);
+                None
+            }
+        }
+    }
+
+    fn remove_handle(&mut self, handle: u64) -> Option<Shown> {
+        let (old_title, old_shown) = self.by_handle.remove(&handle)?;
+        if let Some(handles) = self.by_dest.get_mut(&old_title) {
+            if let Some(pos) = handles.iter().position(|&h| h == handle) {
+                handles.swap_remove(pos);
+            }
+            if handles.is_empty() {
+                self.by_dest.remove(&old_title);
+            }
+        }
+        old_shown
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -2118,7 +2341,9 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     });
     let Some(shown) = shown else {
         H[H_UNREADY].fetch_add(1, Ordering::Relaxed);
-        s.by_handle.insert(handle, (title, None));
+        if let Some(old) = s.set_handle(handle, title, None) {
+            crate::host::retire(old);
+        }
         return None;
     };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -2135,7 +2360,7 @@ pub(crate) fn show(handle: u64, title: u64, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> 
     crate::shows::wrote(at, None, "as a structure's view");
     let resource = shown.resource.clone();
     // What it showed before goes once the submissions running now have finished.
-    if let Some((_, Some(old))) = s.by_handle.insert(handle, (title, Some(shown))) {
+    if let Some(old) = s.set_handle(handle, title, Some(shown)) {
         crate::host::retire(old);
     }
     Some(resource)
@@ -2161,15 +2386,24 @@ fn shown_built(
             // Built in place: the slots show this buffer already, and keep what it holds now
             // (the bottom levels of before go once the submissions running now have finished;
             // a list that binds the slots keeps them too, `heap_structures`).
-            let shown = s.built.get_mut(&dest).into_iter().chain(
-                s.by_handle.values_mut().filter(|(t, _)| *t == dest).filter_map(|(_, now)| now.as_mut()),
-            );
-            for now in shown.filter(|n| n.gpu == gpu) {
-                if let Some(old) = std::mem::replace(&mut now.holds, holds.clone()) {
-                    crate::host::retire(old);
+            let update_shown = |now: &mut Shown| {
+                if now.gpu == gpu {
+                    if let Some(old) = std::mem::replace(&mut now.holds, holds.clone()) {
+                        crate::host::retire(old);
+                    }
+                    if let Some(old) = std::mem::replace(&mut now.span, span.clone()) {
+                        crate::host::retire(old);
+                    }
                 }
-                if let Some(old) = std::mem::replace(&mut now.span, span.clone()) {
-                    crate::host::retire(old);
+            };
+            if let Some(b) = s.built.get_mut(&dest) {
+                update_shown(b);
+            }
+            if let Some(handles) = s.by_dest.get(&dest) {
+                for &h in handles {
+                    if let Some((_, Some(now))) = s.by_handle.get_mut(&h) {
+                        update_shown(now);
+                    }
                 }
             }
             return;
@@ -2199,11 +2433,15 @@ impl Drop for Remake {
             if let Some(old) = s.built.insert(self.dest, shown) {
                 crate::host::retire(old);
             }
-            s.by_handle
-                .iter()
-                .filter(|(_, (title, now))| *title == self.dest && now.as_ref().is_none_or(|n| n.gpu != gpu))
-                .map(|(&h, _)| h)
-                .collect()
+            s.by_dest
+                .get(&self.dest)
+                .map(|hs| {
+                    hs.iter()
+                        .copied()
+                        .filter(|h| s.by_handle.get(h).is_some_and(|(_, now)| now.as_ref().is_none_or(|n| n.gpu != gpu)))
+                        .collect()
+                })
+                .unwrap_or_default()
         };
         // Only a slot that still holds a view of this top level: one the title wrote with
         // another view since leaves the registry.
@@ -2213,7 +2451,7 @@ impl Drop for Remake {
             let mut s = heap_slots();
             if let Some(s) = s.as_mut() {
                 for h in &stale {
-                    if let Some((_, Some(old))) = s.by_handle.remove(h) {
+                    if let Some(old) = s.remove_handle(*h) {
                         crate::host::retire(old);
                     }
                 }
@@ -2251,7 +2489,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         let mut s = heap_slots();
         let s = s.get_or_insert_with(Slots::default);
         for h in &stale {
-            if let Some((_, Some(old))) = s.by_handle.remove(h) {
+            if let Some(old) = s.remove_handle(*h) {
                 crate::host::retire(old);
             }
         }
@@ -3660,7 +3898,7 @@ fn record_jobs(
     }
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array. Entries stay in job-index order for the cursor below.
-    type InstanceTable = (ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>);
+    type InstanceTable = (ID3D12Resource, Arc<Holds>, Arc<RangeHolds>);
     let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
     // Hoist the live BLAS table + offsets upload, PSO/root-sig bind, and initial
     // `_pool` UAV barrier once per batch instead of repeating per TLAS.
@@ -3669,7 +3907,7 @@ fn record_jobs(
         offsets_gpu: u64,
         table_entries: u32,
         holds: Arc<Holds>,
-        ranges: Arc<Vec<Arc<Range>>>,
+        ranges: Arc<RangeHolds>,
         #[cfg(feature = "diagnostics")]
         table: Vec<u64>,
         #[cfg(feature = "diagnostics")]
@@ -3698,8 +3936,8 @@ fn record_jobs(
             Some(h) => h,
             None => {
                 let live = live();
-                let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
-                let ranges = live.ranges.clone();
+                let (table, offsets, holds, ranges) =
+                    (&live.table, &live.offsets, live.holds.clone(), live.ranges.clone());
                 let (table_gpu, offsets_gpu) = match live.bind_vram(l) {
                     Some(pair) => pair,
                     None => {
@@ -3927,7 +4165,7 @@ fn record_jobs(
             }
             let ranges = instances.map(|t| t.2.clone());
             if let Some(r) = &ranges {
-                l.hold(Box::new(r.clone()));
+                keep_ranges(l, r);
             }
             // A bottom level's copy: in its own range again where its structure is built in
             // place (an update always is) and the range is large enough, else in a new one. A
@@ -4131,181 +4369,232 @@ fn record_jobs(
         |r| r.as_raw() as usize,
     );
     let enh_access = [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COMMON];
-    match enh_targets.as_ref() {
-        Some(targets) if !targets.is_empty() => {
-            let enh: Vec<crate::barriers::Buffer> = targets
-                .iter()
-                .map(|buf| crate::barriers::Buffer::whole(buf, enh_before_sync, enh_access))
-                .collect();
-            crate::barriers::record_buffers_7(&l.list7, &enh);
-        }
-        Some(_) => {}
-        None => crate::barriers::record_global_7(&l.list7, enh_before_sync, enh_access),
+    #[derive(Default)]
+    struct RecordJobsScratch {
+        enh: Vec<crate::barriers::Buffer>,
+        before: Vec<D3D12_RESOURCE_BARRIER>,
+        mid: Vec<D3D12_RESOURCE_BARRIER>,
+        after: Vec<D3D12_RESOURCE_BARRIER>,
+        active_scratch: Vec<(u64, u64)>,
+        active_dest: Vec<(u64, u64)>,
+        active_legacy_ptrs: Vec<*const ID3D12Resource>,
+        active_enhanced_ptrs: Vec<*const ID3D12Resource>,
     }
-    let before_legacy_targets = bounded_uav_targets(
-        copies
-            .iter()
-            .filter(|(c, _, _)| !crate::barriers::is_enhanced_shadow(c))
-            .map(|(c, _, _)| &c.buffer)
-            .chain(descs.iter().map(|(_, _, _, res)| res))
-            .chain((!tables.is_empty()).then_some(&ready.counts))
-            .chain((!tables.is_empty() || !writes.is_empty()).then_some(&ready.copies._pool)),
-        |r| r.as_raw() as usize,
-    );
-    let mut before: Vec<D3D12_RESOURCE_BARRIER> = match before_legacy_targets {
-        Some(targets) if !targets.is_empty() => targets.into_iter().map(uav_barrier_for).collect(),
-        _ => vec![uav_barrier()],
-    };
-    for w in &written {
-        before.push(transition(
-            w,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-        ));
-    }
-    if let Some(p) = &post {
-        before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
-    }
-    l.noted_barrier();
-    // SAFETY: an open list; the post-build buffer is new, in the common state.
-    unsafe { l4.ResourceBarrier(&before) };
-    l.note_rt_write();
-    l.used_pipeline("[layer: host ray-tracing builds]");
-    // The copies of the positions, from what the builds read.
-    if !writes.is_empty() {
-        write_copies(&ready.copies, l, &jobs, &writes);
-        passes = true;
-    }
-    crate::cardzones::own(l, "layer: ray-tracing structure builds");
-    // SAFETY: an open list; the structures, scratch and inputs live while the list holds
-    // them; the geometry descriptions live through the calls.
-    unsafe {
-        // (the post-build buffer's GPU address: a live buffer)
-        let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
-        // Track scratch and destination intervals written since the last UAV barrier in this
-        // batch. When the title supplies overlapping scratch ranges, two builds target overlapping
-        // destinations, or a TLAS follows a BLAS within one batch, insert a targeted UAV barrier
-        // on the active written resources so back-to-back AS builds never race. Disjoint
-        // homogeneous builds emit zero extra barriers.
-        let mut active_scratch: Vec<(u64, u64)> = Vec::new();
-        let mut active_dest: Vec<(u64, u64)> = Vec::new();
-        let mut active_legacy_resources: Vec<&ID3D12Resource> = Vec::new();
-        let mut active_enhanced_scratch: Vec<&ID3D12Resource> = Vec::new();
-        let mut active_has_blas = false;
-        for ((desc, _, slot, dest_res), (at, need, dest_size)) in descs.iter_mut().zip(&scratch_at) {
-            let (enh_scratch_res, legacy_scratch_res, s_addr) = match at {
-                Ok((buf, title, true)) => (Some(buf), None, *title),
-                Ok((buf, title, false)) => (None, Some(buf), *title),
-                Err(offset) => (None, scratch.as_ref().map(|s| &s.resource), base + *offset),
-            };
-            let s_range = (s_addr, s_addr.saturating_add(*need));
-            let d_addr = desc.DestAccelerationStructureData;
-            let d_range = (d_addr, d_addr.saturating_add(*dest_size));
-            let is_top = desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
-            let need_barrier = if active_has_blas && is_top {
-                active_scratch.clear();
-                active_dest.clear();
-                active_scratch.push(s_range);
-                active_dest.push(d_range);
-                true
-            } else {
-                batch_needs_barrier(&mut active_scratch, &mut active_dest, s_range, d_range)
-            };
-            if need_barrier {
-                if !active_legacy_resources.is_empty() {
-                    match bounded_uav_targets(active_legacy_resources.iter().copied(), |r| r.as_raw() as usize) {
-                        Some(targets) => {
-                            let mid: Vec<D3D12_RESOURCE_BARRIER> = targets.into_iter().map(uav_barrier_for).collect();
-                            l4.ResourceBarrier(&mid);
-                        }
-                        None => l4.ResourceBarrier(&[uav_barrier()]),
-                    }
-                }
-                if !active_enhanced_scratch.is_empty() {
-                    let mid_sync = [rt_sync, rt_sync];
-                    match bounded_uav_targets(active_enhanced_scratch.iter().copied(), |r| r.as_raw() as usize) {
-                        Some(targets) => {
-                            let enh: Vec<crate::barriers::Buffer> = targets
-                                .into_iter()
-                                .map(|buf| crate::barriers::Buffer::whole(buf, mid_sync, enh_access))
-                                .collect();
-                            crate::barriers::record_buffers_7(&l.list7, &enh);
-                        }
-                        None => crate::barriers::record_global_7(&l.list7, mid_sync, enh_access),
-                    }
-                }
-                active_legacy_resources.clear();
-                active_enhanced_scratch.clear();
-                active_has_blas = false;
-            }
-            active_legacy_resources.push(dest_res);
-            if let Some(s_res) = legacy_scratch_res {
-                active_legacy_resources.push(s_res);
-            }
-            if let Some(t_res) = enh_scratch_res {
-                active_enhanced_scratch.push(t_res);
-            }
-            if !is_top {
-                active_has_blas = true;
-            }
-            desc.ScratchAccelerationStructureData = s_addr;
-            let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
-                DestBuffer: post_gpu + 8 * u64::from(s),
-                InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
-            });
-            l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+    struct ClearRecordScratch<'a>(&'a mut RecordJobsScratch);
+    impl Drop for ClearRecordScratch<'_> {
+        fn drop(&mut self) {
+            self.0.enh.clear();
+            self.0.before.clear();
+            self.0.mid.clear();
+            self.0.after.clear();
+            self.0.active_scratch.clear();
+            self.0.active_dest.clear();
+            self.0.active_legacy_ptrs.clear();
+            self.0.active_enhanced_ptrs.clear();
         }
-        // Single legacy post-build barrier batch covering every written destination AS buffer,
-        // legacy title scratch buffers, positions pool (if written), transitioning `post` to
-        // COPY_SOURCE for `give_sizes` (eliminating the redundant second barrier call there),
-        // and restoring pooled UAV scratch buffers back to UNORDERED_ACCESS for reuse.
-        // Read-only VB/IB/transform `copies` were only read by `write_copies` (`t0..t2`) and
-        // `BuildRaytracingAccelerationStructure`, so they need no post-build UAV barrier.
-        let has_writes = !writes.is_empty();
-        let after_legacy_targets = bounded_uav_targets(
-            descs
-                .iter()
-                .map(|(_, _, _, res)| res)
-                .chain(scratch_at.iter().filter_map(|(at, _, _)| match at {
-                    Ok((buf, _, false)) => Some(buf),
-                    _ => None,
-                }))
-                .chain(has_writes.then_some(&ready.copies._pool)),
-            |r| r.as_raw() as usize,
-        );
-        let mut after: Vec<D3D12_RESOURCE_BARRIER> = match after_legacy_targets {
-            Some(targets) if !targets.is_empty() => targets.into_iter().map(uav_barrier_for).collect(),
-            _ => vec![uav_barrier()],
-        };
-        if let Some(p) = &post {
-            after.push(transition(
-                &p.resource,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            ));
-        }
-        for pooled in &pooled_uavs {
-            after.push(transition(
-                &pooled.resource,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            ));
-        }
-        l4.ResourceBarrier(&after);
-        // Enhanced post-build barriers closing the exact same symmetric union
-        // `copies ∪ scratch_at` back from `rt_sync` to `SYNC_ALL`.
-        match enh_targets {
+    }
+    thread_local! {
+        static RECORD_JOBS_SCRATCH: std::cell::RefCell<RecordJobsScratch> =
+            std::cell::RefCell::new(RecordJobsScratch::default());
+    }
+    RECORD_JOBS_SCRATCH.with_borrow_mut(|scratch_vecs| {
+        let scratch_vecs = ClearRecordScratch(scratch_vecs);
+        let rs = &mut *scratch_vecs.0;
+        match enh_targets.as_ref() {
             Some(targets) if !targets.is_empty() => {
-                let enh: Vec<crate::barriers::Buffer> = targets
-                    .into_iter()
-                    .map(|buf| crate::barriers::Buffer::whole(buf, enh_after_sync, enh_access))
-                    .collect();
-                crate::barriers::record_buffers_7(&l.list7, &enh);
+                rs.enh.clear();
+                rs.enh.extend(
+                    targets
+                        .iter()
+                        .map(|buf| crate::barriers::Buffer::whole(buf, enh_before_sync, enh_access)),
+                );
+                crate::barriers::record_buffers_7(&l.list7, &rs.enh);
             }
             Some(_) => {}
-            None => crate::barriers::record_global_7(&l.list7, enh_after_sync, enh_access),
+            None => crate::barriers::record_global_7(&l.list7, enh_before_sync, enh_access),
         }
-    }
+        let before_legacy_targets = bounded_uav_targets(
+            copies
+                .iter()
+                .filter(|(c, _, _)| !crate::barriers::is_enhanced_shadow(c))
+                .map(|(c, _, _)| &c.buffer)
+                .chain(descs.iter().map(|(_, _, _, res)| res))
+                .chain((!tables.is_empty()).then_some(&ready.counts))
+                .chain((!tables.is_empty() || !writes.is_empty()).then_some(&ready.copies._pool)),
+            |r| r.as_raw() as usize,
+        );
+        rs.before.clear();
+        match before_legacy_targets {
+            Some(targets) if !targets.is_empty() => {
+                rs.before.extend(targets.into_iter().map(uav_barrier_for));
+            }
+            _ => rs.before.push(uav_barrier()),
+        }
+        for w in &written {
+            rs.before.push(transition(
+                w,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            ));
+        }
+        if let Some(p) = &post {
+            rs.before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+        }
+        l.noted_barrier();
+        // SAFETY: an open list; the post-build buffer is new, in the common state.
+        unsafe { l4.ResourceBarrier(&rs.before) };
+        l.note_rt_write();
+        l.used_pipeline("[layer: host ray-tracing builds]");
+        // The copies of the positions, from what the builds read.
+        if !writes.is_empty() {
+            write_copies(&ready.copies, l, &jobs, &writes);
+            passes = true;
+        }
+        crate::cardzones::own(l, "layer: ray-tracing structure builds");
+        // SAFETY: an open list; the structures, scratch and inputs live while the list holds
+        // them; the geometry descriptions live through the calls.
+        unsafe {
+            // (the post-build buffer's GPU address: a live buffer)
+            let post_gpu = post.as_ref().map_or(0, |p| p.resource.GetGPUVirtualAddress());
+            // Track scratch and destination intervals written since the last UAV barrier in this
+            // batch. When the title supplies overlapping scratch ranges, two builds target overlapping
+            // destinations, or a TLAS follows a BLAS within one batch, insert a targeted UAV barrier
+            // on the active written resources so back-to-back AS builds never race. Disjoint
+            // homogeneous builds emit zero extra barriers.
+            rs.active_scratch.clear();
+            rs.active_dest.clear();
+            rs.active_legacy_ptrs.clear();
+            rs.active_enhanced_ptrs.clear();
+            let mut active_has_blas = false;
+            for ((desc, _, slot, dest_res), (at, need, dest_size)) in descs.iter_mut().zip(&scratch_at) {
+                let (enh_scratch_res, legacy_scratch_res, s_addr) = match at {
+                    Ok((buf, title, true)) => (Some(buf), None, *title),
+                    Ok((buf, title, false)) => (None, Some(buf), *title),
+                    Err(offset) => (None, scratch.as_ref().map(|s| &s.resource), base + *offset),
+                };
+                let s_range = (s_addr, s_addr.saturating_add(*need));
+                let d_addr = desc.DestAccelerationStructureData;
+                let d_range = (d_addr, d_addr.saturating_add(*dest_size));
+                let is_top = desc.Inputs.Type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
+                let need_barrier = if active_has_blas && is_top {
+                    rs.active_scratch.clear();
+                    rs.active_dest.clear();
+                    rs.active_scratch.push(s_range);
+                    rs.active_dest.push(d_range);
+                    true
+                } else {
+                    batch_needs_barrier(&mut rs.active_scratch, &mut rs.active_dest, s_range, d_range)
+                };
+                if need_barrier {
+                    if !rs.active_legacy_ptrs.is_empty() {
+                        match bounded_uav_targets(
+                            rs.active_legacy_ptrs.iter().map(|&p| &*p),
+                            |r| r.as_raw() as usize,
+                        ) {
+                            Some(targets) => {
+                                rs.mid.clear();
+                                rs.mid.extend(targets.into_iter().map(uav_barrier_for));
+                                l4.ResourceBarrier(&rs.mid);
+                            }
+                            None => l4.ResourceBarrier(&[uav_barrier()]),
+                        }
+                    }
+                    if !rs.active_enhanced_ptrs.is_empty() {
+                        let mid_sync = [rt_sync, rt_sync];
+                        match bounded_uav_targets(
+                            rs.active_enhanced_ptrs.iter().map(|&p| &*p),
+                            |r| r.as_raw() as usize,
+                        ) {
+                            Some(targets) => {
+                                rs.enh.clear();
+                                rs.enh.extend(
+                                    targets
+                                        .into_iter()
+                                        .map(|buf| crate::barriers::Buffer::whole(buf, mid_sync, enh_access)),
+                                );
+                                crate::barriers::record_buffers_7(&l.list7, &rs.enh);
+                            }
+                            None => crate::barriers::record_global_7(&l.list7, mid_sync, enh_access),
+                        }
+                    }
+                    rs.active_legacy_ptrs.clear();
+                    rs.active_enhanced_ptrs.clear();
+                    active_has_blas = false;
+                }
+                rs.active_legacy_ptrs.push(dest_res as *const ID3D12Resource);
+                if let Some(s_res) = legacy_scratch_res {
+                    rs.active_legacy_ptrs.push(s_res as *const ID3D12Resource);
+                }
+                if let Some(t_res) = enh_scratch_res {
+                    rs.active_enhanced_ptrs.push(t_res as *const ID3D12Resource);
+                }
+                if !is_top {
+                    active_has_blas = true;
+                }
+                desc.ScratchAccelerationStructureData = s_addr;
+                let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                    DestBuffer: post_gpu + 8 * u64::from(s),
+                    InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+                });
+                l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
+            }
+            // Single legacy post-build barrier batch covering every written destination AS buffer,
+            // legacy title scratch buffers, positions pool (if written), transitioning `post` to
+            // COPY_SOURCE for `give_sizes` (eliminating the redundant second barrier call there),
+            // and restoring pooled UAV scratch buffers back to UNORDERED_ACCESS for reuse.
+            // Read-only VB/IB/transform `copies` were only read by `write_copies` (`t0..t2`) and
+            // `BuildRaytracingAccelerationStructure`, so they need no post-build UAV barrier.
+            let has_writes = !writes.is_empty();
+            let after_legacy_targets = bounded_uav_targets(
+                descs
+                    .iter()
+                    .map(|(_, _, _, res)| res)
+                    .chain(scratch_at.iter().filter_map(|(at, _, _)| match at {
+                        Ok((buf, _, false)) => Some(buf),
+                        _ => None,
+                    }))
+                    .chain(has_writes.then_some(&ready.copies._pool)),
+                |r| r.as_raw() as usize,
+            );
+            rs.after.clear();
+            match after_legacy_targets {
+                Some(targets) if !targets.is_empty() => {
+                    rs.after.extend(targets.into_iter().map(uav_barrier_for));
+                }
+                _ => rs.after.push(uav_barrier()),
+            }
+            if let Some(p) = &post {
+                rs.after.push(transition(
+                    &p.resource,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                ));
+            }
+            for pooled in &pooled_uavs {
+                rs.after.push(transition(
+                    &pooled.resource,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ));
+            }
+            l4.ResourceBarrier(&rs.after);
+            // Enhanced post-build barriers closing the exact same symmetric union
+            // `copies ∪ scratch_at` back from `rt_sync` to `SYNC_ALL`.
+            match enh_targets {
+                Some(targets) if !targets.is_empty() => {
+                    rs.enh.clear();
+                    rs.enh.extend(
+                        targets
+                            .into_iter()
+                            .map(|buf| crate::barriers::Buffer::whole(buf, enh_after_sync, enh_access)),
+                    );
+                    crate::barriers::record_buffers_7(&l.list7, &rs.enh);
+                }
+                Some(_) => {}
+                None => crate::barriers::record_global_7(&l.list7, enh_after_sync, enh_access),
+            }
+        }
+    });
     if !async_compactions.is_empty() {
         let (done, abandoned) = track_list_completion(l);
         enqueue_rehydrated_compactions(async_compactions, done, abandoned);
@@ -4347,16 +4636,26 @@ const REHYDRATE_COMPACT_BATCH_LIMIT: usize = 32;
 /// Normalizes D3D12 build flags consistently across `prebuild`, `size_job`,
 /// `record_jobs`, and `update_compatible`:
 /// - Drops console bits above bit 5 (`flags & 0x3F`).
-/// - For non-compacted per-frame TLASes (`top && ALLOW_COMPACTION == 0`),
-///   ensures `PREFER_FAST_BUILD` is set and `PREFER_FAST_TRACE` is cleared
-///   (D3D12 forbids setting both simultaneously).
+/// - For non-compacted per-frame TLASes (`top && ALLOW_COMPACTION == 0`):
+///   - On NVIDIA/default (`!is_amd`): restores `PREFER_FAST_TRACE` (clearing `PREFER_FAST_BUILD`).
+///   - On AMD (`is_amd`): preserves `PREFER_FAST_BUILD` (clearing `PREFER_FAST_TRACE`).
+///   (D3D12 forbids setting both simultaneously.)
 #[inline]
-fn normalize_build_flags(top: bool, flags: u32) -> u32 {
+fn normalize_build_flags_for(top: bool, flags: u32, is_amd: bool) -> u32 {
     let mut f = flags & 0x3F;
     if top && f & ALLOW_COMPACTION == 0 {
-        f = (f & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD;
+        if is_amd {
+            f = (f & !PREFER_FAST_TRACE) | PREFER_FAST_BUILD;
+        } else {
+            f = (f & !PREFER_FAST_BUILD) | PREFER_FAST_TRACE;
+        }
     }
     f
+}
+
+#[inline]
+fn normalize_build_flags(top: bool, flags: u32) -> u32 {
+    normalize_build_flags_for(top, flags, host().is_some_and(|h| h.is_amd()))
 }
 
 /// Normalizes flags for rehydrated static streamed BLASes: always forces
@@ -4543,6 +4842,7 @@ impl Drop for CommitCompactions {
         let mut swapped = 0u64;
         let mut from_bytes = 0u64;
         let mut to_bytes = 0u64;
+        let mut dirty_mask = 0u64;
         {
             let mut m = map();
             if let Some(m) = m.as_mut() {
@@ -4563,12 +4863,14 @@ impl Drop for CommitCompactions {
                     s.compacted = None;
                     s.compacting = false;
                     s.build_gen = next_build_gen();
+                    dirty_mask |= 1u64 << hold_shard(dest);
                     swapped += 1;
                     from_bytes += old_size;
                     to_bytes += new_size;
                 }
             }
             if swapped > 0 {
+                HOLD_DIRTY.fetch_or(dirty_mask, Ordering::Release);
                 BOTTOMS.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -5065,7 +5367,7 @@ fn geom_signature_with(
 
 /// Maximum number of deduplicated resources emitted as individual targeted
 /// `uav_barrier_for` entries before falling back to a single NULL UAV barrier.
-const MAX_TARGETED_UAV_BARRIERS: usize = 32;
+const MAX_TARGETED_UAV_BARRIERS: usize = 128;
 
 /// Deduplicates `items` by `key` up to [`MAX_TARGETED_UAV_BARRIERS`]. Returns
 /// `None` if more distinct keys appear so callers fall back cleanly to a single
@@ -5074,17 +5376,19 @@ fn bounded_uav_targets<T, K: Copy + Eq>(
     items: impl IntoIterator<Item = T>,
     mut key: impl FnMut(&T) -> K,
 ) -> Option<Vec<T>> {
-    let mut keys = Vec::new();
+    let mut keys: [Option<K>; MAX_TARGETED_UAV_BARRIERS] = [None; MAX_TARGETED_UAV_BARRIERS];
+    let mut keys_len = 0usize;
     let mut out = Vec::new();
     for item in items {
         let k = key(&item);
-        if keys.contains(&k) {
+        if keys[..keys_len].iter().any(|prev| *prev == Some(k)) {
             continue;
         }
-        if keys.len() == MAX_TARGETED_UAV_BARRIERS {
+        if keys_len == MAX_TARGETED_UAV_BARRIERS {
             return None;
         }
-        keys.push(k);
+        keys[keys_len] = Some(k);
+        keys_len += 1;
         out.push(item);
     }
     Some(out)
@@ -6916,54 +7220,98 @@ mod meshlet_bounds_tests {
 
 #[cfg(test)]
 mod live_parts_tests {
-    use super::live_parts;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{HOLD_SHARDS, Slots, hold_shard, live_parts_sharded};
 
     #[test]
-    fn live_parts_keeps_entry_arrays_aligned_and_filters_optional_holds() {
-        let buffers = [1u8, 2, 3, 4];
+    fn live_parts_sharded_dedups_before_clone_and_rebuilds_only_dirty_shards() {
+        static CLONES: AtomicUsize = AtomicUsize::new(0);
+        struct CountedBuf(usize);
+        impl Clone for CountedBuf {
+            fn clone(&self) -> Self {
+                CLONES.fetch_add(1, Ordering::Relaxed);
+                Self(self.0)
+            }
+        }
+
+        // 1. Basic alignment + dedup-before-clone + full dirty rebuild.
+        CLONES.store(0, Ordering::Relaxed);
+        let buffers = [CountedBuf(1), CountedBuf(2), CountedBuf(2), CountedBuf(4)];
         let leases = [10u8];
         let spans = [20u8];
         let ranges = [30u8, 40];
         let items = [
-            (
-                true,
-                0x01,
-                0x101,
-                99,
-                &buffers[0],
-                Some(&leases[0]),
-                Some(&spans[0]),
-                Some(&ranges[0]),
-            ),
-            (false, 0x10, 0x110, 1, &buffers[1], None, None, None),
-            (
-                false,
-                0x20,
-                0x220,
-                2,
-                &buffers[2],
-                Some(&leases[0]),
-                None,
-                Some(&ranges[0]),
-            ),
-            (
-                false,
-                0x30,
-                0x330,
-                3,
-                &buffers[3],
-                None,
-                Some(&spans[0]),
-                Some(&ranges[1]),
-            ),
+            (true, 0x0100, 0x101, 99, &buffers[0], Some(&leases[0]), Some(&spans[0]), Some(&ranges[0])),
+            (false, 0x1000, 0x110, 1, &buffers[1], None, None, None),
+            (false, 0x2000, 0x220, 2, &buffers[2], Some(&leases[0]), None, Some(&ranges[0])),
+            (false, 0x2100, 0x330, 3, &buffers[3], None, Some(&spans[0]), Some(&ranges[1])),
         ];
-        let (table, offsets, buffers, leases, spans, ranges) = live_parts(items, 3);
-        assert_eq!(table, [0x10, 0x110, 0x20, 0x220, 0x30, 0x330]);
+        let (table, offsets, unique_bufs, shards) =
+            live_parts_sharded(items, 3, u64::MAX, |b| b.0);
+        assert_eq!(table, [0x1000, 0x110, 0x2000, 0x220, 0x2100, 0x330]);
         assert_eq!(offsets, [1, 2, 3]);
-        assert_eq!(buffers, [2, 3, 4]);
-        assert_eq!(leases, [10]);
-        assert_eq!(spans, [20]);
-        assert_eq!(ranges, [30, 40]);
+        // Only 2 unique bottom buffers (keys 2 and 4); duplicate key 2 MUST NOT clone!
+        assert_eq!(unique_bufs.iter().map(|b| b.0).collect::<Vec<_>>(), vec![2, 4]);
+        assert_eq!(CLONES.load(Ordering::Relaxed), 2);
+        let s_2000 = hold_shard(0x2000);
+        let s_2100 = hold_shard(0x2100);
+        assert_ne!(s_2000, s_2100);
+        assert_eq!(shards[s_2000].as_ref().unwrap().leases, vec![10]);
+        assert_eq!(shards[s_2000].as_ref().unwrap().ranges, vec![30]);
+        assert_eq!(shards[s_2100].as_ref().unwrap().spans, vec![20]);
+        assert_eq!(shards[s_2100].as_ref().unwrap().ranges, vec![40]);
+
+        // 2. Partial dirty mask only populates dirtied shards, leaving clean shards `None`.
+        let only_s2100 = 1u64 << s_2100;
+        let (_, _, _, partial) = live_parts_sharded(items, 3, only_s2100, |b| b.0);
+        assert!(partial[s_2000].is_none(), "clean shard must not be rebuilt");
+        assert!(partial[s_2100].is_some(), "dirty shard must be rebuilt");
+        for i in 0..HOLD_SHARDS {
+            if i != s_2100 {
+                assert!(partial[i].is_none());
+            }
+        }
+
+        // 3. Overflow past 32-entry stack table into FastSet still deduplicates before cloning.
+        CLONES.store(0, Ordering::Relaxed);
+        let many_bufs: Vec<CountedBuf> = (0..100).map(|i| CountedBuf(i % 48)).collect();
+        let many_items: Vec<_> = many_bufs
+            .iter()
+            .enumerate()
+            .map(|(i, b)| (false, (i as u64) << 8, i as u64, i as u32, b, None::<&u8>, None::<&u8>, None::<&u8>))
+            .collect();
+        let (_, _, many_unique, _) = live_parts_sharded(many_items, 100, 0, |b| b.0);
+        assert_eq!(many_unique.len(), 48);
+        assert_eq!(CLONES.load(Ordering::Relaxed), 48);
+    }
+
+    #[test]
+    fn slots_by_dest_stays_in_sync_across_insert_retarget_and_remove() {
+        let mut slots = Slots::default();
+        assert!(slots.set_handle(1, 0xA000, None).is_none());
+        assert!(slots.set_handle(2, 0xA000, None).is_none());
+        assert!(slots.set_handle(3, 0xB000, None).is_none());
+        let mut a_handles = slots.by_dest[&0xA000].clone();
+        a_handles.sort_unstable();
+        assert_eq!(a_handles, vec![1, 2]);
+        assert_eq!(slots.by_dest[&0xB000], vec![3]);
+
+        // Same-dest update must not duplicate handle in `by_dest`.
+        assert!(slots.set_handle(1, 0xA000, None).is_none());
+        assert_eq!(slots.by_dest[&0xA000].len(), 2);
+
+        // Retarget handle 2 from 0xA000 to 0xB000 moves it cleanly.
+        assert!(slots.set_handle(2, 0xB000, None).is_none());
+        assert_eq!(slots.by_dest[&0xA000], vec![1]);
+        let mut b_handles = slots.by_dest[&0xB000].clone();
+        b_handles.sort_unstable();
+        assert_eq!(b_handles, vec![2, 3]);
+
+        // Removing the last handle for 0xA000 cleans up the `by_dest` entry.
+        assert!(slots.remove_handle(1).is_none());
+        assert!(!slots.by_dest.contains_key(&0xA000));
+        assert!(!slots.by_handle.contains_key(&1));
     }
 
     #[test]
@@ -7587,28 +7935,41 @@ void main(uint3 id : SV_DispatchThreadID) {
     fn normalize_build_flags_sets_tlas_fast_build_and_preserves_blas_and_compactable() {
         use super::{
             ALLOW_COMPACTION, ALLOW_UPDATE, PERFORM_UPDATE, PREFER_FAST_BUILD, PREFER_FAST_TRACE,
-            normalize_build_flags,
+            normalize_build_flags_for,
         };
-        // Per-frame TLASes without ALLOW_COMPACTION force PREFER_FAST_BUILD and clear PREFER_FAST_TRACE.
-        assert_eq!(normalize_build_flags(true, 0), PREFER_FAST_BUILD);
-        assert_eq!(normalize_build_flags(true, PREFER_FAST_TRACE), PREFER_FAST_BUILD);
+        // NVIDIA/default (!is_amd): per-frame TLASes without ALLOW_COMPACTION restore
+        // PREFER_FAST_TRACE and clear PREFER_FAST_BUILD.
+        assert_eq!(normalize_build_flags_for(true, 0, false), PREFER_FAST_TRACE);
+        assert_eq!(normalize_build_flags_for(true, PREFER_FAST_BUILD, false), PREFER_FAST_TRACE);
         assert_eq!(
-            normalize_build_flags(true, ALLOW_UPDATE | PREFER_FAST_TRACE | PERFORM_UPDATE | 0xFF00),
+            normalize_build_flags_for(true, ALLOW_UPDATE | PREFER_FAST_BUILD | PERFORM_UPDATE | 0xFF00, false),
+            ALLOW_UPDATE | PREFER_FAST_TRACE | PERFORM_UPDATE
+        );
+        let nv_both = normalize_build_flags_for(true, PREFER_FAST_TRACE | PREFER_FAST_BUILD, false);
+        assert_eq!(nv_both & (PREFER_FAST_TRACE | PREFER_FAST_BUILD), PREFER_FAST_TRACE);
+
+        // AMD (is_amd): per-frame TLASes without ALLOW_COMPACTION force PREFER_FAST_BUILD
+        // and clear PREFER_FAST_TRACE.
+        assert_eq!(normalize_build_flags_for(true, 0, true), PREFER_FAST_BUILD);
+        assert_eq!(normalize_build_flags_for(true, PREFER_FAST_TRACE, true), PREFER_FAST_BUILD);
+        assert_eq!(
+            normalize_build_flags_for(true, ALLOW_UPDATE | PREFER_FAST_TRACE | PERFORM_UPDATE | 0xFF00, true),
             ALLOW_UPDATE | PREFER_FAST_BUILD | PERFORM_UPDATE
         );
-        // Never set both PREFER_FAST_TRACE and PREFER_FAST_BUILD simultaneously.
-        let tlas_both = normalize_build_flags(true, PREFER_FAST_TRACE | PREFER_FAST_BUILD);
-        assert_eq!(tlas_both & (PREFER_FAST_TRACE | PREFER_FAST_BUILD), PREFER_FAST_BUILD);
+        let amd_both = normalize_build_flags_for(true, PREFER_FAST_TRACE | PREFER_FAST_BUILD, true);
+        assert_eq!(amd_both & (PREFER_FAST_TRACE | PREFER_FAST_BUILD), PREFER_FAST_BUILD);
 
-        // Compactable TLASes and BLASes keep their caller flags (masked to 0x3F).
-        assert_eq!(
-            normalize_build_flags(true, ALLOW_COMPACTION | PREFER_FAST_TRACE),
-            ALLOW_COMPACTION | PREFER_FAST_TRACE
-        );
-        assert_eq!(
-            normalize_build_flags(false, ALLOW_UPDATE | PREFER_FAST_TRACE | 0x80),
-            ALLOW_UPDATE | PREFER_FAST_TRACE
-        );
+        // Compactable TLASes and BLASes keep their caller flags (masked to 0x3F) on both vendors.
+        for is_amd in [false, true] {
+            assert_eq!(
+                normalize_build_flags_for(true, ALLOW_COMPACTION | PREFER_FAST_TRACE, is_amd),
+                ALLOW_COMPACTION | PREFER_FAST_TRACE
+            );
+            assert_eq!(
+                normalize_build_flags_for(false, ALLOW_UPDATE | PREFER_FAST_TRACE | 0x80, is_amd),
+                ALLOW_UPDATE | PREFER_FAST_TRACE
+            );
+        }
     }
 
     #[test]

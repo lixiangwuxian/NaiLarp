@@ -555,6 +555,20 @@ pub(crate) fn steps_line(frames: f64) {
     }
 }
 
+/// Outcome of an in-place title memory read ([`read_checked`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReadOutcome {
+    /// Source bytes were copied in place and verified live across the copy.
+    Copied,
+    /// Source overlapped a streaming-arena warm-pool / released page (or
+    /// suffered a concurrent release/ABA mid-copy); caller MUST treat the read
+    /// as failed without falling back to the kernel.
+    DeadWarm,
+    /// Source could not be read in place (outside fast paths, remapping in
+    /// progress, or non-arena fault); caller should fall back to the kernel.
+    FallbackKernel,
+}
+
 /// Copies `len` bytes of title memory at `src` to `dst` with the routine's
 /// one instruction and nothing asked first: for a source the caller knows
 /// committed (the fed heap's memory, `crate::heapfeed`, shown whole by the
@@ -563,15 +577,22 @@ pub(crate) fn steps_line(frames: f64) {
 /// (a piece's system copy in the streaming allocator's arena, read by the
 /// rectangle expansion at submission: `crate::draw`). False if a page
 /// faulted (the vectored handler's backstop; part of `dst` may be
-/// written): the caller then reads through the kernel or gives up. `dst`
-/// is mapped writable memory of ours of `len` bytes.
+/// written) or if a streaming-arena page was warm-released / reallocated
+/// across the copy (`crate::pager::warm_read_before` / `warm_read_after`):
+/// the caller then reads through the kernel or gives up. `dst` is mapped
+/// writable memory of ours of `len` bytes.
 pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
+        let guard = crate::pager::warm_read_before(src as usize, len);
+        if guard.is_dead() {
+            return false;
+        }
         install();
         // SAFETY: `dst` is the caller's mapped writable memory of `len`
         // bytes; a fault reading the source goes to the failure return.
-        unsafe { copy_in_place(dst, src, len) == 0 }
+        let ok = unsafe { copy_in_place(dst, src, len) == 0 };
+        ok && crate::pager::warm_read_after(src as usize, len, &guard)
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -580,31 +601,23 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
     }
 }
 
-/// Copies `len` bytes of title memory at `src` to `dst` in place; false if
-/// it did not (the source is not known readable, the runtime is changing
-/// the range's mapping, or reads in place are off): the caller then reads
-/// through the kernel. `dst` is mapped writable memory of ours of `len`
-/// bytes.
-///
-/// A source that views the runtime mapped show whole is read in place,
-/// whoever reads it. The guards' rule
-/// ([`crate::watch::read_only_why`]) knows readable only what they made
-/// read-only themselves; memory nothing guards would go to the kernel. A
-/// view the runtime mapped and told of (`crate::titleviews::title_memory_view`) is
-/// committed (`xmem` commits a reserved section's pages before it tells;
-/// under Wine the section is committed whole) and read-write, or read-only
-/// by the guards' hand; it stays so until the runtime changes the mapping,
-/// which it does only under [`crate::watch::title_memory_remapping`] and
-/// after taking the view out of the table
-/// ([`crate::watch::title_memory_remapped`]). The read holds
-/// [`crate::watch::title_memory_reading_now`] across the question and the
-/// copy, so a view found there stays mapped until the bytes are read.
-///
-/// What it assumes, as the guards do: the title changes view memory's
-/// mapping and protection only through the runtime. If not, the copy
-/// faults, the vectored handler sends it to the failure return, and the
-/// kernel reads the range (counted as "the copy faulted").
-pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
+/// Copies `len` bytes of title memory at `src` to `dst` in place, distinguishing
+/// [`ReadOutcome::Copied`], [`ReadOutcome::DeadWarm`] (streaming-arena warm-pool
+/// release or mid-copy ABA — must NOT fall back to `ReadProcessMemory`), and
+/// [`ReadOutcome::FallbackKernel`]. `dst` is mapped writable memory of ours of
+/// `len` bytes.
+/// Like [`read_checked`], reusing an already-captured streaming-arena
+/// [`crate::pager::WarmReadGuard`] so an in-place attempt and any subsequent
+/// kernel fallback share the exact same pre-read generation snapshot.
+pub(crate) fn read_checked_with_guard(
+    src: *const u8,
+    dst: *mut u8,
+    len: usize,
+    guard: &crate::pager::WarmReadGuard,
+) -> ReadOutcome {
+    if guard.is_dead() {
+        return ReadOutcome::DeadWarm;
+    }
     #[cfg(target_arch = "x86_64")]
     {
         install();
@@ -619,15 +632,22 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
                 || unsafe { copy_in_place(dst, src, len) } == 0,
                 |_| crate::vmcalls::Vm::ReadInPlace,
             );
-            step_read(if done { how::HEAPS } else { how::FAULTED });
-            return done;
+            if !crate::pager::warm_read_after(src as usize, len, guard) {
+                return ReadOutcome::DeadWarm;
+            }
+            if done {
+                step_read(how::HEAPS);
+                return ReadOutcome::Copied;
+            }
+            step_read(how::FAULTED);
+            return ReadOutcome::FallbackKernel;
         }
         // While the runtime cannot change what the range shows; if it is
         // changing it now, the kernel reads it (and waits for it there).
         let Some(_held) = crate::watch::title_memory_reading_now(src as usize, len) else {
             not_in_place(2, len);
             step_read(how::CHANGING);
-            return false;
+            return ReadOutcome::FallbackKernel;
         };
         // A source that views the runtime mapped show whole, asked while
         // the mapping holds still: a step's or any other reader's.
@@ -640,7 +660,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
             if why != 0 {
                 not_in_place(2 + usize::from(why), len);
                 step_read(how::NOT_SHOWN);
-                return false;
+                return ReadOutcome::FallbackKernel;
             }
             how::GUARDS
         };
@@ -652,14 +672,33 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
             || unsafe { copy_in_place(dst, src, len) } == 0,
             |_| crate::vmcalls::Vm::ReadInPlace,
         );
-        step_read(if done { taken } else { how::FAULTED });
-        done
+        if !crate::pager::warm_read_after(src as usize, len, guard) {
+            return ReadOutcome::DeadWarm;
+        }
+        if done {
+            step_read(taken);
+            ReadOutcome::Copied
+        } else {
+            step_read(how::FAULTED);
+            ReadOutcome::FallbackKernel
+        }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
         let _ = (src, dst, len);
-        false
+        ReadOutcome::FallbackKernel
     }
+}
+
+/// Copies `len` bytes of title memory at `src` to `dst` in place, returning
+/// [`ReadOutcome::Copied`], [`ReadOutcome::DeadWarm`] (streaming-arena warm-pool
+/// release or mid-copy ABA — must NOT fall back to `ReadProcessMemory`), and
+/// [`ReadOutcome::FallbackKernel`]. `dst` is mapped writable memory of ours of
+/// `len` bytes.
+#[cfg(test)]
+pub(crate) fn read_checked(src: *const u8, dst: *mut u8, len: usize) -> ReadOutcome {
+    let guard = crate::pager::warm_read_before(src as usize, len);
+    read_checked_with_guard(src, dst, len, &guard)
 }
 
 #[cfg(all(test, target_arch = "x86_64"))]

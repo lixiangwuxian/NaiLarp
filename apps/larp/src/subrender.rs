@@ -649,6 +649,24 @@ fn select_worker_ideal_processor(order: &[u32], worker_index: usize) -> Option<u
     }
 }
 
+/// Picks the ideal processor for `MainRender`: on dual-CCD hosts, moves
+/// `MainRender` off logical CPU `0` onto the first odd SMT sibling (`1` on
+/// 7950X3D, SMT sibling of `Subrender[0]` — serialized against Subrender) so
+/// Core 0 never suffers a triple collision between `Subrender[0]`,
+/// `MainRender`, and `title-main`; on single-CCD hosts preserves slot `0`.
+fn select_main_render_ideal_processor(
+    primary_order: &[u32],
+    primary_smt_order: &[u32],
+    is_dual_ccd: bool,
+) -> Option<u32> {
+    if is_dual_ccd
+        && let Some(&smt_first) = primary_smt_order.first()
+    {
+        return Some(smt_first);
+    }
+    select_worker_ideal_processor(primary_order, 0)
+}
+
 /// Raises the calling thread (Main Render or a Subrender Worker) to
 /// `THREAD_PRIORITY_ABOVE_NORMAL` (+1, NEVER `TIME_CRITICAL`) so RAGE job
 /// workers (capped to `NORMAL`, 0) never preempt command-list recording.
@@ -660,10 +678,8 @@ fn boost_render_thread_priority() {
 }
 
 /// Marks the calling thread as a protected CCD0 render thread and applies
-/// `ABOVE_NORMAL` priority + primary-CCD affinity + physical-core-first ideal
-/// processor placement (CCD0 even physical cores `[0,2,4,6,8,10,12,14]` on
-/// 7950X3D) for Main Render (`slot = 0`) and Subrender Workers (`0..8`).
-fn configure_render_thread(slot: usize) {
+/// `ABOVE_NORMAL` priority + primary-CCD affinity + the selected ideal CPU.
+fn configure_render_thread_with_ideal(ideal: Option<u32>) {
     larp_core::topology::mark_render_thread();
     boost_render_thread_priority();
     if let Some(primary_mask) = larp_core::topology::masks().primary {
@@ -671,14 +687,34 @@ fn configure_render_thread(slot: usize) {
         unsafe {
             let thread = GetCurrentThread();
             let _ = SetThreadAffinityMask(thread, primary_mask);
-            if let Some(cpu) = select_worker_ideal_processor(
-                larp_core::topology::primary_ideal_processors(),
-                slot,
-            ) {
+            if let Some(cpu) = ideal {
                 let _ = SetThreadIdealProcessor(thread, cpu);
             }
         }
     }
+}
+
+/// Marks the calling Subrender Worker (`slot = 0..8`) as a protected CCD0
+/// render thread and applies `ABOVE_NORMAL` priority + primary-CCD affinity +
+/// physical-core ideal processor (`[0, 2, 4, 6, 8, 10, 12, 14]` on 7950X3D).
+fn configure_render_thread(slot: usize) {
+    let ideal = select_worker_ideal_processor(
+        larp_core::topology::primary_ideal_processors(),
+        slot,
+    );
+    configure_render_thread_with_ideal(ideal);
+}
+
+/// Marks `MainRender` as a protected CCD0 render thread and places its ideal
+/// CPU on `1` (first CCD0 odd SMT sibling, serialized against `Subrender[0]`)
+/// on dual-CCD hosts, avoiding Core-0 collision.
+fn configure_main_render_thread() {
+    let ideal = select_main_render_ideal_processor(
+        larp_core::topology::primary_ideal_processors(),
+        larp_core::topology::primary_smt_ideal_processors(),
+        larp_core::topology::is_dual_ccd(),
+    );
+    configure_render_thread_with_ideal(ideal);
 }
 
 /// In place of `frame_subrender_worker_main(worker_index)`: configures this
@@ -700,7 +736,7 @@ extern "system" fn worker_main(worker_index: usize, b: usize, c: usize, d: usize
 extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 {
     static FIRST: std::sync::Once = std::sync::Once::new();
     FIRST.call_once(|| {
-        configure_render_thread(0);
+        configure_main_render_thread();
         let Some(live) = LIVE.get() else { return };
         let s = live.table;
         for (i, t) in s.tables.iter().enumerate() {
@@ -1268,10 +1304,25 @@ mod tests {
             "must use ABOVE_NORMAL (+1, Pri 14), never TIME_CRITICAL (15)"
         );
         let ccd0_order = [0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15];
+        let ccd0_smt = [1, 3, 5, 7, 9, 11, 13, 15];
         let picked: Vec<u32> = (0..8)
             .map(|w| select_worker_ideal_processor(&ccd0_order, w).unwrap())
             .collect();
         assert_eq!(picked, vec![0, 2, 4, 6, 8, 10, 12, 14]);
+        // MainRender moves off Core 0 -> 1 on dual-CCD (avoiding Core-0 collision with Subrender[0]),
+        // while preserving slot 0 on single-CCD hosts.
+        assert_eq!(
+            select_main_render_ideal_processor(&ccd0_order, &ccd0_smt, true),
+            Some(1)
+        );
+        assert_eq!(
+            select_main_render_ideal_processor(&ccd0_order, &ccd0_smt, false),
+            Some(0)
+        );
+        assert_eq!(
+            select_main_render_ideal_processor(&ccd0_order, &[], true),
+            Some(0)
+        );
         assert_eq!(select_worker_ideal_processor(&[0, 2, 4, 6], 5), Some(2));
         assert_eq!(select_worker_ideal_processor(&[], 0), None);
     }
@@ -1280,7 +1331,7 @@ mod tests {
     fn configure_render_thread_marks_tls_guard_against_secondary_ccd_offload() {
         let protected = std::thread::spawn(|| {
             assert!(!larp_core::topology::is_render_or_main_thread());
-            configure_render_thread(0);
+            configure_main_render_thread();
             assert!(larp_core::topology::is_render_or_main_thread());
             !larp_core::topology::bind_secondary_worker_normal()
         })

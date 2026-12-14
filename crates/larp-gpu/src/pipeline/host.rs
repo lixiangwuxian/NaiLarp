@@ -375,16 +375,129 @@ pub(crate) struct Input {
 const RECTANGLES: i32 = 19;
 const QUADS: i32 = 32;
 
+const INLINE_ROOT_VIEWS: usize = 7;
+
+/// Compact inline small-vec for a stage's `(title_slot, host_root_param)` root
+/// view bindings. Stores up to 7 views inline inside `Stage` (24 bytes total —
+/// same size as `Vec`, zero heap pointer chases on `State::bind`) and spills to
+/// heap only for stages with >7 views or root parameter indices >255.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct InlineRootViews {
+    inline: [(u8, u8); INLINE_ROOT_VIEWS],
+    /// `0..=INLINE_ROOT_VIEWS` when inline; `u8::MAX` when stored in `overflow`.
+    len: u8,
+    overflow: Option<Box<Vec<(u8, u32)>>>,
+}
+
+impl InlineRootViews {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn push(&mut self, item: (u8, u32)) {
+        if let Some(ref mut ov) = self.overflow {
+            ov.push(item);
+            return;
+        }
+        let len = usize::from(self.len);
+        if len < INLINE_ROOT_VIEWS
+            && let Ok(param) = u8::try_from(item.1)
+        {
+            self.inline[len] = (item.0, param);
+            self.len += 1;
+            return;
+        }
+        let mut ov = Vec::with_capacity(len + 1);
+        for &(slot, param) in &self.inline[..len] {
+            ov.push((slot, u32::from(param)));
+        }
+        ov.push(item);
+        self.len = u8::MAX;
+        self.overflow = Some(Box::new(ov));
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub(crate) fn iter(&self) -> InlineRootViewsIter<'_> {
+        match self.overflow.as_deref() {
+            None => InlineRootViewsIter::Inline(self.inline[..usize::from(self.len)].iter()),
+            Some(ov) => InlineRootViewsIter::Overflow(ov.iter()),
+        }
+    }
+}
+
+impl FromIterator<(u8, u32)> for InlineRootViews {
+    fn from_iter<T: IntoIterator<Item = (u8, u32)>>(iter: T) -> Self {
+        let mut out = Self::new();
+        for item in iter {
+            out.push(item);
+        }
+        out
+    }
+}
+
+impl<'a> IntoIterator for &'a InlineRootViews {
+    type Item = (u8, u32);
+    type IntoIter = InlineRootViewsIter<'a>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+pub(crate) enum InlineRootViewsIter<'a> {
+    Inline(std::slice::Iter<'a, (u8, u8)>),
+    Overflow(std::slice::Iter<'a, (u8, u32)>),
+}
+
+impl Iterator for InlineRootViewsIter<'_> {
+    type Item = (u8, u32);
+
+    #[inline]
+    fn next(&mut self) -> Option<(u8, u32)> {
+        match self {
+            Self::Inline(it) => it.next().map(|&(slot, param)| (slot, u32::from(param))),
+            Self::Overflow(it) => it.next().copied(),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Inline(it) => it.size_hint(),
+            Self::Overflow(it) => it.size_hint(),
+        }
+    }
+}
+
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
+    /// Direct pointer to the stage's immutable `Translated` inside `shader`'s
+    /// write-once `OnceLock`, cached at pipeline build to skip `Arc`/`OnceLock`
+    /// indirection on every draw.
+    translated: *const Translated,
+    /// Direct slice pointer to `translated.host.user_data`, avoiding a cold
+    /// `Translated` cache-line read during `State::bind`.
+    user_data_words: *const [larp_shader::emit::UserData],
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
     /// Root parameters of its root views: (title root parameter, ours).
-    pub(crate) root_cbvs: Vec<(u8, u32)>,
-    pub(crate) root_srvs: Vec<(u8, u32)>,
+    pub(crate) root_cbvs: InlineRootViews,
+    pub(crate) root_srvs: InlineRootViews,
     /// Root UAVs: one-view tables.
-    pub(crate) root_uavs: Vec<(u8, u32)>,
+    pub(crate) root_uavs: InlineRootViews,
+    /// Pre-extracted hot flags from `Translated` so `State::bind` /
+    /// `table_lists` never dereference `Translated` on steady-state binds.
+    pub(crate) stores: bool,
+    pub(crate) stores_by_address: bool,
+    pub(crate) replaced: bool,
+    pub(crate) has_half_views: bool,
     /// The program walks structures by the sites table
     /// (`larp_shader::emit::sites::listed`) and binds no host structure
     /// view: what `crate::rt::walks_bound` is told of at each bind.
@@ -394,10 +507,17 @@ pub(crate) struct Stage {
     /// heap's structure slots show (`crate::rt::heap_structures`).
     pub(crate) heap_structures: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
+    #[allow(dead_code)]
     pub(crate) quad: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
 }
+
+// SAFETY: `translated` and `user_data_words` point into immutable write-once
+// `OnceLock<Option<Translated>>` storage owned by `self.shader: Arc<Shader>`,
+// and `Translated` is `Send + Sync`.
+unsafe impl Send for Stage {}
+unsafe impl Sync for Stage {}
 
 /// What a bind of a stage reads of its program alone, laid out once when
 /// the host pipeline is made (`crate::draw`'s `bind` and `table_lists`).
@@ -421,34 +541,207 @@ pub(crate) struct Plan {
     pub(crate) tables: Vec<TablePlan>,
 }
 
-/// One table of a [`Plan`].
-pub(crate) struct TablePlan {
-    pub(crate) slot: u8,
-    /// Its used-resource entries.
-    pub(crate) used: Vec<larp_shader::UsedResource>,
-    /// The kind the stage names entry k as (its first used-resource entry
-    /// there), for k up to the highest entry it names.
-    pub(crate) named: Vec<Option<larp_shader::ResourceType>>,
-    /// The entries it names, a bit each (entry k: bit k % 64 of word
-    /// k / 64): what a bind tests a list's owed entries against.
-    pub(crate) named_bits: Vec<u64>,
+/// Cold / overflow metadata of a [`TablePlan`], allocated only when needed.
+struct TablePlanExtras {
+    /// Its used-resource entries (read only on sampler/non-view-heap tables).
+    used: Box<[larp_shader::UsedResource]>,
+    /// Words `1..` of `named_bits` (entries `>= 64`).
+    named_bits_overflow: Box<[u64]>,
     /// The views it picks by a root constant (`root_indexed_views`).
-    pub(crate) indexed: Vec<larp_shader::resource::RootIndexedView>,
+    indexed: Box<[larp_shader::resource::RootIndexedView]>,
     /// The entries the shader moves halves through (`half_views`), in order,
     /// each once; and their dwords as the shader gives them.
-    pub(crate) halves: Vec<u32>,
-    pub(crate) half_dwords: Vec<u32>,
+    halves: Box<[u32]>,
+    half_dwords: Box<[u32]>,
     /// The entries whose dword the shader takes as a view's slot alone
-    /// (`slot_views`), as bits (entry k is bit k % 64 of word k / 64);
-    /// `every_slot`: every entry of the table. At the others a buffer
-    /// view's bytes may be named by their place.
-    pub(crate) slot_bits: Vec<u64>,
-    pub(crate) every_slot: bool,
+    /// (`slot_views`), as bits (entry k is bit k % 64 of word k / 64).
+    slot_bits: Box<[u64]>,
     /// The constant views in the table the shader reads (`constant_reads`):
     /// dword of the view, end of its reads at fixed offsets, reads at
     /// computed ones. Diagnostics builds.
     #[cfg(feature = "diagnostics")]
-    pub(crate) constant_reads: Vec<(u32, u32, u32)>,
+    constant_reads: Box<[(u32, u32, u32)]>,
+}
+
+/// One table of a [`Plan`]. Hot fields fit in 32 bytes (2 per cache line vs
+/// 176 bytes / 3 cache lines previously); cold slices live in [`TablePlanExtras`].
+pub(crate) struct TablePlan {
+    /// Entries `0..64` named by this stage (entry `k` is bit `k`).
+    pub(crate) named_bits_inline: u64,
+    extras: Option<Box<TablePlanExtras>>,
+    /// One past the highest named entry index (`0` if none).
+    pub(crate) named_len: u32,
+    pub(crate) slot: u8,
+    /// Every entry of the table is taken as a view's slot alone.
+    pub(crate) every_slot: bool,
+    has_indexed: bool,
+    has_halves: bool,
+    has_slot_bits: bool,
+    has_named_overflow: bool,
+}
+
+impl TablePlan {
+    #[allow(clippy::too_many_arguments)]
+    fn build(
+        slot: u8,
+        every_slot: bool,
+        named_len: u32,
+        named_bits: Vec<u64>,
+        used: Vec<larp_shader::UsedResource>,
+        indexed: Vec<larp_shader::resource::RootIndexedView>,
+        halves: Vec<u32>,
+        half_dwords: Vec<u32>,
+        slot_bits: Vec<u64>,
+        #[cfg(feature = "diagnostics")] constant_reads: Vec<(u32, u32, u32)>,
+    ) -> Self {
+        let named_bits_inline = named_bits.first().copied().unwrap_or(0);
+        let named_bits_overflow: Vec<u64> = if named_bits.len() > 1 {
+            named_bits[1..].to_vec()
+        } else {
+            Vec::new()
+        };
+        let has_indexed = !indexed.is_empty();
+        let has_halves = !half_dwords.is_empty() || !halves.is_empty();
+        let has_slot_bits = !slot_bits.is_empty();
+        let has_named_overflow = named_bits_overflow.iter().any(|&w| w != 0);
+        #[cfg(feature = "diagnostics")]
+        let has_constant_reads = !constant_reads.is_empty();
+        #[cfg(not(feature = "diagnostics"))]
+        let has_constant_reads = false;
+        let extras = if !used.is_empty()
+            || has_named_overflow
+            || has_indexed
+            || has_halves
+            || has_slot_bits
+            || has_constant_reads
+        {
+            Some(Box::new(TablePlanExtras {
+                used: used.into_boxed_slice(),
+                named_bits_overflow: named_bits_overflow.into_boxed_slice(),
+                indexed: indexed.into_boxed_slice(),
+                halves: halves.into_boxed_slice(),
+                half_dwords: half_dwords.into_boxed_slice(),
+                slot_bits: slot_bits.into_boxed_slice(),
+                #[cfg(feature = "diagnostics")]
+                constant_reads: constant_reads.into_boxed_slice(),
+            }))
+        } else {
+            None
+        };
+        Self {
+            named_bits_inline,
+            extras,
+            named_len,
+            slot,
+            every_slot,
+            has_indexed,
+            has_halves,
+            has_slot_bits,
+            has_named_overflow,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn has_named(&self, k: u32) -> bool {
+        if k < 64 {
+            return (self.named_bits_inline >> k) & 1 != 0;
+        }
+        if !self.has_named_overflow {
+            return false;
+        }
+        let word = (k as usize / 64) - 1;
+        self.extras
+            .as_deref()
+            .and_then(|e| e.named_bits_overflow.get(word))
+            .is_some_and(|w| (w >> (k & 63)) & 1 != 0)
+    }
+
+    #[inline]
+    pub(crate) fn named_bits_len(&self) -> usize {
+        if self.has_named_overflow {
+            1 + self.extras.as_deref().map_or(0, |e| e.named_bits_overflow.len())
+        } else if self.named_bits_inline != 0 {
+            1
+        } else {
+            0
+        }
+    }
+
+    #[inline]
+    pub(crate) fn named_bits_word(&self, word: usize) -> u64 {
+        if word == 0 {
+            return self.named_bits_inline;
+        }
+        if !self.has_named_overflow {
+            return 0;
+        }
+        self.extras
+            .as_deref()
+            .and_then(|e| e.named_bits_overflow.get(word - 1))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    #[inline]
+    pub(crate) fn has_indexed(&self) -> bool {
+        self.has_indexed
+    }
+
+    #[inline]
+    pub(crate) fn has_halves(&self) -> bool {
+        self.has_halves
+    }
+
+    #[inline]
+    pub(crate) fn has_slot_bits(&self) -> bool {
+        self.has_slot_bits
+    }
+
+    #[inline]
+    pub(crate) fn has_slot_bit(&self, k: u32) -> bool {
+        if !self.has_slot_bits {
+            return false;
+        }
+        self.extras
+            .as_deref()
+            .and_then(|e| e.slot_bits.get(k as usize / 64))
+            .is_some_and(|w| (w >> (k & 63)) & 1 != 0)
+    }
+
+    #[inline]
+    pub(crate) fn used(&self) -> &[larp_shader::UsedResource] {
+        self.extras.as_deref().map_or(&[], |e| &e.used)
+    }
+
+    #[inline]
+    pub(crate) fn indexed(&self) -> &[larp_shader::resource::RootIndexedView] {
+        if !self.has_indexed {
+            return &[];
+        }
+        self.extras.as_deref().map_or(&[], |e| &e.indexed)
+    }
+
+    #[inline]
+    pub(crate) fn halves(&self) -> &[u32] {
+        if !self.has_halves {
+            return &[];
+        }
+        self.extras.as_deref().map_or(&[], |e| &e.halves)
+    }
+
+    #[inline]
+    pub(crate) fn half_dwords(&self) -> &[u32] {
+        if !self.has_halves {
+            return &[];
+        }
+        self.extras.as_deref().map_or(&[], |e| &e.half_dwords)
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[inline]
+    pub(crate) fn constant_reads(&self) -> &[(u32, u32, u32)] {
+        self.extras.as_deref().map_or(&[], |e| &e.constant_reads)
+    }
 }
 
 impl Plan {
@@ -482,50 +775,59 @@ impl Plan {
             .into_iter()
             .map(|slot| {
                 let used: Vec<_> = table_used.iter().filter(|u| u.slot == slot).copied().collect();
-                let mut named = Vec::new();
+                let mut named_len = 0u32;
+                for u in &used {
+                    let k = u.table_offset_dwords / 8;
+                    named_len = named_len.max(k + 1);
+                }
+                let mut named_bits = vec![0u64; (named_len as usize).div_ceil(64)];
                 for u in &used {
                     let k = (u.table_offset_dwords / 8) as usize;
-                    if named.len() <= k {
-                        named.resize(k + 1, None);
-                    }
-                    named[k].get_or_insert(u.kind);
-                }
-                let mut named_bits = vec![0u64; named.len().div_ceil(64)];
-                for (k, _) in named.iter().enumerate().filter(|(_, kind)| kind.is_some()) {
                     named_bits[k / 64] |= 1 << (k % 64);
                 }
                 let half_dwords: Vec<u32> = host.half_views.iter().filter(|h| h.0 == slot).map(|h| h.1).collect();
                 let mut halves: Vec<u32> = half_dwords.iter().map(|d| d / 8).collect();
                 halves.sort_unstable();
                 halves.dedup();
-                TablePlan {
+                let mut slot_bits = Vec::new();
+                for v in host
+                    .slot_views
+                    .iter()
+                    .filter(|v| v.0 == slot && v.1 != larp_shader::emit::EVERY_ENTRY)
+                {
+                    let at = v.1 as usize / 64;
+                    if slot_bits.len() <= at {
+                        slot_bits.resize(at + 1, 0u64);
+                    }
+                    slot_bits[at] |= 1 << (v.1 % 64);
+                }
+                let every_slot = host.slot_views.contains(&(slot, larp_shader::emit::EVERY_ENTRY));
+                let indexed = host
+                    .root_indexed_views
+                    .iter()
+                    .filter(|v| v.table_slot == slot)
+                    .copied()
+                    .collect();
+                #[cfg(feature = "diagnostics")]
+                let constant_reads = host
+                    .constant_reads
+                    .iter()
+                    .filter(|r| r.0 == slot)
+                    .map(|&(_, dword, end, computed)| (dword, end, computed))
+                    .collect();
+                TablePlan::build(
                     slot,
-                    used,
-                    named,
+                    every_slot,
+                    named_len,
                     named_bits,
-                    indexed: host.root_indexed_views.iter().filter(|v| v.table_slot == slot).copied().collect(),
+                    used,
+                    indexed,
                     halves,
                     half_dwords,
-                    slot_bits: {
-                        let mut bits = Vec::new();
-                        for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != larp_shader::emit::EVERY_ENTRY) {
-                            let at = v.1 as usize / 64;
-                            if bits.len() <= at {
-                                bits.resize(at + 1, 0u64);
-                            }
-                            bits[at] |= 1 << (v.1 % 64);
-                        }
-                        bits
-                    },
-                    every_slot: host.slot_views.contains(&(slot, larp_shader::emit::EVERY_ENTRY)),
+                    slot_bits,
                     #[cfg(feature = "diagnostics")]
-                    constant_reads: host
-                        .constant_reads
-                        .iter()
-                        .filter(|r| r.0 == slot)
-                        .map(|&(_, dword, end, computed)| (dword, end, computed))
-                        .collect(),
-                }
+                    constant_reads,
+                )
             })
             .collect();
         Plan {
@@ -546,10 +848,117 @@ impl Plan {
 }
 
 impl Stage {
-    pub(crate) fn translated(&self) -> &Translated {
-        if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
-            .expect("host pipelines are made from translated shaders")
+    fn from_translated(
+        shader: Arc<Shader>,
+        translated: &Translated,
+        user_data: Option<(u32, u32)>,
+        root_cbvs: InlineRootViews,
+        root_srvs: InlineRootViews,
+        root_uavs: InlineRootViews,
+        quad: bool,
+    ) -> Self {
+        let t = &translated.host;
+        Self {
+            walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
+                && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
+            heap_structures: crate::shader_replace::heap_structures(&shader.hash),
+            translated: std::ptr::from_ref(translated),
+            user_data_words: std::ptr::from_ref(t.user_data.as_slice()),
+            stores: translated.stores,
+            stores_by_address: translated.stores_by_address,
+            replaced: translated.replaced,
+            has_half_views: !t.half_views.is_empty(),
+            shader,
+            user_data,
+            root_cbvs,
+            root_srvs,
+            root_uavs,
+            quad,
+            plan: Plan::of(translated),
+        }
     }
+
+    #[inline]
+    pub(crate) fn translated(&self) -> &Translated {
+        // SAFETY: `self.translated` was obtained from `self.shader`'s immutable
+        // write-once `OnceLock` in `HostPipeline::new`, and `self.shader` keeps
+        // it alive for `&self`'s entire lifetime.
+        unsafe { &*self.translated }
+    }
+
+    #[inline]
+    pub(crate) fn user_data_words(&self) -> &[larp_shader::emit::UserData] {
+        // SAFETY: `self.user_data_words` points into `self.translated().host.user_data`.
+        unsafe { &*self.user_data_words }
+    }
+}
+
+/// Auto-exposure compute shader hashes requiring explicit host barriers before
+/// dispatch (matches `crate::barriers::exposure_wait` identically).
+const EXPOSURE_SUMS: &str = "214cae4f6e1ef745";
+const EXPOSURE_METERS: &str = "e622b718b6d9b057";
+const EXPOSURE_FLUSH: crate::barriers::Global = crate::barriers::Global {
+    sync: [crate::barriers::SYNC_ALL, crate::barriers::SYNC_COMPUTE_SHADING],
+    access: [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COMMON],
+};
+const EXPOSURE_WAIT: crate::barriers::Global = crate::barriers::Global {
+    sync: [crate::barriers::SYNC_COMPUTE_SHADING, crate::barriers::SYNC_COMPUTE_SHADING],
+    access: [crate::barriers::ACCESS_UNORDERED_ACCESS, crate::barriers::ACCESS_UNORDERED_ACCESS],
+};
+
+fn exposure_barriers_for_hash(hash: &str) -> &'static [crate::barriers::Global] {
+    match hash {
+        EXPOSURE_SUMS => &[EXPOSURE_FLUSH, EXPOSURE_WAIT],
+        EXPOSURE_METERS => &[EXPOSURE_FLUSH],
+        _ => &[],
+    }
+}
+
+fn exposure_barriers_for_stages(stages: &[Stage]) -> &'static [crate::barriers::Global] {
+    for stage in stages {
+        let b = exposure_barriers_for_hash(&stage.shader.hash);
+        if !b.is_empty() {
+            return b;
+        }
+    }
+    &[]
+}
+
+fn compute_group_base(compute: bool, stages: &[Stage]) -> Option<(u32, u32)> {
+    let stage = stages.first().filter(|_| compute)?;
+    let (param, _) = stage.user_data?;
+    let base = larp_shader::RootType::Other(larp_shader::emit::USER_GROUP_BASE);
+    let word = stage.user_data_words().iter().find(|u| u.root == base)?;
+    Some((param, word.index))
+}
+
+fn is_bind_fast_eligible(stages: &[Stage]) -> bool {
+    if stages.len() > 4 {
+        return false;
+    }
+    stages.iter().all(|stage| {
+        if stage.walks_listed
+            || stage.heap_structures
+            || stage.plan.memory
+            || stage.plan.structures
+            || !stage.root_uavs.is_empty()
+        {
+            return false;
+        }
+        if !stage.plan.lists
+            && stage.plan.table_used.iter().any(|u| u.kind != larp_shader::ResourceType::Sampler)
+        {
+            return false;
+        }
+        !stage.user_data_words().iter().any(|u| {
+            matches!(
+                u.root,
+                larp_shader::RootType::Other(kind)
+                    if kind == larp_shader::emit::USER_VIEW_ADDRESS
+                        || kind == larp_shader::emit::USER_VIEW_ADDRESS + 1
+            )
+        })
+    })
 }
 
 pub(crate) struct HostPipeline {
@@ -561,6 +970,21 @@ pub(crate) struct HostPipeline {
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
+    /// Precomputed auto-exposure global barriers for known compute shaders
+    /// (`214cae4f6e1ef745`, `e622b718b6d9b057`).
+    pub(crate) exposure_barriers: &'static [crate::barriers::Global],
+    /// Precomputed `(root_param, user_data_dword)` for `USER_GROUP_BASE` on
+    /// compute pipelines.
+    pub(crate) group_base: Option<(u32, u32)>,
+    /// Precomputed `group_base` filtered by `!crate::indirect::bounded(...)`
+    /// for indirect dispatch splitting.
+    pub(crate) indirect_split_base: Option<(u32, u32)>,
+    /// Diagnostics: precomputed `crate::indirect::bounded` classification.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) indirect_bounded: Option<crate::indirect::Bound>,
+    /// Precomputed static eligibility for `crate::draw` `BindFast` caching.
+    #[cfg_attr(feature = "diagnostics", allow(dead_code))]
+    pub(crate) bind_fast_eligible: bool,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
     pub(crate) inputs: Vec<Input>,
@@ -724,7 +1148,7 @@ impl HostPipeline {
                         .expect("canonical stage has user_data param");
                     (param, dwords)
                 });
-                let root_srvs = t
+                let root_srvs: InlineRootViews = t
                     .root_srvs
                     .iter()
                     .map(|&slot| {
@@ -738,18 +1162,15 @@ impl HostPipeline {
                 // root signature so blob keys stay deterministic across runs.
                 places.extend(super::samplers::places(&host.device, canon_s.as_ref()));
                 stage_samplers.push((visibility, canon_s.into_owned()));
-                bound.push(Stage {
-                    shader: shader.clone(),
+                bound.push(Stage::from_translated(
+                    shader.clone(),
+                    translated,
                     user_data,
-                    root_cbvs: Vec::new(),
+                    InlineRootViews::new(),
                     root_srvs,
-                    root_uavs: Vec::new(),
-                    walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
-                        && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
-                    heap_structures: crate::shader_replace::heap_structures(&shader.hash),
+                    InlineRootViews::new(),
                     quad,
-                    plan: Plan::of(translated),
-                });
+                ));
             }
             let (root, root_blob) =
                 match canonical_root_signature(&host.device, topology, deny_unused, &stage_samplers) {
@@ -787,18 +1208,15 @@ impl HostPipeline {
             for (k, &(shader, visibility, quad)) in stages.iter().enumerate() {
                 let translated = translation(shader, quad)?;
                 let t = &translated.host;
-                let mut stage = Stage {
-                    shader: shader.clone(),
-                    user_data: user_data[k],
-                    root_cbvs: Vec::new(),
-                    root_srvs: Vec::new(),
-                    root_uavs: Vec::new(),
-                    walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
-                        && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
-                    heap_structures: crate::shader_replace::heap_structures(&shader.hash),
+                let mut stage = Stage::from_translated(
+                    shader.clone(),
+                    translated,
+                    user_data[k],
+                    InlineRootViews::new(),
+                    InlineRootViews::new(),
+                    InlineRootViews::new(),
                     quad,
-                    plan: Plan::of(translated),
-                };
+                );
                 let dwords = t.user_data_dwords();
                 if dwords > 0 && stage.user_data.is_none() {
                     stage.user_data = Some((params.len() as u32, dwords));
@@ -918,6 +1336,13 @@ impl HostPipeline {
         // The same code as bytes for the pipeline's name on disk, borrowed
         // (a stage's DXIL runs to hundreds of kilobytes).
         let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)));
+        let exposure_barriers = exposure_barriers_for_stages(&bound);
+        let group_base = compute_group_base(compute.is_some(), &bound);
+        let indirect_bounded = group_base
+            .and(bound.first())
+            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
+        let indirect_split_base = group_base.filter(|_| indirect_bounded.is_none());
+        let bind_fast_eligible = is_bind_fast_eligible(&bound);
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -954,6 +1379,12 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
+                exposure_barriers,
+                group_base,
+                indirect_split_base,
+                #[cfg(feature = "diagnostics")]
+                indirect_bounded,
+                bind_fast_eligible,
                 name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
@@ -1011,6 +1442,12 @@ impl HostPipeline {
                 pso,
                 root,
                 stages: bound,
+                exposure_barriers,
+                group_base,
+                indirect_split_base,
+                #[cfg(feature = "diagnostics")]
+                indirect_bounded,
+                bind_fast_eligible,
                 name: format!("{shaders:?}"),
                 slots: 0,
                 inputs: Vec::new(),
@@ -1138,6 +1575,12 @@ impl HostPipeline {
             pso,
             root,
             stages: bound,
+            exposure_barriers,
+            group_base,
+            indirect_split_base,
+            #[cfg(feature = "diagnostics")]
+            indirect_bounded,
+            bind_fast_eligible,
             name: format!("{shaders:?}"),
             slots: g.slots(),
             inputs: g.elements(),
@@ -2306,5 +2749,103 @@ mod quad_mask_tests {
     fn the_default_state_does_not_take_the_quad_mask() {
         // Topology undefined and no depth format: not prewarmed.
         assert!(!GraphicsState::default().takes_quad_mask());
+    }
+
+    #[test]
+    fn table_plan_is_compact_and_handles_inline_and_overflow_named_and_slot_bits() {
+        assert!(std::mem::size_of::<TablePlan>() <= 40);
+        assert_eq!(std::mem::size_of::<InlineRootViews>(), 24);
+
+        // Inline-only table (entries < 64, no extras allocated).
+        let inline = TablePlan::build(
+            2,
+            false,
+            64,
+            vec![(1u64 << 0) | (1u64 << 7) | (1u64 << 63)],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            Vec::new(),
+        );
+        assert!(inline.extras.is_none());
+        assert!(inline.has_named(0));
+        assert!(inline.has_named(7));
+        assert!(inline.has_named(63));
+        assert!(!inline.has_named(1));
+        assert!(!inline.has_named(64));
+        assert_eq!(inline.named_bits_len(), 1);
+        assert_eq!(inline.named_bits_word(0), (1u64 << 0) | (1u64 << 7) | (1u64 << 63));
+        assert_eq!(inline.named_bits_word(1), 0);
+        assert!(!inline.has_indexed());
+        assert!(!inline.has_halves());
+        assert!(!inline.has_slot_bits());
+
+        // Overflow table (> 64 named entries + slot bits).
+        let overflow = TablePlan::build(
+            3,
+            false,
+            135,
+            vec![1u64 << 5, 0, 1u64 << 6],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            vec![1u64 << 2, 1u64 << 1],
+            #[cfg(feature = "diagnostics")]
+            Vec::new(),
+        );
+        assert!(overflow.has_named(5));
+        assert!(!overflow.has_named(64));
+        assert!(overflow.has_named(134));
+        assert!(!overflow.has_named(135));
+        assert_eq!(overflow.named_bits_len(), 3);
+        assert_eq!(overflow.named_bits_word(0), 1u64 << 5);
+        assert_eq!(overflow.named_bits_word(1), 0);
+        assert_eq!(overflow.named_bits_word(2), 1u64 << 6);
+        assert_eq!(overflow.named_bits_word(3), 0);
+        assert!(overflow.has_slot_bits());
+        assert!(overflow.has_slot_bit(2));
+        assert!(!overflow.has_slot_bit(3));
+        assert!(overflow.has_slot_bit(65));
+        assert!(!overflow.has_slot_bit(128));
+    }
+
+    #[test]
+    fn inline_root_views_stays_inline_up_to_capacity_and_spills_losslessly() {
+        let mut views = InlineRootViews::new();
+        assert!(views.is_empty());
+        for i in 0..INLINE_ROOT_VIEWS as u8 {
+            views.push((i + 10, u32::from(i * 2)));
+        }
+        assert!(views.overflow.is_none());
+        assert!(!views.is_empty());
+        let expected_inline: Vec<(u8, u32)> = (0..INLINE_ROOT_VIEWS as u8)
+            .map(|i| (i + 10, u32::from(i * 2)))
+            .collect();
+        assert_eq!(views.iter().collect::<Vec<_>>(), expected_inline);
+
+        // Pushing past inline capacity spills seamlessly without losing elements.
+        views.push((99, 300));
+        assert!(views.overflow.is_some());
+        assert!(!views.is_empty());
+        let mut expected_spilled = expected_inline;
+        expected_spilled.push((99, 300));
+        assert_eq!(views.iter().collect::<Vec<_>>(), expected_spilled);
+
+        // Parameter > u8::MAX spills immediately even at length 0.
+        let mut wide = InlineRootViews::new();
+        wide.push((4, 256));
+        assert!(wide.overflow.is_some());
+        assert_eq!(wide.iter().collect::<Vec<_>>(), vec![(4, 256)]);
+    }
+
+    #[test]
+    fn precomputed_exposure_barriers_match_known_auto_exposure_hashes() {
+        assert_eq!(exposure_barriers_for_hash("214cae4f6e1ef745"), &[EXPOSURE_FLUSH, EXPOSURE_WAIT]);
+        assert_eq!(exposure_barriers_for_hash("e622b718b6d9b057"), &[EXPOSURE_FLUSH]);
+        assert!(exposure_barriers_for_hash("0000000000000000").is_empty());
     }
 }

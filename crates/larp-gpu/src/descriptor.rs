@@ -137,6 +137,21 @@ const VIEWS_KIND: u32 = 0;
 const SAMPLERS: u32 = 1;
 const SHADER_VISIBLE: u32 = 1;
 
+/// Monotonic generation bumped (`Release`) after every sampler descriptor write
+/// or copy (`create_sampler`, `create_sampler_x`, `copy_simple`/`copy` on
+/// `SAMPLERS`). Checked by `crate::draw` (`BindFast`) so graphics pipelines
+/// referencing sampler tables can reuse fast binds while invalidating
+/// immediately on any sampler heap mutation.
+static SAMPLER_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn sampler_writes() -> u64 {
+    SAMPLER_WRITES.load(std::sync::atomic::Ordering::Acquire)
+}
+
+#[cfg(test)]
+pub(crate) static SAMPLER_WRITES_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 pub(crate) fn test_view_heap() -> Box<Heap> {
     Box::new(Heap { object: Object::new(&FUNCTIONS),
@@ -1974,6 +1989,9 @@ fn placed_record_normalized(handle: u64, view: &View, unordered: bool, address: 
 pub(crate) extern "system" fn create_sampler(_: This, desc: *const [u32; 13], handle: u64) {
     if let Some(desc) = words(desc) {
         record(handle, View::Sampler(desc));
+        if handle != 0 {
+            SAMPLER_WRITES.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
@@ -1981,6 +1999,9 @@ pub(crate) extern "system" fn create_sampler(_: This, desc: *const [u32; 13], ha
 pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], handle: u64) {
     if let Some(desc) = words(desc) {
         record(handle, View::ConsoleSampler(desc));
+        if handle != 0 {
+            SAMPLER_WRITES.fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
     }
 }
 
@@ -2042,6 +2063,8 @@ pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u6
         // The only writes into the title's persistent tables.
         if kind == VIEWS_KIND {
             crate::tablefill::written(dst, len);
+        } else if kind == SAMPLERS && count > 0 {
+            SAMPLER_WRITES.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
     }
 }
@@ -2511,5 +2534,56 @@ mod tests {
         super::release_dynamic_batch(&[]);
         // Unregistered heap pointers must be safely ignored without dereferencing.
         super::release_dynamic_batch(&[(0x1000, 0, 16), (0x1000, 16, 16), (0x2000, 0, 8)]);
+    }
+
+    #[test]
+    fn sampler_writes_bumps_on_sampler_create_and_copy_but_not_views() {
+        let _guard = super::SAMPLER_WRITES_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+        #[repr(align(32))]
+        struct Slot([u32; 8]);
+
+        let mut src = Slot([0; 8]);
+        let mut dst = Slot([0; 8]);
+        let src_h = (&raw mut src.0) as u64;
+        let dst_h = (&raw mut dst.0) as u64;
+
+        let s0 = super::sampler_writes();
+        let desc = [1u32; 13];
+        super::create_sampler(std::ptr::null(), &desc, src_h);
+        let s1 = super::sampler_writes();
+        assert_eq!(s1, s0 + 1);
+
+        let desc_x = [2u32; 27];
+        super::create_sampler_x(std::ptr::null(), &desc_x, src_h);
+        let s2 = super::sampler_writes();
+        assert_eq!(s2, s1 + 1);
+
+        // `copy_simple` on `SAMPLERS` bumps; `count == 0` and `VIEWS_KIND` do not.
+        super::copy_simple(std::ptr::null(), 1, dst_h, src_h, super::SAMPLERS);
+        let s3 = super::sampler_writes();
+        assert_eq!(s3, s2 + 1);
+
+        super::copy_simple(std::ptr::null(), 0, dst_h, src_h, super::SAMPLERS);
+        assert_eq!(super::sampler_writes(), s3);
+
+        super::copy_simple(std::ptr::null(), 1, dst_h, src_h, super::VIEWS_KIND);
+        assert_eq!(super::sampler_writes(), s3);
+
+        // `copy` delegates through `copy_simple` and bumps for `SAMPLERS`.
+        let dst_starts = [dst_h];
+        let src_starts = [src_h];
+        let sizes = [1u32];
+        super::copy(
+            std::ptr::null(),
+            1,
+            dst_starts.as_ptr(),
+            sizes.as_ptr(),
+            1,
+            src_starts.as_ptr(),
+            sizes.as_ptr(),
+            super::SAMPLERS,
+        );
+        assert_eq!(super::sampler_writes(), s3 + 1);
     }
 }

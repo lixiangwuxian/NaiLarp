@@ -1263,16 +1263,29 @@ fn with_runs<R>(address: u64, size: usize, runs: &[(u64, u64)], reader: Reader, 
             let (at, len) = (at as usize, len as usize);
             let Some(piece) = bytes.get_mut(at..at + len) else { continue };
             let from = address + at as u64;
-            if !crate::host::read_title(from as *const u8, piece) {
-                add(UNREADABLE + reader as usize, 1);
-                #[cfg(feature = "diagnostics")]
-                {
-                    missing += (len as u64).saturating_sub(crate::texture::mapped_bytes(from as *const u8, len));
+            match crate::host::read_title_checked(from as *const u8, piece) {
+                crate::host::ReadTo::Ok => {}
+                crate::host::ReadTo::DeadWarm => {
+                    add(UNREADABLE + reader as usize, 1);
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        missing += len as u64;
+                    }
+                    // Warm-released or ABA-raced streaming page: zero-fill without
+                    // retrying `copy_mapped` against a newer allocation's generation.
+                    piece.fill(0);
                 }
-                // The piecewise copy skips what is not there: zeros first,
-                // not the bytes of an earlier read of this thread's.
-                piece.fill(0);
-                crate::host::copy_mapped(piece.as_mut_ptr(), from as *const u8, len, false);
+                crate::host::ReadTo::Failed => {
+                    add(UNREADABLE + reader as usize, 1);
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        missing += (len as u64).saturating_sub(crate::texture::mapped_bytes(from as *const u8, len));
+                    }
+                    // The piecewise copy skips what is not there: zeros first,
+                    // not the bytes of an earlier read of this thread's.
+                    piece.fill(0);
+                    crate::host::copy_mapped(piece.as_mut_ptr(), from as *const u8, len, false);
+                }
             }
         }
         (f(bytes), missing)

@@ -941,6 +941,100 @@ fn pending_conflicts(
     pending.iter().any(|w| w.at < hi && w.at + u64::from(w.len) > lo)
 }
 
+/// Maximum chunk size for a single coalesced deferred transient piece (4 MiB,
+/// matching `staging::ARENA_PIECE_MOST` so pieces cut cleanly from recycled
+/// upload arenas without allocating standalone buffers).
+const MAX_TRANSIENT_CHUNK: usize = 4 << 20;
+
+/// Appends half-open `[start, end)` to `pending`, cheaply coalescing with the
+/// immediately preceding entry when adjacent or overlapping.
+#[inline]
+fn push_pending_transient(pending: &mut Vec<(usize, usize)>, start: usize, end: usize) {
+    if start >= end {
+        return;
+    }
+    if let Some(last) = pending.last_mut()
+        && start <= last.1
+        && end >= last.0
+    {
+        last.0 = last.0.min(start);
+        last.1 = last.1.max(end);
+    } else {
+        pending.push((start, end));
+    }
+}
+
+/// Sorts and merges overlapping/adjacent `[start, end)` ranges in `ranges`
+/// (collapsing overlapping "begin before it" spikes), splitting any span wider
+/// than `max_chunk` into bounded chunks.
+fn coalesce_transient_ranges(ranges: &mut Vec<(usize, usize)>, max_chunk: usize) {
+    ranges.retain(|&(a, b)| a < b);
+    if ranges.is_empty() {
+        return;
+    }
+    ranges.sort_unstable();
+    let mut write = 0usize;
+    for read in 1..ranges.len() {
+        let (a, b) = ranges[read];
+        if a <= ranges[write].1 {
+            ranges[write].1 = ranges[write].1.max(b);
+        } else {
+            write += 1;
+            ranges[write] = (a, b);
+        }
+    }
+    ranges.truncate(write + 1);
+    if max_chunk > 0 && ranges.iter().any(|&(a, b)| b - a > max_chunk) {
+        let mut split = Vec::with_capacity(ranges.len() + 4);
+        for &(mut a, b) in ranges.iter() {
+            while b - a > max_chunk {
+                split.push((a, a + max_chunk));
+                a += max_chunk;
+            }
+            if a < b {
+                split.push((a, b));
+            }
+        }
+        *ranges = split;
+    }
+}
+
+/// O(1) check whether a non-transient write `[from, to)` intersects the tracked
+/// transient pool bounds.
+#[inline]
+fn transient_overlaps_range(pool: Option<(usize, usize)>, from: usize, to: usize) -> bool {
+    pool.is_some_and(|(lo, hi)| from < hi && to > lo)
+}
+
+/// Coalesces `pending` and invokes `cut(start, end)` for each span in order.
+/// On `Err(err)`, preserves the exact un-cut tail back in `pending` so retries
+/// or subsequent submissions never drop ranges or invert order.
+fn transient_drain_with<P, E>(
+    pending: &mut Vec<(usize, usize)>,
+    max_chunk: usize,
+    mut cut: impl FnMut(usize, usize) -> Result<P, E>,
+) -> (Vec<(usize, usize, P)>, Option<E>) {
+    coalesce_transient_ranges(pending, max_chunk);
+    let mut cut_ok = Vec::with_capacity(pending.len());
+    let mut err: Option<(usize, E)> = None;
+    for (idx, &(start, end)) in pending.iter().enumerate() {
+        match cut(start, end) {
+            Ok(p) => cut_ok.push((start, end, p)),
+            Err(e) => {
+                err = Some((idx, e));
+                break;
+            }
+        }
+    }
+    if let Some((failed_idx, e)) = err {
+        pending.drain(..failed_idx);
+        (cut_ok, Some(e))
+    } else {
+        pending.clear();
+        (cut_ok, None)
+    }
+}
+
 /// Keeps only the un-flushed tail of `writes` starting at `first_unflushed`.
 fn retain_unflushed_writes(writes: &mut Vec<SmallWrite>, first_unflushed: usize) {
     writes.drain(..first_unflushed);
@@ -955,12 +1049,23 @@ fn retain_unflushed_writes(writes: &mut Vec<SmallWrite>, first_unflushed: usize)
 /// submission takes this lock ([`send`]). Where a range needs upload memory
 /// not yet made, the announcement lets the lock go, has it made, takes the
 /// lock again and goes on from that range ([`written`], [`fill`]).
+/// Snapshot of an uncut deferred transient range whose bytes were captured
+/// into host RAM on staging OOM so a later submission never reads reused
+/// title transient pages past their original GPU fence lifetime.
+struct CapturedTransient {
+    at: u64,
+    bytes: Vec<u8>,
+}
+
 struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
     pending_small: Vec<SmallWrite>,
     pending_min_at: u64,
     pending_max_end: u64,
+    pending_transient: Vec<(usize, usize)>,
+    pending_transient_captured: Vec<CapturedTransient>,
+    transient_pool: Option<(usize, usize)>,
     coalesced_blocks: Vec<CoalescedBlock>,
     scratch_slab: Option<Arc<ScratchSlab>>,
     scratch_used: usize,
@@ -970,6 +1075,10 @@ struct Feed {
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
     cards_own: Vec<(usize, usize)>,
+    /// Bounding envelope `[cards_own_min, cards_own_max)` of `cards_own` for O(1)
+    /// bypass before calling [`outside`].
+    cards_own_min: usize,
+    cards_own_max: usize,
     /// Scratch buffer holding the sorted union of `cards_own`, already-queued
     /// destination ranges, and any `early_sent` ranges drained earlier in this
     /// submission whenever `flush_pending` or `drain_for_send` bridges gaps.
@@ -1002,6 +1111,9 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     pending_small: Vec::new(),
     pending_min_at: u64::MAX,
     pending_max_end: 0,
+    pending_transient: Vec::new(),
+    pending_transient_captured: Vec::new(),
+    transient_pool: None,
     coalesced_blocks: Vec::new(),
     scratch_slab: None,
     scratch_used: 0,
@@ -1009,6 +1121,8 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     block_buf: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
+    cards_own_min: usize::MAX,
+    cards_own_max: 0,
     skip_buf: Vec::new(),
     early_sent: Vec::new(),
     forbid_gap_until_drained: false,
@@ -1524,6 +1638,110 @@ impl Feed {
         }
     }
 
+    /// Snapshots any remaining raw `(start, end)` ranges in `pending_transient`
+    /// into `pending_transient_captured` (host RAM bytes) on staging OOM so no
+    /// naked title transient address ever survives past its GPU fence lifetime.
+    fn capture_pending_transient(&mut self, heap_start: usize) {
+        if self.pending_transient.is_empty() {
+            return;
+        }
+        coalesce_transient_ranges(&mut self.pending_transient, MAX_TRANSIENT_CHUNK);
+        for (start, end) in self.pending_transient.drain(..) {
+            if end <= start {
+                continue;
+            }
+            let mut cur = start;
+            while cur < end {
+                let chunk_end = cur.saturating_add(MAX_TRANSIENT_CHUNK).min(end);
+                let byte_len = chunk_end - cur;
+                let mut bytes = vec![0u8; byte_len];
+                take(cur, bytes.as_mut_ptr(), byte_len);
+                self.pending_transient_captured.push(CapturedTransient {
+                    at: (cur - heap_start) as u64,
+                    bytes,
+                });
+                cur = chunk_end;
+            }
+        }
+    }
+
+    /// Drains previously captured transient byte snapshots into `self.queued`
+    /// ahead of any newer writes; retains any still-uncut entries safely in
+    /// `self.pending_transient_captured` on staging OOM.
+    fn drain_captured_transient(&mut self, made: &mut Option<Made>) -> Result<(), Want> {
+        if self.pending_transient_captured.is_empty() {
+            return Ok(());
+        }
+        let mut drained = 0usize;
+        let mut failed: Option<Want> = None;
+        for cap in &self.pending_transient_captured {
+            let byte_len = cap.bytes.len();
+            if byte_len == 0 {
+                drained += 1;
+                continue;
+            }
+            match self.staging.cut_from(byte_len as u64, made) {
+                Ok(piece) => {
+                    // SAFETY: `piece.data` has `byte_len` writable bytes of upload staging.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(cap.bytes.as_ptr(), piece.data, byte_len);
+                    }
+                    append_queued(
+                        &mut self.queued,
+                        piece.buffer,
+                        piece.offset,
+                        piece.arena,
+                        cap.at,
+                        byte_len as u64,
+                    );
+                    drained += 1;
+                }
+                Err(want) => {
+                    failed = Some(want);
+                    break;
+                }
+            }
+        }
+        if drained > 0 {
+            self.pending_transient_captured.drain(..drained);
+        }
+        if let Some(want) = failed {
+            return Err(want);
+        }
+        Ok(())
+    }
+
+    /// Flushes deferred `pending_transient` (and any prior OOM-captured
+    /// `pending_transient_captured`) into `self.queued` (with unlocked
+    /// `DeferredLarge` staging copies in `copies`) so a conflicting
+    /// non-transient write into `transient_pool` never inverts write order.
+    fn flush_pending_transient(
+        &mut self,
+        heap_start: usize,
+        made: &mut Option<Made>,
+        copies: &mut PendingCopies,
+    ) -> Result<(), Want> {
+        self.drain_captured_transient(made)?;
+        if self.pending_transient.is_empty() {
+            return Ok(());
+        }
+        let Feed { pending_transient, staging, .. } = self;
+        let (cut_ok, failed) = transient_drain_with(pending_transient, MAX_TRANSIENT_CHUNK, |start, end| {
+            staging.cut_from((end - start) as u64, made)
+        });
+        for (start, end, piece) in cut_ok {
+            let byte_len = end - start;
+            let len = byte_len as u64;
+            let keep_buffer = piece.buffer.clone();
+            self.push_queued(piece.buffer, piece.offset, piece.arena, (start - heap_start) as u64, len);
+            copies.push_large(DeferredLarge { from: start, dst: piece.data, len: byte_len }, keep_buffer, self);
+        }
+        if let Some(want) = failed {
+            return Err(want);
+        }
+        Ok(())
+    }
+
     /// Reserves upload staging or cached-RAM scratch and sequence order for
     /// title bytes `[from, to)` of the heap under `FEED`. On the normal path
     /// (when `LARP_HEAP_CHECK` model is inactive), returns `QueueOutcome::Done(Some(copy))`
@@ -1540,6 +1758,16 @@ impl Feed {
     ) -> QueueOutcome {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
+        // Guard rail: if any deferred transient writes exist and this non-transient
+        // write overlaps the transient pool (O(1) 2-comparison check), materialize
+        // `pending_transient` into `self.queued` first so write ordering is never inverted.
+        if (!self.pending_transient.is_empty() || !self.pending_transient_captured.is_empty())
+            && transient_overlaps_range(self.transient_pool, from, to)
+        {
+            if let Err(want) = self.flush_pending_transient(start, made, copies) {
+                return QueueOutcome::NeedMemory(want);
+            }
+        }
         if coalesce_on() && byte_len <= SMALL_MAX {
             if pending_over_cap(self.pending_small.len(), self.scratch_used, byte_len) {
                 if let Some(slab) = self.scratch_slab.as_ref().filter(|s| s.in_flight.active()) {
@@ -1730,6 +1958,14 @@ pub(crate) fn holds(at: u64, len: u64) -> bool {
     end != 0 && at >= RANGE[0].load(Ordering::Acquire) && at.saturating_add(len) <= end
 }
 
+/// Lock-free 2-atomic-load check whether `addr` falls inside the fed graphics
+/// heap `[start, end)`.
+#[inline]
+pub(crate) fn in_fed_heap(addr: usize) -> bool {
+    let end = RANGE[1].load(Ordering::Acquire) as usize;
+    end != 0 && addr < end && addr >= RANGE[0].load(Ordering::Relaxed) as usize
+}
+
 /// The fed heap's copy once its card buffer is made, with no lock: it is
 /// made once and never let go (the feed holds it for the run), so what
 /// is made on its buffer or answers with it needs no count of its own.
@@ -1911,6 +2147,123 @@ fn any_range_in_bounds(ranges: &[(usize, usize)], start: usize, stop: usize) -> 
     })
 }
 
+/// Zero-copy `Main Render` deferral for transient pool announcements: accepts
+/// half-open `[start, end)` spans known to reside in `[pool_lo, pool_hi)`,
+/// coalescing them into `Feed::pending_transient` under one `FEED` lock with
+/// ZERO staging cuts and ZERO title-memory reads on the calling thread.
+/// Actual WC staging copies run asynchronously inside [`DetachedSend::materialize`]
+/// on `larp-emit`. Falls back cleanly to [`try_written_batch`] whenever
+/// `LARP_HEAP_CHECK=1`, the fed heap is not yet initialized, any span falls
+/// outside `[pool_lo, pool_hi)`, `cards_own` overlaps the pool, or `pending_small`
+/// has a conflicting buffered write.
+/// Returns `true` when every range was accepted (either deferred into
+/// `pending_transient` or queued by the immediate fallback), and `false` only
+/// if the fallback failed due to upload staging OOM so callers keep retirement
+/// marks intact for retry.
+pub fn written_transient_batch(ranges: &[(usize, usize)], pool_lo: usize, pool_hi: usize) -> bool {
+    if ranges.is_empty() || pool_lo >= pool_hi || !on() {
+        return true;
+    }
+    let mut batch_lo = usize::MAX;
+    let mut batch_hi = 0usize;
+    let mut all_in_pool = true;
+    for &(start, end) in ranges {
+        if start == end {
+            continue;
+        }
+        if start > end || start < pool_lo || end > pool_hi {
+            all_in_pool = false;
+            break;
+        }
+        batch_lo = batch_lo.min(start);
+        batch_hi = batch_hi.max(end);
+    }
+    if all_in_pool && batch_lo >= batch_hi {
+        return true;
+    }
+    let fallback = || -> bool {
+        let mut converted: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+        for &(start, end) in ranges {
+            if end > start {
+                converted.push((start, end - start));
+            }
+        }
+        if !converted.is_empty() {
+            try_written_batch(&converted, Event::TransientRelease)
+        } else {
+            true
+        }
+    };
+    if !all_in_pool {
+        return fallback();
+    }
+    let mut feed = feed();
+    #[cfg(feature = "diagnostics")]
+    let held = std::time::Instant::now();
+    let check_active = {
+        #[cfg(feature = "diagnostics")]
+        {
+            feed.model.is_some()
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            false
+        }
+    };
+    let Some(heap) = &feed.heap else {
+        drop(feed);
+        return fallback();
+    };
+    let (heap_start, heap_end) = (heap.start, heap.end);
+    let pool_in_heap = pool_lo >= heap_start && pool_hi <= heap_end;
+    let disjoint_from_cards_own = pool_hi <= feed.cards_own_min || pool_lo >= feed.cards_own_max;
+    let pad = if feed.cards_own.is_empty() { 0 } else { COALESCE_GAP };
+    let small_conflict = !feed.pending_small.is_empty()
+        && pool_in_heap
+        && pending_conflicts(
+            &feed.pending_small,
+            feed.pending_min_at,
+            feed.pending_max_end,
+            (batch_lo - heap_start) as u64,
+            (batch_hi - heap_start) as u64,
+            pad,
+        );
+    if check_active
+        || !pool_in_heap
+        || !disjoint_from_cards_own
+        || small_conflict
+        || !feed.pending_transient_captured.is_empty()
+    {
+        drop(feed);
+        return fallback();
+    }
+    feed.transient_pool = Some(match feed.transient_pool {
+        Some((lo, hi)) => (lo.min(pool_lo), hi.max(pool_hi)),
+        None => (pool_lo, pool_hi),
+    });
+    let was_empty = feed.pending_transient.is_empty();
+    let mut ev_count = 0u64;
+    let mut ev_bytes = 0u64;
+    for &(start, end) in ranges {
+        if start < end {
+            push_pending_transient(&mut feed.pending_transient, start, end);
+            ev_count += 1;
+            ev_bytes += (end - start) as u64;
+        }
+    }
+    if was_empty && !feed.pending_transient.is_empty() {
+        QUEUED.store(true, Ordering::Release);
+    }
+    drop(feed);
+    if ev_count > 0 {
+        count(2 * Event::TransientRelease as usize, ev_count);
+        count(2 * Event::TransientRelease as usize + 1, ev_bytes);
+    }
+    #[cfg(feature = "diagnostics")]
+    count(HELD_US, held.elapsed().as_micros() as u64);
+    true
+}
+
 /// Like [`written_batch`], returning `true` when every range was accepted (or
 /// dropped/outside the heap as normal) and `false` only if upload staging
 /// allocation failed so part of a range could not be queued.
@@ -1964,6 +2317,10 @@ pub fn try_written_batch(ranges: &[(usize, usize)], event: Event) -> bool {
         let mut wanted: Option<(Want, usize)> = None;
         let mut wait_slab: Option<(Arc<ScratchSlab>, usize)> = None;
         let mut copies = PendingCopies::new();
+        let mut ev_count = 0u64;
+        let mut ev_bytes = 0u64;
+        let mut refused_count = 0u64;
+        let mut refused_bytes = 0u64;
         while idx < ranges.len() {
             let (address, len) = ranges[idx];
             if len == 0 {
@@ -1976,45 +2333,69 @@ pub fn try_written_batch(ranges: &[(usize, usize)], event: Event) -> bool {
             let at = at_override.unwrap_or(address);
             let (from, to) = (at.max(heap_start), end.min(heap_end));
             if from < to {
-                let pieces = outside(from, to, &feed.cards_own);
-                let mut kept = 0;
-                for (a, b) in pieces {
-                    match feed.queue(heap_start, a, b, &mut made, &mut copies) {
+                if to <= feed.cards_own_min || from >= feed.cards_own_max {
+                    match feed.queue(heap_start, from, to, &mut made, &mut copies) {
                         QueueOutcome::Done(opt_copy) => {
                             if let Some(copy) = opt_copy {
                                 copies.push(copy, &mut feed);
                             }
-                            kept += b - a;
-                            count(2 * event as usize, 1);
-                            count(2 * event as usize + 1, (b - a) as u64);
-                            // With the check: the differing runs this covers are stated.
+                            ev_count += 1;
+                            ev_bytes += (to - from) as u64;
                             #[cfg(feature = "diagnostics")]
                             if let Feed { follow, model: Some(model), .. } = &mut *feed {
-                                follow.stated(a, b, event, model, heap_start);
+                                follow.stated(from, to, event, model, heap_start);
                             }
                         }
                         QueueOutcome::NeedWait(slab) => {
-                            wait_slab = Some((slab, a));
+                            wait_slab = Some((slab, from));
                             break;
                         }
                         QueueOutcome::NeedMemory(want) => {
-                            wanted = Some((want, a));
+                            wanted = Some((want, from));
                             break;
                         }
                     }
-                }
-                // The card's own bytes passed over in this section.
-                let stop_at = wanted.as_ref().map(|w| w.1).or_else(|| wait_slab.as_ref().map(|w| w.1)).unwrap_or(to);
-                let passed = stop_at - from;
-                if kept < passed {
-                    if !refused {
-                        count(REFUSED, 1);
-                        refused = true;
+                } else {
+                    let pieces = outside(from, to, &feed.cards_own);
+                    let mut kept = 0;
+                    for (a, b) in pieces {
+                        match feed.queue(heap_start, a, b, &mut made, &mut copies) {
+                            QueueOutcome::Done(opt_copy) => {
+                                if let Some(copy) = opt_copy {
+                                    copies.push(copy, &mut feed);
+                                }
+                                kept += b - a;
+                                ev_count += 1;
+                                ev_bytes += (b - a) as u64;
+                                // With the check: the differing runs this covers are stated.
+                                #[cfg(feature = "diagnostics")]
+                                if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                                    follow.stated(a, b, event, model, heap_start);
+                                }
+                            }
+                            QueueOutcome::NeedWait(slab) => {
+                                wait_slab = Some((slab, a));
+                                break;
+                            }
+                            QueueOutcome::NeedMemory(want) => {
+                                wanted = Some((want, a));
+                                break;
+                            }
+                        }
                     }
-                    count(REFUSED + 1, (passed - kept) as u64);
-                }
-                if wait_slab.is_some() || wanted.is_some() {
-                    break;
+                    // The card's own bytes passed over in this section.
+                    let stop_at = wanted.as_ref().map(|w| w.1).or_else(|| wait_slab.as_ref().map(|w| w.1)).unwrap_or(to);
+                    let passed = stop_at - from;
+                    if kept < passed {
+                        if !refused {
+                            refused_count += 1;
+                            refused = true;
+                        }
+                        refused_bytes += (passed - kept) as u64;
+                    }
+                    if wait_slab.is_some() || wanted.is_some() {
+                        break;
+                    }
                 }
             }
             idx += 1;
@@ -2022,6 +2403,16 @@ pub fn try_written_batch(ranges: &[(usize, usize)], event: Event) -> bool {
             refused = false;
         }
         drop(feed);
+        if ev_count > 0 {
+            count(2 * event as usize, ev_count);
+            count(2 * event as usize + 1, ev_bytes);
+        }
+        if refused_count > 0 {
+            count(REFUSED, refused_count);
+        }
+        if refused_bytes > 0 {
+            count(REFUSED + 1, refused_bytes);
+        }
         #[cfg(feature = "diagnostics")]
         count(HELD_US, held.elapsed().as_micros() as u64);
         // Execute all reserved copies unlocked before waiting on any slab or
@@ -2072,7 +2463,10 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             _ => joined.push((a, b)),
         }
     }
-    feed().cards_own = joined;
+    let mut guard = feed();
+    guard.cards_own_min = joined.first().map_or(usize::MAX, |r| r.0);
+    guard.cards_own_max = joined.last().map_or(0, |r| r.1);
+    guard.cards_own = joined;
 }
 
 /// The heap's named parts are now `named` (the title's frame heaps' buffers
@@ -3153,11 +3547,23 @@ struct DetachedPending {
     pieces: Vec<Piece>,
 }
 
+/// One deferred transient upload span whose staging piece was cut under `FEED`
+/// so its title-memory read (`take` / `larp_read_in_place_avx512`) into WC
+/// upload staging executes asynchronously on `larp-emit` inside
+/// [`DetachedSend::materialize`].
+struct DetachedDirect {
+    src: usize,
+    at: u64,
+    len: u64,
+    piece: Piece,
+}
+
 /// Fed-heap copy payload detached from `FEED` on the submit thread (Phase A)
 /// so write-combined upload staging materialization and `wait_large` can run
 /// off-thread (e.g. on `larp-emit` in Phase B) via [`DetachedSend::materialize`].
 pub struct DetachedSend {
     detached: Option<DetachedPending>,
+    detached_direct: Vec<DetachedDirect>,
     out_queued: Vec<Queued>,
     card_buffer: Option<ID3D12Resource>,
     wait_large: Option<Arc<InFlight>>,
@@ -3259,6 +3665,23 @@ impl DetachedSend {
             group.wait_zero();
         }
 
+        // Materialize deferred transient pool spans unlocked into their pre-cut
+        // WC upload staging pieces (offloading title-memory reads onto `larp-emit`).
+        if !self.detached_direct.is_empty() {
+            self.out_queued.reserve(self.detached_direct.len());
+            for direct in self.detached_direct.drain(..) {
+                take(direct.src, direct.piece.data, direct.len as usize);
+                append_queued(
+                    &mut self.out_queued,
+                    direct.piece.buffer,
+                    direct.piece.offset,
+                    direct.piece.arena,
+                    direct.at,
+                    direct.len,
+                );
+            }
+        }
+
         if self.out_queued.is_empty() {
             None
         } else {
@@ -3282,6 +3705,7 @@ fn detach_for_send_inner(number: u64, is_early: bool) -> Option<DetachedSend> {
     let mut made: Option<Made> = None;
     let mut pieces: Vec<Piece> = Vec::new();
     let mut detached: Option<DetachedPending> = None;
+    let mut detached_direct: Vec<DetachedDirect> = Vec::new();
     let mut wait_large: Option<Arc<InFlight>> = None;
     let mut out_queued: Vec<Queued> = Vec::new();
     let mut card_buffer: Option<ID3D12Resource> = None;
@@ -3289,7 +3713,10 @@ fn detach_for_send_inner(number: u64, is_early: bool) -> Option<DetachedSend> {
     loop {
         let mut guard = feed();
         let held = std::time::Instant::now();
-        if guard.pending_small.is_empty() {
+        if guard.pending_small.is_empty()
+            && guard.pending_transient.is_empty()
+            && guard.pending_transient_captured.is_empty()
+        {
             QUEUED.store(false, Ordering::Release);
             if !guard.queued.is_empty() {
                 let queued = std::mem::take(&mut guard.queued);
@@ -3316,6 +3743,9 @@ fn detach_for_send_inner(number: u64, is_early: bool) -> Option<DetachedSend> {
         let Some(heap_start) = guard.heap.as_ref().map(|h| h.start) else {
             guard.pending_small.clear();
             guard.reset_pending_bounds();
+            guard.pending_transient.clear();
+            guard.pending_transient_captured.clear();
+            guard.transient_pool = None;
             guard.scratch_used = 0;
             QUEUED.store(false, Ordering::Release);
             if !is_early && !guard.early_sent.is_empty() {
@@ -3326,127 +3756,272 @@ fn detach_for_send_inner(number: u64, is_early: bool) -> Option<DetachedSend> {
             count(HELD_US, held.elapsed().as_micros() as u64);
             break;
         };
-        let check_active = {
-            #[cfg(feature = "diagnostics")]
-            {
-                guard.model.is_some()
-            }
-            #[cfg(not(feature = "diagnostics"))]
-            {
-                false
-            }
-        };
-        let max_gap = effective_max_gap(guard.cards_own.is_empty(), check_active, guard.forbid_gap_until_drained);
-        let mut writes = std::mem::take(&mut guard.pending_small);
-        let mut blocks = std::mem::take(&mut guard.coalesced_blocks);
-        let skip: &[(usize, usize)] =
-            if max_gap > 0 && (!guard.queued.is_empty() || !guard.early_sent.is_empty()) {
-                let Feed { cards_own, queued, early_sent, skip_buf, .. } = &mut *guard;
-                merge_skip_ranges(
-                    cards_own,
-                    heap_start,
-                    queued.iter().map(|q| (q.at, q.len)).chain(early_sent.iter().copied()),
-                    skip_buf,
-                );
-                skip_buf.as_slice()
-            } else {
-                guard.cards_own.as_slice()
-            };
-        coalesce_spans_into(
-            &mut writes,
-            heap_start,
-            skip,
-            max_gap,
-            MAX_SPAN_BYTES,
-            MAX_BRIDGED_GAP_BYTES,
-            &mut blocks,
-        );
-        pieces.clear();
-        pieces.reserve(blocks.len());
-        let mut failed: Option<(usize, Want)> = None;
-        for (idx, block) in blocks.iter().enumerate() {
-            match guard.staging.cut_from(block.end - block.start, &mut made) {
-                Ok(p) => pieces.push(p),
-                Err(want) => {
-                    failed = Some((idx, want));
-                    break;
+        if !guard.pending_transient_captured.is_empty() {
+            if let Err(want) = guard.drain_captured_transient(&mut made) {
+                drop(guard);
+                count(HELD_US, held.elapsed().as_micros() as u64);
+                drop(made.take());
+                if let Some(m) = want.make() {
+                    made = Some(m);
+                    continue;
                 }
-            }
-        }
-        if let Some((failed_idx, want)) = failed {
-            // Rare path: staging needs a new arena. Wait for any in-flight
-            // small-write copies into `scratch_slab` (safe under `FEED` since
-            // unlocked writers never acquire `FEED`), commit any already-cut
-            // prefix into `guard.queued`, and retain the tail in `pending_small`
-            // so retry / OOM handling matches `flush_pending` bit-for-bit.
-            if let Some(slab) = &guard.scratch_slab {
-                slab.in_flight.wait_zero();
-            }
-            let slab = guard.scratch_slab.clone();
-            let scratch_used = guard.scratch_used;
-            for (block, piece) in blocks[..failed_idx].iter().zip(pieces.drain(..)) {
-                let group = &mut writes[block.first..block.first + block.count];
-                // SAFETY: `slab.in_flight == 0` above and `piece.data` is
-                // mapped upload memory of `block.end - block.start` bytes.
-                let scratch_slice = slab.as_ref().map_or(&[][..], |s| unsafe { s.as_slice(scratch_used) });
-                unsafe {
-                    materialize_block_live(block, group, heap_start, scratch_slice, &mut guard.block_buf, piece.data);
-                }
-                guard.push_queued(piece.buffer, piece.offset, piece.arena, block.start, block.end - block.start);
-            }
-            retain_unflushed_writes(&mut writes, blocks[failed_idx].first);
-            guard.pending_small = writes;
-            guard.recompute_pending_bounds();
-            blocks.clear();
-            guard.coalesced_blocks = blocks;
-            drop(guard);
-            count(HELD_US, held.elapsed().as_micros() as u64);
-            drop(made.take());
-            if let Some(m) = want.make() {
-                made = Some(m);
-                continue;
-            }
-            no_upload_memory();
-            // Preserve any remaining un-flushed `pending_small` / `scratch_slab`
-            // so the next submission retries them once upload memory frees up
-            // instead of silently dropping part of the batch, and forbid gap
-            // bridging until retained writes drain cleanly (`05efaac9`).
-            let mut guard = feed();
-            let held = std::time::Instant::now();
-            if !guard.pending_small.is_empty() {
-                if !guard.queued.is_empty() || !guard.early_sent.is_empty() {
+                no_upload_memory();
+                let mut guard = feed();
+                let held = std::time::Instant::now();
+                guard.capture_pending_transient(heap_start);
+                let still_pending = !guard.pending_small.is_empty()
+                    || !guard.pending_transient_captured.is_empty();
+                if still_pending && (!guard.queued.is_empty() || !guard.early_sent.is_empty()) {
                     guard.forbid_gap_until_drained = true;
                 }
-                if let Some(slab) = guard.scratch_slab.clone() {
+                QUEUED.store(still_pending, Ordering::Release);
+                if !guard.queued.is_empty() {
+                    let queued = std::mem::take(&mut guard.queued);
+                    take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
+                    if is_early {
+                        guard.early_sent.extend(queued.iter().map(|q| (q.at, q.len)));
+                        HAS_EARLY_SENT.store(true, Ordering::Release);
+                    }
+                    out_queued = queued;
+                    card_buffer = guard.heap.as_ref().map(|h| h.shadow.buffer.clone());
+                    wait_large = guard.detach_large_in_flight();
+                }
+                if !is_early && !guard.early_sent.is_empty() {
+                    guard.early_sent.clear();
+                    if guard.early_sent.capacity() > 65536 {
+                        guard.early_sent.shrink_to(65536);
+                    }
+                    HAS_EARLY_SENT.store(false, Ordering::Release);
+                }
+                drop(guard);
+                count(HELD_US, held.elapsed().as_micros() as u64);
+                break;
+            }
+        }
+        let has_small = !guard.pending_small.is_empty();
+        let mut writes = Vec::new();
+        let mut blocks = Vec::new();
+        pieces.clear();
+        if has_small {
+            let check_active = {
+                #[cfg(feature = "diagnostics")]
+                {
+                    guard.model.is_some()
+                }
+                #[cfg(not(feature = "diagnostics"))]
+                {
+                    false
+                }
+            };
+            let max_gap = effective_max_gap(guard.cards_own.is_empty(), check_active, guard.forbid_gap_until_drained);
+            writes = std::mem::take(&mut guard.pending_small);
+            blocks = std::mem::take(&mut guard.coalesced_blocks);
+            let skip: &[(usize, usize)] =
+                if max_gap > 0 && (!guard.queued.is_empty() || !guard.early_sent.is_empty()) {
+                    let Feed { cards_own, queued, early_sent, skip_buf, .. } = &mut *guard;
+                    merge_skip_ranges(
+                        cards_own,
+                        heap_start,
+                        queued.iter().map(|q| (q.at, q.len)).chain(early_sent.iter().copied()),
+                        skip_buf,
+                    );
+                    skip_buf.as_slice()
+                } else {
+                    guard.cards_own.as_slice()
+                };
+            coalesce_spans_into(
+                &mut writes,
+                heap_start,
+                skip,
+                max_gap,
+                MAX_SPAN_BYTES,
+                MAX_BRIDGED_GAP_BYTES,
+                &mut blocks,
+            );
+            pieces.reserve(blocks.len());
+            let mut failed: Option<(usize, Want)> = None;
+            for (idx, block) in blocks.iter().enumerate() {
+                match guard.staging.cut_from(block.end - block.start, &mut made) {
+                    Ok(p) => pieces.push(p),
+                    Err(want) => {
+                        failed = Some((idx, want));
+                        break;
+                    }
+                }
+            }
+            if let Some((failed_idx, want)) = failed {
+                // Rare path: staging needs a new arena. Wait for any in-flight
+                // small-write copies into `scratch_slab` (safe under `FEED` since
+                // unlocked writers never acquire `FEED`), commit any already-cut
+                // prefix into `guard.queued`, and retain the tail in `pending_small`
+                // so retry / OOM handling matches `flush_pending` bit-for-bit.
+                if let Some(slab) = &guard.scratch_slab {
                     slab.in_flight.wait_zero();
-                    let used = guard.scratch_used;
-                    // SAFETY: `FEED` held and `slab.in_flight == 0`.
-                    let slice = unsafe { slab.as_mut_slice(used) };
-                    guard.scratch_used = compact_pending_slice(&mut guard.pending_small, slice);
                 }
-            }
-            QUEUED.store(!guard.pending_small.is_empty(), Ordering::Release);
-            if !guard.queued.is_empty() {
-                let queued = std::mem::take(&mut guard.queued);
-                take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
-                if is_early {
-                    guard.early_sent.extend(queued.iter().map(|q| (q.at, q.len)));
-                    HAS_EARLY_SENT.store(true, Ordering::Release);
+                let slab = guard.scratch_slab.clone();
+                let scratch_used = guard.scratch_used;
+                for (block, piece) in blocks[..failed_idx].iter().zip(pieces.drain(..)) {
+                    let group = &mut writes[block.first..block.first + block.count];
+                    // SAFETY: `slab.in_flight == 0` above and `piece.data` is
+                    // mapped upload memory of `block.end - block.start` bytes.
+                    let scratch_slice = slab.as_ref().map_or(&[][..], |s| unsafe { s.as_slice(scratch_used) });
+                    unsafe {
+                        materialize_block_live(block, group, heap_start, scratch_slice, &mut guard.block_buf, piece.data);
+                    }
+                    guard.push_queued(piece.buffer, piece.offset, piece.arena, block.start, block.end - block.start);
                 }
-                out_queued = queued;
-                card_buffer = guard.heap.as_ref().map(|h| h.shadow.buffer.clone());
-                wait_large = guard.detach_large_in_flight();
-            }
-            if !is_early && !guard.early_sent.is_empty() {
-                guard.early_sent.clear();
-                if guard.early_sent.capacity() > 65536 {
-                    guard.early_sent.shrink_to(65536);
+                retain_unflushed_writes(&mut writes, blocks[failed_idx].first);
+                guard.pending_small = writes;
+                guard.recompute_pending_bounds();
+                blocks.clear();
+                guard.coalesced_blocks = blocks;
+                drop(guard);
+                count(HELD_US, held.elapsed().as_micros() as u64);
+                drop(made.take());
+                if let Some(m) = want.make() {
+                    made = Some(m);
+                    continue;
                 }
-                HAS_EARLY_SENT.store(false, Ordering::Release);
+                no_upload_memory();
+                // Preserve any remaining un-flushed `pending_small` / `pending_transient`
+                // so the next submission retries them once upload memory frees up
+                // instead of silently dropping part of the batch, and forbid gap
+                // bridging until retained writes drain cleanly (`05efaac9`).
+                let mut guard = feed();
+                let held = std::time::Instant::now();
+                // Snapshot any deferred transient addresses into RAM before this
+                // submission runs and lets the title reuse its transient pages.
+                guard.capture_pending_transient(heap_start);
+                if !guard.pending_small.is_empty() {
+                    if !guard.queued.is_empty() || !guard.early_sent.is_empty() {
+                        guard.forbid_gap_until_drained = true;
+                    }
+                    if let Some(slab) = guard.scratch_slab.clone() {
+                        slab.in_flight.wait_zero();
+                        let used = guard.scratch_used;
+                        // SAFETY: `FEED` held and `slab.in_flight == 0`.
+                        let slice = unsafe { slab.as_mut_slice(used) };
+                        guard.scratch_used = compact_pending_slice(&mut guard.pending_small, slice);
+                    }
+                }
+                let still_pending = !guard.pending_small.is_empty()
+                    || !guard.pending_transient.is_empty()
+                    || !guard.pending_transient_captured.is_empty();
+                if still_pending && (!guard.queued.is_empty() || !guard.early_sent.is_empty()) {
+                    guard.forbid_gap_until_drained = true;
+                }
+                QUEUED.store(still_pending, Ordering::Release);
+                if !guard.queued.is_empty() {
+                    let queued = std::mem::take(&mut guard.queued);
+                    take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
+                    if is_early {
+                        guard.early_sent.extend(queued.iter().map(|q| (q.at, q.len)));
+                        HAS_EARLY_SENT.store(true, Ordering::Release);
+                    }
+                    out_queued = queued;
+                    card_buffer = guard.heap.as_ref().map(|h| h.shadow.buffer.clone());
+                    wait_large = guard.detach_large_in_flight();
+                }
+                if !is_early && !guard.early_sent.is_empty() {
+                    guard.early_sent.clear();
+                    if guard.early_sent.capacity() > 65536 {
+                        guard.early_sent.shrink_to(65536);
+                    }
+                    HAS_EARLY_SENT.store(false, Ordering::Release);
+                }
+                drop(guard);
+                count(HELD_US, held.elapsed().as_micros() as u64);
+                break;
             }
-            drop(guard);
-            count(HELD_US, held.elapsed().as_micros() as u64);
-            break;
+        }
+
+        // Drain and coalesce deferred `pending_transient` spans, cutting staging
+        // pieces for unlocked materialization into `DetachedDirect` on `larp-emit`.
+        let mut transient_cut: Vec<(usize, usize, Piece)> = Vec::new();
+        if !guard.pending_transient.is_empty() {
+            let Feed { pending_transient, staging, .. } = &mut *guard;
+            let (cut_ok, failed_want) = transient_drain_with(pending_transient, MAX_TRANSIENT_CHUNK, |start, end| {
+                staging.cut_from((end - start) as u64, &mut made)
+            });
+            transient_cut = cut_ok;
+            if let Some(want) = failed_want {
+                // Commit all already-cut `pending_small` blocks first to keep order,
+                // then commit any cut prefix of `pending_transient`; the un-cut tail
+                // is already retained inside `guard.pending_transient`.
+                if has_small {
+                    if let Some(slab) = &guard.scratch_slab {
+                        slab.in_flight.wait_zero();
+                    }
+                    let slab = guard.scratch_slab.clone();
+                    let scratch_used = guard.scratch_used;
+                    for (block, piece) in blocks.iter().zip(pieces.drain(..)) {
+                        let group = &mut writes[block.first..block.first + block.count];
+                        let scratch_slice = slab.as_ref().map_or(&[][..], |s| unsafe { s.as_slice(scratch_used) });
+                        unsafe {
+                            materialize_block_live(block, group, heap_start, scratch_slice, &mut guard.block_buf, piece.data);
+                        }
+                        guard.push_queued(piece.buffer, piece.offset, piece.arena, block.start, block.end - block.start);
+                    }
+                    writes.clear();
+                    guard.pending_small = writes;
+                    guard.reset_pending_bounds();
+                    guard.scratch_used = 0;
+                    blocks.clear();
+                    guard.coalesced_blocks = blocks;
+                }
+                for (start, end, piece) in transient_cut.drain(..) {
+                    let byte_len = end - start;
+                    take(start, piece.data, byte_len);
+                    guard.push_queued(
+                        piece.buffer,
+                        piece.offset,
+                        piece.arena,
+                        (start - heap_start) as u64,
+                        byte_len as u64,
+                    );
+                }
+                drop(guard);
+                count(HELD_US, held.elapsed().as_micros() as u64);
+                drop(made.take());
+                if let Some(m) = want.make() {
+                    made = Some(m);
+                    continue;
+                }
+                no_upload_memory();
+                let mut guard = feed();
+                let held = std::time::Instant::now();
+                // Snapshot the uncut transient tail as live bytes into host RAM
+                // so a later submission after OOM never reads recycled transient pages.
+                guard.capture_pending_transient(heap_start);
+                let still_pending = !guard.pending_small.is_empty()
+                    || !guard.pending_transient.is_empty()
+                    || !guard.pending_transient_captured.is_empty();
+                if still_pending && (!guard.queued.is_empty() || !guard.early_sent.is_empty()) {
+                    guard.forbid_gap_until_drained = true;
+                }
+                QUEUED.store(still_pending, Ordering::Release);
+                if !guard.queued.is_empty() {
+                    let queued = std::mem::take(&mut guard.queued);
+                    take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
+                    if is_early {
+                        guard.early_sent.extend(queued.iter().map(|q| (q.at, q.len)));
+                        HAS_EARLY_SENT.store(true, Ordering::Release);
+                    }
+                    out_queued = queued;
+                    card_buffer = guard.heap.as_ref().map(|h| h.shadow.buffer.clone());
+                    wait_large = guard.detach_large_in_flight();
+                }
+                if !is_early && !guard.early_sent.is_empty() {
+                    guard.early_sent.clear();
+                    if guard.early_sent.capacity() > 65536 {
+                        guard.early_sent.shrink_to(65536);
+                    }
+                    HAS_EARLY_SENT.store(false, Ordering::Release);
+                }
+                drop(guard);
+                count(HELD_US, held.elapsed().as_micros() as u64);
+                break;
+            }
         }
 
         // Common path: snapshot bridged gap bytes under `FEED` (small, cached RAM),
@@ -3454,17 +4029,27 @@ fn detach_for_send_inner(number: u64, is_early: bool) -> Option<DetachedSend> {
         // keeps their arenas pinned until the submission lands), swap in clean empty
         // buffers for concurrent announcers, and release `FEED` before waiting on
         // unlocked copies and copying to WC memory.
-        snapshot_blocks_gaps(&blocks, &writes, &mut scratch.gap_scratch, |gap_at, dst| {
-            take(heap_start + gap_at as usize, dst.as_mut_ptr(), dst.len());
-        });
+        if has_small {
+            snapshot_blocks_gaps(&blocks, &writes, &mut scratch.gap_scratch, |gap_at, dst| {
+                take(heap_start + gap_at as usize, dst.as_mut_ptr(), dst.len());
+            });
+        }
         let prior_queued = std::mem::take(&mut guard.queued);
         take_queued_pieces(&prior_queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
         for piece in &pieces {
             guard.staging.taken(piece.arena, number);
         }
+        for &(_, _, ref piece) in &transient_cut {
+            guard.staging.taken(piece.arena, number);
+        }
         if is_early {
             guard.early_sent.extend(prior_queued.iter().map(|q| (q.at, q.len)));
             guard.early_sent.extend(blocks.iter().map(|b| (b.start, b.end - b.start)));
+            guard.early_sent.extend(
+                transient_cut
+                    .iter()
+                    .map(|&(start, end, _)| ((start - heap_start) as u64, (end - start) as u64)),
+            );
             if !guard.early_sent.is_empty() {
                 HAS_EARLY_SENT.store(true, Ordering::Release);
             }
@@ -3475,32 +4060,53 @@ fn detach_for_send_inner(number: u64, is_early: bool) -> Option<DetachedSend> {
             }
             HAS_EARLY_SENT.store(false, Ordering::Release);
         }
+        if guard.pending_transient.capacity() > 65536 {
+            guard.pending_transient.shrink_to(65536);
+        }
         card_buffer = guard.heap.as_ref().map(|h| h.shadow.buffer.clone());
         out_queued = prior_queued;
         wait_large = guard.detach_large_in_flight();
-        let detached_slab = std::mem::replace(&mut guard.scratch_slab, scratch.slab.take());
-        let detached_scratch_used = std::mem::replace(&mut guard.scratch_used, 0);
-        guard.pending_small = std::mem::take(&mut scratch.writes);
-        guard.reset_pending_bounds();
-        guard.coalesced_blocks = std::mem::take(&mut scratch.blocks);
+        let (detached_slab, detached_scratch_used) = if has_small {
+            let slab = std::mem::replace(&mut guard.scratch_slab, scratch.slab.take());
+            let used = std::mem::replace(&mut guard.scratch_used, 0);
+            guard.pending_small = std::mem::take(&mut scratch.writes);
+            guard.reset_pending_bounds();
+            guard.coalesced_blocks = std::mem::take(&mut scratch.blocks);
+            (slab, used)
+        } else {
+            (None, 0)
+        };
         guard.forbid_gap_until_drained = false;
         QUEUED.store(false, Ordering::Release);
         drop(guard);
         count(HELD_US, held.elapsed().as_micros() as u64);
-        detached = Some(DetachedPending {
-            writes,
-            slab: detached_slab,
-            scratch_used: detached_scratch_used,
-            blocks,
-            gap_scratch: std::mem::take(&mut scratch.gap_scratch),
-            pieces,
-        });
+        if has_small {
+            detached = Some(DetachedPending {
+                writes,
+                slab: detached_slab,
+                scratch_used: detached_scratch_used,
+                blocks,
+                gap_scratch: std::mem::take(&mut scratch.gap_scratch),
+                pieces,
+            });
+        }
+        if !transient_cut.is_empty() {
+            detached_direct.reserve(transient_cut.len());
+            for (start, end, piece) in transient_cut {
+                detached_direct.push(DetachedDirect {
+                    src: start,
+                    at: (start - heap_start) as u64,
+                    len: (end - start) as u64,
+                    piece,
+                });
+            }
+        }
         break;
     }
 
     drop(made);
 
-    if detached.is_none() && out_queued.is_empty() {
+    if detached.is_none() && detached_direct.is_empty() && out_queued.is_empty() {
         return_drain_scratch(scratch);
         return None;
     }
@@ -3513,6 +4119,7 @@ fn detach_for_send_inner(number: u64, is_early: bool) -> Option<DetachedSend> {
 
     Some(DetachedSend {
         detached,
+        detached_direct,
         out_queued,
         card_buffer,
         wait_large,
@@ -4898,6 +5505,7 @@ mod tests {
         let done_worker = Arc::clone(&done);
         let detached = DetachedSend {
             detached: None,
+            detached_direct: Vec::new(),
             out_queued: Vec::new(),
             card_buffer: None,
             wait_large: Some(Arc::clone(&large_group)),
@@ -4920,6 +5528,115 @@ mod tests {
             return_drain_scratch(DrainScratch::default());
         }
         assert!(DRAIN_POOL.lock().unwrap().len() <= DRAIN_POOL_CAP);
+    }
+
+    #[test]
+    fn pending_transient_coalesces_respects_overlap_guard_and_retains_oom_tail() {
+        // 1. Cheap in-place coalescing on push (adjacent, overlapping, reverse-adjacent)
+        //    followed by global sort/merge collapsing out-of-order "begin before it" spikes.
+        let mut pending = Vec::new();
+        push_pending_transient(&mut pending, 0x20_0000, 0x21_0000);
+        push_pending_transient(&mut pending, 0x21_0000, 0x22_0000); // adjacent right
+        push_pending_transient(&mut pending, 0x1F_0000, 0x20_0000); // adjacent left
+        push_pending_transient(&mut pending, 0x21_8000, 0x23_0000); // overlap right
+        assert_eq!(pending, vec![(0x1F_0000, 0x23_0000)]);
+
+        // Disjoint earlier spike + overlapping bridge + empty range ignored.
+        push_pending_transient(&mut pending, 0x10_0000, 0x10_0000); // empty ignored
+        push_pending_transient(&mut pending, 0x10_0000, 0x12_0000);
+        push_pending_transient(&mut pending, 0x11_0000, 0x14_0000); // merges into [0x10, 0x14)
+        push_pending_transient(&mut pending, 0x30_0000, 0x32_0000);
+        push_pending_transient(&mut pending, 0x13_0000, 0x20_0000); // bridges [0x10, 0x14) and [0x1F, 0x23)!
+        coalesce_transient_ranges(&mut pending, 0x10_0000); // max_chunk = 1 MiB (0x10_0000)
+        assert_eq!(
+            pending,
+            vec![
+                (0x10_0000, 0x20_0000),
+                (0x20_0000, 0x23_0000),
+                (0x30_0000, 0x32_0000),
+            ]
+        );
+
+        // 2. O(1) non-transient overlap guard rail against `transient_pool`.
+        let pool = Some((0x10_0000, 0x40_0000));
+        assert!(!transient_overlaps_range(None, 0x10_0000, 0x20_0000));
+        assert!(!transient_overlaps_range(pool, 0x08_0000, 0x10_0000)); // touching left edge: disjoint
+        assert!(!transient_overlaps_range(pool, 0x40_0000, 0x50_0000)); // touching right edge: disjoint
+        assert!(transient_overlaps_range(pool, 0x0F_FFFF, 0x10_0001)); // crosses left edge
+        assert!(transient_overlaps_range(pool, 0x20_0000, 0x20_1000)); // strictly inside
+        assert!(transient_overlaps_range(pool, 0x3F_FFFF, 0x41_0000)); // crosses right edge
+
+        // 3. Staging OOM partial-tail retention: cut succeeds for first 2 chunks, fails on 3rd;
+        //    the 3rd chunk stays in `pending` in exact order and drains cleanly on retry.
+        let mut budget = 2usize;
+        let mut cut_idx = 0usize;
+        let (first_cut, err) = transient_drain_with(&mut pending, 0x10_0000, |s, e| {
+            if budget == 0 {
+                return Err("oom");
+            }
+            budget -= 1;
+            cut_idx += 1;
+            Ok((cut_idx, e - s))
+        });
+        assert_eq!(err, Some("oom"));
+        assert_eq!(
+            first_cut,
+            vec![
+                (0x10_0000, 0x20_0000, (1, 0x10_0000)),
+                (0x20_0000, 0x23_0000, (2, 0x03_0000)),
+            ]
+        );
+        assert_eq!(pending, vec![(0x30_0000, 0x32_0000)], "un-cut tail must be retained");
+
+        // Retry after staging memory becomes available drains the remaining tail completely.
+        let (retry_cut, retry_err) = transient_drain_with(&mut pending, 0x10_0000, |s, e| Ok::<_, ()>((99, e - s)));
+        assert_eq!(retry_err, None);
+        assert_eq!(retry_cut, vec![(0x30_0000, 0x32_0000, (99, 0x02_0000))]);
+        assert!(pending.is_empty());
+
+        // 4. Empty / invalid inputs to `written_transient_batch` are harmless no-ops returning true.
+        assert!(written_transient_batch(&[], 0x10_0000, 0x20_0000));
+        assert!(written_transient_batch(&[(0x10_0000, 0x11_0000)], 0x20_0000, 0x10_0000));
+
+        // 5. OOM capture snapshots live bytes into host RAM so later source overwrites cannot corrupt retry.
+        let mut fake_heap = vec![0xAAu8; 4096];
+        fake_heap[512..1024].fill(0x5A);
+        let heap_base = fake_heap.as_ptr() as usize;
+        let mut f = Feed {
+            heap: None,
+            queued: Vec::new(),
+            pending_small: Vec::new(),
+            pending_min_at: u64::MAX,
+            pending_max_end: 0,
+            pending_transient: vec![(heap_base + 512, heap_base + 1024)],
+            pending_transient_captured: Vec::new(),
+            transient_pool: Some((heap_base, heap_base + 4096)),
+            coalesced_blocks: Vec::new(),
+            scratch_slab: None,
+            scratch_used: 0,
+            in_flight_large: None,
+            block_buf: Vec::new(),
+            staging: Staging::new("test", uploads_made),
+            cards_own: Vec::new(),
+            cards_own_min: usize::MAX,
+            cards_own_max: 0,
+            skip_buf: Vec::new(),
+            early_sent: Vec::new(),
+            forbid_gap_until_drained: false,
+            #[cfg(feature = "diagnostics")]
+            regions: Vec::new(),
+            #[cfg(feature = "diagnostics")]
+            model: None,
+            #[cfg(feature = "diagnostics")]
+            follow: Follow::new(),
+        };
+        f.capture_pending_transient(heap_base);
+        assert!(f.pending_transient.is_empty());
+        assert_eq!(f.pending_transient_captured.len(), 1);
+        // Simulate title reusing/overwriting the transient page after submission fence completes.
+        fake_heap[512..1024].fill(0xCC);
+        assert_eq!(f.pending_transient_captured[0].at, 512);
+        assert!(f.pending_transient_captured[0].bytes.iter().all(|&b| b == 0x5A));
     }
 
     #[test]

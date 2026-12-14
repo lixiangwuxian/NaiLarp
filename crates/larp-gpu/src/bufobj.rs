@@ -166,6 +166,15 @@ pub(crate) struct Object {
     check: std::sync::Mutex<Option<(u64, Option<u64>)>>,
 }
 
+impl Drop for Object {
+    fn drop(&mut self) {
+        let open = *self.open.get_mut() as usize;
+        if open != 0 {
+            OPEN_NOW.fetch_sub(open, Release);
+        }
+    }
+}
+
 impl Object {
     /// A new object over `[start, start + len)` of `heap`, with the
     /// creator's bind and mem_flags; `by_api`: the API's creation inside
@@ -900,11 +909,26 @@ pub(crate) fn destination(at: usize, len: usize) {
 /// count ([`opened`]).
 static OPENED: AtomicU64 = AtomicU64::new(0);
 
+/// Live write locks currently open across all [`Object`] instances
+/// (exact sum of every live object's `open` counter; bumped before
+/// `object.open` on open and decremented after `object.open` on close so
+/// concurrent readers never observe `0` while any object reports `lock_open()`).
+static OPEN_NOW: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of write locks currently open across all buffer objects.
+/// Readers that need to inspect `object.lock_open()` across many objects can
+/// fast-skip when this returns `0`.
+#[inline]
+pub(crate) fn open_now() -> usize {
+    OPEN_NOW.load(Acquire)
+}
+
 /// A write lock (any mode but read) was opened on `object` (`tex_lock`
 /// returned true).
 pub(crate) fn lock_opened(object: &Object) {
+    OPEN_NOW.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     object.open.fetch_add(1, Relaxed);
-    OPENED.fetch_add(1, std::sync::atomic::Ordering::Release);
+    OPENED.fetch_add(1, Release);
     object.events.fetch_add(1, Relaxed);
     add(LOCKS, 1);
 }
@@ -917,13 +941,16 @@ pub(crate) fn lock_opened(object: &Object) {
 /// is how a table's entry of an object's copy is asked once per list and
 /// again only after a lock opens (`crate::draw`'s `Seen`).
 pub(crate) fn opened() -> u64 {
-    OPENED.load(std::sync::atomic::Ordering::Acquire)
+    OPENED.load(Acquire)
 }
 
 /// A write lock on `object` closes (`tex_unlock` at entry): whether one
 /// was seen open.
 pub(crate) fn lock_closing(object: &Object) -> bool {
     let seen = object.open.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
+    if seen {
+        OPEN_NOW.fetch_sub(1, Release);
+    }
     object.events.fetch_add(1, Relaxed);
     if !seen {
         add(CLOSES_UNSEEN, 1);
@@ -937,6 +964,7 @@ pub(crate) fn lock_closing(object: &Object) -> bool {
 pub(crate) fn lock_closing_left(object: &Object) -> bool {
     let seen = object.open.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
     if seen {
+        OPEN_NOW.fetch_sub(1, Release);
         object.events.fetch_add(1, Relaxed);
     }
     seen
@@ -1986,5 +2014,44 @@ mod tests {
         assert_eq!(stale.len(), 1);
         assert!(table.meeting_scratch.capacity() >= capacity);
         assert!(Arc::ptr_eq(table.map.get(&0x3000).unwrap(), &replacement));
+    }
+
+    #[test]
+    fn open_now_tracks_open_close_left_and_drop_to_exact_baseline() {
+        let base = open_now();
+        let a = make_obj(0xA000, 0x1000, Heap::WcHeap, false);
+        let b = make_obj(0xB000, 0x1000, Heap::Coherent, false);
+
+        // Unseen closes do not decrement `open_now`.
+        assert!(!lock_closing(&a));
+        assert!(!lock_closing_left(&b));
+        assert_eq!(open_now(), base);
+
+        // Nested opens on both objects increment `open_now` accurately.
+        lock_opened(&a);
+        lock_opened(&a);
+        lock_opened(&b);
+        assert_eq!(open_now(), base + 3);
+        assert!(a.lock_open());
+        assert!(b.lock_open());
+
+        // `lock_closing` and `lock_closing_left` decrement only when seen.
+        assert!(lock_closing(&a));
+        assert_eq!(open_now(), base + 2);
+        assert!(lock_closing_left(&a));
+        assert_eq!(open_now(), base + 1);
+        assert!(!a.lock_open());
+        assert!(!lock_closing(&a));
+        assert!(!lock_closing_left(&a));
+        assert_eq!(open_now(), base + 1);
+
+        // Opening another lock on `b` then dropping `b` releases all remaining
+        // open counts back to the exact baseline.
+        lock_opened(&b);
+        assert_eq!(open_now(), base + 2);
+        drop(a);
+        assert_eq!(open_now(), base + 2);
+        drop(b);
+        assert_eq!(open_now(), base);
     }
 }

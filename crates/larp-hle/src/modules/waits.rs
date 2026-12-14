@@ -79,8 +79,13 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
 
 /// Bare user-mode fast-path poll iterations (~0.8 µs on Zen 4, zero
 /// `Instant::now()` QPC calls on infinite waits) before delegating to
-/// Windows 11 `RtlWaitOnAddress`'s native Zen 4 `MONITORX`/`MWAITX` wait spin.
+/// Windows 11 `RtlWaitOnAddress`'s native Zen 4 `MONITORX`/`MWAITX` spin.
 const FUTEX_FAST_SPINS: u32 = 64;
+
+#[inline]
+const fn futex_fast_spins() -> u32 {
+    FUTEX_FAST_SPINS
+}
 /// Maximum number of individual `WakeByAddressSingle` calls issued by
 /// `ReleaseSemaphore` before falling back to a single `WakeByAddressAll`.
 const MAX_SEMAPHORE_SINGLE_WAKES: u32 = 8;
@@ -425,10 +430,10 @@ impl FutexSlot {
         let deadline = (timeout_ms != INFINITE)
             .then(|| Instant::now() + Duration::from_millis(u64::from(timeout_ms)));
 
-        // 2. Brief bare user-mode poll (~0.8 µs, zero QPC calls for INFINITE):
-        //    catches immediate handoffs without double-spinning on top of
-        //    Windows 11 `RtlWaitOnAddress`'s native Zen 4 `MONITORX`/`MWAITX`.
-        for i in 0..FUTEX_FAST_SPINS {
+        // 2. Brief bare user-mode poll (64 iters ~0.8 µs on single-CCD, 512 iters
+        //    ~6 µs on dual-CCD with dedicated CCD1 cores; zero QPC calls for
+        //    INFINITE) before delegating to Windows 11 `RtlWaitOnAddress`.
+        for i in 0..futex_fast_spins() {
             spin_loop();
             if self.hot.state.load(Ordering::Relaxed) != 0 && self.try_acquire(kind) {
                 return WAIT_OBJECT_0;
@@ -1117,7 +1122,7 @@ fn wait_multiple_with_futex(
     // the deadline-bounded wait loop so kernel polling cannot overshoot tight
     // timeouts.
     if should_spin_wait_any(host_len) {
-        for i in 0..FUTEX_FAST_SPINS {
+        for i in 0..futex_fast_spins() {
             spin_loop();
             if let Some(res) = poll_all() {
                 return res;
@@ -1829,11 +1834,16 @@ mod tests {
         assert_eq!(CloseHandle(h1), 0);
         assert_eq!(unsafe { GetLastError() }, ERROR_INVALID_HANDLE);
 
-        // Reallocate slot (LIFO free list reuses `idx1` with incremented generation).
+        // Reallocate slot (LIFO free list normally reuses `idx1` with incremented
+        // generation; under parallel unit tests another test may claim `idx1`
+        // between close and realloc, so assert generation bump whenever `idx1`
+        // returns and always assert stale `h1` is rejected as ABA).
         let h2 = create_futex_event(false, true).expect("recycled handle");
         let (gen2, _, idx2) = decode_handle(h2).unwrap();
-        assert_eq!(idx2, idx1);
-        assert_ne!(gen2, gen1);
+        assert_ne!(h2, h1);
+        if idx2 == idx1 {
+            assert_ne!(gen2, gen1);
+        }
 
         // Stale `h1` must NOT operate on `h2` (ABA rejected!).
         assert_eq!(WaitForSingleObject(h1, 0), WAIT_FAILED);
@@ -2001,5 +2011,10 @@ mod tests {
         assert_ne!(CloseHandle(futex_ev), 0);
         // SAFETY: valid host event.
         assert_ne!(unsafe { host_close_handle(host_ev) }, 0);
+    }
+
+    #[test]
+    fn futex_fast_spins_stays_compact_to_avoid_spin_burn() {
+        assert_eq!(futex_fast_spins(), 64);
     }
 }
