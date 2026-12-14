@@ -942,6 +942,13 @@ pub struct HeapEvents {
     /// down) after its own write-backs, on every path; nothing writes it
     /// back.
     pub drawpacket_build: Function,
+    /// Parallel DrawPacket chunk builders (`fn(ctx, start_idx, end_idx) -> u64`):
+    /// `0x4EB_1340` (called only by job thunk `0x25D_7F80`) and `0x556_3920`
+    /// (called only by job thunk `0x25D_7FC0`), each looping `start_idx..end_idx`
+    /// and calling `drawpacket_build` per item. Detoured to hoist
+    /// `DrawPacketScope` from per-draw (~8,000/frame) to per-chunk (~40/frame)
+    /// while `drawpacket_build`'s nested scope remains as fallback.
+    pub drawpacket_chunks: [Function; 2],
     /// `frameheap_view_finish_fill_items(vis) -> u64`: the first call of a
     /// view's finish job, on a job worker. For the view's entities that are
     /// not culled on the card it stores their instances into the per-LOD
@@ -1981,6 +1988,12 @@ const HOOKS: &[Hooks] = &[Hooks {
         record_rebuild: Function { rva: 0x4F3_F640, entry: &[0x41, 0x56, 0x56, 0x57, 0x53], rip_relative: &[] },
         // push r15, r14, r13.
         drawpacket_build: Function { rva: 0x35A_3B80, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+        // Parallel DrawPacket chunk builders (`0x4EB_1340` from `0x25D_7F80`,
+        // `0x556_3920` from `0x25D_7FC0`): push r15, r14, r13 / push r15, r14, r12.
+        drawpacket_chunks: [
+            Function { rva: 0x4EB_1340, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
+            Function { rva: 0x556_3920, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54], rip_relative: &[] },
+        ],
         // push r15, r14, r13.
         view_finish: Function { rva: 0x3_1890, entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55], rip_relative: &[] },
         view_items: ViewItems {
@@ -2200,5 +2213,31 @@ mod tests {
             &[0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53]
         );
         assert_eq!(s.force_stereo_rva, 0x9AE_A534);
+    }
+
+    #[test]
+    fn drawpacket_chunk_prologues_meet_detour_invariants() {
+        for h in HOOKS {
+            let Some(he) = h.heap_events else { continue };
+            for f in he.drawpacket_chunks {
+                assert!(
+                    (5..=19).contains(&f.entry.len()),
+                    "detour prologue length must be in 5..=19, got {}",
+                    f.entry.len()
+                );
+                assert!(
+                    f.rip_relative.is_empty(),
+                    "drawpacket chunk prologue at {:#x} must have no RIP-relative operands",
+                    f.rva
+                );
+            }
+        }
+        let he = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93")
+            .and_then(|h| h.heap_events)
+            .expect("1.0.2.1 heap_events entry");
+        assert_eq!(he.drawpacket_chunks[0].rva, 0x4EB_1340);
+        assert_eq!(he.drawpacket_chunks[0].entry, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55]);
+        assert_eq!(he.drawpacket_chunks[1].rva, 0x556_3920);
+        assert_eq!(he.drawpacket_chunks[1].entry, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54]);
     }
 }

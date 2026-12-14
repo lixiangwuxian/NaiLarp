@@ -432,6 +432,8 @@ fn bind_mask_with(
     }
 }
 
+/// Win32 `THREAD_PRIORITY_NORMAL` (0).
+const THREAD_PRIORITY_NORMAL: i32 = 0;
 /// Win32 `THREAD_PRIORITY_ABOVE_NORMAL` (+1, priority 14 in `HIGH_PRIORITY_CLASS`).
 const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
 /// Number of physical cores reserved at the start of the secondary CCD
@@ -670,6 +672,116 @@ pub fn next_primary_ideal_processor() -> Option<u32> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let idx = (NEXT.fetch_add(1, Relaxed) as usize) % order.len();
     Some(order[idx])
+}
+
+/// Orders the SMT-sibling logical processors in `mask` (ascending by physical
+/// core, e.g. `[1, 3, 5, 7, 9, 11, 13, 15]` on 7950X3D CCD0). Falls back to
+/// [`primary_ideal_order`] on non-SMT CPUs or when core topology is unavailable.
+pub fn primary_smt_ideal_order(cores: &[(u8, u64)], mask: u64) -> Vec<u32> {
+    let mut core_masks: Vec<u64> = cores
+        .iter()
+        .map(|&(_, core_mask)| core_mask & mask)
+        .filter(|&m| m != 0)
+        .collect();
+    core_masks.sort_unstable_by_key(|m| m.trailing_zeros());
+    core_masks.dedup();
+
+    let mut smt = Vec::with_capacity(core_masks.len());
+    for &cm in &core_masks {
+        let first = cm.trailing_zeros();
+        let mut rest = cm & !(1u64 << first);
+        while rest != 0 {
+            let cpu = rest.trailing_zeros();
+            smt.push(cpu);
+            rest &= rest - 1;
+        }
+    }
+    if !smt.is_empty() {
+        smt
+    } else {
+        primary_ideal_order(cores, mask)
+    }
+}
+
+/// Ordered SMT-sibling logical processors in the primary L3 domain (falling
+/// back to [`primary_ideal_processors`] on non-SMT CPUs), cached once.
+pub fn primary_smt_ideal_processors() -> &'static [u32] {
+    static ORDER: OnceLock<Vec<u32>> = OnceLock::new();
+    ORDER.get_or_init(|| {
+        let Some(primary) = masks().primary else {
+            return Vec::new();
+        };
+        let cores = os::classed_cores().unwrap_or_default();
+        primary_smt_ideal_order(&cores, primary as u64)
+    })
+}
+
+/// Returns the next ideal SMT-sibling logical processor in the primary L3
+/// domain from the highest core down (e.g. `[15, 13, 11, 9, 7, 5, 3, 1]` on
+/// 7950X3D CCD0), keeping early workers away from core `0` (`title-main` /
+/// `MainRender`). Falls back to [`primary_ideal_processors`] on non-SMT CPUs.
+pub fn next_primary_smt_ideal_processor() -> Option<u32> {
+    let order = primary_smt_ideal_processors();
+    if order.is_empty() {
+        return None;
+    }
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let idx = (NEXT.fetch_add(1, Relaxed) as usize) % order.len();
+    Some(order[order.len() - 1 - idx])
+}
+
+thread_local! {
+    /// Set on `title-main`, `MainRender`, and `Subrender` worker threads so
+    /// secondary-CCD offload hooks (e.g. `drawpacket_built`) can never migrate
+    /// latency-critical primary-CCD threads onto the secondary CCD.
+    static RENDER_OR_MAIN_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the calling thread as a CCD0 render thread (`MainRender` or a
+/// `Subrender` worker) that must never be rebound onto the secondary CCD.
+pub fn mark_render_thread() {
+    RENDER_OR_MAIN_THREAD.set(true);
+}
+
+/// Marks the calling thread as a CCD0 main/title thread that must never be
+/// rebound onto the secondary CCD.
+pub fn mark_main_thread() {
+    RENDER_OR_MAIN_THREAD.set(true);
+}
+
+/// Returns `true` if the calling thread was marked via [`mark_render_thread`]
+/// or [`mark_main_thread`].
+pub fn is_render_or_main_thread() -> bool {
+    RENDER_OR_MAIN_THREAD.get()
+}
+
+/// Binds the calling offloaded worker thread (e.g. a `DrawPacket` worker) to
+/// `secondary_worker_mask()` (e.g. CPUs `20..31` on 7950X3D) with a
+/// physical-core-first ideal CPU and `THREAD_PRIORITY_NORMAL` (`0`).
+///
+/// Strictly a no-op returning `false` on single-CCD hosts (`!is_dual_ccd()`),
+/// when `secondary_worker_mask()` is unavailable, or when the calling thread
+/// is protected by [`is_render_or_main_thread`].
+pub fn bind_secondary_worker_normal() -> bool {
+    if is_render_or_main_thread() || !is_dual_ccd() {
+        return false;
+    }
+    let Some(mask) = secondary_worker_mask() else {
+        return false;
+    };
+    let bound = bind_mask_with(
+        mask,
+        &BACKGROUND_THREADS[0],
+        &BACKGROUND_THREADS[1],
+        os::set_current_thread_affinity,
+    );
+    if bound {
+        if let Some(cpu) = next_secondary_worker_ideal_processor() {
+            os::set_current_thread_ideal_processor(cpu);
+        }
+        let _ = os::set_current_thread_priority(THREAD_PRIORITY_NORMAL);
+    }
+    bound
 }
 
 /// Ordered logical processors in the full secondary L3 domain (physical cores
@@ -1046,6 +1158,66 @@ mod tests {
     }
 
     #[test]
+    fn primary_smt_ideal_order_prefers_smt_siblings_and_falls_back_on_non_smt() {
+        use super::primary_smt_ideal_order;
+
+        // 7950X3D CCD0: odd SMT siblings [1, 3, 5, 7, 9, 11, 13, 15] only.
+        let cores = uniform_cores(16, 2);
+        let ccd0 = 0x0000_FFFFu64;
+        assert_eq!(
+            primary_smt_ideal_order(&cores, ccd0),
+            vec![1, 3, 5, 7, 9, 11, 13, 15]
+        );
+
+        // Reversed V-Cache on CCD1 (16..31).
+        let ccd1 = 0xFFFF_0000u64;
+        assert_eq!(
+            primary_smt_ideal_order(&cores, ccd1),
+            vec![17, 19, 21, 23, 25, 27, 29, 31]
+        );
+
+        // Non-SMT cores fall back to physical core order.
+        let no_smt = uniform_cores(8, 1);
+        assert_eq!(
+            primary_smt_ideal_order(&no_smt, 0xFF),
+            vec![0, 1, 2, 3, 4, 5, 6, 7]
+        );
+
+        // Empty core topology falls back to bit order; empty mask stays empty.
+        assert_eq!(primary_smt_ideal_order(&[], 0b10101), vec![0, 2, 4]);
+        assert!(primary_smt_ideal_order(&cores, 0).is_empty());
+    }
+
+    #[test]
+    fn render_and_main_thread_guards_prevent_secondary_worker_offload() {
+        let render_guarded = std::thread::spawn(|| {
+            assert!(!super::is_render_or_main_thread());
+            super::mark_render_thread();
+            assert!(super::is_render_or_main_thread());
+            super::bind_secondary_worker_normal()
+        })
+        .join()
+        .expect("render guard worker");
+        assert!(
+            !render_guarded,
+            "render thread must never be rebound to secondary CCD"
+        );
+
+        let main_guarded = std::thread::spawn(|| {
+            assert!(!super::is_render_or_main_thread());
+            super::mark_main_thread();
+            assert!(super::is_render_or_main_thread());
+            super::bind_secondary_worker_normal()
+        })
+        .join()
+        .expect("main guard worker");
+        assert!(
+            !main_guarded,
+            "main thread must never be rebound to secondary CCD"
+        );
+    }
+
+    #[test]
     fn host_topology_masks_are_disjoint_and_bindable() {
         let m = super::masks();
         if let Some(bg) = m.background {
@@ -1086,7 +1258,15 @@ mod tests {
                     assert_ne!((workers as u64) & (1u64 << cpu), 0, "worker cpu {cpu} outside worker mask");
                 }
                 assert!(super::next_secondary_worker_ideal_processor().is_some());
+                let worker_bound = std::thread::spawn(super::bind_secondary_worker_normal)
+                    .join()
+                    .expect("secondary worker bind");
+                assert!(worker_bound);
             }
+            for &cpu in super::primary_smt_ideal_processors() {
+                assert_ne!((primary as u64) & (1u64 << cpu), 0, "primary smt cpu {cpu} outside primary mask");
+            }
+            assert!(super::next_primary_smt_ideal_processor().is_some());
             for &cpu in super::secondary_reserved_ideal_processors() {
                 assert_ne!((reserved as u64) & (1u64 << cpu), 0, "reserved cpu {cpu} outside reserved mask");
             }

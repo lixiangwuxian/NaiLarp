@@ -17,7 +17,9 @@ use std::sync::Mutex;
 
 use opus_pure::OpusDecoder;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
-use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, GetCurrentThread, SetEvent, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+};
 
 use super::xasync::E_INVALIDARG;
 use super::xgameruntime::{HRESULT, S_OK};
@@ -57,6 +59,11 @@ const RESULT_EVENT: u32 = 8;
 
 /// The longest Opus packet duration at 48 kHz (120 ms).
 const MAX_FRAMES: usize = 5760;
+/// Cap per-channel-count recycled `OpusDecoder` pool size to bound retained
+/// heap memory while absorbing stream activation/deactivation churn.
+const MAX_POOLED_DECODERS: usize = 32;
+/// Cap recycled `Converter` instances kept across stream lifetimes.
+const MAX_POOLED_CONVERTERS: usize = 32;
 
 #[repr(C)]
 pub struct ConnectInput {
@@ -151,6 +158,12 @@ struct State {
     dequeued: u32,
     /// Reusable Opus decode scratch buffer shared across commands on this connection.
     pcm_scratch: Vec<f32>,
+    /// Recycled 48 kHz mono `OpusDecoder` instances kept across `DEACTIVATE`/`ACTIVATE`.
+    free_mono: Vec<OpusDecoder>,
+    /// Recycled 48 kHz stereo `OpusDecoder` instances kept across `DEACTIVATE`/`ACTIVATE`.
+    free_stereo: Vec<OpusDecoder>,
+    /// Recycled `Converter` scratch instances kept across `DEACTIVATE`/`ACTIVATE`.
+    free_converters: Vec<Converter>,
 }
 
 fn lock(c: &Connection) -> std::sync::MutexGuard<'_, State> {
@@ -225,6 +238,9 @@ pub extern "system" fn XApuConnect(
             commands: 0,
             dequeued: 0,
             pcm_scratch: Vec::new(),
+            free_mono: Vec::new(),
+            free_stereo: Vec::new(),
+            free_converters: Vec::new(),
         }),
     });
     // SAFETY: checked non-null.
@@ -295,7 +311,14 @@ pub extern "system" fn XApuEnqueueCommand(
             result.error = if slot.is_some() {
                 ALREADY_ACTIVE
             } else {
-                match Stream::new(connection.process, channels, start_pitch) {
+                match Stream::acquire(
+                    connection.process,
+                    channels,
+                    start_pitch,
+                    &mut state_ref.free_mono,
+                    &mut state_ref.free_stereo,
+                    &mut state_ref.free_converters,
+                ) {
                     Some(s) => {
                         *slot = Some(s);
                         S_OK
@@ -308,7 +331,14 @@ pub extern "system" fn XApuEnqueueCommand(
             };
         }
         DEACTIVATE => {
-            *slot = None;
+            if let Some(old) = slot.take() {
+                recycle_stream(
+                    old,
+                    &mut state_ref.free_mono,
+                    &mut state_ref.free_stereo,
+                    &mut state_ref.free_converters,
+                );
+            }
             #[cfg(feature = "diagnostics")]
             opus_log(handle, stream, None);
         }
@@ -328,7 +358,18 @@ pub extern "system" fn XApuEnqueueCommand(
             }
             if !BOUND_BG.with(|b| b.get()) {
                 BOUND_BG.with(|b| b.set(true));
-                larp_core::topology::bind_background_thread();
+                if larp_core::topology::bind_background_thread() {
+                    // Placement demotes the title's audio thread to BELOW_NORMAL
+                    // while it may run on CCD0; once safely offloaded to CCD1,
+                    // restore ABOVE_NORMAL (+1) so real-time Opus/DSP decoding
+                    // is not starved by bulk dstorage/DrawPacket workers while
+                    // never raising above CCD0 render threads on single-CCD hosts.
+                    // SAFETY: `GetCurrentThread()` returns a valid pseudo-handle
+                    // for the calling thread.
+                    let _ = unsafe {
+                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL)
+                    };
+                }
             }
             // SAFETY: a process command is this struct.
             let command = unsafe { command.cast::<Process>().read_unaligned() };
@@ -401,17 +442,74 @@ struct Stream {
     converter: Option<Converter>,
 }
 
-impl Stream {
-    fn new(process: u32, channels: u32, start_pitch: f32) -> Option<Stream> {
-        if !(1..=2).contains(&channels) {
-            return None;
+/// Acquires a clean 48 kHz `OpusDecoder` from `pool`, resetting its state in
+/// place without heap allocation, or allocates a fresh decoder if the pool is
+/// empty or reset fails.
+fn take_decoder(pool: &mut Vec<OpusDecoder>, channels: usize) -> Option<OpusDecoder> {
+    if let Some(mut decoder) = pool.pop() {
+        decoder.gain_q8 = 0;
+        if decoder.reset_state().is_ok() {
+            return Some(decoder);
         }
+    }
+    OpusDecoder::new(48_000, channels).ok()
+}
+
+/// Returns a deactivated stream's `OpusDecoder` and `Converter` buffers to the
+/// connection's bounded free pools so subsequent activations avoid heap churn.
+fn recycle_stream(
+    stream: Stream,
+    free_mono: &mut Vec<OpusDecoder>,
+    free_stereo: &mut Vec<OpusDecoder>,
+    free_converters: &mut Vec<Converter>,
+) {
+    if let Some(decoder) = stream.decoder {
+        let pool = match decoder.channels() {
+            1 => Some(free_mono),
+            2 => Some(free_stereo),
+            _ => None,
+        };
+        if let Some(pool) = pool
+            && pool.len() < MAX_POOLED_DECODERS
+        {
+            pool.push(decoder);
+        }
+    }
+    if let Some(mut converter) = stream.converter
+        && free_converters.len() < MAX_POOLED_CONVERTERS
+    {
+        converter.reset();
+        free_converters.push(converter);
+    }
+}
+
+impl Stream {
+    fn acquire(
+        process: u32,
+        channels: u32,
+        start_pitch: f32,
+        free_mono: &mut Vec<OpusDecoder>,
+        free_stereo: &mut Vec<OpusDecoder>,
+        free_converters: &mut Vec<Converter>,
+    ) -> Option<Stream> {
+        let decoder_pool = match channels {
+            1 => free_mono,
+            2 => free_stereo,
+            _ => return None,
+        };
         let channels = channels as usize;
         let decoder = match process {
             CONVERT_PCM => None,
-            _ => Some(OpusDecoder::new(48_000, channels).ok()?),
+            _ => Some(take_decoder(decoder_pool, channels)?),
         };
-        let converter = (process != DECODE_OPUS).then(|| Converter::new(channels, start_pitch));
+        let converter = (process != DECODE_OPUS).then(|| {
+            if let Some(mut conv) = free_converters.pop() {
+                conv.reinit(channels, start_pitch);
+                conv
+            } else {
+                Converter::new(channels, start_pitch)
+            }
+        });
         Some(Stream { decoder, converter })
     }
 
@@ -558,8 +656,16 @@ struct Converter {
 }
 
 impl Converter {
+    fn clamp_pitch(pitch: f32) -> f32 {
+        if pitch.is_finite() {
+            pitch.clamp(*PITCHES.start(), *PITCHES.end())
+        } else {
+            1.0
+        }
+    }
+
     fn new(channels: usize, start_pitch: f32) -> Converter {
-        let start_pitch = if start_pitch.is_finite() { start_pitch.clamp(*PITCHES.start(), *PITCHES.end()) } else { 1.0 };
+        let start_pitch = Self::clamp_pitch(start_pitch);
         Converter {
             channels,
             start_pitch,
@@ -569,6 +675,17 @@ impl Converter {
             pos: 0.0,
             output: VecDeque::new(),
         }
+    }
+
+    fn reinit(&mut self, channels: usize, start_pitch: f32) {
+        let start_pitch = Self::clamp_pitch(start_pitch);
+        self.channels = channels;
+        self.start_pitch = start_pitch;
+        self.pitch = start_pitch;
+        self.input.clear();
+        self.input_head = 0;
+        self.pos = 0.0;
+        self.output.clear();
     }
 
     fn reset(&mut self) {
@@ -1328,6 +1445,210 @@ mod tests {
         assert_eq!(second.len(), 100);
         assert_eq!(scratch.capacity(), cap);
         assert_eq!(scratch.as_ptr(), ptr, "scratch buffer should be reused in place");
+    }
+
+    #[test]
+    fn deactivate_and_activate_reuses_pooled_decoder_without_state_bleed() {
+        // Encode several loud stereo frames for stream A so the decoder's
+        // overlap-add, energy, and filter histories are heavily populated.
+        let mut enc_a = OpusEncoder::new(48_000, 2, Application::Audio).unwrap();
+        let mut packets_a: Vec<Vec<u8>> = Vec::new();
+        for blk in 0..5usize {
+            let tone: Vec<f32> = (0..960 * 2)
+                .map(|i| {
+                    let sample = (blk * 960 + i / 2) as f32 * std::f32::consts::TAU / 48_000.0;
+                    if i.is_multiple_of(2) {
+                        (sample * 440.0).sin() * 0.7
+                    } else {
+                        (sample * 880.0).cos() * 0.7
+                    }
+                })
+                .collect();
+            let mut pkt = [0u8; 1500];
+            let n = enc_a.encode(&tone, 960, &mut pkt).unwrap();
+            packets_a.push(pkt[..n].to_vec());
+        }
+
+        // Encode a distinct stereo packet for stream B from a fresh encoder.
+        let mut enc_b = OpusEncoder::new(48_000, 2, Application::Audio).unwrap();
+        let tone_b: Vec<f32> = (0usize..960 * 2)
+            .map(|i| {
+                let sample = (i / 2) as f32 * std::f32::consts::TAU / 48_000.0;
+                if i.is_multiple_of(2) {
+                    (sample * 1100.0).sin() * 0.35
+                } else {
+                    (sample * 660.0).sin() * 0.2
+                }
+            })
+            .collect();
+        let mut pkt_b = [0u8; 1500];
+        let nb = enc_b.encode(&tone_b, 960, &mut pkt_b).unwrap();
+
+        // Oracle PCM decoded by a brand-new OpusDecoder.
+        let mut fresh = OpusDecoder::new(48_000, 2).unwrap();
+        let mut oracle_pcm = vec![0.0f32; 960 * 2];
+        assert_eq!(fresh.decode(&pkt_b[..nb], 960, &mut oracle_pcm).unwrap(), 960);
+        let oracle_bytes: Vec<u8> = oracle_pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
+
+        // ACTIVATE -> PROCESS (stream A) -> DEACTIVATE -> ACTIVATE -> PROCESS (stream B).
+        let (handle, base) = connect(DECODE_OPUS, 0, 0);
+        let act0 = activate(0, 2, 1.0);
+        assert_eq!({ run(handle, (&raw const act0).cast()).error }, S_OK);
+
+        let out_ptr = base.wrapping_add(0x1_0000);
+        for pkt in &packets_a {
+            // SAFETY: inside connection memory.
+            unsafe { std::ptr::copy_nonoverlapping(pkt.as_ptr(), base, pkt.len()) };
+            let proc_a = Process {
+                id: id(PROCESS, 0),
+                pitch_ramp: 0.0,
+                target_pitch: 1.0,
+                first_frame: 0,
+                frame_count: 960,
+                input_length: pkt.len() as u32,
+                input: base,
+                output_length: 960 * 8,
+                output: out_ptr,
+            };
+            let res = run(handle, (&raw const proc_a).cast());
+            assert_eq!((res.error, res.frames), (S_OK, 960));
+        }
+
+        let deact0 = id(DEACTIVATE, 0);
+        assert_eq!({ run(handle, &raw const deact0).error }, S_OK);
+        {
+            // SAFETY: `handle` is live until `XApuDisconnect`.
+            let state = lock(unsafe { &*handle });
+            assert_eq!(state.free_stereo.len(), 1, "deactivated stereo decoder should be pooled");
+            assert!(state.free_mono.is_empty());
+        }
+
+        let act1 = activate(1, 2, 1.0);
+        assert_eq!({ run(handle, (&raw const act1).cast()).error }, S_OK);
+        {
+            // SAFETY: `handle` is live until `XApuDisconnect`.
+            let state = lock(unsafe { &*handle });
+            assert!(state.free_stereo.is_empty(), "reactivation should pop the pooled decoder");
+        }
+
+        // SAFETY: inside connection memory.
+        unsafe { std::ptr::copy_nonoverlapping(pkt_b.as_ptr(), base, nb) };
+        let proc_b = Process {
+            id: id(PROCESS, 1),
+            pitch_ramp: 0.0,
+            target_pitch: 1.0,
+            first_frame: 0,
+            frame_count: 960,
+            input_length: nb as u32,
+            input: base,
+            output_length: 960 * 8,
+            output: out_ptr,
+        };
+        let res_b = run(handle, (&raw const proc_b).cast());
+        assert_eq!((res_b.error, res_b.frames), (S_OK, 960));
+
+        // SAFETY: `out_ptr` holds 960 * 8 bytes written by `PROCESS`.
+        let got_bytes = unsafe { std::slice::from_raw_parts(out_ptr, 960 * 8) };
+        assert_eq!(
+            got_bytes,
+            oracle_bytes.as_slice(),
+            "reused decoder must match a fresh decoder bit-for-bit with zero state bleed"
+        );
+        assert_eq!(XApuDisconnect(handle), S_OK);
+    }
+
+    #[test]
+    fn decoder_and_converter_pools_reuse_capacity_and_respect_cap() {
+        let mut enc = OpusEncoder::new(48_000, 1, Application::Audio).unwrap();
+        let tone: Vec<f32> = (0..960)
+            .map(|i| (i as f32 * 440.0 * std::f32::consts::TAU / 48_000.0).sin() * 0.5)
+            .collect();
+        let mut pkt = [0u8; 1500];
+        let n = enc.encode(&tone, 960, &mut pkt).unwrap();
+
+        let total_streams = (MAX_POOLED_DECODERS + 4) as u32;
+        let input = ConnectInput {
+            process: DECODE_CONVERT_OPUS,
+            streams: total_streams,
+            commands_per_stream: 4,
+            memory: 0x4_0000,
+            frames_per_output: 480,
+            options: 0,
+        };
+        let mut output = ConnectOutput {
+            memory: std::ptr::null_mut(),
+            result_event: std::ptr::null_mut(),
+        };
+        let mut handle = std::ptr::null_mut();
+        assert_eq!(XApuConnect(&input, &mut output, &mut handle), S_OK);
+        let base = output.memory.cast::<u8>();
+
+        // Activate stream 0, decode one packet (leaving buffered output in Converter),
+        // then deactivate and verify both decoder and converter are pooled and reset.
+        let act0 = activate(0, 1, 1.0);
+        assert_eq!({ run(handle, (&raw const act0).cast()).error }, S_OK);
+        // SAFETY: inside connection memory.
+        unsafe { std::ptr::copy_nonoverlapping(pkt.as_ptr(), base, n) };
+        let proc0 = Process {
+            id: id(PROCESS, 0),
+            pitch_ramp: 0.0,
+            target_pitch: 1.0,
+            first_frame: 0,
+            frame_count: u32::MAX,
+            input_length: n as u32,
+            input: base,
+            output_length: 480 * 4,
+            output: base.wrapping_add(0x1_0000),
+        };
+        let res0 = run(handle, (&raw const proc0).cast());
+        assert_eq!((res0.error, res0.frames), (S_OK, 480));
+
+        let deact0 = id(DEACTIVATE, 0);
+        assert_eq!({ run(handle, &raw const deact0).error }, S_OK);
+        let (conv_in_cap, conv_out_cap) = {
+            // SAFETY: `handle` is live until `XApuDisconnect`.
+            let state = lock(unsafe { &*handle });
+            assert_eq!(state.free_mono.len(), 1);
+            assert_eq!(state.free_converters.len(), 1);
+            let conv = &state.free_converters[0];
+            assert!(conv.input.is_empty());
+            assert!(conv.output.is_empty());
+            (conv.input.capacity(), conv.output.capacity())
+        };
+        assert!(conv_in_cap > 0 && conv_out_cap > 0);
+
+        // Reactivate with different channels/pitch and confirm converter capacity is reused cleanly.
+        let act1 = activate(1, 2, 2.0);
+        assert_eq!({ run(handle, (&raw const act1).cast()).error }, S_OK);
+        {
+            // SAFETY: `handle` is live until `XApuDisconnect`.
+            let state = lock(unsafe { &*handle });
+            assert!(state.free_converters.is_empty());
+            let conv = state.streams[1].as_ref().unwrap().converter.as_ref().unwrap();
+            assert_eq!((conv.channels, conv.pitch, conv.input_head), (2, 2.0, 0));
+            assert!(conv.input.is_empty() && conv.output.is_empty());
+            assert_eq!(conv.input.capacity(), conv_in_cap);
+            assert_eq!(conv.output.capacity(), conv_out_cap);
+        }
+        let deact1 = id(DEACTIVATE, 1);
+        assert_eq!({ run(handle, &raw const deact1).error }, S_OK);
+
+        // Activate `total_streams` mono streams concurrently, then deactivate all to check pool caps.
+        for s in 0..total_streams {
+            let act = activate(s, 1, 1.0);
+            assert_eq!({ run(handle, (&raw const act).cast()).error }, S_OK);
+        }
+        for s in 0..total_streams {
+            let deact = id(DEACTIVATE, s);
+            assert_eq!({ run(handle, &raw const deact).error }, S_OK);
+        }
+        {
+            // SAFETY: `handle` is live until `XApuDisconnect`.
+            let state = lock(unsafe { &*handle });
+            assert_eq!(state.free_mono.len(), MAX_POOLED_DECODERS);
+            assert_eq!(state.free_converters.len(), MAX_POOLED_CONVERTERS);
+        }
+        assert_eq!(XApuDisconnect(handle), S_OK);
     }
 }
 

@@ -430,12 +430,110 @@ struct Buffer {
     check: Option<Box<Check>>,
 }
 
-/// A transient buffer's bytes, freed with the last reference to them: the
-/// map's, and one per storage request that names memory in them, from the
-/// request's enqueue to its end ([`Hold`]).
+/// Bounded pool of reusable transient mip read buffers so multi-MiB texture
+/// streaming reuses already-committed memory without repeated OS
+/// `VirtualAlloc`/`VirtualFree` soft page faults or holding the global `MIPS`
+/// mutex during allocation/zeroing.
+const MIP_BUF_POOL_MAX_BUFS: usize = 16;
+const MIP_BUF_POOL_MAX_BYTES: usize = 64 << 20;
+const MIP_BUF_POOL_MAX_SINGLE: usize = 16 << 20;
+
+struct MipBufPool {
+    bufs: Vec<Vec<u8>>,
+    total_bytes: usize,
+}
+
+impl MipBufPool {
+    const fn new() -> Self {
+        Self { bufs: Vec::new(), total_bytes: 0 }
+    }
+
+    /// Pops the best-fit pooled buffer with capacity in `[len, max(len * 4, 256 KiB)]`,
+    /// breaking ties toward the most recently returned buffer to keep cache lines warm.
+    fn take(&mut self, len: usize) -> Option<Vec<u8>> {
+        if len == 0 {
+            return None;
+        }
+        let max_cap = len.saturating_mul(4).max(256 << 10);
+        let idx = self
+            .bufs
+            .iter()
+            .enumerate()
+            .filter(|&(_, b)| b.capacity() >= len && b.capacity() <= max_cap)
+            .min_by_key(|&(i, b)| (b.capacity(), std::cmp::Reverse(i)))
+            .map(|(i, _)| i)?;
+        let buf = self.bufs.remove(idx);
+        self.total_bytes = self.total_bytes.saturating_sub(buf.capacity());
+        Some(buf)
+    }
+
+    /// Returns `buf` to the pool (evicting oldest entries if needed to stay within
+    /// `MIP_BUF_POOL_MAX_BUFS` and `MIP_BUF_POOL_MAX_BYTES`) and returns any rejected
+    /// or evicted buffers so the caller drops them outside the lock.
+    fn give(&mut self, mut buf: Vec<u8>) -> Vec<Vec<u8>> {
+        let cap = buf.capacity();
+        if cap == 0 || cap > MIP_BUF_POOL_MAX_SINGLE {
+            return vec![buf];
+        }
+        buf.clear();
+        let mut evicted = Vec::new();
+        while self.bufs.len() >= MIP_BUF_POOL_MAX_BUFS
+            || self.total_bytes.saturating_add(cap) > MIP_BUF_POOL_MAX_BYTES
+        {
+            if self.bufs.is_empty() {
+                evicted.push(buf);
+                return evicted;
+            }
+            let old = self.bufs.remove(0);
+            self.total_bytes = self.total_bytes.saturating_sub(old.capacity());
+            evicted.push(old);
+        }
+        self.total_bytes += cap;
+        self.bufs.push(buf);
+        evicted
+    }
+}
+
+/// Leaf lock protecting the reusable transient mip buffer pool (never acquires `MIPS`).
+static MIP_BUF_POOL: Mutex<MipBufPool> = Mutex::new(MipBufPool::new());
+
+/// Allocates or recycles a zeroed buffer of `len` bytes strictly outside `MIPS`.
+/// Always zero-fills `[0..len)` so short zlib/stored reads never expose stale bytes
+/// or uninitialized memory.
+fn take_pooled_buf(len: usize) -> Vec<u8> {
+    let recycled = if len == 0 {
+        None
+    } else {
+        MIP_BUF_POOL.lock().unwrap_or_else(|e| e.into_inner()).take(len)
+    };
+    if let Some(mut buf) = recycled {
+        // `buf.len()` is 0 and `buf.capacity() >= len`, so `resize` zero-fills
+        // `[0..len)` in place on already-committed pages with no reallocation.
+        buf.resize(len, 0);
+        buf
+    } else {
+        vec![0u8; len]
+    }
+}
+
+fn return_pooled_buf(buf: Vec<u8>) {
+    let cap = buf.capacity();
+    if cap == 0 || cap > MIP_BUF_POOL_MAX_SINGLE {
+        drop(buf);
+        return;
+    }
+    let evicted = MIP_BUF_POOL.lock().unwrap_or_else(|e| e.into_inner()).give(buf);
+    // Drop any LRU-evicted buffers strictly outside `MIP_BUF_POOL`.
+    drop(evicted);
+}
+
+/// A transient buffer's bytes, freed (or recycled to `MIP_BUF_POOL`) with the
+/// last reference to them: the map's, and one per storage request that names
+/// memory in them, from the request's enqueue to its end ([`Hold`]).
 struct Memory {
     at: *mut u8,
     len: usize,
+    cap: usize,
 }
 
 // SAFETY: plain heap memory, written by the storage workers through their
@@ -445,10 +543,15 @@ unsafe impl Send for Memory {}
 unsafe impl Sync for Memory {}
 
 impl Memory {
-    /// `len` zeroed bytes.
+    /// `len` zeroed bytes, reusing a pooled committed buffer when available.
+    /// Must be called outside the `MIPS` lock.
     fn zeroed(len: usize) -> Arc<Memory> {
-        let at = Box::into_raw(vec![0u8; len].into_boxed_slice()).cast::<u8>();
-        Arc::new(Memory { at, len })
+        let mut buf = std::mem::ManuallyDrop::new(take_pooled_buf(len));
+        let at = buf.as_mut_ptr();
+        let cap = buf.capacity();
+        debug_assert_eq!(buf.len(), len);
+        debug_assert!(cap >= len);
+        Arc::new(Memory { at, len, cap })
     }
 
     /// The bytes, to read.
@@ -457,15 +560,19 @@ impl Memory {
     /// Every byte has landed: no request writes them but one that brings
     /// bytes already landed again (said, [`OUTSIDE`]).
     unsafe fn bytes(&self) -> &[u8] {
-        // SAFETY: `zeroed`'s allocation, live while `self` is; the caller's.
+        // SAFETY: `zeroed`'s allocation of `self.len` initialized bytes, live while `self` is; the caller's.
         unsafe { std::slice::from_raw_parts(self.at, self.len) }
     }
 }
 
 impl Drop for Memory {
     fn drop(&mut self) {
-        // SAFETY: the box `zeroed` made, freed only here.
-        drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.at, self.len)) });
+        // SAFETY: `(self.at, self.len, self.cap)` came from `ManuallyDrop<Vec<u8>>`
+        // in `Memory::zeroed`, and `Memory::drop` runs once when the last `Arc<Memory>`
+        // is dropped (after `m.buffers` removal and every `Hold` release, preserving
+        // address uniqueness for in-flight requests).
+        let buf = unsafe { Vec::from_raw_parts(self.at, self.len, self.cap) };
+        return_pooled_buf(buf);
     }
 }
 
@@ -732,6 +839,10 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     }
     add(READS, 1);
     add(READ_BYTES, len);
+    // Allocate/recycle and zero the transient buffer outside `MIPS` so multi-MiB
+    // allocation/zeroing never blocks view writers or concurrent storage landings.
+    let memory = Memory::zeroed(len as usize);
+    let at = memory.at;
     with_mips(|m| {
         let mut check = None;
         let change = match mip_record(m, handle) {
@@ -783,15 +894,13 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 }
             }
         };
-        let memory = Memory::zeroed(len as usize);
-        let at = memory.at;
         m.buffers.insert(
             at as usize,
             Buffer { handle, change, offset, memory, landed: BTreeMap::new(), covered: 0, failed: false, check },
         );
         BUFFERS.fetch_add(1, Relaxed);
-        at
-    })
+    });
+    at
 }
 
 /// Every read of the handle's open change has been asked for
@@ -1116,10 +1225,11 @@ pub fn landed(into: Destination, ok: bool) {
             )
         });
     }
-    // The buffer goes here, its bytes in upload memory: the map's reference
-    // to its memory with it, which the memory outlives while a request still
-    // holds it.
+    // The buffer goes here, its bytes in upload memory: drop both the map's
+    // reference and this request's hold outside `MIPS` so the backing buffer
+    // returns to `MIP_BUF_POOL` immediately once no other request holds it.
     drop(b);
+    drop(hold);
     with_mips(|m| {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         for (slice, image) in d.cpu {
@@ -2048,6 +2158,103 @@ mod kept_cap_tests {
         assert!(r3.is_none());
         assert!(r4.is_none());
         assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn mip_buf_pool_reuses_best_fit_and_enforces_count_byte_and_single_caps() {
+        use super::{MIP_BUF_POOL_MAX_BUFS, MIP_BUF_POOL_MAX_BYTES, MIP_BUF_POOL_MAX_SINGLE, MipBufPool};
+
+        let mut pool = MipBufPool::new();
+        assert!(pool.take(0).is_none());
+        assert!(pool.take(4096).is_none());
+
+        // Empty and oversized (> 16 MiB) buffers are rejected and returned to drop outside lock.
+        assert_eq!(pool.give(Vec::new()).len(), 1);
+        let huge = Vec::with_capacity(MIP_BUF_POOL_MAX_SINGLE + 4096);
+        assert_eq!(pool.give(huge).len(), 1);
+        assert!(pool.bufs.is_empty());
+        assert_eq!(pool.total_bytes, 0);
+
+        // Best-fit selection picks smallest capacity >= len within 4x / 256 KiB slack.
+        let b_small = vec![0xAAu8; 64 << 10];
+        let b_mid = vec![0xBBu8; 512 << 10];
+        let b_big = vec![0xCCu8; 4 << 20];
+        let mid_ptr = b_mid.as_ptr();
+        let big_ptr = b_big.as_ptr();
+        assert!(pool.give(b_big).is_empty());
+        assert!(pool.give(b_small).is_empty());
+        assert!(pool.give(b_mid).is_empty());
+
+        // Tiny 4 KiB read must NOT hijack the 4 MiB buffer (> 256 KiB & > 4x),
+        // and picks the 64 KiB buffer over 512 KiB.
+        let got_small = pool.take(4 << 10).expect("64 KiB buffer fits 4 KiB");
+        assert!(got_small.is_empty(), "pooled buffer is cleared on return");
+        assert_eq!(got_small.capacity(), 64 << 10);
+
+        // 256 KiB read picks 512 KiB buffer (exact pointer reuse, not 4 MiB).
+        let got_mid = pool.take(256 << 10).expect("512 KiB buffer fits 256 KiB");
+        assert_eq!(got_mid.as_ptr(), mid_ptr);
+
+        // Another tiny 4 KiB read must NOT hijack the remaining 4 MiB buffer.
+        assert!(pool.take(4 << 10).is_none());
+        // 2 MiB read DOES reuse the 4 MiB buffer (4 MiB <= 4 * 2 MiB).
+        let got_big = pool.take(2 << 20).expect("4 MiB buffer fits 2 MiB");
+        assert_eq!(got_big.as_ptr(), big_ptr);
+        assert_eq!(pool.total_bytes, 0);
+
+        // Count cap: filling past MIP_BUF_POOL_MAX_BUFS LRU-evicts oldest small buffers
+        // so newer larger buffers are never locked out.
+        for _ in 0..MIP_BUF_POOL_MAX_BUFS {
+            assert!(pool.give(Vec::with_capacity(64 << 10)).is_empty());
+        }
+        assert_eq!(pool.bufs.len(), MIP_BUF_POOL_MAX_BUFS);
+        let evicted = pool.give(Vec::with_capacity(2 << 20));
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(evicted[0].capacity(), 64 << 10);
+        assert_eq!(pool.bufs.len(), MIP_BUF_POOL_MAX_BUFS);
+        assert!(pool.take(2 << 20).is_some(), "new 2 MiB buffer must enter pool after LRU eviction");
+
+        // Total byte cap: 4 x 16 MiB = 64 MiB fits; a 5th 16 MiB evicts the oldest 16 MiB.
+        let mut byte_pool = MipBufPool::new();
+        for _ in 0..(MIP_BUF_POOL_MAX_BYTES / MIP_BUF_POOL_MAX_SINGLE) {
+            assert!(byte_pool.give(Vec::with_capacity(MIP_BUF_POOL_MAX_SINGLE)).is_empty());
+        }
+        assert_eq!(byte_pool.total_bytes, MIP_BUF_POOL_MAX_BYTES);
+        let evicted = byte_pool.give(Vec::with_capacity(MIP_BUF_POOL_MAX_SINGLE));
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(byte_pool.total_bytes, MIP_BUF_POOL_MAX_BYTES);
+    }
+
+    #[test]
+    fn memory_zeroed_reuses_and_zero_fills_pooled_buffers_without_stale_bytes() {
+        use super::Memory;
+
+        // Allocate a unique odd size (77_777 B), write non-zero sentinel bytes,
+        // drop it back into the pool, and confirm a subsequent smaller/equal
+        // allocation observes strictly zeroed bytes of exact requested `len`.
+        let first = Memory::zeroed(77_777);
+        assert_eq!(first.len, 77_777);
+        // SAFETY: sole owner in test.
+        unsafe {
+            assert!(first.bytes().iter().all(|&b| b == 0));
+            std::ptr::write_bytes(first.at, 0xA5, first.len);
+        }
+        drop(first);
+
+        let second = Memory::zeroed(60_000);
+        assert_eq!(second.len, 60_000);
+        // SAFETY: sole owner in test.
+        let slice = unsafe { second.bytes() };
+        assert_eq!(slice.len(), 60_000);
+        assert!(slice.iter().all(|&b| b == 0), "reused pooled Memory must be zero-filled");
+        drop(second);
+
+        // Zero-length Memory constructs and drops cleanly without touching the pool.
+        let empty = Memory::zeroed(0);
+        assert_eq!(empty.len, 0);
+        // SAFETY: zero-length slice.
+        assert!(unsafe { empty.bytes() }.is_empty());
+        drop(empty);
     }
 }
 /// The bytes of the kept textures (`crate::hostmem`'s line), under the

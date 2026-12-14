@@ -202,6 +202,61 @@ std::arch::global_asm!(
     "mov eax, 1",
     "ret",
     ".seh_endproc",
+    ".p2align 4",
+    ".globl larp_read_in_place_avx512",
+    ".def larp_read_in_place_avx512; .scl 2; .type 32; .endef",
+    ".seh_proc larp_read_in_place_avx512",
+    "larp_read_in_place_avx512:",
+    ".seh_endprologue",
+    ".globl larp_read_in_place_avx512_start",
+    "larp_read_in_place_avx512_start:",
+    "lea r10, [rdx + r8 - 256]",
+    "lea r11, [rcx + r8 - 256]",
+    "vmovdqu64 zmm0, zmmword ptr [rdx]",
+    "vmovdqu64 zmmword ptr [rcx], zmm0",
+    "mov rax, rcx",
+    "and eax, 63",
+    "mov r9d, 64",
+    "sub r9, rax",
+    "add rcx, r9",
+    "add rdx, r9",
+    "sub r8, r9",
+    "cmp r8, 256",
+    "jbe 2f",
+    "sub r8, 256",
+    "1:",
+    "vmovdqu64 zmm0, zmmword ptr [rdx]",
+    "vmovdqu64 zmm1, zmmword ptr [rdx + 64]",
+    "vmovdqu64 zmm2, zmmword ptr [rdx + 128]",
+    "vmovdqu64 zmm3, zmmword ptr [rdx + 192]",
+    "vmovdqa64 zmmword ptr [rcx], zmm0",
+    "vmovdqa64 zmmword ptr [rcx + 64], zmm1",
+    "vmovdqa64 zmmword ptr [rcx + 128], zmm2",
+    "vmovdqa64 zmmword ptr [rcx + 192], zmm3",
+    "add rdx, 256",
+    "add rcx, 256",
+    "sub r8, 256",
+    "ja 1b",
+    "2:",
+    "vmovdqu64 zmm0, zmmword ptr [r10]",
+    "vmovdqu64 zmm1, zmmword ptr [r10 + 64]",
+    "vmovdqu64 zmm2, zmmword ptr [r10 + 128]",
+    "vmovdqu64 zmm3, zmmword ptr [r10 + 192]",
+    "vmovdqu64 zmmword ptr [r11], zmm0",
+    "vmovdqu64 zmmword ptr [r11 + 64], zmm1",
+    "vmovdqu64 zmmword ptr [r11 + 128], zmm2",
+    "vmovdqu64 zmmword ptr [r11 + 192], zmm3",
+    ".globl larp_read_in_place_avx512_end",
+    "larp_read_in_place_avx512_end:",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
+    ".globl larp_read_in_place_avx512_fault",
+    "larp_read_in_place_avx512_fault:",
+    "vzeroupper",
+    "mov eax, 1",
+    "ret",
+    ".seh_endproc",
 );
 
 #[cfg(target_arch = "x86_64")]
@@ -212,6 +267,9 @@ unsafe extern "C" {
     /// Copies `len >= 128` bytes from `src` to `dst` using a 128B-unrolled
     /// 32B-aligned-dst AVX2 loop; 0 if done, 1 if a page faulted.
     fn larp_read_in_place_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
+    /// Copies `len >= 256` bytes from `src` to `dst` using a 256B-unrolled
+    /// 64B-aligned-dst AVX-512F loop; 0 if done, 1 if a page faulted.
+    fn larp_read_in_place_avx512(dst: *mut u8, src: *const u8, len: usize) -> u32;
     /// The SSE2/register copy range, and where a fault in it goes on.
     static larp_read_in_place_fast_start: u8;
     static larp_read_in_place_fast_end: u8;
@@ -220,6 +278,10 @@ unsafe extern "C" {
     static larp_read_in_place_avx2_start: u8;
     static larp_read_in_place_avx2_end: u8;
     static larp_read_in_place_avx2_fault: u8;
+    /// The AVX-512F bulk copy range, and where a fault in it goes on.
+    static larp_read_in_place_avx512_start: u8;
+    static larp_read_in_place_avx512_end: u8;
+    static larp_read_in_place_avx512_fault: u8;
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -238,13 +300,36 @@ fn has_avx2() -> bool {
     }
 }
 
-/// Dispatches `len >= 128` copies to the 128B-unrolled 32B-aligned-dst AVX2
-/// loop when supported (ideal for Write-Combined D3D12 upload buffers), and
-/// falls back to the 64B-unrolled SSE2/register routine otherwise.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn has_avx512f() -> bool {
+    use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static AVX512F: AtomicU8 = AtomicU8::new(0);
+    match AVX512F.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            let detected = std::arch::is_x86_feature_detected!("avx512f");
+            AVX512F.store(if detected { 2 } else { 1 }, Relaxed);
+            detected
+        }
+    }
+}
+
+/// Dispatches `len >= 256` copies to the 256B-unrolled 64B-aligned-dst AVX-512F
+/// loop when supported (exact cache-line stores to Write-Combined D3D12 upload
+/// buffers), `len >= 128` copies to the 128B-unrolled 32B-aligned-dst AVX2 loop
+/// when supported, and falls back to the 64B-unrolled SSE2/register routine
+/// otherwise.
 #[cfg(target_arch = "x86_64")]
 #[inline]
 unsafe fn copy_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32 {
-    if len >= 128 && has_avx2() {
+    if len >= 256 && has_avx512f() {
+        // SAFETY: caller guarantees `dst` is valid writable memory of `len`
+        // bytes, `len >= 256`, AVX-512F (with OS ZMM state) is available, and
+        // the VEH is installed.
+        unsafe { larp_read_in_place_avx512(dst, src, len) }
+    } else if len >= 128 && has_avx2() {
         // SAFETY: caller guarantees `dst` is valid writable memory of `len`
         // bytes, `len >= 128`, AVX2 is available, and the VEH is installed.
         unsafe { larp_read_in_place_avx2(dst, src, len) }
@@ -295,6 +380,12 @@ fn install_slow() {
             let avx2_end = std::ptr::addr_of!(larp_read_in_place_avx2_end) as usize;
             if rip >= avx2_start && rip < avx2_end {
                 context.Rip = std::ptr::addr_of!(larp_read_in_place_avx2_fault) as u64;
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            let avx512_start = std::ptr::addr_of!(larp_read_in_place_avx512_start) as usize;
+            let avx512_end = std::ptr::addr_of!(larp_read_in_place_avx512_end) as usize;
+            if rip >= avx512_start && rip < avx512_end {
+                context.Rip = std::ptr::addr_of!(larp_read_in_place_avx512_fault) as u64;
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
             EXCEPTION_CONTINUE_SEARCH
@@ -573,7 +664,7 @@ pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
 
 #[cfg(all(test, target_arch = "x86_64"))]
 mod tests {
-    use super::{copy_known, install, larp_read_in_place};
+    use super::{copy_known, has_avx512f, install, larp_read_in_place, larp_read_in_place_avx512};
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
     };
@@ -686,11 +777,65 @@ mod tests {
             assert!(!copy_known(bad, dst.as_mut_ptr(), len), "expected fault on NOACCESS len={len}");
         }
         // Straddling readable -> NOACCESS must also cleanly return false.
-        for len in [2usize, 4, 8, 16, 32, 64, 128, 2048, 2049] {
+        for len in [2usize, 4, 8, 16, 32, 64, 128, 256, 320, 512, 2048, 2049] {
             let straddle = unsafe { bad.sub(len / 2) };
             assert!(!copy_known(straddle, dst.as_mut_ptr(), len), "expected fault straddling len={len}");
         }
 
+        unsafe {
+            VirtualFree(base.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn avx512_bulk_path_matches_all_alignments_and_recovers_from_faults() {
+        if !has_avx512f() {
+            return;
+        }
+        install();
+        const PAGE: usize = 4096;
+        let base = unsafe { VirtualAlloc(std::ptr::null(), PAGE * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as *mut u8;
+        assert!(!base.is_null());
+        let mut old = 0u32;
+        unsafe {
+            assert_ne!(VirtualProtect(base.cast(), PAGE, PAGE_NOACCESS, &mut old), 0);
+            assert_ne!(VirtualProtect(base.add(PAGE * 2).cast(), PAGE, PAGE_NOACCESS, &mut old), 0);
+        }
+        let mid = unsafe { base.add(PAGE) };
+        let mid_slice = unsafe { std::slice::from_raw_parts_mut(mid, PAGE) };
+        for (i, b) in mid_slice.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(43).wrapping_add(19) ^ (i >> 3)) as u8;
+        }
+        let mut dst = vec![0xCCu8; PAGE * 2 + 128];
+
+        for len in [256usize, 257, 319, 320, 321, 511, 512, 513, 575, 576, 577, 1024, 2049, PAGE] {
+            for dst_align in [0usize, 1, 7, 31, 32, 63] {
+                dst.fill(0xCC);
+                let ok = unsafe { larp_read_in_place_avx512(dst.as_mut_ptr().add(dst_align), mid, len) == 0 };
+                assert!(ok, "avx512 copy failed len={len} dst_align={dst_align}");
+                assert_eq!(&dst[..dst_align], &vec![0xCC; dst_align][..], "underflow len={len} dst_align={dst_align}");
+                assert_eq!(
+                    &dst[dst_align..dst_align + len],
+                    &mid_slice[..len],
+                    "mismatch len={len} dst_align={dst_align}"
+                );
+                assert_eq!(dst[dst_align + len], 0xCC, "overflow len={len} dst_align={dst_align}");
+            }
+        }
+        let bad = unsafe { base.add(PAGE * 2) };
+        for len in [256usize, 320, 512, 2048, PAGE] {
+            assert_ne!(
+                unsafe { larp_read_in_place_avx512(dst.as_mut_ptr(), bad, len) },
+                0,
+                "expected fault on NOACCESS len={len}"
+            );
+            let straddle = unsafe { bad.sub(len / 2) };
+            assert_ne!(
+                unsafe { larp_read_in_place_avx512(dst.as_mut_ptr(), straddle, len) },
+                0,
+                "expected fault straddling len={len}"
+            );
+        }
         unsafe {
             VirtualFree(base.cast(), 0, MEM_RELEASE);
         }

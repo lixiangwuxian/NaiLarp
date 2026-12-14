@@ -1264,6 +1264,18 @@ impl TableDedupCache {
         h ^ (h >> 33)
     }
 
+    /// Computes `(hash, has_packed_shift)` in a single pass over `words`.
+    #[inline]
+    fn hash_and_shift(words: &[u32]) -> (u64, bool) {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (words.len() as u64);
+        let mut shifted = false;
+        for &w in words {
+            h = (h ^ u64::from(w)).wrapping_mul(0x0000_0100_0000_01b3);
+            shifted |= (w & larp_shader::emit::BYTES_IN_HEAP) == 0 && (w & PACKED_SHIFT_MASK) != 0;
+        }
+        (h ^ (h >> 33), shifted)
+    }
+
     #[inline]
     fn bump_epoch(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
@@ -1295,7 +1307,7 @@ impl TableDedupCache {
     }
 
     #[inline]
-    fn lookup(&self, list_id: u64, part: u64, heap_key: usize, words: &[u32]) -> Option<(usize, u64)> {
+    fn lookup_hashed(&self, list_id: u64, part: u64, heap_key: usize, words: &[u32], hash: u64) -> Option<(usize, u64)> {
         if words.is_empty() || words.len() > TABLE_DEDUP_MAX_WORDS || self.chunk == 0 {
             return None;
         }
@@ -1303,7 +1315,6 @@ impl TableDedupCache {
             return None;
         }
         let entries = self.entries.as_deref()?;
-        let hash = Self::hash_words(words);
         let slot = &entries[(hash as usize) & (TABLE_DEDUP_SLOTS - 1)];
         if slot.epoch == self.epoch
             && slot.hash == hash
@@ -1316,13 +1327,21 @@ impl TableDedupCache {
         }
     }
 
+    #[cfg(test)]
     #[inline]
-    fn insert(&mut self, list_id: u64, part: u64, heap_key: usize, chunk: usize, offset: u64, words: &[u32]) {
+    fn lookup(&self, list_id: u64, part: u64, heap_key: usize, words: &[u32]) -> Option<(usize, u64)> {
+        if words.is_empty() || words.len() > TABLE_DEDUP_MAX_WORDS || self.chunk == 0 {
+            return None;
+        }
+        self.lookup_hashed(list_id, part, heap_key, words, Self::hash_words(words))
+    }
+
+    #[inline]
+    fn insert_hashed(&mut self, list_id: u64, part: u64, heap_key: usize, chunk: usize, offset: u64, words: &[u32], hash: u64) {
         self.sync_chunk(list_id, part, heap_key, chunk);
         if words.is_empty() || words.len() > TABLE_DEDUP_MAX_WORDS || chunk == 0 {
             return;
         }
-        let hash = Self::hash_words(words);
         let entries = self.entries.get_or_insert_with(|| Box::new([TableDedupEntry::EMPTY; TABLE_DEDUP_SLOTS]));
         let slot = &mut entries[(hash as usize) & (TABLE_DEDUP_SLOTS - 1)];
         slot.epoch = self.epoch;
@@ -1330,6 +1349,17 @@ impl TableDedupCache {
         slot.hash = hash;
         slot.offset = offset;
         slot.words[..words.len()].copy_from_slice(words);
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn insert(&mut self, list_id: u64, part: u64, heap_key: usize, chunk: usize, offset: u64, words: &[u32]) {
+        if words.is_empty() || words.len() > TABLE_DEDUP_MAX_WORDS || chunk == 0 {
+            self.sync_chunk(list_id, part, heap_key, chunk);
+            return;
+        }
+        let hash = Self::hash_words(words);
+        self.insert_hashed(list_id, part, heap_key, chunk, offset, words, hash);
     }
 }
 
@@ -4991,9 +5021,21 @@ impl State {
                 None
             };
             if let Some((param, dwords)) = stage.user_data {
-                let mut values = std::mem::take(&mut self.scratch.values);
-                values.clear();
-                values.resize(dwords as usize, 0);
+                let count = dwords as usize;
+                let mut stack_buf = [0u32; 64];
+                let mut heap_buf = if count > stack_buf.len() {
+                    let mut v = std::mem::take(&mut self.scratch.values);
+                    v.clear();
+                    v.resize(count, 0);
+                    v
+                } else {
+                    Vec::new()
+                };
+                let values: &mut [u32] = if count <= stack_buf.len() {
+                    &mut stack_buf[..count]
+                } else {
+                    &mut heap_buf[..count]
+                };
                 #[cfg(not(feature = "diagnostics"))]
                 let stage_slot = if fast_ok {
                     let idx = usize::from(self.bind_fast[c].stage_len);
@@ -5044,16 +5086,18 @@ impl State {
                     };
                 }
                 // SAFETY: an open list; `values` covers the parameter.
-                unsafe { self.sent.constants(list, compute, param, &values) };
+                unsafe { self.sent.constants(list, compute, param, values) };
                 #[cfg(not(feature = "diagnostics"))]
                 if fast_ok
                     && let Some(idx) = stage_slot
                 {
                     let dst = &mut self.bind_fast[c].stages[idx].values;
                     dst.clear();
-                    dst.extend_from_slice(&values);
+                    dst.extend_from_slice(values);
                 }
-                self.scratch.values = values;
+                if !heap_buf.is_empty() {
+                    self.scratch.values = heap_buf;
+                }
             }
             self.scratch.made = made;
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
@@ -5687,12 +5731,7 @@ impl State {
         // last-refreshed frame stamp (`Shadow::whole_due`) so an unwatched
         // copy is refreshed at most once per strictly newer frame without
         // keeping a map of past copy IDs.
-        for (shadow, from, to) in spans.iter() {
-            if shadow.unwatched() && !shadow.whole_due(frame) {
-                continue;
-            }
-            shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
-        }
+        list.refresh_heap_spans(&spans, frame);
         pass.finish();
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
@@ -6949,9 +6988,10 @@ impl State {
         // loaded: a count that moves after this is found moved at the next
         // bind. `stage_seq` guards `table_cache` against backing-map changes
         // that do not increment `stage::moved()` (e.g. retired frame sets).
-        let (now, stage_seq) = {
+        let (now, stage_seq, stage_now) = {
             let stage_seq = crate::descriptor::stage::seq();
             let moved = crate::descriptor::stage::moved();
+            let stage_now = crate::descriptor::stage::now();
             self.seen.refreshes_now(list);
             self.seen.textures_now(list);
             self.seen.objects_now();
@@ -6963,6 +7003,7 @@ impl State {
                     objects: self.seen.objects_emptied,
                 },
                 stage_seq,
+                stage_now,
             )
         };
         if !t.host.half_views.is_empty() {
@@ -7092,6 +7133,7 @@ impl State {
                     (table, first, described),
                     now,
                     stage_seq,
+                    stage_now,
                     reads,
                     &mut built,
                 );
@@ -7325,6 +7367,7 @@ impl State {
         (table, first, described): (u64, u32, Described),
         now: Counts,
         stage_seq: u64,
+        stage_now: u64,
         reads: Reads<'_>,
         built: &mut Built,
     ) -> Option<()> {
@@ -7421,6 +7464,9 @@ impl State {
             if from_before {
                 built.found.resize(built.words.len().div_ceil(64), 0);
             }
+            built.owing.clear();
+            built.owing.resize(built.words.len().div_ceil(64), 0);
+            built.owed = 0;
             for i in 0..built.entries.len() {
                 let e = built.entries[i];
                 let k = e & tablefill::INDEX;
@@ -7461,17 +7507,23 @@ impl State {
                             host,
                             heap_key,
                             staged_here,
+                            stage_now,
                             handle(k),
                             words,
                             old,
                             built.words[k as usize],
                             was_bytes,
                         );
-                        built.entries[i] = match Lasts::of(old) {
+                        let next_entry = match Lasts::of(old) {
                             Lasts::Counts if emptied => old | OWED,
                             Lasts::Opening if opened => old | OWED,
                             _ => old,
                         };
+                        built.entries[i] = next_entry;
+                        if next_entry & OWED != 0 {
+                            built.owing[k as usize / 64] |= 1 << (k % 64);
+                            built.owed += 1;
+                        }
                         if was_bytes {
                             built.bytes.push(slot);
                         }
@@ -7504,6 +7556,7 @@ impl State {
                             host,
                             heap_key,
                             staged_here,
+                            stage_now,
                             parsed,
                             entry_kind(e),
                             reads.has(k),
@@ -7516,6 +7569,7 @@ impl State {
                         host,
                         heap_key,
                         staged_here,
+                        stage_now,
                         parsed,
                         entry_kind(e),
                         reads.has(k),
@@ -7528,11 +7582,15 @@ impl State {
                 built.at[k as usize] = i as u16 + 1;
                 built.records[i] = record;
                 built.entries[i] = walked(e, &entry);
+                if entry.owed {
+                    built.owing[k as usize / 64] |= 1 << (k % 64);
+                    built.owed += 1;
+                }
             }
-            built.owe();
             if changed {
-                built.has_packed_shift = has_packed_shift(&built.words);
-                (built.chunk, built.offset) = self.put(list, heap_key, host, &built.words)?;
+                let (chunk, offset, shifted) = self.put_with_shift(list, heap_key, host, &built.words)?;
+                built.has_packed_shift = shifted;
+                (built.chunk, built.offset) = (chunk, offset);
             }
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
@@ -7557,10 +7615,17 @@ impl State {
             // the draws recorded before read the list where it lies.
             tablefill::add(N::Retaken, 1);
             let mut changed = false;
+            built.owing.clear();
+            built.owing.resize(built.words.len().div_ceil(64), 0);
+            built.owed = 0;
             for (i, e) in built.entries.iter_mut().enumerate() {
                 let k = *e & tablefill::INDEX;
                 // (Bytes named by their place lie there for the run.)
                 if built.bytes.contains(&(k as TableSlot)) {
+                    if *e & OWED != 0 {
+                        built.owing[k as usize / 64] |= 1 << (k % 64);
+                        built.owed += 1;
+                    }
                     continue;
                 }
                 let word = &mut built.words[k as usize];
@@ -7573,8 +7638,18 @@ impl State {
                     .map_or(crate::descriptor::stage::ParsedRecord::None, |raw| {
                         crate::descriptor::stage::parse_record(raw_words(raw))
                     });
-                let entry =
-                    self.list_entry(list, title(k), host, heap_key, staged_here, parsed, entry_kind(*e), reads.has(k), kept);
+                let entry = self.list_entry(
+                    list,
+                    title(k),
+                    host,
+                    heap_key,
+                    staged_here,
+                    stage_now,
+                    parsed,
+                    entry_kind(*e),
+                    reads.has(k),
+                    kept,
+                );
                 let Some(entry) = entry else {
                     built.made = false;
                     return None;
@@ -7582,15 +7657,18 @@ impl State {
                 changed |= entry.word != *word;
                 *word = entry.word;
                 *e = walked(*e, &entry);
+                if entry.owed {
+                    built.owing[k as usize / 64] |= 1 << (k % 64);
+                    built.owed += 1;
+                }
             }
-            built.owe();
             if changed {
-                built.has_packed_shift = has_packed_shift(&built.words);
-                let Some(place) = self.put(list, heap_key, host, &built.words) else {
+                let Some((chunk, offset, shifted)) = self.put_with_shift(list, heap_key, host, &built.words) else {
                     built.made = false;
                     return None;
                 };
-                (built.chunk, built.offset) = place;
+                built.has_packed_shift = shifted;
+                (built.chunk, built.offset) = (chunk, offset);
             }
             built.counts = now;
             return Some(());
@@ -7606,14 +7684,21 @@ impl State {
             if opened {
                 tablefill::add(N::Opened, 1);
             }
+            built.owing.clear();
+            built.owing.resize(built.words.len().div_ceil(64), 0);
+            built.owed = 0;
             for e in &mut built.entries {
                 match Lasts::of(*e) {
                     Lasts::Counts if emptied => *e |= OWED,
                     Lasts::Opening if opened => *e |= OWED,
                     _ => {}
                 }
+                if *e & OWED != 0 {
+                    let k = (*e & crate::tablefill::INDEX) as usize;
+                    built.owing[k / 64] |= 1 << (k % 64);
+                    built.owed += 1;
+                }
             }
-            built.owe();
             built.counts = now;
         }
         // Nothing owed by any entry: nothing to read.
@@ -7676,6 +7761,7 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         heap_key: usize,
         staged_here: bool,
+        stage_now: u64,
         handle: u64,
         words: Option<[u32; 8]>,
         old: u32,
@@ -7690,7 +7776,7 @@ impl State {
                 _ => None,
             }
         } else {
-            self.list_entry(list, title, host, heap_key, staged_here, parsed, entry_kind(old), false, None)
+            self.list_entry(list, title, host, heap_key, staged_here, stage_now, parsed, entry_kind(old), false, None)
                 .filter(|e| e.own == Own::of(old))
                 .map(|e| e.word)
         };
@@ -7905,15 +7991,56 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         words: &[u32],
     ) -> Option<(usize, u64)> {
+        let hash = if !words.is_empty() && words.len() <= TABLE_DEDUP_MAX_WORDS {
+            TableDedupCache::hash_words(words)
+        } else {
+            0
+        };
+        self.put_hashed(list, heap_key, host, words, hash)
+    }
+
+    /// Like [`State::put`], computing both the dedup hash and
+    /// `has_packed_shift(words)` in a single pass over `words`.
+    fn put_with_shift(
+        &mut self,
+        list: &HostList,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        words: &[u32],
+    ) -> Option<(usize, u64, bool)> {
+        let (hash, shifted) = if !words.is_empty() && words.len() <= TABLE_DEDUP_MAX_WORDS {
+            TableDedupCache::hash_and_shift(words)
+        } else {
+            (0, has_packed_shift(words))
+        };
+        let (chunk, offset) = self.put_hashed(list, heap_key, host, words, hash)?;
+        Some((chunk, offset, shifted))
+    }
+
+    fn put_hashed(
+        &mut self,
+        list: &HostList,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        words: &[u32],
+        hash: u64,
+    ) -> Option<(usize, u64)> {
         let list_id = list.id();
-        if let Some(hit) = self.table_dedup.lookup(list_id, self.part, heap_key, words) {
+        let dedup_ok = !words.is_empty() && words.len() <= TABLE_DEDUP_MAX_WORDS;
+        if dedup_ok
+            && let Some(hit) = self.table_dedup.lookup_hashed(list_id, self.part, heap_key, words, hash)
+        {
             return Some(hit);
         }
         let (chunk, offset, to) = self.place(list, heap_key, host, words.len())?;
         // SAFETY: room for these words of the list's scratch memory, which
         // nothing else writes.
         unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
-        self.table_dedup.insert(list_id, self.part, heap_key, chunk, offset, words);
+        if dedup_ok {
+            self.table_dedup.insert_hashed(list_id, self.part, heap_key, chunk, offset, words, hash);
+        } else {
+            self.table_dedup.sync_chunk(list_id, self.part, heap_key, chunk);
+        }
         Some((chunk, offset))
     }
 
@@ -7952,6 +8079,7 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         heap_key: usize,
         staged_here: bool,
+        stage_now: u64,
         parsed: crate::descriptor::stage::ParsedRecord,
         kind: ResourceType,
         read: bool,
@@ -8010,7 +8138,7 @@ impl State {
                 // Single lookup: checks `seen.named` / `seen.ready` first and
                 // falls through to `take` reusing the table/carried probe.
                 let seen = &mut self.seen;
-                let got = match stage::quick_or_take(&r, &self.live, |q, n| {
+                let got = match stage::quick_or_take_at(stage_now, &r, &self.live, |q, n| {
                     if !seen.named.test(n) {
                         return None;
                     }
@@ -9350,6 +9478,7 @@ fn walked(entry: u32, found: &Entry) -> u32 {
 
 impl Built {
     /// Sets `owed` and `owing` by the entries that are [`OWED`].
+    #[cfg(test)]
     fn owe(&mut self) {
         self.owing.clear();
         self.owing.resize(self.words.len().div_ceil(64), 0);
@@ -11039,5 +11168,49 @@ mod recording_state_tests {
         cache.clear();
         assert_eq!(cache.epoch, 1);
         assert_eq!(cache.lookup(1, 0, 100, &a), None);
+    }
+
+    #[test]
+    fn table_dedup_hash_and_shift_matches_separate_passes_and_single_pass_insert() {
+        use super::{Built, OWED, TableDedupCache, has_packed_shift, pack_shift_into_word};
+
+        let heap_word = larp_shader::emit::BYTES_IN_HEAP | 0x3234_5678;
+        let plain = [0u32, 123, 999_999, heap_word];
+        let shifted = [123u32, pack_shift_into_word(456, 8), heap_word];
+
+        for words in [&plain[..], &shifted[..]] {
+            let (hash, shift) = TableDedupCache::hash_and_shift(words);
+            assert_eq!(hash, TableDedupCache::hash_words(words));
+            assert_eq!(shift, has_packed_shift(words));
+        }
+
+        let mut cache = TableDedupCache::default();
+        let (h_shifted, is_shifted) = TableDedupCache::hash_and_shift(&shifted);
+        assert!(is_shifted);
+        assert_eq!(cache.lookup_hashed(1, 0, 42, &shifted, h_shifted), None);
+        cache.insert_hashed(1, 0, 42, 0xABCD, 96, &shifted, h_shifted);
+        assert_eq!(cache.lookup_hashed(1, 0, 42, &shifted, h_shifted), Some((0xABCD, 96)));
+
+        // Verify inline `owing`/`owed` bitset accumulation matches `Built::owe()`.
+        let mut built = Built::default();
+        built.words = vec![0; 130];
+        built.entries = vec![3, 64 | OWED, 129 | OWED, 5, 0 | OWED];
+        let mut inline_owing = vec![0u64; built.words.len().div_ceil(64)];
+        let mut inline_owed = 0u32;
+        for &e in &built.entries {
+            if e & OWED != 0 {
+                let k = (e & crate::tablefill::INDEX) as usize;
+                inline_owing[k / 64] |= 1 << (k % 64);
+                inline_owed += 1;
+            }
+        }
+        built.owe();
+        assert_eq!(built.owed, inline_owed);
+        assert_eq!(built.owing, inline_owing);
+        assert!(built.owes(0));
+        assert!(built.owes(64));
+        assert!(built.owes(129));
+        assert!(!built.owes(3));
+        assert!(!built.owes(5));
     }
 }

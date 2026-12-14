@@ -40,8 +40,10 @@
 //!
 //!   A mask a title image gives a thread with `SetThreadAffinityMask` (the
 //!   video library's, for its own threads: one console processor) is not
-//!   passed on either ([`SetThreadAffinityMask`]): it would take the thread
-//!   off those cores, or put it on one processor of them.
+//!   passed on either ([`SetThreadAffinityMask`]): on single-CCD hosts it is
+//!   ignored so the thread stays on the better cores, while on dual-CCD hosts
+//!   those video decode threads are rebound onto `secondary_worker_mask()` so
+//!   they do not contend with the primary CCD.
 //!
 //!   A thread the card driver starts from the host's own side under Proton
 //!   is not a Windows thread: it takes its creator's mask (Linux), which is
@@ -146,99 +148,155 @@ enum Side {
 }
 
 /// Threads bound so far: the title's (primary), the layer's frame threads
-/// (primary), binds the host refused, and title job workers offloaded to the
-/// secondary CCD worker partition.
+/// (primary), binds the host refused, and title threads offloaded to the
+/// secondary CCD worker partition (e.g. Bink video decode threads).
 static BOUND_THREADS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Win32 pseudo-handle returned by `GetCurrentThread()`.
 const CURRENT_THREAD_PSEUDO: isize = -2;
-/// `THREAD_PRIORITY_BELOW_NORMAL` (-1 = base priority 12 in `HIGH_PRIORITY_CLASS`):
-/// strictly below Main Render & Subrender Workers (Pri 14), `larp-emit` &
-/// `larp-present` (Pri 14), `larp-land`/`larp-relay` (Pri 13), and Windows
-/// `dwm.exe` / `nvwgf2umx.dll` threads (Pri 13+).
-const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
-/// `THREAD_PRIORITY_HIGHEST` (+2 = base priority 15 in `HIGH_PRIORITY_CLASS`).
+/// `THREAD_PRIORITY_NORMAL` (0): strictly below Main Render & Subrender
+/// Workers (`+1`) and `larp-emit` / `larp-present` (`+1`), while remaining
+/// cleanly above desktop background apps in `AboveNormal` process class.
+const THREAD_PRIORITY_NORMAL: i32 = 0;
+/// `THREAD_PRIORITY_HIGHEST` (+2).
 const THREAD_PRIORITY_HIGHEST: i32 = 2;
 
-/// Title threads created via [`CreateThread`]: `(tid, offloaded_to_secondary_ccd)`.
+#[derive(Clone, Copy)]
+struct TitleThreadRecord {
+    tid: u32,
+    title_created: bool,
+    smt_ideal_assigned: bool,
+    affinity_offloaded: bool,
+}
+
+/// Per-TID scheduling flags for title threads created via [`CreateThread`] (or
+/// offloaded via [`SetThreadAffinityMask`]).
 /// `title-main` is spawned by `larp_loader::spawn_main` (calls [`title_thread`],
-/// not `CreateThread`), so it is absent from this table and retains its full
-/// priority and primary-CCD affinity.
-static TITLE_CREATED_TIDS: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
+/// not `CreateThread`), so `title_created` is `false` for it and it retains its
+/// full priority and primary-CCD ideal processor.
+static TITLE_CREATED_TIDS: Mutex<Vec<TitleThreadRecord>> = Mutex::new(Vec::new());
 
 fn record_title_created_tid(tid: u32) {
     if tid == 0 {
         return;
     }
     let mut tids = TITLE_CREATED_TIDS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(entry) = tids.iter_mut().find(|(t, _)| *t == tid) {
-        entry.1 = false;
+    let fresh = TitleThreadRecord {
+        tid,
+        title_created: true,
+        smt_ideal_assigned: false,
+        affinity_offloaded: false,
+    };
+    if let Some(entry) = tids.iter_mut().find(|e| e.tid == tid) {
+        *entry = fresh;
     } else {
-        tids.push((tid, false));
+        tids.push(fresh);
     }
 }
 
-/// Looks up whether `tid` was created by title `CreateThread` and whether it
-/// has already been offloaded to the secondary CCD worker partition.
+/// Looks up whether `tid` was created by title `CreateThread` and whether its
+/// primary-CCD SMT ideal processor has already been assigned.
 fn lookup_title_created(tid: u32) -> Option<bool> {
     if tid == 0 {
         return None;
     }
     let tids = TITLE_CREATED_TIDS.lock().unwrap_or_else(|e| e.into_inner());
-    tids.iter().find(|&&(t, _)| t == tid).map(|&(_, offloaded)| offloaded)
+    tids.iter()
+        .find(|e| e.tid == tid && e.title_created)
+        .map(|e| e.smt_ideal_assigned)
 }
 
-/// Marks `tid` as offloaded to the secondary CCD worker partition; returns
-/// `true` on the first transition so ideal-processor slots and counters advance
-/// once per thread.
-fn mark_title_offloaded(tid: u32) -> bool {
+/// Marks `tid` as having received its primary-CCD SMT ideal processor; returns
+/// `true` on the first transition so ideal-processor slots advance once per
+/// thread.
+fn mark_title_smt_assigned(tid: u32) -> bool {
     let mut tids = TITLE_CREATED_TIDS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(entry) = tids.iter_mut().find(|(t, _)| *t == tid)
-        && !entry.1
+    if let Some(entry) = tids.iter_mut().find(|e| e.tid == tid && e.title_created)
+        && !entry.smt_ideal_assigned
     {
-        entry.1 = true;
+        entry.smt_ideal_assigned = true;
         return true;
     }
     false
 }
 
-/// Priority & CCD scheduling decision for a title `SetThreadPriority` call.
+/// Records `tid` as offloaded via `SetThreadAffinityMask`; returns `true` on
+/// the first transition for the current thread instance (reset automatically
+/// when `CreateThread` reuses a recycled Windows TID).
+fn mark_affinity_offloaded(tid: u32) -> bool {
+    if tid == 0 {
+        return false;
+    }
+    let mut tids = TITLE_CREATED_TIDS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entry) = tids.iter_mut().find(|e| e.tid == tid) {
+        if entry.affinity_offloaded {
+            return false;
+        }
+        entry.affinity_offloaded = true;
+        return true;
+    }
+    tids.push(TitleThreadRecord {
+        tid,
+        title_created: false,
+        smt_ideal_assigned: false,
+        affinity_offloaded: true,
+    });
+    true
+}
+
+/// Priority & primary-CCD ideal-CPU scheduling decision for a title
+/// `SetThreadPriority` call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TitleThreadPolicy {
     /// Effective Win32 thread priority passed to host `SetThreadPriority`.
     priority: i32,
-    /// Whether to rebind this thread onto the secondary CCD worker partition
-    /// (`secondary_worker_mask`, disjoint from the 2 reserved GPU runtime cores).
-    offload_secondary_ccd: bool,
+    /// Whether to assign an odd/SMT-sibling ideal CPU on the primary CCD
+    /// (`[15, 13, 11, 9, 7, 5, 3, 1]` on 7950X3D) while keeping the thread
+    /// bound to the primary CCD.
+    assign_primary_smt_ideal: bool,
 }
 
 /// Classifies a title `SetThreadPriority(thread, asked_priority)` call.
 ///
-/// Starvation-proof dual-CCD priority hierarchy:
-/// - `title-main` (not created via `CreateThread`): keeps requested priority on CCD0.
-/// - Main Render (+1 = Pri 14), Subrender Workers (boosted to +1 = Pri 14 by
-///   `subrender.rs`), and low-prio title threads (`< +2`): stay on CCD0 unchanged.
-/// - Title-created RAGE Update/Sim & DrawPacket job workers asking `>= +2`:
-///   capped to `THREAD_PRIORITY_BELOW_NORMAL` (-1 = Pri 12) and, on dual-CCD
-///   hosts with a disjoint worker partition (`secondary_worker_mask`, CPUs
-///   `20..31` on 7950X3D), offloaded onto those 6 physical worker cores,
-///   leaving CCD1 cores `16..19` reserved for `larp-emit`/`larp-present`/
-///   `larp-land`/`dwm.exe`/`nvwgf2umx.dll`.
+/// Hybrid dual-CCD scheduling hierarchy:
+/// - `title-main` (not created via `CreateThread`): keeps requested priority
+///   (`TIME_CRITICAL`) and ideal CPU `0` on CCD0.
+/// - Main Render (`+1`), Subrender Workers (boosted to `+1` on CCD0 even
+///   physical cores `[0, 2, 4, 6, 8, 10, 12, 14]` by `subrender.rs`), and
+///   low-prio title threads (`< +2`): stay on CCD0 unchanged.
+/// - Title-created RAGE Sim/job workers asking `>= +2`: stay together on
+///   **CCD0** (keeping the 8 Sim workers inside one 3D V-Cache L3 domain —
+///   splitting Sim across CCD0+CCD1 regressed Sim+DP by +3.5 ms from cross-CCD
+///   queue/entity cache-line bouncing), capped to `THREAD_PRIORITY_NORMAL` (`0`)
+///   so they never preempt Main Render/Subrender (`+1`), and on dual-CCD hosts
+///   receive odd SMT-sibling ideal CPUs (`[15, 13, 11, 9, 7, 5, 3, 1]`).
+///   (Pool 3 Audio rebinds to CCD1 at `+1` on its first `apu.rs` `PROCESS`
+///   call; all 5 `DrawPacket` workers self-offload to CCD1 in `heap_events.rs`.)
 fn classify_title_priority(
     is_title_created: bool,
     asked_priority: i32,
-    has_secondary_worker_domain: bool,
+    is_dual_ccd: bool,
 ) -> TitleThreadPolicy {
     if !is_title_created || asked_priority < THREAD_PRIORITY_HIGHEST {
         return TitleThreadPolicy {
             priority: asked_priority,
-            offload_secondary_ccd: false,
+            assign_primary_smt_ideal: false,
         };
     }
     TitleThreadPolicy {
-        priority: THREAD_PRIORITY_BELOW_NORMAL,
-        offload_secondary_ccd: has_secondary_worker_domain,
+        priority: THREAD_PRIORITY_NORMAL,
+        assign_primary_smt_ideal: is_dual_ccd,
     }
+}
+
+/// Decides whether `SetThreadAffinityMask` should offload the target thread
+/// (Bink video decode threads) onto `secondary_worker_mask()` on dual-CCD hosts.
+fn should_offload_affinity_mask(
+    is_dual_ccd: bool,
+    has_secondary_worker_domain: bool,
+    is_current_render_or_main: bool,
+) -> bool {
+    is_dual_ccd && has_secondary_worker_domain && !is_current_render_or_main
 }
 
 /// Resolves the Win32 thread ID for a handle (including `GetCurrentThread()`).
@@ -252,9 +310,21 @@ fn thread_id_of(thread: *mut c_void) -> u32 {
     host!("kernel32.dll", "GetThreadId": extern "system" fn(*mut c_void) -> u32)(thread)
 }
 
-/// Rebinds a title-created job worker `thread` onto the secondary CCD worker
-/// partition (`secondary_worker_mask`, excluding the first 2 reserved CCD1
-/// physical cores) with a physical-core-first ideal CPU.
+/// Assigns an odd/SMT-sibling ideal processor inside the primary CCD
+/// (`[1, 3, 5, 7, 9, 11, 13, 15]` on 7950X3D, falling back to physical cores
+/// on non-SMT CPUs) so CCD0 RAGE Sim workers stay on CCD0 L3 without taking
+/// Main Render / Subrender ideal slots.
+fn assign_primary_smt_ideal(thread: *mut c_void) -> bool {
+    let Some(ideal) = larp_core::topology::next_primary_smt_ideal_processor() else {
+        return false;
+    };
+    let set_ideal = host!("kernel32.dll", "SetThreadIdealProcessor": extern "system" fn(*mut c_void, u32) -> u32);
+    set_ideal(thread, ideal) != u32::MAX
+}
+
+/// Rebinds an offloaded title thread (e.g. a Bink video decode thread) onto
+/// the secondary CCD worker partition (`secondary_worker_mask`, excluding the
+/// first 2 reserved CCD1 physical cores) with a physical-core-first ideal CPU.
 fn bind_secondary(thread: *mut c_void) -> bool {
     let Some(mask) = larp_core::topology::secondary_worker_mask() else {
         return false;
@@ -299,6 +369,7 @@ fn current_thread() -> *mut c_void {
 /// Binds the calling thread, one that runs title code, where the title's
 /// threads run (the module's text). Called first by such a thread.
 pub fn title_thread() {
+    larp_core::topology::mark_main_thread();
     bind(current_thread(), Side::Title);
 }
 
@@ -335,7 +406,7 @@ fn report() {
     *said = now;
     tracing::debug!(
         "thread placement: bound so far: {} title threads, {} frame threads (primary), \
-         {} background/runtime threads + {} title job workers (secondary CCD); {} binds refused",
+         {} background/runtime/worker threads + {} offloaded title threads (secondary CCD); {} binds refused",
         now[0],
         now[1],
         now[2],
@@ -407,39 +478,62 @@ pub extern "system" fn CreateThread(
     thread
 }
 
-/// Intercepts the title's `SetThreadPriority` so RAGE Update/Sim and
-/// DrawPacket/Culling job workers (`THREAD_PRIORITY_HIGHEST` = `Pr 15`) are
-/// capped to `THREAD_PRIORITY_BELOW_NORMAL` (`-1` = `Pr 12`) — strictly below
-/// Main Render/Subrender (`Pr 14`), `larp-emit`/`larp-present` (`Pr 14`),
-/// `larp-land`/`dwm.exe`/`nvwgf2umx.dll` (`Pr 13`) — and on dual-CCD hosts
-/// offloaded onto `secondary_worker_mask()` (disjoint from CCD1's first 2
-/// reserved GPU/DWM/driver cores).
+/// Intercepts the title's `SetThreadPriority` so title-created RAGE Sim/job
+/// workers (`THREAD_PRIORITY_HIGHEST`) stay together on **CCD0** capped to
+/// `THREAD_PRIORITY_NORMAL` (`0`) — strictly below Main Render/Subrender (`+1`)
+/// and `larp-emit`/`larp-present` (`+1`) — and on dual-CCD hosts receive odd
+/// SMT-sibling ideal CPUs (`[15, 13, 11, 9, 7, 5, 3, 1]` on 7950X3D).
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     let set = host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32);
     let tid = thread_id_of(thread);
     let created = lookup_title_created(tid);
-    let has_worker_domain = larp_core::topology::is_dual_ccd()
-        && larp_core::topology::secondary_worker_mask().is_some();
-    let policy = classify_title_priority(created.is_some(), priority, has_worker_domain);
-    if policy.offload_secondary_ccd && created == Some(false) && mark_title_offloaded(tid) {
-        let _ = bind_secondary(thread);
+    let policy = classify_title_priority(
+        created.is_some(),
+        priority,
+        larp_core::topology::is_dual_ccd(),
+    );
+    if policy.assign_primary_smt_ideal && created == Some(false) && mark_title_smt_assigned(tid) {
+        let _ = assign_primary_smt_ideal(thread);
     }
     set(thread, policy.priority)
 }
 
-/// A title image's mask for a thread: in [`Mode::Fast`] not passed on (the
-/// module's text; the answer is the mask the thread is taken to have, the
-/// better cores); in the other modes the host's call as it is.
+/// A title image's mask for a thread (Bink video decode threads): in
+/// [`Mode::Fast`] on dual-CCD hosts, rebinds the target thread onto
+/// `secondary_worker_mask()` (keeping video decode off CCD0) and returns the
+/// primary mask; on single-CCD hosts, ignores the mask and returns `bound`; in
+/// the other modes forwards to the host as it is.
 pub extern "system" fn SetThreadAffinityMask(thread: *mut c_void, mask: usize) -> usize {
     static SAID: std::sync::Once = std::sync::Once::new();
     match bound_to() {
         Some(bound) => {
-            SAID.call_once(|| {
-                tracing::debug!(
-                    asked = listed(mask as u64),
-                    "thread placement: a title image places a thread with SetThreadAffinityMask; not passed on"
-                )
-            });
+            let is_current_protected = thread as isize == CURRENT_THREAD_PSEUDO
+                && larp_core::topology::is_render_or_main_thread();
+            if should_offload_affinity_mask(
+                larp_core::topology::is_dual_ccd(),
+                larp_core::topology::secondary_worker_mask().is_some(),
+                is_current_protected,
+            ) {
+                let tid = thread_id_of(thread);
+                if mark_affinity_offloaded(tid) {
+                    let offloaded = bind_secondary(thread);
+                    SAID.call_once(|| {
+                        tracing::debug!(
+                            asked = listed(mask as u64),
+                            offloaded,
+                            "thread placement: a title image places a thread with SetThreadAffinityMask; \
+                             offloaded to secondary CCD worker partition"
+                        )
+                    });
+                }
+            } else {
+                SAID.call_once(|| {
+                    tracing::debug!(
+                        asked = listed(mask as u64),
+                        "thread placement: a title image places a thread with SetThreadAffinityMask; not passed on"
+                    )
+                });
+            }
             bound
         }
         None => host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize)(thread, mask),
@@ -688,48 +782,57 @@ mod tests {
     }
 
     #[test]
-    fn classify_title_priority_caps_rage_workers_to_below_normal_and_offloads_to_worker_partition() {
+    fn classify_title_priority_caps_rage_workers_to_normal_on_ccd0_with_smt_ideal_on_dual_ccd() {
         use super::{
-            THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_HIGHEST, TitleThreadPolicy,
+            THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL, TitleThreadPolicy,
             classify_title_priority,
         };
 
-        // 1. `title-main` (not created via `CreateThread`) keeps its priority and stays on CCD0.
+        // 1. `title-main` (not created via `CreateThread`) keeps its priority and ideal CPU 0 on CCD0.
         assert_eq!(
             classify_title_priority(false, THREAD_PRIORITY_HIGHEST, true),
-            TitleThreadPolicy { priority: THREAD_PRIORITY_HIGHEST, offload_secondary_ccd: false }
+            TitleThreadPolicy {
+                priority: THREAD_PRIORITY_HIGHEST,
+                assign_primary_smt_ideal: false,
+            }
         );
         assert_eq!(
             classify_title_priority(false, 15, true),
-            TitleThreadPolicy { priority: 15, offload_secondary_ccd: false }
+            TitleThreadPolicy {
+                priority: 15,
+                assign_primary_smt_ideal: false,
+            }
         );
 
-        // 2. Main Render (+1), Subrender Workers (0), and low-prio title threads (-1/-2) stay on CCD0 unchanged.
+        // 2. Main Render (+1), Subrender Workers (0), and low-prio title threads (-1/-2) stay unchanged.
         for asked in [-2, -1, 0, 1] {
             assert_eq!(
                 classify_title_priority(true, asked, true),
-                TitleThreadPolicy { priority: asked, offload_secondary_ccd: false },
+                TitleThreadPolicy {
+                    priority: asked,
+                    assign_primary_smt_ideal: false,
+                },
                 "asked={asked}"
             );
         }
 
         // 3. Title-created RAGE job workers (>= +2):
-        //    - Capped strictly to BELOW_NORMAL (-1 = Pri 12).
-        //    - Offloaded onto CCD1's worker partition ONLY when a disjoint worker partition exists.
+        //    - Capped to NORMAL (0) on CCD0 (never demoted below NORMAL, strictly below Render +1).
+        //    - Assigned odd SMT-sibling ideal CPUs ONLY on dual-CCD hosts.
         for asked in [THREAD_PRIORITY_HIGHEST, 15] {
             assert_eq!(
                 classify_title_priority(true, asked, true),
                 TitleThreadPolicy {
-                    priority: THREAD_PRIORITY_BELOW_NORMAL,
-                    offload_secondary_ccd: true,
+                    priority: THREAD_PRIORITY_NORMAL,
+                    assign_primary_smt_ideal: true,
                 },
                 "dual-ccd asked={asked}"
             );
             assert_eq!(
                 classify_title_priority(true, asked, false),
                 TitleThreadPolicy {
-                    priority: THREAD_PRIORITY_BELOW_NORMAL,
-                    offload_secondary_ccd: false,
+                    priority: THREAD_PRIORITY_NORMAL,
+                    assign_primary_smt_ideal: false,
                 },
                 "single-ccd asked={asked}"
             );
@@ -737,15 +840,51 @@ mod tests {
     }
 
     #[test]
-    fn title_created_tid_tracking_records_and_offloads_once_per_thread() {
-        use super::{lookup_title_created, mark_title_offloaded, record_title_created_tid};
+    fn title_created_tid_tracking_records_and_assigns_smt_once_per_thread() {
+        use super::{lookup_title_created, mark_title_smt_assigned, record_title_created_tid};
 
         let tid = 0x7FFF_1234u32;
         assert_eq!(lookup_title_created(tid), None);
         record_title_created_tid(tid);
         assert_eq!(lookup_title_created(tid), Some(false));
-        assert!(mark_title_offloaded(tid), "first offload marks transition");
+        assert!(mark_title_smt_assigned(tid), "first assignment marks transition");
         assert_eq!(lookup_title_created(tid), Some(true));
-        assert!(!mark_title_offloaded(tid), "second offload must be a no-op");
+        assert!(!mark_title_smt_assigned(tid), "second assignment must be a no-op");
+    }
+
+    #[test]
+    fn set_thread_affinity_mask_offload_policy_gates_on_dual_ccd_and_protects_render_threads() {
+        use super::{
+            lookup_title_created, mark_affinity_offloaded, record_title_created_tid,
+            should_offload_affinity_mask,
+        };
+
+        assert!(should_offload_affinity_mask(true, true, false));
+        assert!(!should_offload_affinity_mask(false, true, false));
+        assert!(!should_offload_affinity_mask(true, false, false));
+        assert!(!should_offload_affinity_mask(true, true, true));
+
+        assert!(!mark_affinity_offloaded(0), "zero tid must never record");
+        let bink_tid = 0x7FFF_5678u32;
+        assert!(mark_affinity_offloaded(bink_tid));
+        assert!(!mark_affinity_offloaded(bink_tid));
+        assert_eq!(
+            lookup_title_created(bink_tid),
+            None,
+            "non-CreateThread affinity offload must not be treated as title-created"
+        );
+
+        // Recycled Windows TID created via `CreateThread` resets both flags so the
+        // replacement Bink worker still migrates onto CCD1.
+        let recycled_tid = 0x7FFF_5679u32;
+        record_title_created_tid(recycled_tid);
+        assert!(mark_affinity_offloaded(recycled_tid));
+        assert!(!mark_affinity_offloaded(recycled_tid));
+        record_title_created_tid(recycled_tid);
+        assert!(
+            mark_affinity_offloaded(recycled_tid),
+            "recycled TID must reset affinity_offloaded in record_title_created_tid"
+        );
+        assert!(!mark_affinity_offloaded(recycled_tid));
     }
 }

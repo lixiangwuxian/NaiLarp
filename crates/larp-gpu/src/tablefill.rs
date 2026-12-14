@@ -26,7 +26,7 @@
 //! (`State::table_lists`), which drops a draw that reads a table nothing
 //! described: there is no derivation from title memory to fall back on.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::sync::atomic::{
     AtomicU64, AtomicUsize,
     Ordering::{self, Relaxed},
@@ -182,28 +182,173 @@ fn parse_layout_into(layout: u64, persistent: bool, out: &mut Vec<u32>) -> u32 {
     count
 }
 
+/// Number of direct-mapped slots in the per-thread transient layout cache (power of two).
+const TRANSIENT_CACHE_SLOTS: usize = 64;
+
+const _: () = assert!(TRANSIENT_CACHE_SLOTS == 64);
+
+#[inline]
+fn transient_cache_slot(layout: u64) -> usize {
+    (((layout >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 58) as usize
+}
+
+/// One cached parsed transient `rage_desc_table_layout`.
+///
+/// Stores the exact 8-byte header (`layout + 8`) and raw entry words (`layout + 24`)
+/// so every lookup validates memory equality before reusing `entries`, guaranteeing
+/// zero stale hits even if dynamic title memory is freed and reused at the same address.
+struct CachedTransientLayout {
+    layout: u64,
+    hdr: [u8; 8],
+    count: u32,
+    raw_words: Vec<u32>,
+    entries: Vec<u32>,
+}
+
+impl CachedTransientLayout {
+    const EMPTY: Self = Self {
+        layout: 0,
+        hdr: [0; 8],
+        count: 0,
+        raw_words: Vec::new(),
+        entries: Vec::new(),
+    };
+}
+
+struct TransientLayoutCache {
+    slots: Box<[CachedTransientLayout; TRANSIENT_CACHE_SLOTS]>,
+}
+
+impl TransientLayoutCache {
+    fn new() -> Self {
+        Self {
+            slots: Box::new([const { CachedTransientLayout::EMPTY }; TRANSIENT_CACHE_SLOTS]),
+        }
+    }
+
+    fn entries(&mut self, layout: u64, out: &mut Vec<u32>) -> u32 {
+        // SAFETY: `layout` is a non-zero `rage_desc_table_layout` named by the
+        // title's fill; bytes `+8..+16` hold the slot count and run counts.
+        let hdr = unsafe { ((layout + 8) as *const [u8; 8]).read_unaligned() };
+        let slot = &mut self.slots[transient_cache_slot(layout)];
+        // Short-circuit checks `slot.hdr == hdr` first, guaranteeing `layout + 24`
+        // holds `slot.raw_words.len()` readable 32-bit words before comparing them.
+        if slot.layout == layout && slot.hdr == hdr && unsafe { raw_words_match(layout, &slot.raw_words) } {
+            out.extend_from_slice(&slot.entries);
+            return slot.count;
+        }
+        slot.raw_words.clear();
+        slot.entries.clear();
+        let count = parse_transient_with_raw(layout, hdr, &mut slot.raw_words, &mut slot.entries);
+        slot.layout = layout;
+        slot.hdr = hdr;
+        slot.count = count;
+        out.extend_from_slice(&slot.entries);
+        count
+    }
+}
+
+/// Whether `expected.len()` 32-bit words at `layout + 24` match `expected` byte-for-byte.
+///
+/// # Safety
+/// `layout + 24` must be readable for `expected.len() * 4` bytes (guaranteed when
+/// `hdr` matches the header from which `expected` was captured).
+#[inline]
+unsafe fn raw_words_match(layout: u64, expected: &[u32]) -> bool {
+    if expected.is_empty() {
+        return true;
+    }
+    let byte_len = expected.len() * 4;
+    // SAFETY: caller guarantees `layout + 24` covers `byte_len` readable bytes,
+    // and `expected` is a valid slice of `expected.len()` `u32`s (`byte_len` bytes).
+    unsafe {
+        std::slice::from_raw_parts((layout + 24) as *const u8, byte_len)
+            == std::slice::from_raw_parts(expected.as_ptr().cast::<u8>(), byte_len)
+    }
+}
+
+/// Parses transient `rage_desc_table_layout` at `layout` using pre-read `hdr`,
+/// recording both the raw words at `layout + 24` (into `raw_words`) and the
+/// valid parsed `(slot | class)` entries (into `out`), returning the slot count.
+fn parse_transient_with_raw(
+    layout: u64,
+    hdr: [u8; 8],
+    raw_words: &mut Vec<u32>,
+    out: &mut Vec<u32>,
+) -> u32 {
+    let count = u32::from(u16::from_ne_bytes([hdr[0], hdr[1]]));
+    let runs = [
+        (SRV << CLASS_SHIFT, u32::from(hdr[3])),
+        (UAV << CLASS_SHIFT, u32::from(hdr[5])),
+        (CBV << CLASS_SHIFT, u32::from(hdr[7])),
+    ];
+    let total = (runs[0].1 + runs[1].1 + runs[2].1) as usize;
+    if total == 0 {
+        return count;
+    }
+    raw_words.reserve(total);
+    out.reserve(total);
+    let raw_base = raw_words.len();
+    let raw_spare = raw_words.spare_capacity_mut();
+    let out_base = out.len();
+    let out_spare = out.spare_capacity_mut();
+    let mut raw_written = 0usize;
+    let mut out_written = 0usize;
+    let mut at = layout + 24;
+    for (class_bits, n) in runs {
+        for _ in 0..n {
+            // SAFETY: as in `parse_layout_into`, the layout's entry words.
+            let word = unsafe { (at as *const u32).read_unaligned() };
+            at += 4;
+            raw_spare[raw_written].write(word);
+            raw_written += 1;
+            let k = (word >> 16) & 0x3FF;
+            if k >= count {
+                warn_entry_past_size(layout, k, count);
+                continue;
+            }
+            out_spare[out_written].write(k | class_bits);
+            out_written += 1;
+        }
+    }
+    // SAFETY: `raw_written == total <= raw_spare.len()` and `out_written <= total <= out_spare.len()`.
+    unsafe {
+        raw_words.set_len(raw_base + raw_written);
+        out.set_len(out_base + out_written);
+    }
+    count
+}
+
+thread_local! {
+    static TRANSIENT_CACHE: RefCell<Option<TransientLayoutCache>> = const { RefCell::new(None) };
+}
+
 /// The size in slots of the table `described` describes, with its entries
 /// put into `out` (each its index in the table, its class at
-/// [`CLASS_SHIFT`]), read from its layout now (or from the immutable
-/// pre-parsed layout of a persistent table). None for no description or
-/// no layout. An entry at or past the table's size is left out (said once).
+/// [`CLASS_SHIFT`]), read from its layout now (using a validated per-thread
+/// cache for transient layouts, or the immutable pre-parsed layout of a
+/// persistent table). None for no description or no layout. An entry at or
+/// past the table's size is left out (said once).
 pub(crate) fn entries(described: Described, out: &mut Vec<u32>) -> Option<u32> {
-    let (layout, persistent) = match described {
-        Described::None => return None,
-        Described::Transient(layout) => (layout, false),
+    match described {
+        Described::None | Described::Transient(0) => None,
+        Described::Transient(layout) => Some(TRANSIENT_CACHE.with(|cache| {
+            let mut guard = cache.borrow_mut();
+            guard.get_or_insert_with(TransientLayoutCache::new).entries(layout, out)
+        })),
         Described::Persistent(i) => {
             let p = persistent()?;
             if let Some(Some(cached)) = p.parsed.get(i as usize) {
                 out.extend_from_slice(&cached.entries);
                 return Some(cached.count);
             }
-            (*p.layouts.get(i as usize)?, true)
+            let layout = *p.layouts.get(i as usize)?;
+            if layout == 0 {
+                return None;
+            }
+            Some(parse_layout_into(layout, true, out))
         }
-    };
-    if layout == 0 {
-        return None;
     }
-    Some(parse_layout_into(layout, persistent, out))
 }
 
 /// The front end's place of the title's array of persistent table objects
@@ -774,5 +919,70 @@ mod tests {
         assert_eq!(p.at(0x3000), Some(0));
         assert_eq!(p.at(0x3001), None);
         assert!(std::mem::align_of::<WriteCount>() >= 64);
+    }
+
+    #[test]
+    fn transient_layout_cache_reuses_valid_entries_and_invalidates_on_in_place_mutation() {
+        let mut cache = TransientLayoutCache::new();
+        let mut buf = make_layout_bytes(5, [9, 2, 7, 1, 2], &[0, 5, 2, 4, 1]);
+        let addr = buf.as_ptr() as u64;
+        let expected = vec![
+            0 | SRV << CLASS_SHIFT,
+            2 | UAV << CLASS_SHIFT,
+            4 | CBV << CLASS_SHIFT,
+            1 | CBV << CLASS_SHIFT,
+        ];
+
+        // First call populates the cache (including OOB slot 5 skipped).
+        let mut out = Vec::new();
+        assert_eq!(cache.entries(addr, &mut out), 5);
+        assert_eq!(out, expected);
+
+        // Second call hits the validated cache and appends identical entries.
+        out.clear();
+        assert_eq!(cache.entries(addr, &mut out), 5);
+        assert_eq!(out, expected);
+
+        // Mutating a middle word in place at the exact same address MUST invalidate.
+        let new_word = 3u32 << 16;
+        buf[24 + 4..24 + 8].copy_from_slice(&new_word.to_ne_bytes());
+        out.clear();
+        assert_eq!(cache.entries(addr, &mut out), 5);
+        assert_eq!(
+            out,
+            vec![
+                0 | SRV << CLASS_SHIFT,
+                3 | SRV << CLASS_SHIFT,
+                2 | UAV << CLASS_SHIFT,
+                4 | CBV << CLASS_SHIFT,
+                1 | CBV << CLASS_SHIFT,
+            ]
+        );
+
+        // Mutating header count at the same address MUST invalidate (even when shrinking runs to 0).
+        buf[8..10].copy_from_slice(&9u16.to_ne_bytes());
+        buf[11] = 0;
+        buf[13] = 0;
+        buf[15] = 0;
+        out.clear();
+        assert_eq!(cache.entries(addr, &mut out), 9);
+        assert!(out.is_empty());
+
+        // Stress > 64 distinct layouts to exercise direct-mapped eviction cleanly.
+        let layouts: Vec<Vec<u8>> = (0..80u16)
+            .map(|i| make_layout_bytes(16, [0, 1, 0, 0, 1], &[i % 16, (i + 3) % 16]))
+            .collect();
+        for (i, layout) in layouts.iter().enumerate() {
+            out.clear();
+            let count = cache.entries(layout.as_ptr() as u64, &mut out);
+            assert_eq!(count, 16);
+            assert_eq!(
+                out,
+                vec![
+                    u32::from((i as u16) % 16) | SRV << CLASS_SHIFT,
+                    u32::from(((i as u16) + 3) % 16) | CBV << CLASS_SHIFT,
+                ]
+            );
+        }
     }
 }

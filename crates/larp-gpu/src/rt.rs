@@ -1117,12 +1117,98 @@ fn live_vram_layout(table_u64s: usize, offsets_u32s: usize) -> (u64, u64, u64) {
     (table_bytes, offsets_at, offsets_at + offsets_bytes)
 }
 
+/// Granularity for pooled [`Live`] VRAM buffers (64 KiB matches D3D12 committed
+/// buffer placement alignment and avoids fragmentation across small BLAS count deltas).
+const LIVE_VRAM_POOL_ALIGN: u64 = 64 << 10;
+/// Maximum number of idle [`Live`] VRAM buffers retained in [`LIVE_VRAM_POOL`].
+const LIVE_VRAM_POOL_MAX: usize = 8;
+
+/// Rounds `total_bytes` up to [`LIVE_VRAM_POOL_ALIGN`] so pooled VRAM buffers
+/// reuse cleanly across small BLAS table size changes.
+#[inline]
+fn live_vram_pool_size(total_bytes: u64) -> u64 {
+    total_bytes.max(1).next_multiple_of(LIVE_VRAM_POOL_ALIGN)
+}
+
+struct PooledLiveVram<T> {
+    capacity: u64,
+    item: T,
+}
+
+struct LiveVramPool<T> {
+    entries: Vec<PooledLiveVram<T>>,
+}
+
+impl<T> LiveVramPool<T> {
+    const fn new() -> Self {
+        Self { entries: Vec::new() }
+    }
+
+    /// Pops the smallest pooled entry whose `capacity` covers `needed` without
+    /// exceeding `max(2 * needed, 256 KiB)` so tiny tables never pin huge buffers.
+    fn take(&mut self, needed: u64) -> Option<(u64, T)> {
+        let max_cap = needed.saturating_mul(2).max(256 << 10);
+        let best = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.capacity >= needed && e.capacity <= max_cap)
+            .min_by_key(|(_, e)| e.capacity)
+            .map(|(i, _)| i)?;
+        let entry = self.entries.swap_remove(best);
+        Some((entry.capacity, entry.item))
+    }
+
+    /// Returns an idle buffer to the pool, FIFO-evicting the oldest entry if the
+    /// pool is already at [`LIVE_VRAM_POOL_MAX`] so the caller retires it outside
+    /// the pool lock.
+    fn put(&mut self, capacity: u64, item: T) -> Option<T> {
+        let evicted = if self.entries.len() >= LIVE_VRAM_POOL_MAX {
+            Some(self.entries.remove(0).item)
+        } else {
+            None
+        };
+        self.entries.push(PooledLiveVram { capacity, item });
+        evicted
+    }
+}
+
+struct SendLiveVramPool(LiveVramPool<(ID3D12Resource, u64)>);
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for SendLiveVramPool {}
+
+/// Idle `DEFAULT`-heap (`COMMON` state) VRAM buffers recycled only from
+/// [`LiveVramBuf::drop`] — i.e., after BOTH `Live` has replaced it AND every
+/// `HostList` holding `Arc<LiveVramBuf>` in `deferred.held` has completed on
+/// the GPU and run `HostList::clear()` (zero cross-list or fence-ordering race).
+static LIVE_VRAM_POOL: Mutex<SendLiveVramPool> = Mutex::new(SendLiveVramPool(LiveVramPool::new()));
+
+fn live_vram_pool_take(needed: u64) -> Option<(u64, ID3D12Resource, u64)> {
+    let (capacity, (res, gpu)) = LIVE_VRAM_POOL.lock().unwrap_or_else(|e| e.into_inner()).0.take(needed)?;
+    Some((capacity, res, gpu))
+}
+
+fn live_vram_pool_put(capacity: u64, res: ID3D12Resource, gpu: u64) {
+    let evicted = LIVE_VRAM_POOL.lock().unwrap_or_else(|e| e.into_inner()).0.put(capacity, (res, gpu));
+    if let Some((old_res, _)) = evicted {
+        crate::host::retire(old_res);
+    }
+}
+
 /// Device-local (`DEFAULT` heap, `COMMON` state) buffer holding a [`Live`]
 /// snapshot's packed `[table | offsets]` arrays so `INSTANCES` runs its binary
 /// search out of GPU L2/GDDR instead of system-RAM upload scratch over PCIe.
+///
+/// Held as `Arc<LiveVramBuf>` by BOTH [`Live::vram`] and every [`HostList`]
+/// that binds it (`hold_live_vram` -> `HostList::hold`), so `Drop` runs ONLY
+/// once every submission that referenced it has finished on the GPU and cleared,
+/// guaranteeing the buffer is idle and implicitly decayed back to `COMMON` before
+/// re-entering [`LIVE_VRAM_POOL`].
 struct LiveVramBuf {
     resource: Option<ID3D12Resource>,
     gpu: u64,
+    capacity: u64,
     offsets_at: u64,
 }
 
@@ -1134,8 +1220,17 @@ unsafe impl Sync for LiveVramBuf {}
 impl Drop for LiveVramBuf {
     fn drop(&mut self) {
         if let Some(res) = self.resource.take() {
-            crate::host::retire(res);
+            live_vram_pool_put(self.capacity, res, self.gpu);
         }
+    }
+}
+
+/// Keeps `buf` alive inside `l`'s `deferred.held` until `l` finishes on the
+/// GPU and clears (at most once per list), preventing `LiveVramBuf::drop` from
+/// recycling the underlying VRAM buffer while `l` is recording, queued, or in-flight.
+fn hold_live_vram(l: &HostList, buf: &Arc<LiveVramBuf>) {
+    if l.first(Arc::as_ptr(buf) as usize) {
+        l.hold(Box::new(Arc::clone(buf)));
     }
 }
 
@@ -1224,24 +1319,18 @@ impl Live {
         loop {
             match &*state {
                 LiveVramState::Ready(buf) => {
-                    if let Some(res) = &buf.resource {
-                        l.keep(res);
-                    }
+                    hold_live_vram(l, buf);
                     return Some((buf.gpu, buf.gpu + buf.offsets_at));
                 }
                 LiveVramState::Uploading { list_id, buf, done, abandoned } => {
                     if done.load(Ordering::Acquire) {
                         let ready = buf.clone();
                         *state = LiveVramState::Ready(ready.clone());
-                        if let Some(res) = &ready.resource {
-                            l.keep(res);
-                        }
+                        hold_live_vram(l, &ready);
                         return Some((ready.gpu, ready.gpu + ready.offsets_at));
                     }
                     if *list_id == l.id() {
-                        if let Some(res) = &buf.resource {
-                            l.keep(res);
-                        }
+                        hold_live_vram(l, buf);
                         return Some((buf.gpu, buf.gpu + buf.offsets_at));
                     }
                     if abandoned.load(Ordering::Acquire) {
@@ -1256,18 +1345,28 @@ impl Live {
                 LiveVramState::Pending => {
                     let (table_bytes, offsets_at, total_bytes) =
                         live_vram_layout(self.table.len(), self.offsets.len());
-                    let res = committed_default_buffer(
-                        total_bytes,
-                        D3D12_RESOURCE_FLAG_NONE,
-                        D3D12_RESOURCE_STATE_COMMON,
-                        "ray tracing live table",
-                    )?;
-                    crate::host::name(&res, || "host ray tracing: live BLAS table".into());
+                    let needed = live_vram_pool_size(total_bytes);
+                    let (capacity, res, gpu) = match live_vram_pool_take(needed) {
+                        Some(pooled) => pooled,
+                        None => {
+                            let res = committed_default_buffer(
+                                needed,
+                                D3D12_RESOURCE_FLAG_NONE,
+                                D3D12_RESOURCE_STATE_COMMON,
+                                "ray tracing live table",
+                            )?;
+                            crate::host::name(&res, || "host ray tracing: live BLAS table".into());
+                            // SAFETY: `res` is a live buffer.
+                            let gpu = unsafe { res.GetGPUVirtualAddress() };
+                            (needed, res, gpu)
+                        }
+                    };
                     let Some((src_buf, src_off, _, dst_ptr)) = l.scratch_view(total_bytes) else {
-                        crate::host::retire(res);
+                        live_vram_pool_put(capacity, res, gpu);
                         return None;
                     };
-                    // SAFETY: `dst_ptr` has `total_bytes` of mapped scratch memory.
+                    // SAFETY: `dst_ptr` has `total_bytes` of mapped scratch memory,
+                    // and `res` has `capacity >= needed >= total_bytes` bytes.
                     unsafe {
                         if self.table.is_empty() {
                             std::ptr::write_bytes(dst_ptr, 0, table_bytes as usize);
@@ -1299,11 +1398,14 @@ impl Live {
                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                         )]);
                     }
-                    // SAFETY: `res` is a live buffer.
-                    let gpu = unsafe { res.GetGPUVirtualAddress() };
-                    l.keep(&res);
+                    let buf = Arc::new(LiveVramBuf {
+                        resource: Some(res),
+                        gpu,
+                        capacity,
+                        offsets_at,
+                    });
+                    hold_live_vram(l, &buf);
                     let (done, abandoned) = track_list_completion(l);
-                    let buf = Arc::new(LiveVramBuf { resource: Some(res), gpu, offsets_at });
                     *state = LiveVramState::Uploading { list_id: l.id(), buf, done, abandoned };
                     return Some((gpu, gpu + offsets_at));
                 }
@@ -7656,5 +7758,72 @@ void main(uint3 id : SV_DispatchThreadID) {
             }
             assert!(errors.is_empty(), "D3D12 Debug Layer reported barrier errors: {errors:#?}");
         }
+    }
+
+    #[test]
+    fn live_vram_pool_rounds_best_fits_caps_eviction_and_recycles_only_after_all_holds_drop() {
+        use super::{LIVE_VRAM_POOL_ALIGN, LIVE_VRAM_POOL_MAX, LiveVramPool, live_vram_pool_size};
+        use std::sync::{Arc, Mutex};
+
+        // 64 KiB alignment rounding.
+        assert_eq!(live_vram_pool_size(0), LIVE_VRAM_POOL_ALIGN);
+        assert_eq!(live_vram_pool_size(1), LIVE_VRAM_POOL_ALIGN);
+        assert_eq!(live_vram_pool_size(LIVE_VRAM_POOL_ALIGN), LIVE_VRAM_POOL_ALIGN);
+        assert_eq!(live_vram_pool_size(LIVE_VRAM_POOL_ALIGN + 1), 2 * LIVE_VRAM_POOL_ALIGN);
+
+        // Best-fit selection & oversize rejection.
+        let mut pool: LiveVramPool<u32> = LiveVramPool::new();
+        assert_eq!(pool.put(512 << 10, 1), None);
+        assert_eq!(pool.put(128 << 10, 2), None);
+        assert_eq!(pool.put(256 << 10, 3), None);
+        assert_eq!(pool.put(4 << 20, 4), None);
+
+        // Request 128 KiB -> picks exact 128 KiB (#2).
+        assert_eq!(pool.take(128 << 10), Some((128 << 10, 2)));
+        // Request 192 KiB -> picks smallest fitting 256 KiB (#3).
+        assert_eq!(pool.take(192 << 10), Some((256 << 10, 3)));
+        // Request 64 KiB -> 512 KiB and 4 MiB both exceed max(2*64K, 256K)=256K -> rejected.
+        assert_eq!(pool.take(64 << 10), None);
+        // Request 320 KiB -> 512 KiB fits within 640 KiB -> picked (#1).
+        assert_eq!(pool.take(320 << 10), Some((512 << 10, 1)));
+        // Request 2 MiB -> 4 MiB fits within 4 MiB -> picked (#4).
+        assert_eq!(pool.take(2 << 20), Some((4 << 20, 4)));
+        assert_eq!(pool.take(64 << 10), None);
+
+        // Cap at LIVE_VRAM_POOL_MAX (8) with FIFO eviction returning oldest entry.
+        for i in 0..LIVE_VRAM_POOL_MAX as u32 {
+            assert_eq!(pool.put(128 << 10, i), None);
+        }
+        assert_eq!(pool.put(128 << 10, 100), Some(0));
+        assert_eq!(pool.put(128 << 10, 101), Some(1));
+
+        // Arc-hold drop-recycling lifecycle mirrors `Live::vram` + `HostList::hold`:
+        // buffer MUST NOT re-enter pool while ANY `HostList` hold is still alive,
+        // and MUST immediately re-enter once both `Live` and all lists drop it.
+        let shared_pool = Arc::new(Mutex::new(LiveVramPool::<u32>::new()));
+        struct MockLiveBuf {
+            pool: Arc<Mutex<LiveVramPool<u32>>>,
+            cap: u64,
+            id: Option<u32>,
+        }
+        impl Drop for MockLiveBuf {
+            fn drop(&mut self) {
+                if let Some(id) = self.id.take() {
+                    let _ = self.pool.lock().unwrap().put(self.cap, id);
+                }
+            }
+        }
+        let live_ref = Arc::new(MockLiveBuf { pool: Arc::clone(&shared_pool), cap: 128 << 10, id: Some(77) });
+        let list_hold_1 = Arc::clone(&live_ref);
+        let list_hold_2 = Arc::clone(&live_ref);
+        // Live replaced while two lists are still recording/in-flight -> NOT recycled yet.
+        drop(live_ref);
+        assert_eq!(shared_pool.lock().unwrap().take(128 << 10), None);
+        // First list finishes -> still held by second list -> NOT recycled yet.
+        drop(list_hold_1);
+        assert_eq!(shared_pool.lock().unwrap().take(128 << 10), None);
+        // Second list finishes -> immediately recycled and reusable.
+        drop(list_hold_2);
+        assert_eq!(shared_pool.lock().unwrap().take(128 << 10), Some((128 << 10, 77)));
     }
 }

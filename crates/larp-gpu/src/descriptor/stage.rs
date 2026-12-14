@@ -126,7 +126,7 @@ use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
 use std::sync::atomic::{Ordering::Release, Ordering::SeqCst};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -1109,30 +1109,33 @@ pub(crate) fn left(start: u64, end: u64) {
     }
 }
 
-/// The kept views of placed memory, in [`SHARDS`] maps by the record's
-/// hash. A record's map is locked while its view is made, so it is made
-/// once.
+/// The kept views of placed memory, in [`SHARDS`] cache-line-separated read-write
+/// maps by the record's hash. Recording threads take a shared read lock on the
+/// hot hit path and upgrade to a write lock only when inserting or evicting, so
+/// a record's view is still made once without reader-reader contention across
+/// Subrender workers.
 const SHARDS: usize = 64;
 type Map<T> = HashMap<u64, T, BuildHasherDefault<KeyHasher>>;
-static SHARED: [Mutex<Option<Map<Arc<Kept>>>>; SHARDS] = [const { Mutex::new(None) }; SHARDS];
+static SHARED: [Apart<RwLock<Option<Map<Arc<Kept>>>>>; SHARDS] =
+    [const { Apart(RwLock::new(None)) }; SHARDS];
 /// The views of [`SHARED`] with a range: by the record's words, with the
-/// view. A view is put here and taken out with its map locked, where it is
+/// view. A view is put here and taken out with its map write-locked, where it is
 /// put into and taken out of the map (the map's lock first, then this one;
 /// [`changed`] takes this one alone). A view taken out is let go once this
 /// lock is let go, after it ended out of its map ([`retire`]).
 static RANGED_PLACED: Mutex<Option<Ranged<u64, Arc<Kept>>>> = Mutex::new(None);
 
 /// Takes the view kept under record words `key` out of [`RANGED_PLACED`],
-/// for the caller to let go. Called with the record's map locked.
+/// for the caller to let go. Called with the record's map write-locked.
 fn unranged(key: u64) -> Option<Arc<Kept>> {
     RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_mut()?.remove(key)
 }
 
 /// The map of [`SHARED`] the record `key` is in.
-fn shard(key: u64) -> &'static Mutex<Option<Map<Arc<Kept>>>> {
+fn shard(key: u64) -> &'static RwLock<Option<Map<Arc<Kept>>>> {
     let mut h = KeyHasher::default();
     h.write_u64(key);
-    &SHARED[(h.finish() >> 40) as usize % SHARDS]
+    &SHARED[(h.finish() >> 40) as usize % SHARDS].0
 }
 
 /// Diagnostics: where the memory `[start, end)` of a placed buffer view
@@ -1271,7 +1274,7 @@ pub(crate) fn read_at_slot<R>(
 /// The slot of the view record `r` names, if a kept view of the table
 /// answers for it or it carries the slot of a view of per-frame memory
 /// whose set still has it: one load each. (Used by diagnostics carry checks;
-/// the bind path calls [`quick_or_take`].)
+/// the bind path calls [`quick_or_take_at`].)
 #[cfg(feature = "diagnostics")]
 pub(crate) fn quick(r: &Record) -> Option<Quick> {
     let kind = r.generation >> KIND_SHIFT;
@@ -1303,7 +1306,7 @@ pub(crate) fn quick(r: &Record) -> Option<Quick> {
     }
 }
 
-/// Result of [`quick_or_take`]: either `check_quick` accepted the already-named
+/// Result of [`quick_or_take_at`]: either `check_quick` accepted the already-named
 /// staging slot without resolving the view, or the full [`Got`] resolution ran
 /// reusing the table / carried lookup already performed.
 pub(crate) enum TakeOrQuick<R> {
@@ -1313,8 +1316,10 @@ pub(crate) enum TakeOrQuick<R> {
 
 /// Combined [`quick`] + [`take`] lookup for `draw::State::list_entry`:
 /// performs the `TABLE`/`PLACED_TABLE`/carried-hash lookup at most once even
-/// when the slot is not yet named or ready in `Seen`.
-pub(crate) fn quick_or_take<R>(
+/// when the slot is not yet named or ready in `Seen`, using the caller's
+/// hoisted [`now()`] frame stamp instead of loading `frame::current()` per entry.
+pub(crate) fn quick_or_take_at<R>(
+    now: u64,
     r: &Record,
     live: &Live,
     check_quick: impl FnOnce(Quick, usize) -> Option<R>,
@@ -1335,7 +1340,7 @@ pub(crate) fn quick_or_take<R>(
                         return TakeOrQuick::Quick(q, res);
                     }
                     if let Some(kept) = kept_answering(e, key, r.generation, None) {
-                        touch(&e.used, now());
+                        touch(&e.used, now);
                         return TakeOrQuick::Taken(Got::Staged(Taken {
                             shows: Shows::Kept(kept),
                             found: Found::Table,
@@ -1344,7 +1349,7 @@ pub(crate) fn quick_or_take<R>(
                     }
                 }
             }
-            TakeOrQuick::Taken(take_kept(r.i, r.generation))
+            TakeOrQuick::Taken(take_kept(r.i, r.generation, now))
         }
         PLACED | MIP => {
             if kind == PLACED && r.carried[3] != ENTRY {
@@ -1359,13 +1364,13 @@ pub(crate) fn quick_or_take<R>(
                         return TakeOrQuick::Taken(Got::Staged(taken));
                     }
                 }
-                return TakeOrQuick::Taken(take_placed(r.i, r.generation, true));
+                return TakeOrQuick::Taken(take_placed(r.i, r.generation, true, now));
             }
             let Some((i, generation)) = carried_entry(r) else {
-                return TakeOrQuick::Taken(take_placed(r.i, r.generation, true));
+                return TakeOrQuick::Taken(take_placed(r.i, r.generation, true, now));
             };
             let Some(e) = PLACED_TABLE.made(i) else {
-                return TakeOrQuick::Taken(take_placed(r.i, r.generation, true));
+                return TakeOrQuick::Taken(take_placed(r.i, r.generation, true, now));
             };
             let key = e.key.load(Acquire);
             let words = u64::from(r.generation) << 32 | u64::from(r.i);
@@ -1379,7 +1384,7 @@ pub(crate) fn quick_or_take<R>(
                     return TakeOrQuick::Quick(q, res);
                 }
                 if let Some(kept) = kept_answering(e, key, generation, Some(words)) {
-                    touch(&e.used, now());
+                    touch(&e.used, now);
                     return TakeOrQuick::Taken(Got::Staged(Taken {
                         shows: Shows::Kept(kept),
                         found: Found::Table,
@@ -1387,7 +1392,7 @@ pub(crate) fn quick_or_take<R>(
                     }));
                 }
             }
-            TakeOrQuick::Taken(take_entry_locked(r, e, i, generation, words, true))
+            TakeOrQuick::Taken(take_entry_locked(r, e, i, generation, words, true, now))
         }
         _ => TakeOrQuick::Taken(Got::Gone),
     }
@@ -1631,7 +1636,7 @@ pub(crate) enum Got {
 }
 
 /// The staged view record `r` names, if there is one now; none made. For
-/// the list `live`, as [`quick_or_take`].
+/// the list `live`, as [`quick_or_take_at`].
 pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
     debug_assert!(live.serial() != 0, "a staged view found for a list not live");
     match r.generation >> KIND_SHIFT {
@@ -1642,12 +1647,12 @@ pub(crate) fn find(r: &Record, live: &Live) -> Option<Taken> {
         }
         PLACED => match carried(r).and_then(|c| take_carried(&c)) {
             Some(taken) => Some(taken),
-            None => match take_entry(r, false) {
+            None => match take_entry(r, false, now()) {
                 Got::Staged(taken) => Some(taken),
                 _ => None,
             },
         },
-        MIP => match take_entry(r, false) {
+        MIP => match take_entry(r, false, now()) {
             Got::Staged(taken) => Some(taken),
             _ => None,
         },
@@ -1667,7 +1672,8 @@ fn take_carried(c: &Carried) -> Option<Taken> {
 }
 
 /// The frame number a use is noted at.
-fn now() -> u64 {
+#[inline]
+pub(crate) fn now() -> u64 {
     crate::frame::current() + 1
 }
 
@@ -1721,8 +1727,7 @@ fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64,
 }
 
 /// The kept view of table entry `i` at `generation`, found or made now.
-fn take_kept(i: u32, generation: u32) -> Got {
-    let now = now();
+fn take_kept(i: u32, generation: u32, now: u64) -> Got {
     let Some(e) = entry(i) else {
         // Past the table: made at a single slot of the list's.
         return match view_at(i, generation) {
@@ -1798,23 +1803,22 @@ fn take_kept(i: u32, generation: u32) -> Got {
 /// ([`PLACED_TABLE`]), found, or with `make` made now, as [`take_kept`]
 /// does a table entry's; by the record's words ([`take_placed`]) if it
 /// carries no entry or one that ended.
-fn take_entry(r: &Record, make: bool) -> Got {
+fn take_entry(r: &Record, make: bool, now: u64) -> Got {
     let Some((i, generation)) = carried_entry(r) else {
-        return take_placed(r.i, r.generation, make);
+        return take_placed(r.i, r.generation, make, now);
     };
     let Some(e) = PLACED_TABLE.made(i) else {
-        return take_placed(r.i, r.generation, make);
+        return take_placed(r.i, r.generation, make, now);
     };
     let words = u64::from(r.generation) << 32 | u64::from(r.i);
     if let Some(kept) = kept_answering(e, e.key.load(Acquire), generation, Some(words)) {
-        touch(&e.used, now());
+        touch(&e.used, now);
         return Got::Staged(Taken { shows: Shows::Kept(kept), found: Found::Table, made: false });
     }
-    take_entry_locked(r, e, i, generation, words, make)
+    take_entry_locked(r, e, i, generation, words, make, now)
 }
 
-fn take_entry_locked(r: &Record, e: &Entry, i: u32, generation: u32, words: u64, make: bool) -> Got {
-    let now = now();
+fn take_entry_locked(r: &Record, e: &Entry, i: u32, generation: u32, words: u64, make: bool, now: u64) -> Got {
     // Made here, under the entry's lock (once, whoever asks meanwhile).
     let mut held = e.kept.lock().unwrap_or_else(|e| e.into_inner());
     let key = e.key.load(Acquire);
@@ -1827,7 +1831,7 @@ fn take_entry_locked(r: &Record, e: &Entry, i: u32, generation: u32, words: u64,
     if e.generation.load(Acquire) != generation {
         drop(held);
         count(N::NamedGone);
-        return take_placed(r.i, r.generation, make);
+        return take_placed(r.i, r.generation, make, now);
     }
     if !make {
         return Got::Gone;
@@ -1886,10 +1890,10 @@ fn is_other(view: &View) -> bool {
 /// (or one its set has no more): of per-frame memory, the binding thread's
 /// own view in its set, else a kept view of placed memory; found, or with
 /// `make` made now.
-fn take_placed(i: u32, generation: u32, make: bool) -> Got {
+fn take_placed(i: u32, generation: u32, make: bool, now: u64) -> Got {
     let key = u64::from(generation) << 32 | u64::from(i);
     let framed = with_mine(|m| {
-        m.begin();
+        m.begin_at(now.saturating_sub(1));
         let address = super::placed_address(i, generation)?;
         if !within(&m.heap, address, address + 1) {
             return None;
@@ -1926,8 +1930,20 @@ fn take_placed(i: u32, generation: u32, make: bool) -> Got {
     }
     // (A placed texture, or a view that runs past the heap: kept across
     // frames, by address.)
-    let now = now();
-    let mut shared = shard(key).lock().unwrap_or_else(|e| e.into_inner());
+    let shard_lock = shard(key);
+    {
+        let shared = shard_lock.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(found) = shared.as_ref().and_then(|m| m.get(&key)) {
+            // (A change that met its range said so on it, [`changed`].)
+            if !found.met.load(Acquire) {
+                touch(&found.used, now);
+                return Got::Staged(Taken::kept(found, Found::Fallback, false));
+            }
+        } else if !make {
+            return Got::Gone;
+        }
+    }
+    let mut shared = shard_lock.write().unwrap_or_else(|e| e.into_inner());
     let shared = shared.get_or_insert_with(Map::default);
     if let Some(found) = shared.get(&key) {
         // (A change that met its range said so on it, [`changed`].)
@@ -2230,7 +2246,10 @@ impl Mine {
     /// Before a view of per-frame memory is made or looked for: another set
     /// at a new frame, and the graphics heap's runs as told.
     fn begin(&mut self) {
-        let frame = crate::frame::current();
+        self.begin_at(crate::frame::current());
+    }
+
+    fn begin_at(&mut self, frame: u64) {
         if frame != self.framed_in || self.made >= FRAMED_MOST {
             self.next_set(frame);
         }
@@ -2535,7 +2554,7 @@ pub(crate) fn sweep() {
         // (Retired and let go after the locks, batched with table sweeps.)
         let mut gone: Vec<Arc<Kept>> = Vec::new();
         let mut unindexed: Vec<Arc<Kept>> = Vec::new();
-        if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        if let Some(shared) = shared.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
             let idle: Vec<u64> = shared
                 .iter()
                 .filter(|(_, view)| view.used.load(Relaxed) + idle_frames < now)
@@ -2800,7 +2819,7 @@ pub(crate) fn line(frames: f64) {
         let mut views: Vec<(bool, bool, Option<u64>, [bool; 3])> = Vec::new();
         let mut in_pieces = 0u32;
         for shared in &SHARED {
-            if let Some(shared) = shared.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            if let Some(shared) = shared.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 views.extend(shared.values().map(|k| {
                     let texture = super::host::is_texture_view(&k.view);
                     let unordered = matches!(k.view, View::Placed(true, ..));
@@ -2832,7 +2851,7 @@ pub(crate) fn line(frames: f64) {
     let ranged = RANGED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, Ranged::len);
     let ranged_placed = RANGED_PLACED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, Ranged::len);
     let placed: usize =
-        SHARED.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len)).sum();
+        SHARED.iter().map(|m| m.read().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, HashMap::len)).sum();
     let (taken, back, slots) = heap().map_or((0, 0, 0), |h| {
         (h.next.load(Relaxed), h.free.lock().unwrap_or_else(|e| e.into_inner()).len(), h.slots)
     });
@@ -3336,5 +3355,17 @@ mod tests {
         // Burst of >= 32 small sets offloads to async reaper.
         let burst: Vec<Ended> = (0..REAPED_FROM).map(|_| make_set(1)).collect();
         assert!(should_reap_async(&burst));
+    }
+
+    #[test]
+    fn hoisted_stage_now_matches_frame_stamp_and_touches_entry_once() {
+        let stamp = now();
+        assert!(stamp >= 1);
+        assert_eq!(stamp.saturating_sub(1), crate::frame::current());
+        let used = AtomicU64::new(0);
+        touch(&used, stamp);
+        assert_eq!(used.load(Relaxed), stamp);
+        touch(&used, stamp + 5);
+        assert_eq!(used.load(Relaxed), stamp + 5);
     }
 }

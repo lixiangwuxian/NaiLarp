@@ -4,10 +4,11 @@
 //!    `larp_gpu::framewaits` so frame-end sleeps and pool-exhaustion sleeps can
 //!    be told apart.
 //! 2. Pure user-mode `FutexEvent` (auto-reset & manual-reset) and
-//!    `FutexSemaphore`: cache-line-padded (`#[repr(align(64))]`) `AtomicU32`
-//!    primitives with a 15 µs pure user-mode `spin_loop()` (zero syscalls!)
-//!    backed by Win32 `WaitOnAddress` / `WakeByAddressSingle` /
-//!    `WakeByAddressAll`.
+//!    `FutexSemaphore`: cache-line-separated, 128-byte-aligned (`#[repr(C, align(128))]`)
+//!    `AtomicU32` primitives with a brief bare user-mode poll (`16` `spin_loop()`
+//!    iterations, zero QPC/`Instant::now()` calls on infinite waits) backed by
+//!    Win32 `WaitOnAddress` / `WakeByAddressSingle` / `WakeByAddressAll`
+//!    (leveraging Windows 11 Zen 4 native `MONITORX`/`MWAITX` spinning).
 //!    - Allocated via tagged, generation-versioned pseudo-handles that can
 //!      never collide with real Win32 kernel `HANDLE`s (which are small
 //!      4-byte-aligned indices, low 2 bits `0b00`).
@@ -76,10 +77,13 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
 // Pure User-Mode FutexEvent / FutexSemaphore + Zero-Syscall Adaptive Spin
 // ============================================================================
 
-/// Pure user-mode spin duration before parking in `WaitOnAddress` (0 syscalls!).
-const FUTEX_SPIN_US: u64 = 15;
-/// Number of `spin_loop()` pauses between `Instant::now()` checks.
-const FUTEX_SPIN_BATCH: u32 = 32;
+/// Bare user-mode fast-path poll iterations (~0.8 µs on Zen 4, zero
+/// `Instant::now()` QPC calls on infinite waits) before delegating to
+/// Windows 11 `RtlWaitOnAddress`'s native Zen 4 `MONITORX`/`MWAITX` wait spin.
+const FUTEX_FAST_SPINS: u32 = 64;
+/// Maximum number of individual `WakeByAddressSingle` calls issued by
+/// `ReleaseSemaphore` before falling back to a single `WakeByAddressAll`.
+const MAX_SEMAPHORE_SINGLE_WAKES: u32 = 8;
 
 /// Tagged pseudo-handle bit layout (64-bit `HANDLE`):
 /// - bits 63..48: `FUTEX_TAG` (`0x5A7E` — never `0x0000` or `0xFFFF`)
@@ -110,14 +114,19 @@ const MAXIMUM_WAIT_OBJECTS: usize = 64;
 /// sites (return address = call RVA + 5, since `0x19ecd00` tail-jumps directly
 /// to `[CreateEventA]`):
 /// - `0x01AD_0E0F`: RAGE job worker pool `wake_event` (8 Sim + 5 DrawPacket + all RAGE pools)
+/// - `0x0258_AE06`: RAGE CPU job-group sync event `[this + 0x50]` created in
+///   `0x258adc0` (`call 0x19ecd00` at `0x258ae01`), waited via `0x5098940` /
+///   `0x1a3aaa0` (`WaitForSingleObject`), signaled via `0x500a24b` (`SetEvent`),
+///   and closed in `0x580d46a` (`CloseHandle`).
 /// - `0x043C_3945`: Subrender worker wake event `[r13 + 0x08]`
 /// - `0x043C_394E`: Subrender worker done event `[r13 + 0x10]`
 /// - `0x043C_39E1`: Subrender phase task completion events `[rbx + 0x18 + 0x30*i]`
 ///
 /// None of these handles ever escape to `ID3D12Fence::SetEventOnCompletion`,
 /// `OVERLAPPED` I/O, `DStorage`, or external host Win32 APIs.
-const PURE_IN_PROCESS_EVENT_RETURNS: [usize; 4] = [
+const PURE_IN_PROCESS_EVENT_RETURNS: [usize; 5] = [
     0x01AD_0E0F,
+    0x0258_AE06,
     0x043C_3945,
     0x043C_394E,
     0x043C_39E1,
@@ -263,15 +272,39 @@ fn wake_all_u32(addr: &AtomicU32) {
     }
 }
 
-/// Cache-line-padded user-mode futex backing a `FutexEvent` or `FutexSemaphore`.
-/// Alignment to 64 bytes prevents false sharing between adjacent worker events.
-#[repr(align(64))]
-struct FutexSlot {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SemaphoreWake {
+    None,
+    Single(u32),
+    All,
+}
+
+#[inline]
+fn choose_semaphore_wake(add: u32, waiters: u32) -> SemaphoreWake {
+    if waiters == 0 || add == 0 {
+        SemaphoreWake::None
+    } else if add >= waiters || add > MAX_SEMAPHORE_SINGLE_WAKES {
+        SemaphoreWake::All
+    } else {
+        SemaphoreWake::Single(add)
+    }
+}
+
+/// Hot futex wait/signal atomics placed on their own dedicated 64-byte cache line.
+#[repr(C, align(64))]
+struct FutexHot {
     /// Event: `0` = unsignaled, `1` = signaled.
     /// Semaphore: current count `0..=max_count`.
     state: AtomicU32,
     /// Number of threads currently parked (or entering park) in `WaitOnAddress`.
     waiters: AtomicU32,
+}
+
+/// Handle-table lifecycle & ABA metadata placed on a separate 64-byte cache line
+/// so `pin_handle`/`SlotPin::drop` RMWs on `live_and_ops` never steal exclusive
+/// MESI ownership of `FutexHot` (`state`, `waiters`).
+#[repr(C, align(64))]
+struct FutexMeta {
     /// Semaphore maximum count (`0` for events).
     max_count: AtomicU32,
     /// Packed `(generation24 << 8) | kind8`; `0` while slot is free.
@@ -285,53 +318,84 @@ struct FutexSlot {
     next_gen: AtomicU32,
 }
 
+/// Cache-line-separated, 128-byte-aligned user-mode futex backing a
+/// `FutexEvent` or `FutexSemaphore`.
+///
+/// Alignment to 128 bytes confines Zen 4 adjacent-line prefetching to one slot
+/// and separates `state`/`waiters` (`hot`, offset 0) from `live_and_ops`/handle
+/// metadata (`ctrl`, offset 64).
+#[repr(C, align(128))]
+struct FutexSlot {
+    hot: FutexHot,
+    ctrl: FutexMeta,
+}
+
+const _: () = {
+    assert!(align_of::<FutexHot>() == 64);
+    assert!(size_of::<FutexHot>() == 64);
+    assert!(align_of::<FutexMeta>() == 64);
+    assert!(size_of::<FutexMeta>() == 64);
+    assert!(align_of::<FutexSlot>() == 128);
+    assert!(size_of::<FutexSlot>() == 128);
+    assert!(std::mem::offset_of!(FutexSlot, hot) == 0);
+    assert!(std::mem::offset_of!(FutexSlot, ctrl) == 64);
+};
+
 impl FutexSlot {
     fn new_empty() -> Self {
         Self {
-            state: AtomicU32::new(0),
-            waiters: AtomicU32::new(0),
-            max_count: AtomicU32::new(0),
-            meta: AtomicU32::new(0),
-            handle_refs: AtomicU32::new(0),
-            live_and_ops: AtomicU32::new(0),
-            next_gen: AtomicU32::new(1),
+            hot: FutexHot {
+                state: AtomicU32::new(0),
+                waiters: AtomicU32::new(0),
+            },
+            ctrl: FutexMeta {
+                max_count: AtomicU32::new(0),
+                meta: AtomicU32::new(0),
+                handle_refs: AtomicU32::new(0),
+                live_and_ops: AtomicU32::new(0),
+                next_gen: AtomicU32::new(1),
+            },
         }
     }
 
     #[inline]
     fn is_alive(&self) -> bool {
-        (self.live_and_ops.load(Ordering::Acquire) & ALIVE_BIT) != 0
+        (self.ctrl.live_and_ops.load(Ordering::Acquire) & ALIVE_BIT) != 0
     }
 
     #[inline]
     fn is_signaled(&self) -> bool {
-        self.state.load(Ordering::Acquire) != 0
+        self.hot.state.load(Ordering::Acquire) != 0
     }
 
     #[inline]
     fn try_acquire(&self, kind: FutexKind) -> bool {
         match kind {
             FutexKind::AutoEvent => {
-                if self.state.load(Ordering::Relaxed) == 0 {
+                // SeqCst load participates in the Dekker total order with
+                // `waiters.fetch_add(1, SeqCst)` / `state.swap(1, SeqCst)`
+                // (compiles to a plain `mov` on x86-64).
+                if self.hot.state.load(Ordering::SeqCst) == 0 {
                     return false;
                 }
-                self.state
+                self.hot
+                    .state
                     .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Relaxed)
                     .is_ok()
             }
-            FutexKind::ManualEvent => self.state.load(Ordering::Acquire) != 0,
+            FutexKind::ManualEvent => self.hot.state.load(Ordering::SeqCst) != 0,
             FutexKind::Semaphore => {
-                let mut cur = self.state.load(Ordering::Acquire);
+                let mut cur = self.hot.state.load(Ordering::SeqCst);
                 while cur != 0 {
-                    match self.state.compare_exchange_weak(
+                    match self.hot.state.compare_exchange_weak(
                         cur,
                         cur - 1,
                         Ordering::AcqRel,
                         Ordering::Acquire,
                     ) {
                         Ok(_) => {
-                            if cur > 1 && self.waiters.load(Ordering::Acquire) != 0 {
-                                wake_single_u32(&self.state);
+                            if cur > 1 && self.hot.waiters.load(Ordering::Acquire) != 0 {
+                                wake_single_u32(&self.hot.state);
                             }
                             return true;
                         }
@@ -355,33 +419,31 @@ impl FutexSlot {
             return WAIT_IO_COMPLETION;
         }
 
-        let now = Instant::now();
+        // Compute finite deadlines BEFORE spinning so any deschedule during the
+        // brief user-mode poll counts toward the caller's timeout budget (still
+        // zero QPC/`Instant::now()` calls for INFINITE waits).
         let deadline = (timeout_ms != INFINITE)
-            .then(|| now + Duration::from_millis(u64::from(timeout_ms)));
+            .then(|| Instant::now() + Duration::from_millis(u64::from(timeout_ms)));
 
-        // 2. Pure user-mode adaptive spin (15 µs, zero syscalls!).
-        let spin_end = {
-            let max_spin = now + Duration::from_micros(FUTEX_SPIN_US);
-            match deadline {
-                Some(d) => max_spin.min(d),
-                None => max_spin,
+        // 2. Brief bare user-mode poll (~0.8 µs, zero QPC calls for INFINITE):
+        //    catches immediate handoffs without double-spinning on top of
+        //    Windows 11 `RtlWaitOnAddress`'s native Zen 4 `MONITORX`/`MWAITX`.
+        for i in 0..FUTEX_FAST_SPINS {
+            spin_loop();
+            if self.hot.state.load(Ordering::Relaxed) != 0 && self.try_acquire(kind) {
+                return WAIT_OBJECT_0;
             }
-        };
-        loop {
-            for _ in 0..FUTEX_SPIN_BATCH {
-                if self.state.load(Ordering::Relaxed) != 0 && self.try_acquire(kind) {
-                    return WAIT_OBJECT_0;
-                }
-                spin_loop();
+            if (i & 15) == 15 && deadline.is_some_and(|d| Instant::now() >= d) {
+                return WAIT_TIMEOUT;
             }
-            if !self.is_alive() {
-                // SAFETY: sets thread-local Win32 last error.
-                unsafe { SetLastError(ERROR_INVALID_HANDLE) };
-                return WAIT_FAILED;
-            }
-            if Instant::now() >= spin_end {
-                break;
-            }
+        }
+        if !self.is_alive() {
+            // SAFETY: sets thread-local Win32 last error.
+            unsafe { SetLastError(ERROR_INVALID_HANDLE) };
+            return WAIT_FAILED;
+        }
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return WAIT_TIMEOUT;
         }
 
         // 3. Park in `WaitOnAddress` with SeqCst Dekker check against `waiters`.
@@ -392,8 +454,8 @@ impl FutexSlot {
             }
         }
 
-        self.waiters.fetch_add(1, Ordering::SeqCst);
-        let _guard = WaiterGuard(&self.waiters);
+        self.hot.waiters.fetch_add(1, Ordering::SeqCst);
+        let _guard = WaiterGuard(&self.hot.waiters);
 
         loop {
             if self.try_acquire(kind) {
@@ -418,7 +480,7 @@ impl FutexSlot {
                     ms.max(1)
                 }
             };
-            let ok = wait_on_u32(&self.state, 0, wait_ms);
+            let ok = wait_on_u32(&self.hot.state, 0, wait_ms);
             if ok == 0 {
                 // SAFETY: reads thread-local Win32 last error.
                 let err = unsafe { GetLastError() };
@@ -437,16 +499,23 @@ impl FutexSlot {
     fn set_event(&self, kind: FutexKind) -> bool {
         match kind {
             FutexKind::AutoEvent => {
-                self.state.store(1, Ordering::SeqCst);
-                if self.waiters.load(Ordering::SeqCst) != 0 {
-                    wake_single_u32(&self.state);
+                // Coalesce redundant `SetEvent` calls while already signaled:
+                // any waiter parked on `state == 0` requires a `0 -> 1`
+                // transition (`swap(1, SeqCst) == 0`), which participates in
+                // the SeqCst Dekker total order with `waiters.fetch_add(1, SeqCst)`
+                // and `try_acquire`'s `state.load(SeqCst)`.
+                if self.hot.state.swap(1, Ordering::SeqCst) == 0
+                    && self.hot.waiters.load(Ordering::SeqCst) != 0
+                {
+                    wake_single_u32(&self.hot.state);
                 }
                 true
             }
             FutexKind::ManualEvent => {
-                self.state.store(1, Ordering::SeqCst);
-                if self.waiters.load(Ordering::SeqCst) != 0 {
-                    wake_all_u32(&self.state);
+                if self.hot.state.swap(1, Ordering::SeqCst) == 0
+                    && self.hot.waiters.load(Ordering::SeqCst) != 0
+                {
+                    wake_all_u32(&self.hot.state);
                 }
                 true
             }
@@ -461,7 +530,7 @@ impl FutexSlot {
     fn reset_event(&self, kind: FutexKind) -> bool {
         match kind {
             FutexKind::AutoEvent | FutexKind::ManualEvent => {
-                self.state.store(0, Ordering::Release);
+                self.hot.state.store(0, Ordering::Release);
                 true
             }
             FutexKind::Semaphore => {
@@ -489,8 +558,8 @@ impl FutexSlot {
             return false;
         }
         let add = release_count as u32;
-        let max = self.max_count.load(Ordering::Relaxed);
-        let mut cur = self.state.load(Ordering::Acquire);
+        let max = self.ctrl.max_count.load(Ordering::Relaxed);
+        let mut cur = self.hot.state.load(Ordering::Acquire);
         loop {
             let Some(next) = cur.checked_add(add).filter(|&n| n <= max) else {
                 // SAFETY: sets thread-local Win32 last error.
@@ -498,6 +567,7 @@ impl FutexSlot {
                 return false;
             };
             match self
+                .hot
                 .state
                 .compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::Acquire)
             {
@@ -506,12 +576,14 @@ impl FutexSlot {
                         // SAFETY: Win32 caller provided a valid writable `lpPreviousCount`.
                         unsafe { previous_count.write(cur as i32) };
                     }
-                    if self.waiters.load(Ordering::SeqCst) != 0 {
-                        if add == 1 {
-                            wake_single_u32(&self.state);
-                        } else {
-                            wake_all_u32(&self.state);
+                    match choose_semaphore_wake(add, self.hot.waiters.load(Ordering::SeqCst)) {
+                        SemaphoreWake::None => {}
+                        SemaphoreWake::Single(n) => {
+                            for _ in 0..n {
+                                wake_single_u32(&self.hot.state);
+                            }
                         }
+                        SemaphoreWake::All => wake_all_u32(&self.hot.state),
                     }
                     return true;
                 }
@@ -577,20 +649,20 @@ impl FutexTable {
             }
         };
         let slot = self.slot(idx)?;
-        let generation = slot.next_gen.load(Ordering::Relaxed);
+        let generation = slot.ctrl.next_gen.load(Ordering::Relaxed);
         let next_gen = if generation >= FUTEX_GEN_MASK {
             1
         } else {
             generation + 1
         };
-        slot.next_gen.store(next_gen, Ordering::Relaxed);
-        slot.state.store(initial_state, Ordering::Relaxed);
-        slot.waiters.store(0, Ordering::Relaxed);
-        slot.max_count.store(max_count, Ordering::Relaxed);
-        slot.handle_refs.store(1, Ordering::Relaxed);
-        slot.meta.store(pack_meta(generation, kind), Ordering::Relaxed);
+        slot.ctrl.next_gen.store(next_gen, Ordering::Relaxed);
+        slot.hot.state.store(initial_state, Ordering::Relaxed);
+        slot.hot.waiters.store(0, Ordering::Relaxed);
+        slot.ctrl.max_count.store(max_count, Ordering::Relaxed);
+        slot.ctrl.handle_refs.store(1, Ordering::Relaxed);
+        slot.ctrl.meta.store(pack_meta(generation, kind), Ordering::Relaxed);
         // Release store publishes all initialized fields before any `pin_handle`.
-        slot.live_and_ops.store(ALIVE_BIT, Ordering::Release);
+        slot.ctrl.live_and_ops.store(ALIVE_BIT, Ordering::Release);
         Some(encode_handle(generation, kind, idx))
     }
 
@@ -608,10 +680,10 @@ struct SlotPin {
 
 impl Drop for SlotPin {
     fn drop(&mut self) {
-        let prev = self.slot.live_and_ops.fetch_sub(1, Ordering::AcqRel);
+        let prev = self.slot.ctrl.live_and_ops.fetch_sub(1, Ordering::AcqRel);
         if prev == 1 {
             // `ALIVE_BIT` was already cleared and we were the last active op.
-            self.slot.meta.store(0, Ordering::Release);
+            self.slot.ctrl.meta.store(0, Ordering::Release);
             FUTEX_TABLE.recycle_slot(self.idx);
         }
     }
@@ -621,12 +693,12 @@ impl Drop for SlotPin {
 fn pin_handle(handle: HANDLE) -> Option<SlotPin> {
     let (generation, kind, idx) = decode_handle(handle)?;
     let slot = FUTEX_TABLE.slot(idx)?;
-    let mut cur = slot.live_and_ops.load(Ordering::Acquire);
+    let mut cur = slot.ctrl.live_and_ops.load(Ordering::Acquire);
     loop {
         if (cur & ALIVE_BIT) == 0 || (cur & OPS_MASK) == OPS_MASK {
             return None;
         }
-        match slot.live_and_ops.compare_exchange_weak(
+        match slot.ctrl.live_and_ops.compare_exchange_weak(
             cur,
             cur + 1,
             Ordering::Acquire,
@@ -637,7 +709,7 @@ fn pin_handle(handle: HANDLE) -> Option<SlotPin> {
         }
     }
     let pin = SlotPin { idx, kind, slot };
-    if slot.meta.load(Ordering::Acquire) != pack_meta(generation, kind) {
+    if slot.ctrl.meta.load(Ordering::Acquire) != pack_meta(generation, kind) {
         // Stale handle from an earlier generation of this slot; dropping `pin`
         // cleanly releases our temporary op count.
         drop(pin);
@@ -825,6 +897,7 @@ extern "system" fn CloseHandle(handle: HANDLE) -> i32 {
         };
         let prev = pin
             .slot
+            .ctrl
             .handle_refs
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |r| r.checked_sub(1));
         let Ok(prev_refs) = prev else {
@@ -833,9 +906,9 @@ extern "system" fn CloseHandle(handle: HANDLE) -> i32 {
             return 0;
         };
         if prev_refs == 1 {
-            pin.slot.live_and_ops.fetch_and(!ALIVE_BIT, Ordering::SeqCst);
-            if pin.slot.waiters.load(Ordering::SeqCst) != 0 {
-                wake_all_u32(&pin.slot.state);
+            pin.slot.ctrl.live_and_ops.fetch_and(!ALIVE_BIT, Ordering::SeqCst);
+            if pin.slot.hot.waiters.load(Ordering::SeqCst) != 0 {
+                wake_all_u32(&pin.slot.hot.state);
             }
         }
         return 1;
@@ -887,6 +960,7 @@ extern "system" fn DuplicateHandle(
         if !close_source {
             let bumped = pin
                 .slot
+                .ctrl
                 .handle_refs
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |r| {
                     if r == 0 || r == u32::MAX {
@@ -937,6 +1011,14 @@ fn try_wait_any_handle(handle: HANDLE) -> u32 {
         // SAFETY: zero-timeout poll of real kernel handle.
         unsafe { host_wait_for_single_object(handle, 0) }
     }
+}
+
+/// Only pure-futex wait-any calls use the user-mode spin loop; mixed arrays
+/// with kernel handles skip straight to the deadline-bounded wait loop so
+/// kernel polls cannot overshoot short caller timeouts.
+#[inline]
+fn should_spin_wait_any(host_len: usize) -> bool {
+    host_len == 0
 }
 
 /// Handles `WaitForMultipleObjects(Ex)` when at least one element of `handles`
@@ -1030,19 +1112,20 @@ fn wait_multiple_with_futex(
         return WAIT_TIMEOUT;
     }
 
-    // Brief user-mode spin before sleeping in short slices.
-    let spin_end = {
-        let s = Instant::now() + Duration::from_micros(FUTEX_SPIN_US);
-        match deadline {
-            Some(d) => s.min(d),
-            None => s,
+    // Brief bare user-mode poll ONLY for pure-futex arrays (zero kernel handle
+    // syscalls); mixed arrays containing host kernel handles skip straight to
+    // the deadline-bounded wait loop so kernel polling cannot overshoot tight
+    // timeouts.
+    if should_spin_wait_any(host_len) {
+        for i in 0..FUTEX_FAST_SPINS {
+            spin_loop();
+            if let Some(res) = poll_all() {
+                return res;
+            }
+            if (i & 15) == 15 && deadline.is_some_and(|d| Instant::now() >= d) {
+                return WAIT_TIMEOUT;
+            }
         }
-    };
-    while Instant::now() < spin_end {
-        if let Some(res) = poll_all() {
-            return res;
-        }
-        spin_loop();
     }
 
     loop {
@@ -1086,9 +1169,9 @@ fn wait_multiple_with_futex(
                 return WAIT_FAILED;
             };
             // Park briefly on the first futex so a signal on it wakes immediately.
-            pin.slot.waiters.fetch_add(1, Ordering::SeqCst);
-            let _ = wait_on_u32(&pin.slot.state, 0, slice_ms);
-            pin.slot.waiters.fetch_sub(1, Ordering::Release);
+            pin.slot.hot.waiters.fetch_add(1, Ordering::SeqCst);
+            let _ = wait_on_u32(&pin.slot.hot.state, 0, slice_ms);
+            pin.slot.hot.waiters.fetch_sub(1, Ordering::Release);
         }
     }
 }
@@ -1556,8 +1639,15 @@ mod tests {
 
     #[test]
     fn futex_slot_is_cache_line_aligned_and_handles_cannot_collide_with_kernel_handles() {
-        assert_eq!(align_of::<FutexSlot>(), 64);
-        assert_eq!(size_of::<FutexSlot>(), 64);
+        assert_eq!(align_of::<FutexHot>(), 64);
+        assert_eq!(size_of::<FutexHot>(), 64);
+        assert_eq!(align_of::<FutexMeta>(), 64);
+        assert_eq!(size_of::<FutexMeta>(), 64);
+        assert_eq!(align_of::<FutexSlot>(), 128);
+        assert_eq!(size_of::<FutexSlot>(), 128);
+        assert_eq!(std::mem::offset_of!(FutexSlot, hot), 0);
+        assert_eq!(std::mem::offset_of!(FutexSlot, ctrl), 64);
+        assert!(PURE_IN_PROCESS_EVENT_RETURNS.contains(&0x0258_AE06));
 
         // Real Win32 handles (null, INVALID_HANDLE_VALUE, small 4-byte-aligned indices, -2..-6)
         // must never match `is_futex_handle`.
@@ -1647,7 +1737,7 @@ mod tests {
             }));
         }
         started.wait();
-        // Sleep briefly so all 6 waiters exit the 15 µs spin and park in `WaitOnAddress`.
+        // Sleep briefly so all 6 waiters exit the fast spin and park in `WaitOnAddress`.
         std::thread::sleep(Duration::from_millis(2));
         assert_ne!(SetEvent(ev), 0);
         for t in threads {
@@ -1793,5 +1883,123 @@ mod tests {
         assert_ne!(CloseHandle(f1), 0);
         assert_ne!(CloseHandle(f2), 0);
         assert_ne!(unsafe { win_close_handle(k1) }, 0);
+    }
+
+    #[test]
+    fn futex_auto_event_coalesced_set_event_never_loses_wakeups() {
+        let ev = create_futex_event(false, false).expect("auto event");
+        let h_raw = ev as usize;
+
+        // Repeated SetEvent while already signaled coalesces cleanly into a single token.
+        for _ in 0..8 {
+            assert_ne!(SetEvent(ev), 0);
+        }
+        assert_eq!(WaitForSingleObject(ev, 0), WAIT_OBJECT_0);
+        assert_eq!(WaitForSingleObject(ev, 0), WAIT_TIMEOUT);
+
+        // Concurrent signalers hammering SetEvent while a waiter parks repeatedly:
+        // verifies coalesced `swap(1, SeqCst) == 0` never loses a wakeup.
+        const ROUNDS: usize = 128;
+        let done = Arc::new(AtomicUsize::new(0));
+        let ready = Arc::new(Barrier::new(2));
+        let waiter_done = Arc::clone(&done);
+        let waiter_ready = Arc::clone(&ready);
+        let waiter = std::thread::spawn(move || {
+            waiter_ready.wait();
+            for _ in 0..ROUNDS {
+                assert_eq!(WaitForSingleObject(h_raw as HANDLE, 5_000), WAIT_OBJECT_0);
+                waiter_done.fetch_add(1, Ordering::Release);
+            }
+        });
+
+        ready.wait();
+        for target in 1..=ROUNDS {
+            // Double-signal to exercise both `0 -> 1` wake and `1 -> 1` coalescing.
+            assert_ne!(SetEvent(ev), 0);
+            assert_ne!(SetEvent(ev), 0);
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while done.load(Ordering::Acquire) < target {
+                assert!(Instant::now() < deadline, "lost wakeup at target={target}");
+                spin_loop();
+            }
+        }
+        waiter.join().unwrap();
+        assert_eq!(done.load(Ordering::Acquire), ROUNDS);
+        assert_ne!(CloseHandle(ev), 0);
+    }
+
+    #[test]
+    fn futex_semaphore_bounded_wake_policy_and_partial_release() {
+        assert_eq!(choose_semaphore_wake(1, 0), SemaphoreWake::None);
+        assert_eq!(choose_semaphore_wake(0, 4), SemaphoreWake::None);
+        assert_eq!(choose_semaphore_wake(1, 8), SemaphoreWake::Single(1));
+        assert_eq!(choose_semaphore_wake(2, 8), SemaphoreWake::Single(2));
+        assert_eq!(
+            choose_semaphore_wake(MAX_SEMAPHORE_SINGLE_WAKES, MAX_SEMAPHORE_SINGLE_WAKES + 1),
+            SemaphoreWake::Single(MAX_SEMAPHORE_SINGLE_WAKES)
+        );
+        assert_eq!(
+            choose_semaphore_wake(MAX_SEMAPHORE_SINGLE_WAKES + 1, MAX_SEMAPHORE_SINGLE_WAKES + 4),
+            SemaphoreWake::All
+        );
+        assert_eq!(choose_semaphore_wake(4, 4), SemaphoreWake::All);
+        assert_eq!(choose_semaphore_wake(5, 4), SemaphoreWake::All);
+
+        // Partial release of 2 permits to 4 parked waiters wakes exactly 2,
+        // and the subsequent release of 2 wakes the remaining 2.
+        let sem = CreateSemaphoreW(std::ptr::null(), 0, 8, std::ptr::null());
+        assert!(is_futex_handle(sem));
+        let h_raw = sem as usize;
+        let woken = Arc::new(AtomicUsize::new(0));
+        let ready = Arc::new(Barrier::new(5));
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let w = Arc::clone(&woken);
+            let r = Arc::clone(&ready);
+            threads.push(std::thread::spawn(move || {
+                r.wait();
+                assert_eq!(WaitForSingleObject(h_raw as HANDLE, 5_000), WAIT_OBJECT_0);
+                w.fetch_add(1, Ordering::Release);
+            }));
+        }
+        ready.wait();
+        std::thread::sleep(Duration::from_millis(2));
+        assert_ne!(ReleaseSemaphore(sem, 2, std::ptr::null_mut()), 0);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while woken.load(Ordering::Acquire) < 2 {
+            assert!(Instant::now() < deadline, "partial semaphore release stalled");
+            spin_loop();
+        }
+        assert_eq!(woken.load(Ordering::Acquire), 2);
+        assert_ne!(ReleaseSemaphore(sem, 2, std::ptr::null_mut()), 0);
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(woken.load(Ordering::Acquire), 4);
+        assert_ne!(CloseHandle(sem), 0);
+    }
+
+    #[test]
+    fn mixed_wait_any_skips_spin_loop_and_handles_timeout_and_host_signal() {
+        // Pure-futex arrays may spin; any array containing kernel handles must not.
+        assert!(should_spin_wait_any(0));
+        assert!(!should_spin_wait_any(1));
+        assert!(!should_spin_wait_any(63));
+
+        let futex_ev = CreateSemaphoreW(std::ptr::null(), 0, 1, std::ptr::null());
+        assert!(is_futex_handle(futex_ev));
+        // SAFETY: anonymous unsignaled manual-reset host event.
+        let host_ev = unsafe { host_create_event_a(std::ptr::null(), 1, 0, std::ptr::null()) };
+        assert!(!host_ev.is_null());
+
+        let handles = [futex_ev, host_ev];
+        assert_eq!(WaitForMultipleObjects(2, handles.as_ptr(), 0, 1), WAIT_TIMEOUT);
+        // SAFETY: valid host event.
+        assert_ne!(unsafe { host_set_event(host_ev) }, 0);
+        assert_eq!(WaitForMultipleObjects(2, handles.as_ptr(), 0, 100), WAIT_OBJECT_0 + 1);
+
+        assert_ne!(CloseHandle(futex_ev), 0);
+        // SAFETY: valid host event.
+        assert_ne!(unsafe { host_close_handle(host_ev) }, 0);
     }
 }

@@ -663,24 +663,35 @@ fn shape_eq_parts(shape: &Shape, unordered: bool, resource: &[u32; 14], desc_pre
     shape.0 == unordered && shape.1 == *resource && shape.2[..10] == *desc_prefix && shape.2[10..] == [0; 4]
 }
 
-/// The number of `shape`, whose hash is `h`, from [`SHAPE_INDEX`]; the
-/// place for its number if it has none.
-fn shape_indexed_parts(unordered: bool, resource: &[u32; 14], desc_prefix: &[u32; 10], h: u64) -> Result<u32, usize> {
+/// The number of `shape` (and its immortal `&'static Shape` in `SHAPE_PAGES`),
+/// whose hash is `h`, from [`SHAPE_INDEX`]; the place for its number if it has
+/// none.
+fn shape_indexed_parts(
+    unordered: bool,
+    resource: &[u32; 14],
+    desc_prefix: &[u32; 10],
+    h: u64,
+) -> Result<(u32, &'static Shape), usize> {
     const _: () = assert!((SHAPES * 2).is_power_of_two());
     let mut at = (h >> (64 - (SHAPES * 2).trailing_zeros())) as usize;
     loop {
         match SHAPE_INDEX[at].load(std::sync::atomic::Ordering::Acquire) {
             0 => return Err(at),
-            n if shape_at(n as usize - 1).is_some_and(|s| shape_eq_parts(s, unordered, resource, desc_prefix)) => {
-                return Ok(n - 1);
+            n => {
+                if let Some(s) = shape_at(n as usize - 1)
+                    && shape_eq_parts(s, unordered, resource, desc_prefix)
+                {
+                    return Ok((n - 1, s));
+                }
+                at = (at + 1) & (SHAPES * 2 - 1);
             }
-            _ => at = (at + 1) & (SHAPES * 2 - 1),
         }
     }
 }
 
-/// Places of a thread's [`SHAPE_NUMBERS`].
-const SHAPE_NUMBERS_KEPT: usize = 1 << 9;
+/// Places of a thread's [`SHAPE_NUMBERS`]: 2,048 × 24B = 48 KiB (fits in L2
+/// with 4× the entries and 5.3× denser footprint than copying 116B `Shape`s).
+const SHAPE_NUMBERS_KEPT: usize = 1 << 11;
 
 /// Shapes numbered, by where the number was had: the thread's own list,
 /// [`SHAPE_INDEX`], under [`VIEWS`]' lock (diagnostics builds).
@@ -700,9 +711,11 @@ pub(crate) fn shapes_line(frames: f64) {
 
 thread_local! {
     /// The numbers of the shapes the thread named last, each at the place
-    /// its words hash to: a shape's number never changes, so the title's
-    /// creates of placed views mostly find it here, with no lock.
-    static SHAPE_NUMBERS: std::cell::RefCell<Vec<Option<(u64, Shape, u32)>>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// its words hash to: a shape's number and `&'static Shape` in `SHAPE_PAGES`
+    /// never change, so the title's creates of placed views mostly find it
+    /// here with no lock and zero 116-byte `Shape` copies.
+    static SHAPE_NUMBERS: std::cell::RefCell<Vec<(u64, u32, Option<&'static Shape>)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The number of an already-normalized placed view's shape ([`Views::shape`]):
@@ -716,7 +729,7 @@ fn shape_number_parts(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -
     let h = shape_hash_parts(unordered, resource, desc_prefix);
     let at = (h as usize) & (SHAPE_NUMBERS_KEPT - 1);
     let known = SHAPE_NUMBERS.with_borrow(|kept| match kept.get(at) {
-        Some(Some((kh, s, n))) if *kh == h && shape_eq_parts(s, unordered, resource, desc_prefix) => Some(*n),
+        Some(&(kh, n, Some(s))) if kh == h && shape_eq_parts(s, unordered, resource, desc_prefix) => Some(n),
         _ => None,
     });
     if known.is_some() {
@@ -724,24 +737,24 @@ fn shape_number_parts(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -
         had(0);
         return known;
     }
-    let shape = shape_of_normalized(unordered, resource, desc);
-    let n = match shape_indexed_parts(unordered, resource, desc_prefix, h) {
-        Ok(n) => {
+    let (n, shape_ref) = match shape_indexed_parts(unordered, resource, desc_prefix, h) {
+        Ok(found) => {
             #[cfg(feature = "diagnostics")]
             had(1);
-            n
+            found
         }
         Err(_) => {
             #[cfg(feature = "diagnostics")]
             had(2);
+            let shape = shape_of_normalized(unordered, resource, desc);
             number_shape(shape, h)?
         }
     };
     SHAPE_NUMBERS.with_borrow_mut(|kept| {
         if kept.is_empty() {
-            kept.resize(SHAPE_NUMBERS_KEPT, None);
+            kept.resize(SHAPE_NUMBERS_KEPT, (0, 0, None));
         }
-        kept[at] = Some((h, shape, n));
+        kept[at] = (h, n, Some(shape_ref));
     });
     Some(n)
 }
@@ -955,12 +968,12 @@ pub(crate) fn fill_line() {
 
 /// The number of `shape`, a new one if it is not there yet; `None` when
 /// the shapes are full (the view is then a table entry).
-fn number_shape(shape: Shape, h: u64) -> Option<u32> {
+fn number_shape(shape: Shape, h: u64) -> Option<(u32, &'static Shape)> {
     let mut shapes = SHAPE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     // (Another thread may have numbered it since the caller looked.)
     let desc_prefix: &[u32; 10] = shape.2[..10].try_into().unwrap();
     let place = match shape_indexed_parts(shape.0, &shape.1, desc_prefix, h) {
-        Ok(n) => return Some(n),
+        Ok(found) => return Some(found),
         Err(place) => place,
     };
     if *shapes >= SHAPES {
@@ -970,11 +983,13 @@ fn number_shape(shape: Shape, h: u64) -> Option<u32> {
     }
     let at = *shapes;
     let page = SHAPE_PAGES[at / SHAPE_PAGE].get_or_init(|| (0..SHAPE_PAGE).map(|_| std::sync::OnceLock::new()).collect());
-    let _ = page[at % SHAPE_PAGE].set(shape);
+    let slot = &page[at % SHAPE_PAGE];
+    let _ = slot.set(shape);
+    let stored = slot.get()?;
     *shapes += 1;
     FILL[0].store(*shapes as u64, std::sync::atomic::Ordering::Relaxed);
     SHAPE_INDEX[place].store(at as u32 + 1, std::sync::atomic::Ordering::Release);
-    Some(at as u32)
+    Some((at as u32, stored))
 }
 
 impl Views {

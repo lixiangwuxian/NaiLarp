@@ -50,10 +50,9 @@ use larp_game::subrender::{Act, By, Fill, Subrender, Table};
 
 /// The build's recording threads, and the elements it has by slot.
 const BUILT: usize = 5;
-/// Win32 `THREAD_PRIORITY_ABOVE_NORMAL` (+1 = Pri 14 in `HIGH_PRIORITY_CLASS`):
-/// keeps Main Render and Subrender Workers strictly above RAGE job workers
-/// (capped to `BELOW_NORMAL`, Pri 12) and normal OS/driver threads (Pri 13)
-/// without ever using `THREAD_PRIORITY_TIME_CRITICAL` (15).
+/// Win32 `THREAD_PRIORITY_ABOVE_NORMAL` (+1): keeps Main Render and Subrender
+/// Workers strictly above RAGE job workers (capped to `NORMAL`, 0) without
+/// ever using `THREAD_PRIORITY_TIME_CRITICAL` (15).
 const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
 
 struct Live {
@@ -651,8 +650,8 @@ fn select_worker_ideal_processor(order: &[u32], worker_index: usize) -> Option<u
 }
 
 /// Raises the calling thread (Main Render or a Subrender Worker) to
-/// `THREAD_PRIORITY_ABOVE_NORMAL` (+1 = Pri 14, NEVER `TIME_CRITICAL`) so
-/// RAGE job workers (capped to Pri 12) never preempt command-list recording.
+/// `THREAD_PRIORITY_ABOVE_NORMAL` (+1, NEVER `TIME_CRITICAL`) so RAGE job
+/// workers (capped to `NORMAL`, 0) never preempt command-list recording.
 fn boost_render_thread_priority() {
     // SAFETY: `GetCurrentThread()` returns a valid pseudo-handle.
     unsafe {
@@ -660,10 +659,12 @@ fn boost_render_thread_priority() {
     }
 }
 
-/// Applies `ABOVE_NORMAL` priority + primary-CCD affinity + physical-core-first
-/// ideal processor placement (CCD0 even physical cores `[0,2,4,6,8,10,12,14]`
-/// on 7950X3D) for Main Render (`slot = 0`) and Subrender Workers (`0..8`).
+/// Marks the calling thread as a protected CCD0 render thread and applies
+/// `ABOVE_NORMAL` priority + primary-CCD affinity + physical-core-first ideal
+/// processor placement (CCD0 even physical cores `[0,2,4,6,8,10,12,14]` on
+/// 7950X3D) for Main Render (`slot = 0`) and Subrender Workers (`0..8`).
 fn configure_render_thread(slot: usize) {
+    larp_core::topology::mark_render_thread();
     boost_render_thread_priority();
     if let Some(primary_mask) = larp_core::topology::masks().primary {
         // SAFETY: `primary_mask` is a validated subset of the process affinity mask.
@@ -1273,5 +1274,18 @@ mod tests {
         assert_eq!(picked, vec![0, 2, 4, 6, 8, 10, 12, 14]);
         assert_eq!(select_worker_ideal_processor(&[0, 2, 4, 6], 5), Some(2));
         assert_eq!(select_worker_ideal_processor(&[], 0), None);
+    }
+
+    #[test]
+    fn configure_render_thread_marks_tls_guard_against_secondary_ccd_offload() {
+        let protected = std::thread::spawn(|| {
+            assert!(!larp_core::topology::is_render_or_main_thread());
+            configure_render_thread(0);
+            assert!(larp_core::topology::is_render_or_main_thread());
+            !larp_core::topology::bind_secondary_worker_normal()
+        })
+        .join()
+        .expect("render config worker");
+        assert!(protected, "configured render thread must never offload to secondary CCD");
     }
 }

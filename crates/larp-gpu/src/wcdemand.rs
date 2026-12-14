@@ -68,25 +68,41 @@ static FIGURES_FRAME: AtomicU64 = AtomicU64::new(0);
 /// Minimum host memory required to skip on-demand `VirtualAlloc`/`VirtualFree`
 /// churn on the 3.75 GiB write-combined heap and let the title commit it whole:
 /// 30 GiB total RAM (matching 32 GB+ systems after BIOS/hardware reservation),
-/// 16 GiB currently available physical RAM, and 20 GiB free commit charge.
+/// 10 GiB currently available physical RAM, and 6 GiB free commit charge (leaving
+/// 2.25+ GiB headroom before Windows auto-expands a dynamic pagefile).
 const WHOLE_COMMIT_TOTAL_PHYS: u64 = 30 << 30;
-const WHOLE_COMMIT_AVAIL_PHYS: u64 = 16 << 30;
-const WHOLE_COMMIT_AVAIL_COMMIT: u64 = 20 << 30;
+const WHOLE_COMMIT_AVAIL_PHYS: u64 = 10 << 30;
+const WHOLE_COMMIT_AVAIL_COMMIT: u64 = 6 << 30;
 
-/// Minimum currently available physical RAM (16 GiB) for high-RAM memory-churn
-/// optimizations (warm committed pager pool, skipping `DiscardVirtualMemory`,
-/// longer spare staging arena retention).
-pub(crate) const HIGH_RAM_AVAIL_BYTES: u64 = 16 << 30;
+/// Minimum currently available physical RAM (6 GiB) to enter high-RAM
+/// memory-churn optimizations (warm committed pager pool, skipping
+/// `DiscardVirtualMemory`, longer spare staging arena retention).
+pub(crate) const HIGH_RAM_AVAIL_BYTES: u64 = 6 << 30;
+/// Hysteresis exit threshold (4 GiB): once high-RAM mode is active, keep it
+/// enabled until available physical RAM drops below 4 GiB so fluctuations near
+/// the enter boundary never thrash the warm pool.
+const HIGH_RAM_EXIT_BYTES: u64 = 4 << 30;
 
-/// Whether `avail_phys` represents abundant free physical RAM (`>= 16 GiB`).
+/// Whether `avail_phys` represents abundant free physical RAM (`>= 6 GiB`).
+#[cfg(test)]
 #[inline]
 pub(crate) fn has_abundant_physical_ram(avail_phys: Option<u64>) -> bool {
     avail_phys.is_some_and(|bytes| bytes >= HIGH_RAM_AVAIL_BYTES)
 }
 
-/// Cached (`1 s` TTL) check of `crate::host::available_physical_ram() >= 16 GiB`.
-/// Avoids per-allocation `GlobalMemoryStatusEx` syscalls on hot streaming paths
-/// while reacting promptly if system memory pressure rises.
+/// Evaluates high-RAM mode with hysteresis: enters at `>= 6 GiB` free physical
+/// RAM (`HIGH_RAM_AVAIL_BYTES`) and exits only once free RAM drops strictly
+/// below `4 GiB` (`HIGH_RAM_EXIT_BYTES`) or cannot be queried.
+#[inline]
+fn next_abundant_physical_ram(was_abundant: bool, avail_phys: Option<u64>) -> bool {
+    let threshold = if was_abundant { HIGH_RAM_EXIT_BYTES } else { HIGH_RAM_AVAIL_BYTES };
+    avail_phys.is_some_and(|bytes| bytes >= threshold)
+}
+
+/// Cached (`1 s` TTL) check of `crate::host::available_physical_ram()` with
+/// 6 GiB enter / 4 GiB exit hysteresis. Avoids per-allocation
+/// `GlobalMemoryStatusEx` syscalls on hot streaming paths while reacting
+/// promptly if system memory pressure rises.
 pub(crate) fn abundant_physical_ram() -> bool {
     static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     // Packed `(next_refresh_ms << 1) | cached_flag`; 0 means uninitialized.
@@ -96,7 +112,8 @@ pub(crate) fn abundant_physical_ram() -> bool {
     if packed != 0 && now_ms < (packed >> 1) {
         return (packed & 1) != 0;
     }
-    let abundant = has_abundant_physical_ram(crate::host::available_physical_ram());
+    let was_abundant = packed != 0 && (packed & 1) != 0;
+    let abundant = next_abundant_physical_ram(was_abundant, crate::host::available_physical_ram());
     let next_ms = now_ms.saturating_add(1_000).max(1);
     CACHE.store((next_ms << 1) | u64::from(abundant), Relaxed);
     abundant
@@ -548,21 +565,46 @@ mod tests {
         assert!(!should_skip_on_demand(gib(24), gib(20), gib(32)));
         assert!(!should_skip_on_demand(gib(30) - 1, gib(24), gib(36)));
         // 32 GiB+ system under memory or commit pressure keeps on-demand commit enabled.
-        assert!(!should_skip_on_demand(gib(32), gib(16) - 1, gib(40)));
-        assert!(!should_skip_on_demand(gib(32), gib(20), gib(20) - 1));
-        // 32 GiB+ / 64 GiB system at or above 16 GiB avail phys and 20 GiB avail commit skips churn.
-        assert!(should_skip_on_demand(gib(30), gib(16), gib(20)));
-        assert!(should_skip_on_demand(gib(31), gib(16), gib(20)));
-        assert!(should_skip_on_demand(gib(64), gib(22), gib(28)));
+        assert!(!should_skip_on_demand(gib(32), gib(10) - 1, gib(40)));
+        assert!(!should_skip_on_demand(gib(32), gib(20), gib(6) - 1));
+        // 32 GiB+ / 64 GiB system at or above 10 GiB avail phys and 6 GiB avail commit
+        // (including 64 GiB Windows hosts with ~8 GiB free dynamic-pagefile commit) skips churn.
+        assert!(should_skip_on_demand(gib(30), gib(10), gib(6)));
+        assert!(should_skip_on_demand(gib(31), gib(12), gib(8)));
+        assert!(should_skip_on_demand(gib(64), gib(22), gib(8)));
         assert!(should_skip_on_demand(gib(64), gib(52), gib(60)));
     }
 
     #[test]
-    fn abundant_physical_ram_threshold_requires_16_gib_free() {
+    fn abundant_physical_ram_thresholds_and_hysteresis() {
+        let gib = |n: u64| n << 30;
+        assert_eq!(HIGH_RAM_AVAIL_BYTES, gib(6));
+        assert_eq!(HIGH_RAM_EXIT_BYTES, gib(4));
+
         assert!(!has_abundant_physical_ram(None));
         assert!(!has_abundant_physical_ram(Some(0)));
         assert!(!has_abundant_physical_ram(Some(HIGH_RAM_AVAIL_BYTES - 1)));
         assert!(has_abundant_physical_ram(Some(HIGH_RAM_AVAIL_BYTES)));
-        assert!(has_abundant_physical_ram(Some(48 << 30)));
+        assert!(has_abundant_physical_ram(Some(gib(12))));
+        assert!(has_abundant_physical_ram(Some(gib(48))));
+
+        // Inactive -> requires >= 6 GiB to enter.
+        assert!(!next_abundant_physical_ram(false, None));
+        assert!(!next_abundant_physical_ram(false, Some(gib(4))));
+        assert!(!next_abundant_physical_ram(false, Some(gib(5))));
+        assert!(!next_abundant_physical_ram(false, Some(HIGH_RAM_AVAIL_BYTES - 1)));
+        assert!(next_abundant_physical_ram(false, Some(HIGH_RAM_AVAIL_BYTES)));
+
+        // Active -> stays active down to 4 GiB, exits strictly below 4 GiB (or None).
+        assert!(next_abundant_physical_ram(true, Some(gib(12))));
+        assert!(next_abundant_physical_ram(true, Some(HIGH_RAM_AVAIL_BYTES - 1)));
+        assert!(next_abundant_physical_ram(true, Some(gib(5))));
+        assert!(next_abundant_physical_ram(true, Some(HIGH_RAM_EXIT_BYTES)));
+        assert!(!next_abundant_physical_ram(true, Some(HIGH_RAM_EXIT_BYTES - 1)));
+        assert!(!next_abundant_physical_ram(true, None));
+
+        // After exit, 5 GiB stays inactive until free RAM recovers to >= 6 GiB.
+        assert!(!next_abundant_physical_ram(false, Some(gib(5))));
+        assert!(next_abundant_physical_ram(false, Some(gib(6))));
     }
 }

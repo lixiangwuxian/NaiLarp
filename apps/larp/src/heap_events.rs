@@ -17,7 +17,7 @@ use larp_hle::heapfeed::{self, Event};
 static TABLE: OnceLock<(HeapEvents, usize)> = OnceLock::new();
 
 /// The functions as they were, one per hook, by the indices below.
-static ORIGINALS: [AtomicUsize; 18] = [const { AtomicUsize::new(0) }; 18];
+static ORIGINALS: [AtomicUsize; 20] = [const { AtomicUsize::new(0) }; 20];
 const WRITEBACK: usize = 0;
 const FLIP: usize = 1;
 const ENQUEUE_LISTS: usize = 2;
@@ -35,8 +35,10 @@ const DRAWPACKET_BUILD: usize = 13;
 const DISCARD_BATCH: usize = 14;
 const VIEW_FINISH: usize = 15;
 const MATERIAL_COPY_PARAM: usize = 16;
+const DRAWPACKET_CHUNK_A: usize = 17;
+const DRAWPACKET_CHUNK_B: usize = 18;
 #[cfg(feature = "diagnostics")]
-const HIT_RECORD: usize = 17;
+const HIT_RECORD: usize = 19;
 
 /// # Safety
 /// Slot `row` of [`ORIGINALS`] holds the function as it was, of type `F`
@@ -210,6 +212,32 @@ mod tests {
         for address in [0x0f00, 0x0fff, 0x1001, 0x11ff, 0x1200] {
             assert!(pool.mark(address).is_none(), "{address:#x}");
         }
+    }
+
+    #[test]
+    fn coalesce_exact_adjacent_merges_overlaps_without_gap_bridging_or_exceeding_64k() {
+        use super::coalesce_exact_adjacent;
+
+        // Adjacent, overlapping, duplicate, zero-len, and 1-byte-gap ranges.
+        let mut r = vec![
+            (0x2000, 64),
+            (0x1000, 128),
+            (0x1080, 64),      // directly adjacent to 0x1000..0x1080
+            (0x1040, 32),      // fully contained
+            (0x10C1, 16),      // 1-byte gap after 0x10C0: must NOT merge
+            (0x3000, 0),       // zero-len dropped
+            (0x1FF0, 32),      // overlaps 0x2000..0x2040 -> 0x1FF0..0x2040 (80B)
+        ];
+        coalesce_exact_adjacent(&mut r);
+        assert_eq!(r, vec![(0x1000, 192), (0x10C1, 16), (0x1FF0, 80)]);
+
+        // Cap merged spans at 64 KiB while trimming overlapping prefixes.
+        let mut big = vec![
+            (0x10_0000, 60 * 1024),
+            (0x10_0000 + 58 * 1024, 10 * 1024), // overlaps by 2 KiB, extends 8 KiB past 60 KiB (> 64 KiB)
+        ];
+        coalesce_exact_adjacent(&mut big);
+        assert_eq!(big, vec![(0x10_0000, 60 * 1024), (0x10_0000 + 60 * 1024, 8 * 1024)]);
     }
 
     #[test]
@@ -709,6 +737,43 @@ mod tests {
         // Back outside scope -> returns false again.
         assert!(!drawpacket_try_accumulate(0x4000, 32));
     }
+
+    #[test]
+    fn drawpacket_chunk_scope_coalesces_multiple_nested_draws_into_one_flush() {
+        use super::{drawpacket_enter, drawpacket_leave_with, drawpacket_try_accumulate};
+
+        let mut flushes: Vec<Vec<(usize, usize)>> = Vec::new();
+        // Outer chunk scope (`drawpacket_chunk_{a,b}`).
+        drawpacket_enter();
+        for draw in 0..5usize {
+            // Inner per-draw scope (`drawpacket_built`).
+            drawpacket_enter();
+            assert!(drawpacket_try_accumulate(0x10_0000 + draw * 0x100, 64));
+            assert!(drawpacket_try_accumulate(0x20_0000 + draw * 0x100, 92));
+            drawpacket_leave_with(|batch| flushes.push(batch.to_vec()));
+            assert!(flushes.is_empty(), "inner draw exit must not flush outer chunk");
+        }
+        drawpacket_leave_with(|batch| flushes.push(batch.to_vec()));
+        assert_eq!(flushes.len(), 1);
+        assert_eq!(flushes[0].len(), 10);
+    }
+
+    #[test]
+    fn ensure_drawpacket_worker_placed_runs_once_and_respects_render_thread_guard() {
+        use super::{DRAWPACKET_WORKER_PLACED, ensure_drawpacket_worker_placed};
+
+        std::thread::spawn(|| {
+            larp_core::topology::mark_render_thread();
+            assert!(!DRAWPACKET_WORKER_PLACED.get());
+            ensure_drawpacket_worker_placed();
+            assert!(DRAWPACKET_WORKER_PLACED.get());
+            // Subsequent calls are a fast-path TLS check.
+            ensure_drawpacket_worker_placed();
+            assert!(larp_core::topology::is_render_or_main_thread());
+        })
+        .join()
+        .expect("drawpacket placement guard worker");
+    }
 }
 
 /// The detours' own state: how far each frame heap's write-back job went
@@ -762,10 +827,16 @@ impl Marks {
     }
 }
 
-/// Per-thread accumulator active during [`drawpacket_built`]: collects every
-/// `written_back` range plus the final 92-byte draw record and flushes them in
-/// one `heapfeed::written_batch` call at exit, eliminating 5-way DrawPacket
-/// `FEED` mutex contention.
+/// Maximum retained capacity in each thread's `DrawPacketBatch::ranges`
+/// buffer across chunks (4096 entries = 64 KiB, comfortably covers a full
+/// ~200-draw chunk without reallocating every chunk).
+const DRAWPACKET_MAX_RETAINED_CAPACITY: usize = 4096;
+
+/// Per-thread accumulator active during [`drawpacket_chunk_a`] /
+/// [`drawpacket_chunk_b`] (or standalone [`drawpacket_built`]): collects every
+/// `written_back` range plus each draw's 92-byte draw record and flushes them
+/// in one `heapfeed::written_batch` call at outer exit, eliminating 5-way
+/// DrawPacket `FEED` mutex contention.
 struct DrawPacketBatch {
     depth: u32,
     ranges: Vec<(usize, usize)>,
@@ -775,6 +846,21 @@ thread_local! {
     static DRAWPACKET_BATCH: RefCell<DrawPacketBatch> = const {
         RefCell::new(DrawPacketBatch { depth: 0, ranges: Vec::new() })
     };
+    /// One-time guard so each DrawPacket worker thread performs its dual-CCD
+    /// offload to `secondary_worker_mask()` at most once.
+    static DRAWPACKET_WORKER_PLACED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Performs the one-time dual-CCD offload of a DrawPacket worker thread onto
+/// `secondary_worker_mask()` (`THREAD_PRIORITY_NORMAL`, physical-core-first
+/// ideal CPU). No-op on single-CCD hosts and on protected CCD0 render/main
+/// threads (`is_render_or_main_thread()`).
+#[inline]
+fn ensure_drawpacket_worker_placed() {
+    if !DRAWPACKET_WORKER_PLACED.get() {
+        DRAWPACKET_WORKER_PLACED.set(true);
+        let _ = larp_core::topology::bind_secondary_worker_normal();
+    }
 }
 
 #[inline]
@@ -784,7 +870,7 @@ fn drawpacket_enter() {
     });
 }
 
-/// If this thread is inside [`drawpacket_built`], appends `(address, len)` to
+/// If this thread is inside a [`DrawPacketScope`], appends `(address, len)` to
 /// the per-thread batch and returns `true`; otherwise returns `false`.
 #[inline]
 fn drawpacket_try_accumulate(address: usize, len: usize) -> bool {
@@ -797,16 +883,63 @@ fn drawpacket_try_accumulate(address: usize, len: usize) -> bool {
     })
 }
 
+/// Coalesces overlapping and directly-adjacent `(address, len)` ranges in
+/// place (zero gap bridging) up to `MAX_MERGED_LEN` (matching `heapfeed`'s
+/// `SMALL_MAX = 64 KiB` so small writes stay on the fast scratch-slab path).
+/// Runs lock-free on the calling worker's thread-local batch before taking the
+/// shared `FEED` mutex, cutting lock-hold time and contention across parallel
+/// `DrawPacket` workers.
+fn coalesce_exact_adjacent(ranges: &mut Vec<(usize, usize)>) {
+    const MAX_MERGED_LEN: usize = 64 * 1024;
+    if ranges.len() <= 1 {
+        return;
+    }
+    ranges.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let mut write = 0usize;
+    for read in 0..ranges.len() {
+        let (addr, len) = ranges[read];
+        if len == 0 {
+            continue;
+        }
+        let end = addr.saturating_add(len);
+        if write > 0 {
+            let (prev_addr, prev_len) = ranges[write - 1];
+            let prev_end = prev_addr.saturating_add(prev_len);
+            if addr <= prev_end {
+                let merged_end = prev_end.max(end);
+                let merged_len = merged_end - prev_addr;
+                if merged_len <= MAX_MERGED_LEN || merged_end == prev_end {
+                    ranges[write - 1].1 = merged_len;
+                    continue;
+                }
+                // Trim the overlapping prefix so no bytes are announced twice.
+                let tail_len = end - prev_end;
+                ranges[write] = (prev_end, tail_len);
+                write += 1;
+                continue;
+            }
+        }
+        ranges[write] = (addr, len);
+        write += 1;
+    }
+    ranges.truncate(write);
+}
+
 #[inline]
 fn drawpacket_leave_with(flush: impl FnOnce(&[(usize, usize)])) {
     DRAWPACKET_BATCH.with_borrow_mut(|b| {
         debug_assert!(b.depth > 0);
         b.depth -= 1;
         if b.depth == 0 && !b.ranges.is_empty() {
-            flush(&b.ranges);
+            if heapfeed::coalesce_on() {
+                coalesce_exact_adjacent(&mut b.ranges);
+            }
+            if !b.ranges.is_empty() {
+                flush(&b.ranges);
+            }
             b.ranges.clear();
-            if b.ranges.capacity() > 256 {
-                b.ranges.shrink_to(256);
+            if b.ranges.capacity() > DRAWPACKET_MAX_RETAINED_CAPACITY {
+                b.ranges.shrink_to(DRAWPACKET_MAX_RETAINED_CAPACITY);
             }
         }
     });
@@ -2347,10 +2480,13 @@ extern "system" fn record_rebuilt(set: usize) -> u64 {
 }
 
 /// In place of `drawpacket_build(item, model, a, b, e)` (the fifth on the
-/// stack, passed on there): accumulates every `written_back` range announced
-/// during the call plus the item's 92-byte draw record in a per-thread buffer
-/// and flushes them in one `heapfeed::written_batch` call at exit.
+/// stack, passed on there): performs the one-time DrawPacket worker offload
+/// onto CCD1 (`secondary_worker_mask()`), accumulates every `written_back`
+/// range announced during the call plus the item's 92-byte draw record into
+/// the active per-thread batch (nesting inside [`drawpacket_chunk_a`] /
+/// [`drawpacket_chunk_b`] or flushing directly on standalone calls).
 extern "system" fn drawpacket_built(item: usize, model: usize, a: u64, b: u64, e: u64) -> u64 {
+    ensure_drawpacket_worker_placed();
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize, u64, u64, u64) -> u64 = unsafe { original(DRAWPACKET_BUILD) };
     if !heapfeed::on() {
@@ -2369,6 +2505,36 @@ extern "system" fn drawpacket_built(item: usize, model: usize, a: u64, b: u64, e
         }
     }
     result
+}
+
+/// In place of the first parallel DrawPacket chunk builder
+/// (`0x4EB_1340(ctx, start_idx, end_idx)`): offloads the DrawPacket worker
+/// once onto CCD1 and hoists [`DrawPacketScope`] around the entire chunk so
+/// `heapfeed::written_batch` flushes per chunk (~40/frame) instead of per draw
+/// (~8,000/frame).
+extern "system" fn drawpacket_chunk_a(ctx: usize, start_idx: u32, end_idx: u32) -> u64 {
+    ensure_drawpacket_worker_placed();
+    // SAFETY: the function as it was.
+    let original: extern "system" fn(usize, u32, u32) -> u64 = unsafe { original(DRAWPACKET_CHUNK_A) };
+    if !heapfeed::on() {
+        return original(ctx, start_idx, end_idx);
+    }
+    let _batch = DrawPacketScope::enter();
+    original(ctx, start_idx, end_idx)
+}
+
+/// In place of the second parallel DrawPacket chunk builder
+/// (`0x556_3920(ctx, start_idx, end_idx)`): same one-time CCD1 worker offload
+/// and chunk-level [`DrawPacketScope`] hoist as [`drawpacket_chunk_a`].
+extern "system" fn drawpacket_chunk_b(ctx: usize, start_idx: u32, end_idx: u32) -> u64 {
+    ensure_drawpacket_worker_placed();
+    // SAFETY: the function as it was.
+    let original: extern "system" fn(usize, u32, u32) -> u64 = unsafe { original(DRAWPACKET_CHUNK_B) };
+    if !heapfeed::on() {
+        return original(ctx, start_idx, end_idx);
+    }
+    let _batch = DrawPacketScope::enter();
+    original(ctx, start_idx, end_idx)
 }
 
 /// The drawpacket item of `entity` for `view` with sub-item 0, as the
@@ -2898,6 +3064,34 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
                 );
                 return;
             }
+        }
+    }
+    // Optional chunk-level batching hoist around the two parallel DrawPacket
+    // chunk builders: falls back cleanly to `drawpacket_built`'s per-draw scope
+    // if either detour cannot be placed.
+    let chunk_detours: [(&str, &Function, usize, usize); 2] = [
+        (
+            "drawpacket_chunk_a",
+            &e.drawpacket_chunks[0],
+            drawpacket_chunk_a as *const () as usize,
+            DRAWPACKET_CHUNK_A,
+        ),
+        (
+            "drawpacket_chunk_b",
+            &e.drawpacket_chunks[1],
+            drawpacket_chunk_b as *const () as usize,
+            DRAWPACKET_CHUNK_B,
+        ),
+    ];
+    for (name, f, hook, row) in chunk_detours {
+        // SAFETY: the table is for this exact image (its hash), mapped at
+        // `base`, and no title code runs yet.
+        match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, hook, &ORIGINALS[row]) } {
+            Ok(()) => tracing::debug!("hook: {name} at title+{:#x} (drawpacket chunk batch)", f.rva),
+            Err(e) => tracing::warn!(
+                "hook: {name} at title+{:#x} not placed: {e}; drawpacket batching falls back to per-draw scope",
+                f.rva
+            ),
         }
     }
     // Diagnostics: the hit records' builder, for the slots their material

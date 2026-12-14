@@ -35,8 +35,8 @@ const ARENA: u64 = 16 << 20;
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 const IDLE_MS: u64 = 5_000;
 /// Longer spare-arena retention when the host has abundant free physical RAM
-/// (`>= 16 GiB`), avoiding dropping 16 MiB upload arenas every 5 s and
-/// re-incurring 4,096 soft faults on the next upload burst.
+/// (`crate::wcdemand::abundant_physical_ram`), avoiding dropping 16 MiB upload
+/// arenas every 5 s and re-incurring 4,096 soft faults on the next upload burst.
 const HIGH_RAM_IDLE_MS: u64 = 30_000;
 
 fn idle_timeout_ms(abundant_ram: bool) -> u64 {
@@ -318,10 +318,11 @@ mod tests {
     #[test]
     fn idle_timeout_extends_to_30s_only_with_abundant_physical_ram() {
         let gib = |n: u64| n << 30;
+        let threshold = crate::wcdemand::HIGH_RAM_AVAIL_BYTES;
         assert_eq!(idle_timeout_ms(crate::wcdemand::has_abundant_physical_ram(None)), IDLE_MS);
-        assert_eq!(idle_timeout_ms(crate::wcdemand::has_abundant_physical_ram(Some(gib(8)))), IDLE_MS);
-        assert_eq!(idle_timeout_ms(crate::wcdemand::has_abundant_physical_ram(Some(gib(16) - 1))), IDLE_MS);
-        assert_eq!(idle_timeout_ms(crate::wcdemand::has_abundant_physical_ram(Some(gib(16)))), HIGH_RAM_IDLE_MS);
+        assert_eq!(idle_timeout_ms(crate::wcdemand::has_abundant_physical_ram(Some(gib(3)))), IDLE_MS);
+        assert_eq!(idle_timeout_ms(crate::wcdemand::has_abundant_physical_ram(Some(threshold - 1))), IDLE_MS);
+        assert_eq!(idle_timeout_ms(crate::wcdemand::has_abundant_physical_ram(Some(threshold))), HIGH_RAM_IDLE_MS);
         assert_eq!(idle_timeout_ms(crate::wcdemand::has_abundant_physical_ram(Some(gib(48)))), HIGH_RAM_IDLE_MS);
 
         let mut usage = Usage { waiting: 0, sent_in: 1, idle_since: None };

@@ -521,6 +521,77 @@ pub(crate) fn mapped(
 /// accumulated and coalesced across submissions of the frame and flushed once
 /// at Present (or earlier on hazards/settle/`MAX_DEFERRED_SUBMISSIONS`),
 /// eliminating redundant per-submission `behind` lists and `SYNC_ALL` barriers.
+fn drain_pending_state(
+    pending: &mut Pending,
+    kept: Vec<(Arc<buffers::Kept>, Arc<HostTexture>)>,
+    buffer_copies: Vec<readbacks::Copy>,
+    readback_keys: Vec<(usize, usize, usize)>,
+) -> (Vec<(Arc<buffers::Kept>, Arc<HostTexture>)>, Vec<readbacks::Copy>) {
+    merge_pending(pending, kept, buffer_copies, readback_keys);
+    let kept = std::mem::take(&mut pending.kept);
+    let buffer_copies = std::mem::take(&mut pending.buffer_copies);
+    pending.readback_keys.clear();
+    pending.submissions = 0;
+    (kept, buffer_copies)
+}
+
+fn drain_for_behind(
+    kept: Vec<(Arc<buffers::Kept>, Arc<HostTexture>)>,
+    buffer_copies: Vec<readbacks::Copy>,
+    readback_keys: Vec<(usize, usize, usize)>,
+) -> (Vec<(Arc<buffers::Kept>, Arc<HostTexture>)>, Vec<readbacks::Copy>) {
+    if !has_pending() {
+        return (kept, buffer_copies);
+    }
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    let out = drain_pending_state(&mut pending, kept, buffer_copies, readback_keys);
+    update_pending_flags(&pending);
+    out
+}
+
+/// Phase A half of [`behind_or_defer`] for split async submissions (`defer_ok = false`):
+/// captures texture and readback-object copyback work under `Host::capture`,
+/// drains any `PENDING` batch immediately (zero cross-submission deferral),
+/// computes exact post-submission texture layout brackets, appends moved
+/// textures into `moved`, and returns [`Prepared`] WITHOUT opening or recording
+/// a D3D12 command list. The caller records the returned batch on `larp-emit`
+/// into the exact same submission and `Flight`.
+pub(crate) fn prepare_behind(
+    host: &Host,
+    runs: &[&HostList],
+    number: u64,
+    moved: &mut Vec<usize>,
+) -> Option<Prepared> {
+    if runs.is_empty() {
+        return None;
+    }
+    let kept = buffers::written(runs);
+    let buffer_copies = readbacks::copies(host, runs, number);
+    if kept.is_empty() && buffer_copies.is_empty() && !has_pending() {
+        return None;
+    }
+    let readback_keys = if has_pending() && !buffer_copies.is_empty() {
+        collect_readback_keys(runs)
+    } else {
+        Vec::new()
+    };
+    let (kept, buffer_copies) = drain_for_behind(kept, buffer_copies, readback_keys);
+    if kept.is_empty() && buffer_copies.is_empty() {
+        return None;
+    }
+    let frame = crate::frame::current();
+    let (to, from, bracket_moved) = build_brackets(&kept);
+    moved.extend(bracket_moved.iter().copied());
+    Some(Prepared {
+        kept,
+        buffer_copies,
+        to,
+        from,
+        moved: bracket_moved,
+        frame,
+    })
+}
+
 #[cfg(test)]
 pub(crate) fn behind(
     host: &Host,
@@ -704,8 +775,8 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod source_dedup_tests {
     use super::{
-        MAX_DEFERRED_SUBMISSIONS, first_pointer, ranges_overlap, readback_keys_conflict,
-        should_defer_copyback,
+        MAX_DEFERRED_SUBMISSIONS, Pending, drain_pending_state, first_pointer, ranges_overlap,
+        readback_keys_conflict, should_defer_copyback,
     };
     use std::sync::Arc;
 
@@ -761,5 +832,27 @@ mod source_dedup_tests {
         assert!(readback_keys_conflict(&pending, &[(0xBB, 0x90000, 0x91000)]));
         // Overlapping guest range -> conflict even with distinct object pointer.
         assert!(readback_keys_conflict(&pending, &[(0xEE, 0x11000, 0x13000)]));
+    }
+
+    #[test]
+    fn drain_pending_state_flushes_all_pending_metadata_immediately() {
+        let mut pending = Pending {
+            kept: Vec::new(),
+            buffer_copies: Vec::new(),
+            readback_keys: vec![(0xAA, 0x1000, 0x2000)],
+            submissions: 5,
+        };
+        let (kept, copies) = drain_pending_state(
+            &mut pending,
+            Vec::new(),
+            Vec::new(),
+            vec![(0xBB, 0x3000, 0x4000)],
+        );
+        assert!(kept.is_empty());
+        assert!(copies.is_empty());
+        assert!(pending.kept.is_empty());
+        assert!(pending.buffer_copies.is_empty());
+        assert!(pending.readback_keys.is_empty());
+        assert_eq!(pending.submissions, 0);
     }
 }

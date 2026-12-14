@@ -650,6 +650,7 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
             *XMA.write().unwrap_or_else(|e| e.into_inner()) = Xma::EMPTY;
             lock(&CARRIES).kept.clear();
             lock(&SEEN_FLOWGRAPHS).clear();
+            lock(&VOICE_SCRATCH_POOL).clear();
             arrays.iter().for_each(|&p| heap_free(p as *mut u8));
             S_OK
         }
@@ -792,6 +793,45 @@ struct Voice {
     out_block: Option<CachedBlock>,
     in_block: Option<CachedBlock>,
     trace: Trace,
+}
+
+/// Recycled per-voice decode buffers kept across `Xma::disable`/`Xma::enable`
+/// cycles so frequent voice churn does not reallocate on the audio thread.
+struct VoiceScratch {
+    pcm: VecDeque<i16>,
+    scratch: Vec<i16>,
+    frame_buf: Vec<u8>,
+}
+
+const VOICE_SCRATCH_POOL_MAX: usize = 64;
+static VOICE_SCRATCH_POOL: Mutex<Vec<VoiceScratch>> = Mutex::new(Vec::new());
+
+fn recycle_voice_scratch(mut voice: Voice) {
+    const MAX_PCM_CAP: usize = xma::FRAME_SAMPLES * 16;
+    const MAX_FRAME_CAP: usize = xma::PACKET_BYTES * 4;
+    if voice.pcm.capacity() == 0
+        && voice.scratch.capacity() == 0
+        && voice.frame_buf.capacity() == 0
+    {
+        return;
+    }
+    if voice.pcm.capacity() > MAX_PCM_CAP
+        || voice.scratch.capacity() > MAX_PCM_CAP
+        || voice.frame_buf.capacity() > MAX_FRAME_CAP
+    {
+        return;
+    }
+    voice.pcm.clear();
+    voice.scratch.clear();
+    voice.frame_buf.clear();
+    let mut pool = lock(&VOICE_SCRATCH_POOL);
+    if pool.len() < VOICE_SCRATCH_POOL_MAX {
+        pool.push(VoiceScratch {
+            pcm: voice.pcm,
+            scratch: voice.scratch,
+            frame_buf: voice.frame_buf,
+        });
+    }
 }
 
 const SLOT_INACTIVE: u8 = 0;
@@ -971,6 +1011,7 @@ impl Xma {
         let Some(context) = self.context(index) else {
             return;
         };
+        let recycled = lock(&VOICE_SCRATCH_POOL).pop();
         let slot = &self.slots[index as usize];
         let mut voice = lock(&slot.voice);
         let words = {
@@ -992,11 +1033,24 @@ impl Xma {
         if decoder.is_some() {
             tracing::debug!(index, "XMA voice goes on from its overlap buffer");
         }
-        *voice = Some(Voice {
+        let (pcm, scratch, frame_buf) = match recycled {
+            Some(mut bufs) => {
+                bufs.pcm.reserve(xma::FRAME_SAMPLES * channels);
+                bufs.scratch.reserve(xma::FRAME_SAMPLES * channels);
+                bufs.frame_buf.reserve(xma::PACKET_BYTES);
+                (bufs.pcm, bufs.scratch, bufs.frame_buf)
+            }
+            None => (
+                VecDeque::with_capacity(xma::FRAME_SAMPLES * channels),
+                Vec::with_capacity(xma::FRAME_SAMPLES * channels),
+                Vec::with_capacity(xma::PACKET_BYTES),
+            ),
+        };
+        let old = voice.replace(Voice {
             decoder,
-            pcm: VecDeque::with_capacity(xma::FRAME_SAMPLES * channels),
-            scratch: Vec::with_capacity(xma::FRAME_SAMPLES * channels),
-            frame_buf: Vec::with_capacity(xma::PACKET_BYTES),
+            pcm,
+            scratch,
+            frame_buf,
             skip: words.field(1, 24, 3) as usize * xma::SUBFRAME_SAMPLES,
             ended: false,
             out_block: None,
@@ -1012,6 +1066,9 @@ impl Xma {
         });
         slot.state.store(SLOT_ACTIVE, Ordering::Release);
         drop(voice);
+        if let Some(old) = old {
+            recycle_voice_scratch(old);
+        }
         wake_decoder();
     }
 
@@ -1045,6 +1102,7 @@ impl Xma {
             input_bits = words.field(0, 0, 12) * xma::PACKET_BYTES as u32 * 8,
             "XMA voice disabled"
         );
+        recycle_voice_scratch(voice);
     }
 
     /// Moves the title's read block on, which frees output space.
@@ -2885,6 +2943,57 @@ mod tests {
 
         drop(slice);
         assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn xma_disable_and_reenable_reuses_voice_scratch_buffers() {
+        let _serial = lock(&CONTEXT_TESTS);
+        lock(&VOICE_SCRATCH_POOL).clear();
+
+        let mut words = [0u32; 32];
+        // Both slots: 48 kHz mono, no overlap buffer.
+        words[1] = 3 << 27;
+        words[16 + 1] = 3 << 27;
+        let state = Xma {
+            array: words.as_mut_ptr() as usize,
+            slots: vec![Slot::default(), Slot::default()],
+        };
+
+        state.enable(0);
+        let (scratch_ptr, frame_ptr, pcm_cap) = {
+            let mut voice = lock(&state.slots[0].voice);
+            let v = voice.as_mut().expect("voice 0 enabled");
+            v.pcm.push_back(1234);
+            v.scratch.push(-567);
+            v.frame_buf.push(0xAA);
+            (v.scratch.as_ptr(), v.frame_buf.as_ptr(), v.pcm.capacity())
+        };
+
+        state.disable(0);
+        assert_eq!(lock(&VOICE_SCRATCH_POOL).len(), 1);
+
+        state.enable(1);
+        assert!(lock(&VOICE_SCRATCH_POOL).is_empty());
+        {
+            let voice = lock(&state.slots[1].voice);
+            let v = voice.as_ref().expect("voice 1 enabled");
+            assert!(v.pcm.is_empty() && v.scratch.is_empty() && v.frame_buf.is_empty());
+            assert_eq!(v.scratch.as_ptr(), scratch_ptr, "scratch Vec should be reused");
+            assert_eq!(v.frame_buf.as_ptr(), frame_ptr, "frame_buf Vec should be reused");
+            assert_eq!(v.pcm.capacity(), pcm_cap, "pcm VecDeque capacity should be reused");
+        }
+        state.disable(1);
+        assert_eq!(lock(&VOICE_SCRATCH_POOL).len(), 1);
+
+        // Releasing SHAPE contexts drains the pool so buffers do not outlive contexts.
+        let mut request = ShapeContexts {
+            counts: [0, 0, 0, 0, 1, 0],
+            arrays: [std::ptr::null_mut(); 6],
+            apu: [0; 6],
+        };
+        assert_eq!(AcpHalAllocateShapeContexts(&mut request), S_OK);
+        assert_eq!(AcpHalReleaseShapeContexts(), S_OK);
+        assert!(lock(&VOICE_SCRATCH_POOL).is_empty());
     }
 }
 

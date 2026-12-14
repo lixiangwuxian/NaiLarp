@@ -1,6 +1,8 @@
 //! Partitioned overlap-save frequency-domain convolution for mono 1024-sample
 //! `chad.dll` reverb streams.
 
+#[cfg(target_arch = "x86_64")]
+use super::fft::has_avx2_fma;
 use super::fft::{
     CFFT_HALF, FFT_SIZE, HALF_BINS, IFFT_SCALE, Spectrum, bit_reverse_swap, c2r_pack, fft_plan,
     fft1024, pack_zero_padded_input, r2c_unpack,
@@ -127,15 +129,116 @@ unsafe fn cmac_accumulate_avx2(dst: &mut Spectrum, x: &Spectrum, h: &Spectrum) {
     }
 }
 
-#[inline(always)]
-fn has_avx2_fma() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+/// Replaces non-finite samples (`NaN`, `+Inf`, `-Inf`) with `+0.0`.
+#[inline]
+fn clean_input_scalar(input: &[f32; BLOCK_SIZE], clean: &mut [f32; BLOCK_SIZE]) {
+    for (c, &s) in clean.iter_mut().zip(input) {
+        *c = if s.is_finite() { s } else { 0.0 };
     }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
+}
+
+/// Replaces non-finite samples (`NaN`, `+Inf`, `-Inf`) with `+0.0` bit-for-bit
+/// identically to [`clean_input_scalar`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn clean_input_avx2(input: &[f32; BLOCK_SIZE], clean: &mut [f32; BLOCK_SIZE]) {
+    use std::arch::x86_64::*;
+    const _: () = assert!(BLOCK_SIZE.is_multiple_of(8));
+    let src = input.as_ptr();
+    let dst = clean.as_mut_ptr();
+    // SAFETY: both `input` and `clean` have length `BLOCK_SIZE == 1024`
+    // (multiple of 8), and unaligned 8-float loads/stores require only 1-byte
+    // alignment.
+    unsafe {
+        let abs_mask = _mm256_set1_epi32(0x7FFF_FFFF);
+        let inf_bits = _mm256_set1_epi32(0x7F80_0000);
+        let mut i = 0usize;
+        while i < BLOCK_SIZE {
+            let vi = _mm256_castps_si256(_mm256_loadu_ps(src.add(i)));
+            let abs_bits = _mm256_and_si256(vi, abs_mask);
+            // Both `inf_bits` (`0x7F80_0000`) and `abs_bits` (`0..=0x7FFF_FFFF`)
+            // are non-negative signed `i32`s, so signed `>` matches IEEE-754
+            // `f32::is_finite()` bit-for-bit across normals, subnormals, `-0.0`,
+            // `±Inf`, qNaN, and sNaN without raising FP exceptions.
+            let finite_mask = _mm256_cmpgt_epi32(inf_bits, abs_bits);
+            let cleaned = _mm256_and_si256(vi, finite_mask);
+            _mm256_storeu_ps(dst.add(i), _mm256_castsi256_ps(cleaned));
+            i += 8;
+        }
+    }
+}
+
+/// Interleaves the second half of the IFFT output (`re[512..1024]` even,
+/// `im[512..1024]` odd), scales by `IFFT_SCALE`, and applies the linear gain ramp.
+#[inline]
+fn write_output_scalar(buf: &Spectrum, output: &mut [f32; BLOCK_SIZE], gains: [f32; 2]) {
+    let gain_start = gains[0];
+    let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
+    for j in 0..CFFT_HALF {
+        let i0 = 2 * j;
+        let i1 = i0 + 1;
+        let g0 = gain_start + gain_step * (i0 as f32);
+        let g1 = gain_start + gain_step * (i1 as f32);
+        output[i0] = buf.re[CFFT_HALF + j] * IFFT_SCALE * g0;
+        output[i1] = buf.im[CFFT_HALF + j] * IFFT_SCALE * g1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn write_output_avx2(buf: &Spectrum, output: &mut [f32; BLOCK_SIZE], gains: [f32; 2]) {
+    use std::arch::x86_64::*;
+    const _: () = assert!(CFFT_HALF.is_multiple_of(8));
+    const _: () = assert!(BLOCK_SIZE == 2 * CFFT_HALF);
+
+    let gain_start = gains[0];
+    let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
+    let re = buf.re.as_ptr();
+    let im = buf.im.as_ptr();
+    let out = output.as_mut_ptr();
+
+    // SAFETY: `Spectrum` is `#[repr(C, align(32))]` with `CFFT_HALF == 512`
+    // (multiple of 8), so aligned 8-float loads from `CFFT_HALF + j` are
+    // 32-byte aligned and in bounds of `0..HALF_BINS`; `output` holds
+    // `BLOCK_SIZE == 2 * CFFT_HALF` floats so unaligned stores to `2 * j` and
+    // `2 * j + 8` are strictly in bounds.
+    unsafe {
+        let scale = _mm256_set1_ps(IFFT_SCALE);
+        let g_start = _mm256_set1_ps(gain_start);
+        let g_step = _mm256_set1_ps(gain_step);
+        let step16 = _mm256_set1_ps(16.0);
+        let mut idx0 = _mm256_setr_ps(0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0);
+        let mut idx1 = _mm256_setr_ps(8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0);
+
+        let mut j = 0usize;
+        while j < CFFT_HALF {
+            let even = _mm256_load_ps(re.add(CFFT_HALF + j));
+            let odd = _mm256_load_ps(im.add(CFFT_HALF + j));
+
+            // Within each 128-bit lane:
+            // lo = [e0, o0, e1, o1 | e4, o4, e5, o5]
+            // hi = [e2, o2, e3, o3 | e6, o6, e7, o7]
+            let lo = _mm256_unpacklo_ps(even, odd);
+            let hi = _mm256_unpackhi_ps(even, odd);
+            // Cross-lane reassembly into sequential interleaved order:
+            // out0 = [e0, o0, e1, o1, e2, o2, e3, o3]
+            // out1 = [e4, o4, e5, o5, e6, o6, e7, o7]
+            let out0 = _mm256_permute2f128_ps(lo, hi, 0x20);
+            let out1 = _mm256_permute2f128_ps(lo, hi, 0x31);
+
+            let g0 = _mm256_fmadd_ps(g_step, idx0, g_start);
+            let g1 = _mm256_fmadd_ps(g_step, idx1, g_start);
+
+            let y0 = _mm256_mul_ps(_mm256_mul_ps(out0, scale), g0);
+            let y1 = _mm256_mul_ps(_mm256_mul_ps(out1, scale), g1);
+
+            _mm256_storeu_ps(out.add(2 * j), y0);
+            _mm256_storeu_ps(out.add(2 * j + 8), y1);
+
+            idx0 = _mm256_add_ps(idx0, step16);
+            idx1 = _mm256_add_ps(idx1, step16);
+            j += 8;
+        }
     }
 }
 
@@ -197,13 +300,23 @@ impl ConvolutionState {
         let input: &[f32; BLOCK_SIZE] = input[..BLOCK_SIZE].try_into().unwrap();
         let output: &mut [f32; BLOCK_SIZE] = (&mut output[..BLOCK_SIZE]).try_into().unwrap();
 
+        #[cfg(target_arch = "x86_64")]
+        let avx2 = has_avx2_fma();
+
         // A sample that is not finite is silence: once in the spectra ring
         // it would turn every output sample to NaN for as many blocks as the
         // response has partitions.
         let mut clean = [0.0f32; BLOCK_SIZE];
-        for (c, &s) in clean.iter_mut().zip(input) {
-            *c = if s.is_finite() { s } else { 0.0 };
+        #[cfg(target_arch = "x86_64")]
+        if avx2 {
+            // SAFETY: runtime AVX2 + FMA feature check succeeded above.
+            unsafe { clean_input_avx2(input, &mut clean) };
+        } else {
+            clean_input_scalar(input, &mut clean);
         }
+        #[cfg(not(target_arch = "x86_64"))]
+        clean_input_scalar(input, &mut clean);
+
         let plan = fft_plan();
         pack_zero_padded_input(&clean, &mut self.fft_buf, plan);
         fft1024::<false, true>(&mut self.fft_buf, plan);
@@ -212,7 +325,7 @@ impl ConvolutionState {
         let n = self.num_partitions;
         let head = self.ring_head;
         #[cfg(target_arch = "x86_64")]
-        if has_avx2_fma() {
+        if avx2 {
             // SAFETY: runtime AVX2 + FMA feature check succeeded above.
             unsafe {
                 cmul_init_avx2(&mut self.fft_buf, &self.ring[head], &self.ir_partitions[0]);
@@ -245,16 +358,15 @@ impl ConvolutionState {
         bit_reverse_swap(&mut self.fft_buf, plan);
         fft1024::<true, false>(&mut self.fft_buf, plan);
 
-        let gain_start = gains[0];
-        let gain_step = (gains[1] - gains[0]) / (BLOCK_SIZE as f32);
-        for j in 0..CFFT_HALF {
-            let i0 = 2 * j;
-            let i1 = i0 + 1;
-            let g0 = gain_start + gain_step * (i0 as f32);
-            let g1 = gain_start + gain_step * (i1 as f32);
-            output[i0] = self.fft_buf.re[CFFT_HALF + j] * IFFT_SCALE * g0;
-            output[i1] = self.fft_buf.im[CFFT_HALF + j] * IFFT_SCALE * g1;
+        #[cfg(target_arch = "x86_64")]
+        if avx2 {
+            // SAFETY: runtime AVX2 + FMA feature check succeeded above.
+            unsafe { write_output_avx2(&self.fft_buf, output, gains) };
+        } else {
+            write_output_scalar(&self.fft_buf, output, gains);
         }
+        #[cfg(not(target_arch = "x86_64"))]
+        write_output_scalar(&self.fft_buf, output, gains);
     }
 }
 
@@ -428,6 +540,130 @@ mod tests {
                 scalar.im[b],
                 avx2.im[b]
             );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_clean_input_matches_scalar_bit_for_bit() {
+        if !has_avx2_fma() {
+            return;
+        }
+        let mut rng = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut input = [0.0f32; BLOCK_SIZE];
+        let edge_cases: [f32; 22] = [
+            0.0,
+            -0.0,
+            1.0,
+            -1.0,
+            f32::MAX,
+            f32::MIN,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            f32::from_bits(0x0000_0001), // smallest positive subnormal
+            f32::from_bits(0x007F_FFFF), // largest positive subnormal
+            f32::from_bits(0x8000_0001), // smallest negative subnormal
+            f32::from_bits(0x807F_FFFF), // largest negative subnormal
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::NAN,
+            f32::from_bits(0x7FC0_0000), // +qNaN
+            f32::from_bits(0xFFC0_0000), // -qNaN
+            f32::from_bits(0x7F80_0001), // +sNaN
+            f32::from_bits(0xFF80_0001), // -sNaN
+            f32::from_bits(0x7FFF_FFFF), // +max-payload NaN
+            f32::from_bits(0xFFFF_FFFF), // -max-payload NaN
+            -0.125,
+        ];
+        input[..edge_cases.len()].copy_from_slice(&edge_cases);
+        for (i, slot) in input[edge_cases.len()..].iter_mut().enumerate() {
+            *slot = match i % 19 {
+                0 => f32::NAN,
+                5 => f32::INFINITY,
+                11 => f32::NEG_INFINITY,
+                _ => next_rand_f32(&mut rng),
+            };
+        }
+
+        let mut scalar = [1.0f32; BLOCK_SIZE];
+        let mut avx2 = [1.0f32; BLOCK_SIZE];
+        clean_input_scalar(&input, &mut scalar);
+        // SAFETY: checked `has_avx2_fma()` above.
+        unsafe { clean_input_avx2(&input, &mut avx2) };
+
+        for i in 0..BLOCK_SIZE {
+            assert_eq!(
+                scalar[i].to_bits(),
+                avx2[i].to_bits(),
+                "clean_input bit mismatch at {i}: in={:#010x} scalar={:#010x} avx2={:#010x}",
+                input[i].to_bits(),
+                scalar[i].to_bits(),
+                avx2[i].to_bits()
+            );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_write_output_matches_scalar_across_signals_and_gains() {
+        if !has_avx2_fma() {
+            return;
+        }
+        let mut rng = 0xD1B5_4A32_D192_ED03_u64;
+
+        let mut impulse = Box::new(Spectrum::ZERO);
+        impulse.re[CFFT_HALF] = 1024.0;
+        impulse.im[CFFT_HALF + 17] = -512.0;
+
+        let chirp = Box::new(Spectrum {
+            re: std::array::from_fn(|i| {
+                let t = i as f32 / (HALF_BINS as f32);
+                (std::f32::consts::TAU * (5.0 * t + 140.0 * t * t)).sin() * 128.0
+            }),
+            im: std::array::from_fn(|i| {
+                let t = i as f32 / (HALF_BINS as f32);
+                (std::f32::consts::TAU * (3.0 * t + 110.0 * t * t)).cos() * 128.0
+            }),
+        });
+
+        let mut random = Box::new(Spectrum::ZERO);
+        for i in 0..HALF_BINS {
+            random.re[i] = next_rand_f32(&mut rng) * 256.0;
+            random.im[i] = next_rand_f32(&mut rng) * 256.0;
+        }
+
+        let gain_cases = [
+            [1.0f32, 1.0],
+            [0.25, 0.75],
+            [1.0, 0.0],
+            [0.0, 1.0],
+            [-0.5, 1.25],
+            [0.0, 0.0],
+        ];
+
+        for (name, spec) in [
+            ("impulse", impulse.as_ref()),
+            ("chirp", chirp.as_ref()),
+            ("random", random.as_ref()),
+        ] {
+            for gains in gain_cases {
+                let mut scalar = [0.0f32; BLOCK_SIZE];
+                let mut avx2 = [0.0f32; BLOCK_SIZE];
+                write_output_scalar(spec, &mut scalar, gains);
+                // SAFETY: checked `has_avx2_fma()` above.
+                unsafe { write_output_avx2(spec, &mut avx2, gains) };
+
+                let max_err = scalar
+                    .iter()
+                    .zip(avx2.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                let peak = scalar.iter().fold(0.0f32, |m, v| m.max(v.abs())).max(1e-6);
+                assert!(
+                    max_err / peak < 1e-5,
+                    "write_output mismatch ({name}, gains={gains:?}): max_err={max_err} peak={peak}"
+                );
+            }
         }
     }
 
