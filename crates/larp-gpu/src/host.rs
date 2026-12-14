@@ -16856,11 +16856,7 @@ impl HostList {
             if enhanced_shadow {
                 crate::barriers::record_buffers_7(
                     &self.list7,
-                    &[crate::barriers::Buffer::whole(
-                        &shadow.buffer,
-                        [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
-                        [crate::barriers::ACCESS_COPY_SOURCE, crate::barriers::ACCESS_COMMON],
-                    )],
+                    &[crate::barriers::Buffer::close_copy(&shadow.buffer, crate::barriers::ACCESS_COPY_SOURCE)],
                 );
             }
             *readable = true;
@@ -23954,12 +23950,15 @@ fn dedup_uav_barriers<'a>(resources: impl IntoIterator<Item = &'a ID3D12Resource
     out
 }
 
-/// Conservative before-scope for Enhanced `D3D12_BUFFER_BARRIER`s on
-/// `owned_title_buffer` resources: `SYNC_ALL` / `ACCESS_COMMON` satisfies
-/// D3D12 Sequential Barriers containment even behind `Wait::CopyAfter` or
-/// title `SYNC_ALL` barriers in the same `ExecuteCommandLists` scope.
+/// Conservative resting scope for Enhanced `D3D12_BUFFER_BARRIER`s on
+/// `owned_title_buffer` resources: `SYNC_ALL` / explicit `BUFFER_ACCESS_MASK`
+/// (never `ACCESS_COMMON = 0`, which NVIDIA Blackwell skips flushing on
+/// buffer barriers) satisfies D3D12 Sequential Barriers containment even behind
+/// `Wait::CopyAfter` or title `SYNC_ALL` barriers in the same
+/// `ExecuteCommandLists` scope.
 const SHADOW_WRITE_SYNC_BEFORE: D3D12_BARRIER_SYNC = D3D12_BARRIER_SYNC_ALL;
-const SHADOW_WRITE_ACCESS_BEFORE: D3D12_BARRIER_ACCESS = D3D12_BARRIER_ACCESS_COMMON;
+const SHADOW_WRITE_ACCESS_BEFORE: D3D12_BARRIER_ACCESS =
+    D3D12_BARRIER_ACCESS(crate::barriers::BUFFER_ACCESS_MASK as i32);
 
 /// Targeted Enhanced Barrier synchronizing all prior writes on an Enhanced
 /// `owned_title_buffer` `resource` before `sync_after` / `access_after`
@@ -24066,9 +24065,9 @@ unsafe fn record_uav_to_buffer_barriers<'a>(
         let global = D3D12_GLOBAL_BARRIER {
             SyncBefore: SHADOW_WRITE_SYNC_BEFORE,
             SyncAfter: sync_after,
-            AccessBefore: SHADOW_WRITE_ACCESS_BEFORE,
-            // D3D12 global barriers with `ACCESS_COMMON` before must pair with
-            // `ACCESS_COMMON` after (`D3D12Core.dll` rejects `COMMON -> COPY_DEST`).
+            // D3D12 global barriers pair `ACCESS_COMMON` with `ACCESS_COMMON`
+            // (`D3D12Core.dll` rejects `COMMON -> COPY_DEST`).
+            AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
             AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
         };
         let group = D3D12_BARRIER_GROUP {
@@ -24135,7 +24134,7 @@ unsafe fn record_buffer_to_uav_barriers<'a>(
             SyncBefore: sync_before,
             SyncAfter: SHADOW_WRITE_SYNC_BEFORE,
             AccessBefore: D3D12_BARRIER_ACCESS_COMMON,
-            AccessAfter: SHADOW_WRITE_ACCESS_BEFORE,
+            AccessAfter: D3D12_BARRIER_ACCESS_COMMON,
         };
         let group = D3D12_BARRIER_GROUP {
             Type: D3D12_BARRIER_TYPE_GLOBAL,
@@ -26437,8 +26436,9 @@ mod recording_overhead_tests {
         };
         use windows::core::Interface;
 
+        let expected_resting_access = D3D12_BARRIER_ACCESS(crate::barriers::BUFFER_ACCESS_MASK as i32);
         assert_eq!(SHADOW_WRITE_SYNC_BEFORE, D3D12_BARRIER_SYNC_ALL);
-        assert_eq!(SHADOW_WRITE_ACCESS_BEFORE, D3D12_BARRIER_ACCESS_COMMON);
+        assert_eq!(SHADOW_WRITE_ACCESS_BEFORE, expected_resting_access);
 
         // 1. Enhanced `dedup_buffer_barriers`: empty -> None, dedup preserves order, overflow -> None.
         assert!(
@@ -26462,7 +26462,7 @@ mod recording_overhead_tests {
         for (b, expected_ptr) in deduped.iter().zip([tex_a.texture.as_raw(), tex_b.texture.as_raw()]) {
             assert_eq!(b.SyncBefore, D3D12_BARRIER_SYNC_ALL);
             assert_eq!(b.SyncAfter, D3D12_BARRIER_SYNC_COPY);
-            assert_eq!(b.AccessBefore, D3D12_BARRIER_ACCESS_COMMON);
+            assert_eq!(b.AccessBefore, expected_resting_access);
             assert_eq!(b.AccessAfter, D3D12_BARRIER_ACCESS_COPY_SOURCE);
             assert_eq!(b.Offset, 0);
             assert_eq!(b.Size, u64::MAX);

@@ -551,7 +551,7 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     // Partition Enhanced-Barrier shadow buffers (`owned_title_buffer`) from
     // legacy-created shadow buffers:
     // - Enhanced shadows get targeted `D3D12_BUFFER_BARRIER`s
-    //   (`[SYNC_ALL, SYNC_COPY]` / `[ACCESS_COMMON, ACCESS_COPY_SOURCE]`),
+    //   (`[SYNC_ALL, SYNC_COPY]` / `[BUFFER_ACCESS_MASK, ACCESS_COPY_SOURCE]`),
     //   satisfying D3D12 Sequential Barriers containment behind
     //   `copy_owned`/`read_back` (`SyncAfter = SYNC_ALL`) in the same
     //   `ExecuteCommandLists` scope.
@@ -568,13 +568,7 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     if !enhanced.is_empty() {
         let barriers: Vec<crate::barriers::Buffer> = enhanced
             .iter()
-            .map(|buf| {
-                crate::barriers::Buffer::whole(
-                    buf,
-                    [crate::barriers::SYNC_ALL, crate::barriers::SYNC_COPY],
-                    [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COPY_SOURCE],
-                )
-            })
+            .map(|buf| crate::barriers::Buffer::open_copy(buf, crate::barriers::ACCESS_COPY_SOURCE))
             .collect();
         crate::barriers::record_buffers(list, &barriers);
     }
@@ -599,13 +593,7 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, copies: &[Copy]) {
     if !enhanced.is_empty() {
         let close: Vec<crate::barriers::Buffer> = enhanced
             .into_iter()
-            .map(|buf| {
-                crate::barriers::Buffer::whole(
-                    buf,
-                    [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
-                    [crate::barriers::ACCESS_COPY_SOURCE, crate::barriers::ACCESS_COMMON],
-                )
-            })
+            .map(|buf| crate::barriers::Buffer::close_copy(buf, crate::barriers::ACCESS_COPY_SOURCE))
             .collect();
         crate::barriers::record_buffers(list, &close);
     }

@@ -4368,7 +4368,12 @@ fn record_jobs(
             })),
         |r| r.as_raw() as usize,
     );
-    let enh_access = [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COMMON];
+    // Targeted Enhanced buffer barriers on non-RTAS title shadows (`copies` and
+    // `scratch_at`) use `Buffer::resting` (`SYNC_ALL` / explicit `BUFFER_ACCESS_MASK`)
+    // so both `SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE` spec compatibility
+    // (no RTAS_WRITE on non-RTAS buffers) and NVIDIA Blackwell cache flushing are
+    // preserved. Overflow global fallbacks keep narrowed `rt_sync` / `ACCESS_COMMON`.
+    let global_access = [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COMMON];
     #[derive(Default)]
     struct RecordJobsScratch {
         enh: Vec<crate::barriers::Buffer>,
@@ -4403,15 +4408,11 @@ fn record_jobs(
         match enh_targets.as_ref() {
             Some(targets) if !targets.is_empty() => {
                 rs.enh.clear();
-                rs.enh.extend(
-                    targets
-                        .iter()
-                        .map(|buf| crate::barriers::Buffer::whole(buf, enh_before_sync, enh_access)),
-                );
+                rs.enh.extend(targets.iter().map(|buf| crate::barriers::Buffer::resting(buf)));
                 crate::barriers::record_buffers_7(&l.list7, &rs.enh);
             }
             Some(_) => {}
-            None => crate::barriers::record_global_7(&l.list7, enh_before_sync, enh_access),
+            None => crate::barriers::record_global_7(&l.list7, enh_before_sync, global_access),
         }
         let before_legacy_targets = bounded_uav_targets(
             copies
@@ -4507,14 +4508,10 @@ fn record_jobs(
                         ) {
                             Some(targets) => {
                                 rs.enh.clear();
-                                rs.enh.extend(
-                                    targets
-                                        .into_iter()
-                                        .map(|buf| crate::barriers::Buffer::whole(buf, mid_sync, enh_access)),
-                                );
+                                rs.enh.extend(targets.into_iter().map(crate::barriers::Buffer::resting));
                                 crate::barriers::record_buffers_7(&l.list7, &rs.enh);
                             }
-                            None => crate::barriers::record_global_7(&l.list7, mid_sync, enh_access),
+                            None => crate::barriers::record_global_7(&l.list7, mid_sync, global_access),
                         }
                     }
                     rs.active_legacy_ptrs.clear();
@@ -4583,15 +4580,11 @@ fn record_jobs(
             match enh_targets {
                 Some(targets) if !targets.is_empty() => {
                     rs.enh.clear();
-                    rs.enh.extend(
-                        targets
-                            .into_iter()
-                            .map(|buf| crate::barriers::Buffer::whole(buf, enh_after_sync, enh_access)),
-                    );
+                    rs.enh.extend(targets.into_iter().map(crate::barriers::Buffer::resting));
                     crate::barriers::record_buffers_7(&l.list7, &rs.enh);
                 }
                 Some(_) => {}
-                None => crate::barriers::record_global_7(&l.list7, enh_after_sync, enh_access),
+                None => crate::barriers::record_global_7(&l.list7, enh_after_sync, global_access),
             }
         }
     });
@@ -8070,20 +8063,19 @@ void main(uint3 id : SV_DispatchThreadID) {
             return;
         };
         let (enh_before_sync, enh_after_sync) = rt_enhanced_sync_scopes();
-        let enh_access = [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COMMON];
-        // Simulate a title buffer barrier (`list.rs:1381` `[SYNC_ALL, SYNC_ALL]`) immediately
-        // before `record_jobs`'s pre-build barrier, followed by post-build and another title barrier.
-        let title_full = crate::barriers::Buffer::whole(
-            &buf,
-            [crate::barriers::SYNC_ALL, crate::barriers::SYNC_ALL],
-            enh_access,
-        );
-        let pre = crate::barriers::Buffer::whole(&buf, enh_before_sync, enh_access);
-        let post = crate::barriers::Buffer::whole(&buf, enh_after_sync, enh_access);
-        crate::barriers::record_buffers_7(&list.list7, &[title_full]);
-        crate::barriers::record_buffers_7(&list.list7, &[pre]);
-        crate::barriers::record_buffers_7(&list.list7, &[post]);
-        crate::barriers::record_buffers_7(&list.list7, &[title_full]);
+        let rt_sync =
+            crate::barriers::SYNC_COMPUTE_SHADING | crate::barriers::SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
+        // Simulate a title buffer barrier (`Buffer::resting`) bracketing
+        // `record_jobs`'s targeted non-RTAS resting barriers and overflow global barriers.
+        let resting = crate::barriers::Buffer::resting(&buf);
+        crate::barriers::record_buffers_7(&list.list7, &[resting]);
+        crate::barriers::record_buffers_7(&list.list7, &[resting]);
+        crate::barriers::record_buffers_7(&list.list7, &[resting]);
+        let global_access = [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COMMON];
+        crate::barriers::record_global_7(&list.list7, enh_before_sync, global_access);
+        crate::barriers::record_global_7(&list.list7, [rt_sync, rt_sync], global_access);
+        crate::barriers::record_global_7(&list.list7, enh_after_sync, global_access);
+        crate::barriers::record_buffers_7(&list.list7, &[resting]);
         list.keep(&buf);
         list.close();
         if let Ok(iq) = host.device.cast::<ID3D12InfoQueue>() {

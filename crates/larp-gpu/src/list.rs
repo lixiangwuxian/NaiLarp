@@ -1575,11 +1575,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
                     let addr = ptr as u64;
                     if let Some(shadow) = crate::shadow::find(addr, size).filter(|s| s.left(addr) >= size) {
                         if crate::barriers::is_enhanced_shadow(&shadow) {
-                            let buf = crate::barriers::Buffer::whole(
-                                &shadow.buffer,
-                                [crate::barriers::SYNC_ALL, crate::barriers::SYNC_ALL],
-                                [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COMMON],
-                            );
+                            let buf = crate::barriers::Buffer::resting(&shadow.buffer);
                             if !enh_buffers.iter().any(|existing| existing.same_resource(&buf)) {
                                 list.keep(&shadow.buffer);
                                 enh_buffers.push(buf);
@@ -1760,27 +1756,15 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         crate::barriers::wait_buffers(
             list,
             crate::barriers::Wait::CopyBefore,
-            &[crate::barriers::Buffer::whole(
-                &from.buffer,
-                [crate::barriers::SYNC_ALL, crate::barriers::SYNC_COPY],
-                [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COPY_SOURCE],
-            )],
+            &[crate::barriers::Buffer::open_copy(&from.buffer, crate::barriers::ACCESS_COPY_SOURCE)],
         );
     } else {
         crate::barriers::wait_buffers(
             list,
             crate::barriers::Wait::CopyBefore,
             &[
-                crate::barriers::Buffer::whole(
-                    &from.buffer,
-                    [crate::barriers::SYNC_ALL, crate::barriers::SYNC_COPY],
-                    [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COPY_SOURCE],
-                ),
-                crate::barriers::Buffer::whole(
-                    &to.buffer,
-                    [crate::barriers::SYNC_ALL, crate::barriers::SYNC_COPY],
-                    [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COPY_DEST],
-                ),
+                crate::barriers::Buffer::open_copy(&from.buffer, crate::barriers::ACCESS_COPY_SOURCE),
+                crate::barriers::Buffer::open_copy(&to.buffer, crate::barriers::ACCESS_COPY_DEST),
             ],
         );
     }
@@ -1820,16 +1804,12 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
         crate::barriers::wait_buffers(
             list,
             crate::barriers::Wait::CopyAfter,
-            &[crate::barriers::Buffer::whole(
-                &to.buffer,
-                [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
-                [crate::barriers::ACCESS_COPY_DEST, crate::barriers::ACCESS_COMMON],
-            )],
+            &[crate::barriers::Buffer::close_copy(&to.buffer, crate::barriers::ACCESS_COPY_DEST)],
         );
     } else {
         // Close BOTH `from.buffer` (preventing a WAR hazard if a subsequent
         // shader writes `from.buffer` without an explicit `SYNC_COPY` barrier)
-        // and `to.buffer` back to `SYNC_ALL` / `ACCESS_COMMON`.
+        // and `to.buffer` back to `SYNC_ALL` / `BUFFER_ACCESS_MASK`.
         let after = copy_owned_after_specs(false);
         crate::barriers::wait_buffers(
             list,
@@ -1850,14 +1830,14 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
 fn copy_owned_after_specs(same: bool) -> Vec<([u32; 2], [u32; 2])> {
     let to_spec = (
         [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
-        [crate::barriers::ACCESS_COPY_DEST, crate::barriers::ACCESS_COMMON],
+        [crate::barriers::ACCESS_COPY_DEST, crate::barriers::BUFFER_ACCESS_MASK],
     );
     if same {
         vec![to_spec]
     } else {
         let from_spec = (
             [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
-            [crate::barriers::ACCESS_COPY_SOURCE, crate::barriers::ACCESS_COMMON],
+            [crate::barriers::ACCESS_COPY_SOURCE, crate::barriers::BUFFER_ACCESS_MASK],
         );
         vec![from_spec, to_spec]
     }
@@ -2100,11 +2080,7 @@ extern "system" fn copy_texture_region(
         crate::barriers::wait_buffers(
             list,
             crate::barriers::Wait::CopyAfter,
-            &[crate::barriers::Buffer::whole(
-                src_buf,
-                [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
-                [crate::barriers::ACCESS_COPY_SOURCE, crate::barriers::ACCESS_COMMON],
-            )],
+            &[crate::barriers::Buffer::close_copy(src_buf, crate::barriers::ACCESS_COPY_SOURCE)],
         );
     }
 }
@@ -2148,11 +2124,7 @@ fn owned_footprint_source(
         crate::barriers::wait_buffers(
             list,
             crate::barriers::Wait::CopyBefore,
-            &[crate::barriers::Buffer::whole(
-                &shadow.buffer,
-                [crate::barriers::SYNC_ALL, crate::barriers::SYNC_COPY],
-                [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COPY_SOURCE],
-            )],
+            &[crate::barriers::Buffer::open_copy(&shadow.buffer, crate::barriers::ACCESS_COPY_SOURCE)],
         );
     } else {
         crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
@@ -2175,11 +2147,7 @@ fn owned_footprint_source(
         crate::barriers::wait_buffers(
             list,
             crate::barriers::Wait::CopyAfter,
-            &[crate::barriers::Buffer::whole(
-                &shadow.buffer,
-                [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
-                [crate::barriers::ACCESS_COPY_SOURCE, crate::barriers::ACCESS_COMMON],
-            )],
+            &[crate::barriers::Buffer::close_copy(&shadow.buffer, crate::barriers::ACCESS_COPY_SOURCE)],
         );
     }
     list.keep(&through);
@@ -2255,11 +2223,7 @@ fn read_back(
             crate::barriers::wait_buffers(
                 list,
                 crate::barriers::Wait::CopyBefore,
-                &[crate::barriers::Buffer::whole(
-                    &buffer,
-                    [crate::barriers::SYNC_ALL, crate::barriers::SYNC_COPY],
-                    [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COPY_DEST],
-                )],
+                &[crate::barriers::Buffer::open_copy(&buffer, crate::barriers::ACCESS_COPY_DEST)],
             );
         } else {
             crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
@@ -2276,11 +2240,7 @@ fn read_back(
             crate::barriers::wait_buffers(
                 list,
                 crate::barriers::Wait::CopyAfter,
-                &[crate::barriers::Buffer::whole(
-                    &buffer,
-                    [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
-                    [crate::barriers::ACCESS_COPY_DEST, crate::barriers::ACCESS_COMMON],
-                )],
+                &[crate::barriers::Buffer::close_copy(&buffer, crate::barriers::ACCESS_COPY_DEST)],
             );
         } else {
             crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
@@ -4149,25 +4109,25 @@ mod legacy_barrier_tests {
             same_specs[0],
             (
                 [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
-                [crate::barriers::ACCESS_COPY_DEST, crate::barriers::ACCESS_COMMON],
+                [crate::barriers::ACCESS_COPY_DEST, crate::barriers::BUFFER_ACCESS_MASK],
             )
         );
 
         let distinct_specs = copy_owned_after_specs(false);
         assert_eq!(distinct_specs.len(), 2);
-        // `from.buffer` must be closed back to `SYNC_ALL`/`ACCESS_COMMON` to prevent WAR hazards.
+        // `from.buffer` must be closed back to `SYNC_ALL`/`BUFFER_ACCESS_MASK` to prevent WAR hazards.
         assert_eq!(
             distinct_specs[0],
             (
                 [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
-                [crate::barriers::ACCESS_COPY_SOURCE, crate::barriers::ACCESS_COMMON],
+                [crate::barriers::ACCESS_COPY_SOURCE, crate::barriers::BUFFER_ACCESS_MASK],
             )
         );
         assert_eq!(
             distinct_specs[1],
             (
                 [crate::barriers::SYNC_COPY, crate::barriers::SYNC_ALL],
-                [crate::barriers::ACCESS_COPY_DEST, crate::barriers::ACCESS_COMMON],
+                [crate::barriers::ACCESS_COPY_DEST, crate::barriers::BUFFER_ACCESS_MASK],
             )
         );
     }

@@ -196,9 +196,16 @@ const BUFFER_SYNC_MASK: u32 = SYNC_ALL
     | SYNC_NON_PIXEL_SHADING
     | SYNC_CLEAR_UNORDERED_ACCESS_VIEW;
 
-/// Access bits legal on a `D3D12_BUFFER_BARRIER` (excludes texture-only
-/// accesses and `ACCESS_NO_ACCESS`; `ACCESS_COMMON` is 0).
-const BUFFER_ACCESS_MASK: u32 = ACCESS_VERTEX_BUFFER
+/// Access bits legal on a non-RTAS `D3D12_BUFFER_BARRIER` (excludes
+/// texture-only accesses, RTAS-only accesses, and `ACCESS_NO_ACCESS`;
+/// `ACCESS_COMMON` is 0).
+///
+/// Resting Enhanced `Shadow` buffer barriers MUST use explicit
+/// `BUFFER_ACCESS_MASK` (never `ACCESS_COMMON = 0`): on NVIDIA Blackwell
+/// (driver 610.74), `D3D12_BUFFER_BARRIER` with `AccessBefore = 0` or
+/// `AccessAfter = 0` skips UAV/SRV/VB/IB/Indirect cache flush/invalidation,
+/// corrupting terrain, GPU-culled geometry, and compute-skinned meshes.
+pub(crate) const BUFFER_ACCESS_MASK: u32 = ACCESS_VERTEX_BUFFER
     | ACCESS_CONSTANT_BUFFER
     | ACCESS_INDEX_BUFFER
     | ACCESS_UNORDERED_ACCESS
@@ -282,8 +289,34 @@ pub(crate) struct Buffer {
 
 impl Buffer {
     /// A whole-buffer enhanced barrier on `resource` (`Offset = 0`, `Size = u64::MAX`).
+    ///
+    /// Both access masks must be explicit non-zero buffer access bits
+    /// (use [`BUFFER_ACCESS_MASK`] for the resting full-buffer scope, never
+    /// [`ACCESS_COMMON`]).
     pub(crate) fn whole(resource: &ID3D12Resource, sync: [u32; 2], access: [u32; 2]) -> Self {
+        debug_assert!(
+            access[0] != ACCESS_COMMON && access[1] != ACCESS_COMMON,
+            "D3D12_BUFFER_BARRIER must use explicit access bits (BUFFER_ACCESS_MASK), not ACCESS_COMMON (0)"
+        );
         Self { sync, access, resource: resource.as_raw(), offset: 0, size: u64::MAX }
+    }
+
+    /// Resting full-buffer enhanced barrier (`[SYNC_ALL, SYNC_ALL]` /
+    /// `[BUFFER_ACCESS_MASK, BUFFER_ACCESS_MASK]`) on an Enhanced `Shadow`.
+    pub(crate) fn resting(resource: &ID3D12Resource) -> Self {
+        Self::whole(resource, [SYNC_ALL, SYNC_ALL], [BUFFER_ACCESS_MASK, BUFFER_ACCESS_MASK])
+    }
+
+    /// Opening copy-bracket enhanced barrier (`[SYNC_ALL, SYNC_COPY]` /
+    /// `[BUFFER_ACCESS_MASK, access_after]`) on an Enhanced `Shadow`.
+    pub(crate) fn open_copy(resource: &ID3D12Resource, access_after: u32) -> Self {
+        Self::whole(resource, [SYNC_ALL, SYNC_COPY], [BUFFER_ACCESS_MASK, access_after])
+    }
+
+    /// Closing copy-bracket enhanced barrier (`[SYNC_COPY, SYNC_ALL]` /
+    /// `[access_before, BUFFER_ACCESS_MASK]`) on an Enhanced `Shadow`.
+    pub(crate) fn close_copy(resource: &ID3D12Resource, access_before: u32) -> Self {
+        Self::whole(resource, [SYNC_COPY, SYNC_ALL], [access_before, BUFFER_ACCESS_MASK])
     }
 
     /// Whether two buffer barriers target the same host `ID3D12Resource`.
@@ -638,12 +671,12 @@ pub(crate) fn is_readonly_buffer_state(state: u32) -> bool {
 
 /// Derives exact D3D12 Enhanced Barrier `(sync_after, access_after)` for a
 /// legacy `D3D12_RESOURCE_STATES` buffer transition target on an Enhanced
-/// `D3D12_BUFFER_BARRIER`. Falls back conservatively to `(SYNC_ALL, ACCESS_COMMON)`
+/// `D3D12_BUFFER_BARRIER`. Falls back conservatively to `(SYNC_ALL, BUFFER_ACCESS_MASK)`
 /// for `COMMON` (`0`), RTAS, or unrecognized/mixed write+read masks.
 #[cfg(test)]
 pub(crate) fn buffer_state_sync_access(state: u32) -> (u32, u32) {
     match state {
-        0 => (SYNC_ALL, ACCESS_COMMON),
+        0 => (SYNC_ALL, BUFFER_ACCESS_MASK),
         0x8 => (SYNC_ALL_SHADING | SYNC_CLEAR_UNORDERED_ACCESS_VIEW, ACCESS_UNORDERED_ACCESS),
         0x100 => (SYNC_VERTEX_SHADING, ACCESS_STREAM_OUTPUT),
         0x400 => (SYNC_COPY, ACCESS_COPY_DEST),
@@ -682,7 +715,7 @@ pub(crate) fn buffer_state_sync_access(state: u32) -> (u32, u32) {
             }
             (sync, access)
         }
-        _ => (SYNC_ALL, ACCESS_COMMON),
+        _ => (SYNC_ALL, BUFFER_ACCESS_MASK),
     }
 }
 
@@ -1443,14 +1476,18 @@ impl Read {
     }
 
     /// Inserts a targeted `D3D12_BUFFER_BARRIER` on an Enhanced `Shadow`
-    /// resource at `[SYNC_ALL, SYNC_ALL]` / `[ACCESS_COMMON, ACCESS_COMMON]`,
+    /// resource at `[SYNC_ALL, SYNC_ALL]` / `[BUFFER_ACCESS_MASK, BUFFER_ACCESS_MASK]`,
     /// preserving single-buffer scope (instead of a GPU-wide global barrier)
     /// while upholding the global resting invariant:
-    /// - Every resting Enhanced `Shadow` begins and ends at `(SYNC_ALL, ACCESS_COMMON)`
-    ///   across command lists, coalesced batches, and `ExecuteCommandLists` scopes.
-    /// - Every internal copy/RTAS bracket opens `[SYNC_ALL, S]` and closes `[S, SYNC_ALL]`.
-    /// - `ACCESS_COMMON` covers LARP's internal SRV reads (`raw_at` CBVs, `root_srv`
-    ///   VBs/IBs, indirect clamp) and all shader/copy accesses.
+    /// - Every resting Enhanced `Shadow` begins and ends at
+    ///   `(SYNC_ALL, BUFFER_ACCESS_MASK)` across command lists, coalesced
+    ///   batches, and `ExecuteCommandLists` scopes.
+    /// - Every internal copy/RTAS bracket opens `[SYNC_ALL, S]` /
+    ///   `[BUFFER_ACCESS_MASK, A]` and closes `[S, SYNC_ALL]` /
+    ///   `[A, BUFFER_ACCESS_MASK]`.
+    /// - Explicit `BUFFER_ACCESS_MASK` (instead of `ACCESS_COMMON = 0`) ensures
+    ///   NVIDIA Blackwell flushes/invalidates UAV/SRV/VB/IB/Indirect caches on
+    ///   targeted `D3D12_BUFFER_BARRIER`s and covers LARP's internal reads.
     /// - Duplicate barriers on the same resource merge into one entry via
     ///   [`merge_buffer_barrier`].
     fn keep_buffer(&mut self, raw: *mut core::ffi::c_void, g: Global) {
@@ -1459,7 +1496,7 @@ impl Read {
             &mut self.buffers,
             Buffer {
                 sync: [SYNC_ALL, SYNC_ALL],
-                access: [ACCESS_COMMON, ACCESS_COMMON],
+                access: [BUFFER_ACCESS_MASK, BUFFER_ACCESS_MASK],
                 resource: raw,
                 offset: 0,
                 size: u64::MAX,
@@ -1776,11 +1813,9 @@ fn union_sync(a: u32, b: u32) -> u32 {
 
 #[inline]
 fn union_buffer_access(a: u32, b: u32) -> u32 {
-    if a == ACCESS_COMMON || b == ACCESS_COMMON {
-        ACCESS_COMMON
-    } else {
-        a | b
-    }
+    let a = if a == ACCESS_COMMON { BUFFER_ACCESS_MASK } else { a };
+    let b = if b == ACCESS_COMMON { BUFFER_ACCESS_MASK } else { b };
+    a | b
 }
 
 #[inline]
@@ -1838,19 +1873,20 @@ fn can_peephole_fold_texture(first: &Texture, second: &Texture) -> bool {
 }
 
 /// Appends `b` to `buffers`, merging into any existing entry targeting the same
-/// `ID3D12Resource` via sync/access union (with the `CLEAR_UAV` + `ACCESS_COMMON`
-/// -> `SYNC_ALL` spec guard) so one `Barrier()` call never emits duplicate buffer
-/// barriers on the same resource.
+/// `ID3D12Resource` via sync/access union (widening sync to `SYNC_ALL` whenever
+/// the access union reaches `BUFFER_ACCESS_MASK`) so one `Barrier()` call never
+/// emits duplicate buffer barriers on the same resource or collapses explicit
+/// buffer access bits to `ACCESS_COMMON` (0).
 fn merge_buffer_barrier(buffers: &mut Vec<Buffer>, b: Buffer) {
     if let Some(existing) = buffers.iter_mut().find(|prev| prev.resource == b.resource) {
         let mut sync0 = union_sync(existing.sync[0], b.sync[0]);
         let mut sync1 = union_sync(existing.sync[1], b.sync[1]);
         let acc0 = union_buffer_access(existing.access[0], b.access[0]);
         let acc1 = union_buffer_access(existing.access[1], b.access[1]);
-        if acc0 == ACCESS_COMMON && (sync0 & SYNC_CLEAR_UNORDERED_ACCESS_VIEW != 0) {
+        if acc0 == BUFFER_ACCESS_MASK {
             sync0 = SYNC_ALL;
         }
-        if acc1 == ACCESS_COMMON && (sync1 & SYNC_CLEAR_UNORDERED_ACCESS_VIEW != 0) {
+        if acc1 == BUFFER_ACCESS_MASK {
             sync1 = SYNC_ALL;
         }
         existing.sync = [sync0, sync1];
@@ -3134,10 +3170,11 @@ mod tests {
         let buf_b = 0x2000usize as *mut core::ffi::c_void;
 
         // Every targeted Enhanced Shadow GROUP_BUFFER barrier emits resting
-        // `[SYNC_ALL, SYNC_ALL]` / `[ACCESS_COMMON, ACCESS_COMMON]` (covering
-        // CBV/VB/IB/Indirect/SRV/UAV/Copy and satisfying Sequential Barriers
-        // containment across command lists, coalesced batches, and ECL scopes),
-        // while keeping single-buffer scope and tracking `orders_indirect`.
+        // `[SYNC_ALL, SYNC_ALL]` / `[BUFFER_ACCESS_MASK, BUFFER_ACCESS_MASK]`
+        // (explicit non-zero buffer accesses covering CBV/VB/IB/Indirect/SRV/UAV/Copy
+        // and satisfying Sequential Barriers containment across command lists,
+        // coalesced batches, and ECL scopes), while keeping single-buffer scope
+        // and tracking `orders_indirect`.
         let mut r = Read::default();
         r.keep_buffer(
             buf_a,
@@ -3149,7 +3186,7 @@ mod tests {
         assert_eq!(r.buffers.len(), 1);
         assert_eq!(r.buffers[0].resource, buf_a);
         assert_eq!(r.buffers[0].sync, [SYNC_ALL, SYNC_ALL]);
-        assert_eq!(r.buffers[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
+        assert_eq!(r.buffers[0].access, [BUFFER_ACCESS_MASK, BUFFER_ACCESS_MASK]);
         assert!(!r.orders_indirect);
 
         // Indirect ordering flag is still tracked accurately.
@@ -3164,7 +3201,7 @@ mod tests {
         // Same resource merges into ONE barrier instead of duplicating.
         assert_eq!(r.buffers.len(), 1);
         assert_eq!(r.buffers[0].sync, [SYNC_ALL, SYNC_ALL]);
-        assert_eq!(r.buffers[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
+        assert_eq!(r.buffers[0].access, [BUFFER_ACCESS_MASK, BUFFER_ACCESS_MASK]);
 
         // Distinct resources keep separate targeted buffer barriers.
         r.keep_buffer(
@@ -3177,7 +3214,30 @@ mod tests {
         assert_eq!(r.buffers.len(), 2);
         assert_eq!(r.buffers[1].resource, buf_b);
         assert_eq!(r.buffers[1].sync, [SYNC_ALL, SYNC_ALL]);
-        assert_eq!(r.buffers[1].access, [ACCESS_COMMON, ACCESS_COMMON]);
+        assert_eq!(r.buffers[1].access, [BUFFER_ACCESS_MASK, BUFFER_ACCESS_MASK]);
+
+        // Regression: merging explicit buffer access with `ACCESS_COMMON` (0)
+        // must promote to `BUFFER_ACCESS_MASK` + `SYNC_ALL`, never collapse to 0.
+        let mut merged = vec![Buffer {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE],
+            resource: buf_a,
+            offset: 0,
+            size: u64::MAX,
+        }];
+        merge_buffer_barrier(
+            &mut merged,
+            Buffer {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+                access: [ACCESS_COMMON, BUFFER_ACCESS_MASK],
+                resource: buf_a,
+                offset: 0,
+                size: u64::MAX,
+            },
+        );
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].sync, [SYNC_ALL, SYNC_ALL]);
+        assert_eq!(merged[0].access, [BUFFER_ACCESS_MASK, BUFFER_ACCESS_MASK]);
     }
 
     #[test]
@@ -3194,42 +3254,33 @@ mod tests {
         let title_b = r_group.buffers[0];
         let copy_open = Buffer {
             sync: [SYNC_ALL, SYNC_COPY],
-            access: [ACCESS_COMMON, ACCESS_COPY_SOURCE],
+            access: [BUFFER_ACCESS_MASK, ACCESS_COPY_SOURCE],
             resource: buf_a,
             offset: 0,
             size: u64::MAX,
         };
         let copy_close = Buffer {
             sync: [SYNC_COPY, SYNC_ALL],
-            access: [ACCESS_COPY_SOURCE, ACCESS_COMMON],
+            access: [ACCESS_COPY_SOURCE, BUFFER_ACCESS_MASK],
             resource: buf_a,
             offset: 0,
             size: u64::MAX,
         };
-        let rt_sync = SYNC_COMPUTE_SHADING | SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
-        let rt_open = Buffer {
-            sync: [SYNC_ALL, rt_sync],
-            access: [ACCESS_COMMON, ACCESS_COMMON],
-            resource: buf_a,
-            offset: 0,
-            size: u64::MAX,
-        };
-        let rt_close = Buffer {
-            sync: [rt_sync, SYNC_ALL],
-            access: [ACCESS_COMMON, ACCESS_COMMON],
+        let rt_resting = Buffer {
+            sync: [SYNC_ALL, SYNC_ALL],
+            access: [BUFFER_ACCESS_MASK, BUFFER_ACCESS_MASK],
             resource: buf_a,
             offset: 0,
             size: u64::MAX,
         };
         // Every adjacent transition satisfies Sequential Barriers containment:
-        // title -> copy_open -> copy_close -> title -> rt_open -> rt_close -> title.
+        // title -> copy_open -> copy_close -> title -> rt_resting -> title.
         for [prev, next] in [
             [title_b, copy_open],
             [copy_open, copy_close],
             [copy_close, title_b],
-            [title_b, rt_open],
-            [rt_open, rt_close],
-            [rt_close, title_b],
+            [title_b, rt_resting],
+            [rt_resting, title_b],
             [title_b, title_b],
         ] {
             assert!(
@@ -3851,7 +3902,7 @@ mod tests {
                 record(l7, &[], &[], &[close2]);
                 record(l7, &[], &[], &[discard]);
             });
-            check_case("keep_buffer resting SYNC_ALL/COMMON paired with copy & RTAS brackets on D3D12", &mut |l, l7| {
+            check_case("keep_buffer resting SYNC_ALL/BUFFER_ACCESS_MASK paired with copy & RTAS brackets on D3D12", &mut |l, l7| {
                 let mut r_in = Read::default();
                 r_in.keep_buffer(
                     enh_buf.as_raw(),
@@ -3861,20 +3912,18 @@ mod tests {
                     },
                 );
                 assert_eq!(r_in.buffers[0].sync, [SYNC_ALL, SYNC_ALL]);
-                assert_eq!(r_in.buffers[0].access, [ACCESS_COMMON, ACCESS_COMMON]);
-                // Resting GROUP_BUFFER -> copy open -> CopyBufferRegion -> copy close -> resting GROUP_BUFFER.
-                let copy_open = Buffer::whole(&enh_buf, [SYNC_ALL, SYNC_COPY], [ACCESS_COMMON, ACCESS_COPY_DEST]);
-                let copy_close = Buffer::whole(&enh_buf, [SYNC_COPY, SYNC_ALL], [ACCESS_COPY_DEST, ACCESS_COMMON]);
-                let rt_sync = SYNC_COMPUTE_SHADING | SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
-                let rt_open = Buffer::whole(&enh_buf, [SYNC_ALL, rt_sync], [ACCESS_COMMON, ACCESS_COMMON]);
-                let rt_close = Buffer::whole(&enh_buf, [rt_sync, SYNC_ALL], [ACCESS_COMMON, ACCESS_COMMON]);
+                assert_eq!(r_in.buffers[0].access, [BUFFER_ACCESS_MASK, BUFFER_ACCESS_MASK]);
+                // Resting GROUP_BUFFER -> copy open -> CopyBufferRegion -> copy close -> resting GROUP_BUFFER -> RT resting.
+                let copy_open = Buffer::open_copy(&enh_buf, ACCESS_COPY_DEST);
+                let copy_close = Buffer::close_copy(&enh_buf, ACCESS_COPY_DEST);
+                let rt_resting = Buffer::resting(&enh_buf);
                 record(l7, &[], &r_in.buffers, &[]);
                 record(l7, &[], &[copy_open], &[]);
                 l.CopyBufferRegion(&enh_buf, 0, &legacy_buf, 0, 256);
                 record(l7, &[], &[copy_close], &[]);
                 record(l7, &[], &r_in.buffers, &[]);
-                record(l7, &[], &[rt_open], &[]);
-                record(l7, &[], &[rt_close], &[]);
+                record(l7, &[], &[rt_resting], &[]);
+                record(l7, &[], &[rt_resting], &[]);
                 record(l7, &[], &r_in.buffers, &[]);
 
                 // Coalesced resting GROUP_BUFFER barriers remain valid across coalesced batches.
@@ -3889,8 +3938,8 @@ mod tests {
                 record_buffers_7(
                     l7,
                     &[
-                        Buffer::whole(&enh_buf, [SYNC_ALL, SYNC_COPY], [ACCESS_COMMON, ACCESS_COPY_DEST]),
-                        Buffer::whole(&legacy_buf, [SYNC_ALL, SYNC_COPY], [ACCESS_COMMON, ACCESS_COPY_SOURCE]),
+                        Buffer::open_copy(&enh_buf, ACCESS_COPY_DEST),
+                        Buffer::open_copy(&legacy_buf, ACCESS_COPY_SOURCE),
                     ],
                 );
                 l.CopyBufferRegion(&enh_buf, 0, &legacy_buf, 0, 256);
@@ -3898,23 +3947,14 @@ mod tests {
                     l7,
                     &[
                         Buffer::whole(&enh_buf, [SYNC_COPY, SYNC_COPY], [ACCESS_COPY_DEST, ACCESS_COPY_SOURCE]),
-                        Buffer::whole(&legacy_buf, [SYNC_COPY, SYNC_ALL], [ACCESS_COPY_SOURCE, ACCESS_COMMON]),
+                        Buffer::close_copy(&legacy_buf, ACCESS_COPY_SOURCE),
                     ],
                 );
-                record_buffers_7(
-                    l7,
-                    &[Buffer::whole(&enh_buf, [SYNC_COPY, SYNC_ALL], [ACCESS_COPY_SOURCE, ACCESS_COMMON])],
-                );
+                record_buffers_7(l7, &[Buffer::close_copy(&enh_buf, ACCESS_COPY_SOURCE)]);
             });
-            check_case("buf readbacks All/Common->CopySource->All/Common", &mut |_, l7| {
-                record_buffers_7(
-                    l7,
-                    &[Buffer::whole(&enh_buf, [SYNC_ALL, SYNC_COPY], [ACCESS_COMMON, ACCESS_COPY_SOURCE])],
-                );
-                record_buffers_7(
-                    l7,
-                    &[Buffer::whole(&enh_buf, [SYNC_COPY, SYNC_ALL], [ACCESS_COPY_SOURCE, ACCESS_COMMON])],
-                );
+            check_case("buf readbacks All/BufferMask->CopySource->All/BufferMask", &mut |_, l7| {
+                record_buffers_7(l7, &[Buffer::open_copy(&enh_buf, ACCESS_COPY_SOURCE)]);
+                record_buffers_7(l7, &[Buffer::close_copy(&enh_buf, ACCESS_COPY_SOURCE)]);
             });
             check_case("buf rt before/mid/after Enhanced barriers", &mut |_, l7| {
                 assert_eq!(
@@ -3922,18 +3962,11 @@ mod tests {
                     D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0 as u32
                 );
                 let rt_sync = SYNC_COMPUTE_SHADING | SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
-                record_buffers_7(
-                    l7,
-                    &[Buffer::whole(&enh_buf, [SYNC_ALL, rt_sync], [ACCESS_COMMON, ACCESS_COMMON])],
-                );
-                record_buffers_7(
-                    l7,
-                    &[Buffer::whole(&enh_buf, [rt_sync, rt_sync], [ACCESS_COMMON, ACCESS_COMMON])],
-                );
-                record_buffers_7(
-                    l7,
-                    &[Buffer::whole(&enh_buf, [rt_sync, SYNC_ALL], [ACCESS_COMMON, ACCESS_COMMON])],
-                );
+                // Targeted non-RTAS shadow buffers use `Buffer::resting` (`SYNC_ALL` / `BUFFER_ACCESS_MASK`),
+                // while global overflow fallbacks keep narrowed `rt_sync` / `ACCESS_COMMON`.
+                record_buffers_7(l7, &[Buffer::resting(&enh_buf)]);
+                record_buffers_7(l7, &[Buffer::resting(&enh_buf)]);
+                record_buffers_7(l7, &[Buffer::resting(&enh_buf)]);
                 record_global_7(l7, [SYNC_ALL, rt_sync], [ACCESS_COMMON, ACCESS_COMMON]);
                 record_global_7(l7, [rt_sync, rt_sync], [ACCESS_COMMON, ACCESS_COMMON]);
                 record_global_7(l7, [rt_sync, SYNC_ALL], [ACCESS_COMMON, ACCESS_COMMON]);
@@ -3945,7 +3978,7 @@ mod tests {
                     let (sync_after, access_after) = buffer_state_sync_access(state);
                     record_buffers_7(
                         l7,
-                        &[Buffer::whole(&enh_buf, [SYNC_ALL, sync_after], [ACCESS_COMMON, access_after])],
+                        &[Buffer::whole(&enh_buf, [SYNC_ALL, sync_after], [BUFFER_ACCESS_MASK, access_after])],
                     );
                 }
             });
@@ -4016,9 +4049,9 @@ mod tests {
                     host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc_b, None).unwrap();
                 let l7_a: ID3D12GraphicsCommandList7 = list_a.cast().unwrap();
                 let l7_b: ID3D12GraphicsCommandList7 = list_b.cast().unwrap();
-                let open_copy = Buffer::whole(&enh_buf, [SYNC_ALL, SYNC_COPY], [ACCESS_COMMON, ACCESS_COPY_DEST]);
-                let close_copy = Buffer::whole(&enh_buf, [SYNC_COPY, SYNC_ALL], [ACCESS_COPY_DEST, ACCESS_COMMON]);
-                let resting = Buffer::whole(&enh_buf, [SYNC_ALL, SYNC_ALL], [ACCESS_COMMON, ACCESS_COMMON]);
+                let open_copy = Buffer::open_copy(&enh_buf, ACCESS_COPY_DEST);
+                let close_copy = Buffer::close_copy(&enh_buf, ACCESS_COPY_DEST);
+                let resting = Buffer::resting(&enh_buf);
                 record(&l7_a, &[], &[open_copy], &[]);
                 record(&l7_a, &[], &[close_copy], &[]);
                 record(&l7_b, &[], &[resting], &[]);
@@ -4127,7 +4160,7 @@ mod tests {
         for s in [0x0, 0x8, 0x100, 0x400, 0x40_0000, 0x8 | 0x40, 0x400 | 0x800] {
             assert!(!is_readonly_buffer_state(s), "state {s:#x} must NOT be read-only");
         }
-        assert_eq!(buffer_state_sync_access(0), (SYNC_ALL, ACCESS_COMMON));
+        assert_eq!(buffer_state_sync_access(0), (SYNC_ALL, BUFFER_ACCESS_MASK));
         assert_eq!(buffer_state_sync_access(0x400), (SYNC_COPY, ACCESS_COPY_DEST));
         assert_eq!(buffer_state_sync_access(0x800), (SYNC_COPY, ACCESS_COPY_SOURCE));
         assert_eq!(
@@ -4138,7 +4171,7 @@ mod tests {
             buffer_state_sync_access(0x200),
             (SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE)
         );
-        assert_eq!(buffer_state_sync_access(0x40_0000), (SYNC_ALL, ACCESS_COMMON));
+        assert_eq!(buffer_state_sync_access(0x40_0000), (SYNC_ALL, BUFFER_ACCESS_MASK));
     }
 
     #[test]
