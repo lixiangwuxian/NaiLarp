@@ -5921,13 +5921,7 @@ impl<'a> Lower<'a> {
         {
             let mask = (1u8 << n) - 1;
             let prov_align = self.s.m.known_align(off, 12);
-            let align = if prov_align >= 16 {
-                16
-            } else if prov_align >= 8 {
-                8
-            } else {
-                4
-            };
+            let align = super::bitcode::Module::raw_access_align(mask, prov_align);
             let r = self.s.raw_buffer_load_i32(c, h, off, mask, align, proven);
             for k in 0..n {
                 let x = self.s.m.extract(c, r, k);

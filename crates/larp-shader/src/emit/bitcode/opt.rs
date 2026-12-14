@@ -3311,12 +3311,20 @@ impl Module {
     }
 
     /// Hoists duplicate host-immutable table loads (`t252` `SLOT_TABLES`,
-    /// `t253` `SLOT_SHIFTS`, `t255` `SLOT_STRIDES`), their address/decode
-    /// chains (`in_heap`, `packed_shift`, `UMin`), duplicate heap/binding
-    /// handles (`createHandleFromHeap`, `annotateHandle`), and pre-discard
-    /// `isHelperLane.i1()` calls across sibling blocks to their lowest common
-    /// dominator (LCA), and hoists loop-invariant table/handle chains out of
-    /// natural loops to the loop header's immediate dominator.
+    /// `t253` `SLOT_SHIFTS`, `t255` `SLOT_STRIDES`), uniform heap/binding
+    /// handles (`createHandleFromHeap`, `createHandleFromBinding`), pre-discard
+    /// `isHelperLane.i1()` calls, and only the pure address/decode chains
+    /// feeding those primary ops (`feeds_primary`) across sibling blocks to
+    /// their lowest common dominator (LCA), and hoists loop-invariant primary
+    /// ops out of multi-entry loop headers (before any `dx.op.discard`) to
+    /// `idom[loop_header]`.
+    ///
+    /// Downstream user CBV/buffer byte-offset arithmetic (e.g. `add %shift, 64`
+    /// derived from `t252`) and user `annotateHandle` wrappers are intentionally
+    /// excluded: hoisting them across sibling branches saves zero dynamic work
+    /// per lane and can make sibling `rawBufferLoad` calls share identical SSA
+    /// operands across nested diamonds (triggering an NVIDIA Blackwell
+    /// DXIL->SASS miscompile in exposure metering shader `5e436c09d90ed218`).
     fn hoist_host_tables(&mut self, effects: &[Effect]) -> bool {
         if self.blocks.len() < 2 || self.insts.is_empty() {
             return false;
@@ -3385,10 +3393,12 @@ impl Module {
                     {
                         is_host_table_load[id as usize] = true;
                         any_seed = true;
-                    } else if Some(*f) == ff.binding
-                        || Some(*f) == heap_fn
-                        || Some(*f) == ff.annotate
+                    } else if (Some(*f) == ff.binding || Some(*f) == heap_fn)
+                        && args.get(3).and_then(|&v| self.int_k(v)) == Some((1, 0))
                     {
+                        is_handle_op[id as usize] = true;
+                        any_seed = true;
+                    } else if Some(*f) == ff.annotate {
                         is_handle_op[id as usize] = true;
                         any_seed = true;
                     } else if Some(*f) == helper_fn
@@ -3508,10 +3518,11 @@ impl Module {
             for id in 0..n_insts {
                 let primary = is_host_table_load[id]
                     || is_pre_discard_helper[id]
-                    || matches!(
-                        self.insts[id].op,
-                        Op::Call(f, _) if Some(f) == ff.binding || Some(f) == heap_fn
-                    );
+                    || (is_handle_op[id]
+                        && matches!(
+                            self.insts[id].op,
+                            Op::Call(f, _) if Some(f) == ff.binding || Some(f) == heap_fn
+                        ));
                 if primary {
                     feeds_primary[id] = true;
                     pw.push_back((id as u32, 0));
@@ -3534,32 +3545,14 @@ impl Module {
             }
         }
 
-        let mut eligible = vec![false; n_insts];
-        for id in 0..n_insts {
-            eligible[id] = is_host_table_load[id]
-                || is_handle_op[id]
-                || is_pre_discard_helper[id]
-                || table_val[id]
-                || feeds[id];
-        }
-
-        // Approximate RPO instruction offset per block so non-loop Phase A LCA
-        // hoisting can cap live-range expansion of cheap standalone decode ALU
-        // and `annotateHandle` instructions.
-        let mut block_rpo_start = vec![0usize; n_blocks];
-        {
-            let mut acc = 0usize;
-            for &b in &tree.order {
-                block_rpo_start[b] = acc;
-                acc += self.blocks[b].phis.len() + self.blocks[b].body.len();
-            }
-        }
-
+        let eligible = feeds_primary;
         let mut any_changed = false;
 
-        // Phase A: Hoist structurally identical eligible instructions across sibling blocks
-        // to their lowest common dominator (LCA), iterating so address -> load -> extract ->
-        // in_heap -> UMin -> createHandleFromHeap -> annotateHandle all hoist together.
+        // Phase A: Hoist structurally identical `feeds_primary` instructions
+        // across sibling blocks to their lowest common dominator (LCA),
+        // iterating so address -> `t252` load -> extract -> `in_heap` -> `UMin`
+        // -> uniform `createHandleFromHeap` hoist together while downstream
+        // user CBV/buffer offsets and user `annotateHandle` stay in-branch.
         for _round in 0..8 {
             let mut buckets: FxHashMap<u64, Vec<Vec<u32>>> = FxHashMap::default();
             let mut group_order: Vec<(u64, usize)> = Vec::new();
@@ -3615,27 +3608,6 @@ impl Module {
                 if repl[rep as usize].is_some() || to_move[rep as usize] {
                     continue;
                 }
-                // Cap non-loop LCA hoisting span for standalone cheap decode ALU
-                // and `annotateHandle` so live ranges do not stretch across huge
-                // shaders (HostTable loads, handle creation, pre-discard helpers,
-                // and their address feeders stay unbounded).
-                if !feeds_primary[rep as usize] {
-                    let lca_pos = block_rpo_start[lca];
-                    let lca_depth = tree.depth[lca];
-                    let max_dist = group
-                        .iter()
-                        .map(|&id| block_rpo_start[inst_block[id as usize]].saturating_sub(lca_pos))
-                        .max()
-                        .unwrap_or(0);
-                    let max_drop = group
-                        .iter()
-                        .map(|&id| tree.depth[inst_block[id as usize]].saturating_sub(lca_depth))
-                        .max()
-                        .unwrap_or(0);
-                    if max_dist > 512 && !(group.len() >= 3 && max_drop <= 4) {
-                        continue;
-                    }
-                }
                 let mut ops_ok = true;
                 for_each_operand(&self.insts[rep as usize].op, |v| {
                     if let V::Inst(op_id) = v {
@@ -3685,78 +3657,69 @@ impl Module {
             }
         }
 
-        // Phase B: Hoist loop-invariant HostTable loads, address/decode chains,
-        // handles, and pre-discard `isHelperLane` calls out of natural loops to
-        // `idom[loop_header]`.
-        let mut loop_headers: Vec<Vec<usize>> = vec![Vec::new(); n_blocks];
+        // Phase B: Hoist loop-invariant `feeds_primary` instructions out of
+        // multi-entry loop headers (before any `dx.op.discard`) to
+        // `idom[loop_header]`. Single-preheader loops are handled by `licm`
+        // (which splits conditional entry edges into dedicated preheaders);
+        // restricting Phase B to multi-entry headers avoids hoisting out of
+        // conditional blocks inside loops, bypassing `NonUniformResourceIndex`
+        // or `discard` barriers, or stealing single-preheader `CondBr` loops
+        // from `licm`.
+        let mut is_loop_header = vec![false; n_blocks];
         let mut any_loop = false;
-        let mut in_nat = vec![false; n_blocks];
-        let mut lstack: Vec<usize> = Vec::new();
         for &u in &tree.order {
             for &h in successors(self.blocks[u].term).iter() {
                 if h == 0 || tree.idom[h] == h || !tree.dominates(h, u) {
                     continue;
                 }
-                in_nat.fill(false);
-                in_nat[h] = true;
-                if !loop_headers[h].contains(&h) {
-                    loop_headers[h].push(h);
+                if !is_loop_header[h] {
+                    is_loop_header[h] = true;
                     any_loop = true;
-                }
-                if !in_nat[u] {
-                    in_nat[u] = true;
-                    lstack.push(u);
-                }
-                while let Some(cur) = lstack.pop() {
-                    if !loop_headers[cur].contains(&h) {
-                        loop_headers[cur].push(h);
-                        any_loop = true;
-                    }
-                    for &p in &tree.preds[cur] {
-                        if !in_nat[p] {
-                            in_nat[p] = true;
-                            lstack.push(p);
-                        }
-                    }
                 }
             }
         }
-
         if any_loop {
-            for hs in &mut loop_headers {
-                if hs.len() > 1 {
-                    hs.sort_unstable_by_key(|&h| tree.depth[h]);
-                }
-            }
             for &b in &tree.order {
-                if loop_headers[b].is_empty() {
+                if !is_loop_header[b] {
+                    continue;
+                }
+                let mut outside_preds = 0usize;
+                let mut prev_pred = usize::MAX;
+                let mut preds_sorted = tree.preds[b].clone();
+                preds_sorted.sort_unstable();
+                for p in preds_sorted {
+                    if p != prev_pred && !tree.dominates(b, p) {
+                        outside_preds += 1;
+                        prev_pred = p;
+                    }
+                }
+                if outside_preds <= 1 {
+                    continue;
+                }
+                let target = tree.idom[b];
+                if target == usize::MAX || target == b {
                     continue;
                 }
                 let body = std::mem::take(&mut self.blocks[b].body);
                 let mut kept = Vec::with_capacity(body.len());
+                let mut seen_discard = false;
                 for id in body {
-                    if eligible[id as usize] {
-                        let mut target_blk = None;
-                        for &h in &loop_headers[b] {
-                            let target = tree.idom[h];
-                            if target == usize::MAX || target == b {
-                                continue;
-                            }
-                            let mut ops_ok = true;
-                            for_each_operand(&self.insts[id as usize].op, |v| {
-                                if let V::Inst(op_id) = v {
-                                    let ob = inst_block[op_id as usize];
-                                    if ob == usize::MAX || !tree.dominates(ob, target) {
-                                        ops_ok = false;
-                                    }
+                    if let Some(df) = discard_fn
+                        && matches!(self.insts[id as usize].op, Op::Call(f, _) if f == df)
+                    {
+                        seen_discard = true;
+                    }
+                    if !seen_discard && eligible[id as usize] {
+                        let mut ops_ok = true;
+                        for_each_operand(&self.insts[id as usize].op, |v| {
+                            if let V::Inst(op_id) = v {
+                                let ob = inst_block[op_id as usize];
+                                if ob == usize::MAX || !tree.dominates(ob, target) {
+                                    ops_ok = false;
                                 }
-                            });
-                            if ops_ok {
-                                target_blk = Some(target);
-                                break;
                             }
-                        }
-                        if let Some(target) = target_blk {
+                        });
+                        if ops_ok {
                             self.blocks[target].body.push(id);
                             inst_block[id as usize] = target;
                             any_changed = true;
@@ -3862,7 +3825,7 @@ impl Module {
     /// masks never claim wider alignment than their byte size (`mask=1 => 4`,
     /// `mask=3 => min(prov, 8)`, `mask=7 => 4`, `mask=15 => min(prov, 16)`).
     #[inline]
-    fn raw_access_align(mask: u8, prov: u32) -> u32 {
+    pub(crate) fn raw_access_align(mask: u8, prov: u32) -> u32 {
         match mask {
             15 => {
                 if prov >= 16 {
@@ -4517,12 +4480,14 @@ impl Module {
                             let name = self.funcs[*f as usize].name.as_str();
                             let short = name.strip_prefix("dx.op.").unwrap_or(name);
                             let all_args_unif = || args.iter().all(|&a| is_val_unif(&uniform_val, a));
-                            if short == "groupId.i32"
-                                || short.starts_with("waveReadLaneFirst.")
-                                || short.starts_with("waveActive")
+                            if short == "groupId.i32" {
+                                true
+                            } else if !divergent_blk[b]
+                                && (short.starts_with("waveReadLaneFirst.")
+                                    || short.starts_with("waveActive"))
                             {
                                 true
-                            } else if short.starts_with("waveReadLaneAt.") {
+                            } else if !divergent_blk[b] && short.starts_with("waveReadLaneAt.") {
                                 args.get(2).is_some_and(|&lane| is_val_unif(&uniform_val, lane))
                             } else if short == "createHandleFromHeap"
                                 || short == "createHandleFromBinding"
@@ -12524,9 +12489,9 @@ mod tests {
         m.call(b_exit, f_store, vec![op_store, h_uav, c0, undef, next_acc, next_acc, next_acc, next_acc, mask15, c4]);
         m.terminate(b_exit, Term::Ret);
 
-        // Pass `FOLD | REUSE | LOADS | DEAD` (without FIXED so `hoist_host_tables`
-        // doesn't independently move `t252` before testing `licm`'s discard barrier).
-        m.optimise(FOLD | REUSE | LOADS | DEAD);
+        // Full `ALL` pass pipeline (including `FIXED` / `hoist_host_tables`)
+        // must respect `NonUniformResourceIndex` and `dx.op.discard` barriers.
+        m.optimise(ALL);
 
         assert!(
             m.blocks[b_hdr].body.iter().any(|&id| matches!(
@@ -13441,5 +13406,239 @@ mod tests {
         assert!(loads.contains(&(32, 7, 4)), "mask=7 must cap align to 4: {loads:?}");
         assert!(loads.contains(&(48, 15, 16)), "mask=15 at 16B offset upgrades to align=16: {loads:?}");
         assert!(loads.contains(&(64, 7, 4)), "coalesced 3-dword mask=7 must cap align to 4: {loads:?}");
+        assert_eq!(Module::raw_access_align(1, 16), 4);
+        assert_eq!(Module::raw_access_align(3, 16), 8);
+        assert_eq!(Module::raw_access_align(3, 4), 4);
+        assert_eq!(Module::raw_access_align(7, 16), 4);
+        assert_eq!(Module::raw_access_align(15, 16), 16);
+        assert_eq!(Module::raw_access_align(15, 8), 8);
+        assert_eq!(Module::raw_access_align(15, 4), 4);
+    }
+
+    #[test]
+    fn hoist_host_tables_keeps_user_cbv_offsets_and_annotate_in_sibling_branches() {
+        // Models the exact `5e436c09d90ed218` exposure-metering diamond:
+        // `t252` -> `packed_shift` -> sibling branches compute `add %shift, 64`
+        // and call `rawBufferLoad(%cbv, %off64)`. Hoisting `add %shift, 64`
+        // (or user `annotateHandle`) into the diamond LCA makes all sibling
+        // `rawBufferLoad`s share identical SSA operands, triggering an NVIDIA
+        // Blackwell DXIL->SASS miscompile. `hoist_host_tables` must leave
+        // downstream user CBV offsets and user `annotateHandle` inside their
+        // branches while still hoisting `t252` loads and uniform heap handles.
+        let mut s = crate::emit::shader::Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        s.user_data = 4;
+        let b0 = s.entry;
+        let b_nan = s.m.new_block();
+        let b_mid = s.m.new_block();
+        let b_inf = s.m.new_block();
+        let b_fin = s.m.new_block();
+        let b_join = s.m.new_block();
+
+        let h_tbl = s.root_srv_handle(SLOT_TABLES);
+        let h_uav = s.root_uav_handle(0);
+        let (c0, c4, c11, c16, c64, c255, vlim, mask_28, packed_slot) = (
+            s.m.i32(0),
+            s.m.i32(4),
+            s.m.i32(11),
+            s.m.i32(16),
+            s.m.i32(64),
+            s.m.i32(255),
+            s.m.i32(999_999),
+            s.m.i32(0x0fff_ffff),
+            s.m.i32(606_783),
+        );
+        let (b_false, undef, mask1) = (s.m.bool(false), s.m.undef(s.t.i32), s.m.i8(1));
+        let props_srv = s.m.aggregate(s.t.props, &[c11, c0]);
+
+        let tid = s.op(b0, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[c0]);
+        let r_tbl = s.raw_buffer_load_i32(b0, h_tbl, c0, 1, 4, true);
+        let packed = s.m.extract(b0, r_tbl, 0);
+        let is_packed = s.m.cmp(b0, pred::SLT, packed, c0);
+        let slot_raw = s.m.bin(b0, Bin::And, packed, mask_28);
+        let slot_sel = s.m.select(b0, is_packed, packed_slot, slot_raw);
+        let shift_raw = s.m.bin(b0, Bin::Shl, packed, c4);
+        let shift = s.m.select(b0, is_packed, shift_raw, c0);
+        let clamped = s.op(b0, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[slot_sel, vlim]);
+        let hh = s.op(
+            b0,
+            "createHandleFromHeap",
+            Attr::ReadNone,
+            s.t.handle,
+            218,
+            &[clamped, b_false, b_false],
+        );
+        let cond_nan = s.m.cmp(b0, pred::EQ, tid, c0);
+        s.m.terminate(b0, Term::CondBr(cond_nan, b_nan, b_mid));
+
+        // Arm 1 (NaN): `add %shift, 64` + user `annotateHandle(hh)` + `rawBufferLoad`
+        let h_cbv_nan = s.op(b_nan, "annotateHandle", Attr::ReadNone, s.t.handle, 216, &[hh, props_srv]);
+        let off_nan = s.m.bin(b_nan, Bin::Add, shift, c64);
+        let r_nan = s.raw_buffer_load_i32(b_nan, h_cbv_nan, off_nan, 15, 16, true);
+        let v_nan = s.m.extract(b_nan, r_nan, 2);
+        s.m.terminate(b_nan, Term::Br(b_join));
+
+        let cond_inf = s.m.cmp(b_mid, pred::EQ, tid, c255);
+        s.m.terminate(b_mid, Term::CondBr(cond_inf, b_inf, b_fin));
+
+        // Arm 2 (Inf): same `add %shift, 64` + user `annotateHandle(hh)` + `rawBufferLoad`
+        let h_cbv_inf = s.op(b_inf, "annotateHandle", Attr::ReadNone, s.t.handle, 216, &[hh, props_srv]);
+        let off_inf = s.m.bin(b_inf, Bin::Add, shift, c64);
+        let r_inf = s.raw_buffer_load_i32(b_inf, h_cbv_inf, off_inf, 15, 16, true);
+        let v_inf = s.m.extract(b_inf, r_inf, 2);
+        s.m.terminate(b_inf, Term::Br(b_join));
+
+        // Arm 3 (Finite): same `add %shift, 64` + user `annotateHandle(hh)` + `rawBufferLoad` + FMax-like op
+        let h_cbv_fin = s.op(b_fin, "annotateHandle", Attr::ReadNone, s.t.handle, 216, &[hh, props_srv]);
+        let off_fin = s.m.bin(b_fin, Bin::Add, shift, c64);
+        let r_fin = s.raw_buffer_load_i32(b_fin, h_cbv_fin, off_fin, 15, 16, true);
+        let v_fin_raw = s.m.extract(b_fin, r_fin, 2);
+        let v_fin = s.m.bin(b_fin, Bin::Xor, v_fin_raw, c16);
+        s.m.terminate(b_fin, Term::Br(b_join));
+
+        let joined = s.m.phi(b_join, s.t.i32);
+        s.m.set_phi(joined, vec![(v_nan, b_nan), (v_inf, b_inf), (v_fin, b_fin)]);
+        s.op(
+            b_join,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            s.t.void,
+            140,
+            &[h_uav, c0, undef, joined, undef, undef, undef, mask1, c4],
+        );
+        s.m.terminate(b_join, Term::Ret);
+
+        s.m.optimise(ALL);
+
+        // `add %shift, 64` must NOT be hoisted into LCA block `b0`!
+        let add64_in_b0 = s.m.blocks[b0].body.iter().any(|&id| {
+            matches!(
+                s.m.insts[id as usize].op,
+                Op::Bin(Bin::Add, a, b)
+                    if (a == shift && s.m.int_k(b) == Some((32, 64)))
+                        || (b == shift && s.m.int_k(a) == Some((32, 64)))
+            )
+        });
+        assert!(
+            !add64_in_b0,
+            "downstream user CBV offset `add %shift, 64` must NOT hoist into LCA block b0"
+        );
+        for (name, blk) in [("b_nan", b_nan), ("b_inf", b_inf), ("b_fin", b_fin)] {
+            let has_add64 = s.m.blocks[blk].body.iter().any(|&id| {
+                matches!(
+                    s.m.insts[id as usize].op,
+                    Op::Bin(Bin::Add, a, b)
+                        if (a == shift && s.m.int_k(b) == Some((32, 64)))
+                            || (b == shift && s.m.int_k(a) == Some((32, 64)))
+                )
+            });
+            assert!(has_add64, "sibling arm {name} must keep its own `add %shift, 64`");
+            let has_ann = s.m.blocks[blk].body.iter().any(|&id| {
+                matches!(
+                    &s.m.insts[id as usize].op,
+                    Op::Call(f, args)
+                        if s.m.funcs[*f as usize].name == "dx.op.annotateHandle"
+                            && args.get(1) == Some(&hh)
+                )
+            });
+            assert!(has_ann, "sibling arm {name} must keep its own user `annotateHandle`");
+        }
+        let user_ann_in_b0 = s.m.blocks[b0].body.iter().any(|&id| {
+            matches!(
+                &s.m.insts[id as usize].op,
+                Op::Call(f, args)
+                    if s.m.funcs[*f as usize].name == "dx.op.annotateHandle"
+                        && args.get(1) == Some(&hh)
+            )
+        });
+        assert!(!user_ann_in_b0, "user `annotateHandle` must NOT hoist into LCA block b0");
+    }
+
+    #[test]
+    fn eliminate_uniform_wave_read_first_keeps_post_divergent_loop_broadcast() {
+        // Inside a divergent loop, `waveReadLaneFirst` returns the first
+        // currently-active lane per iteration, so lanes exiting on different
+        // iterations carry different values after reconvergence. A post-loop
+        // `waveReadLaneFirst` on that value MUST NOT be eliminated.
+        let mut s = crate::emit::shader::Shader::new(false);
+        s.threads = Some([64, 1, 1]);
+        s.user_data = 4;
+        s.flags |= crate::emit::shader::flags::WAVE_OPS;
+        let b0 = s.entry;
+        let b_hdr = s.m.new_block();
+        let b_div = s.m.new_block();
+        let b_exit = s.m.new_block();
+
+        let h_uav = s.root_uav_handle(0);
+        let (c0, c1, c4) = (s.m.i32(0), s.m.i32(1), s.m.i32(4));
+        let (undef, mask1) = (s.m.undef(s.t.i32), s.m.i8(1));
+
+        let tid = s.op(b0, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[c0]);
+        s.m.terminate(b0, Term::Br(b_hdr));
+
+        let phi_i = s.m.phi(b_hdr, s.t.i32);
+        let cont = s.m.cmp(b_hdr, pred::IULT, phi_i, tid);
+        s.m.terminate(b_hdr, Term::CondBr(cont, b_div, b_exit));
+
+        // Divergent block: lanes drop out on different iterations.
+        let div_val = s.m.bin(b_div, Bin::Add, tid, phi_i);
+        let div_wrlf = s.op(
+            b_div,
+            "waveReadLaneFirst.i32",
+            Attr::ReadOnly,
+            s.t.i32,
+            118,
+            &[div_val],
+        );
+        let next_i = s.m.bin(b_div, Bin::Add, phi_i, c1);
+        let more = s.m.cmp(b_div, pred::IULT, next_i, tid);
+        s.m.set_phi(phi_i, vec![(c0, b0), (next_i, b_div)]);
+
+        // Reconverged post-loop exit reached directly from `b_div` (no phi):
+        // lanes exiting `b_div` on different iterations carry distinct values
+        // of `div_wrlf`, so the post-loop `waveReadLaneFirst(div_wrlf)` must stay.
+        let b_after = s.m.new_block();
+        let b_done = s.m.new_block();
+        s.m.terminate(b_div, Term::CondBr(more, b_hdr, b_after));
+        let post_direct = s.op(
+            b_after,
+            "waveReadLaneFirst.i32",
+            Attr::ReadOnly,
+            s.t.i32,
+            118,
+            &[div_wrlf],
+        );
+        s.m.terminate(b_after, Term::Br(b_done));
+        s.m.terminate(b_exit, Term::Br(b_done));
+        let out_phi = s.m.phi(b_done, s.t.i32);
+        s.m.set_phi(out_phi, vec![(c0, b_exit), (post_direct, b_after)]);
+        s.op(
+            b_done,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            s.t.void,
+            140,
+            &[h_uav, c0, undef, out_phi, undef, undef, undef, mask1, c4],
+        );
+        s.m.terminate(b_done, Term::Ret);
+
+        s.m.optimise(ALL);
+
+        let wrlf_count = s
+            .m
+            .blocks
+            .iter()
+            .flat_map(|blk| blk.body.iter())
+            .filter(|&&id| {
+                matches!(
+                    s.m.insts[id as usize].op,
+                    Op::Call(f, _) if s.m.funcs[f as usize].name == "dx.op.waveReadLaneFirst.i32"
+                )
+            })
+            .count();
+        assert_eq!(
+            wrlf_count, 2,
+            "waveReadLaneFirst inside a divergent loop must NOT be treated as globally wave-uniform (post-loop broadcast must remain)"
+        );
     }
 }
