@@ -95,9 +95,16 @@ jobs:
           Copy-Item 'target\release-max\larp.exe' (Join-Path $bin 'larp.exe')
           Copy-Item 'target\release-max\larp.exe' (Join-Path $dist 'larp.exe')
 
-          # Copy compiled replacement shaders (excluding diagnostic-only rt-counts/)
-          Get-ChildItem 'target\shader-replace' -File | ForEach-Object {
-            Copy-Item $_.FullName (Join-Path $srDst $_.Name)
+          # Copy compiled replacement shaders recursively (including heap-2097152/ and nvidia-od/, excluding diagnostic-only rt-counts/)
+          $srSrc = (Resolve-Path 'target\shader-replace').Path
+          Get-ChildItem $srSrc -Recurse -File | Where-Object {
+            $_.FullName -notmatch '[\\/]rt-counts([\\/]|$)'
+          } | ForEach-Object {
+            $rel = $_.FullName.Substring($srSrc.Length).TrimStart('\', '/')
+            $dst = Join-Path $srDst $rel
+            $dstParent = Split-Path -Parent $dst
+            if (-not (Test-Path $dstParent)) { New-Item -ItemType Directory -Force -Path $dstParent | Out-Null }
+            Copy-Item $_.FullName $dst
           }
 
           # Include GUI launcher at package root
@@ -109,7 +116,7 @@ jobs:
           $exeInfo = Get-Item (Join-Path $bin 'larp.exe')
           $exeHash = (Get-FileHash -Algorithm SHA256 $exeInfo.FullName).Hash.ToLowerInvariant()
           $builtUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
-          $srCount = (Get-ChildItem $srDst -File).Count
+          $srCount = (Get-ChildItem $srDst -Recurse -File).Count
 
           @(
             "NaiLarp $env:TAG"
@@ -154,18 +161,18 @@ jobs:
             "Built from commit ${bt}$env:SHA${bt} using ${bt}--profile release-max${bt} (fat LTO, portable x86_64 with runtime AVX2/AVX-512 dispatch)."
             ''
             '### 包含文件 / Package Contents'
-            "- ${bt}$zipName${bt} — 便携更新包，内含："
-            "  - ${bt}NaiLarpLauncher.cmd${bt} + ${bt}NaiLarpLauncher.ps1${bt}（Windows 图形化启动器）"
-            "  - ${bt}bin\larp.exe${bt}（已优化编译的核心程序）"
-            "  - ${bt}bin\shader-replace\${bt}（已用 Windows SDK ${bt}dxc.exe${bt} 预编译的替换着色器）"
+            "- ${bt}$zipName${bt} — 独立便携包（**无需覆盖旧包**），内含："
+            "  - ${bt}NaiLarpLauncher.cmd${bt} + ${bt}NaiLarpLauncher.ps1${bt}（Windows 图形化启动器，内置第三方 DLL 官方源一键补全）"
+            "  - ${bt}bin\larp.exe${bt}（满血优化编译的核心程序）"
+            "  - ${bt}bin\shader-replace\${bt}（已用 Windows SDK ${bt}dxc.exe${bt} 预编译的完整替换着色器，含 ${bt}heap-2097152\${bt} 与 ${bt}nvidia-od\${bt}）"
             "  - ${bt}BUILD.txt${bt} / ${bt}README.md${bt} / ${bt}LICENSE${bt}"
-            "- ${bt}larp.exe${bt} — 单独核心文件，可直接覆盖到现有 ${bt}Larp\bin\larp.exe${bt}"
+            "- ${bt}larp.exe${bt} — 单独核心文件，方便老用户直接替换"
             "- ${bt}SHA256SUMS.txt${bt} — SHA-256 校验值"
             ''
-            '### 使用说明 / Quick Usage'
-            "1. 将 ${bt}$zipName${bt} 解压覆盖到你现有的 ${bt}Larp\${bt} 目录（保留原有 ${bt}bin\dlss\${bt}、${bt}bin\fsr\${bt}、${bt}bin\D3D12\${bt}、${bt}data\${bt} 和 ${bt}cache\${bt}）。"
-            "2. 双击 ${bt}NaiLarpLauncher.cmd${bt} 即可通过图形界面配置路径、分辨率、超分/帧生成与帧率上限并启动。"
-            "3. 如首次运行或升级后出现旧缓存异常，可清理 ${bt}cache\${bt} 目录重新生成。"
+            '### 快速上手 / Quick Start（开箱即满血）'
+            "1. 将 ${bt}$zipName${bt} 解压到任意目录（无需事先准备其他包）。"
+            "2. 双击 ${bt}NaiLarpLauncher.cmd${bt} 打开启动器，点击 **「一键补全缺失核心 DLL」**，自动从微软 NuGet、NVIDIA 与 AMD 官方仓库下载并校验 DirectX 12 Agility SDK 1.620.2、NVIDIA DLSS / Streamline (DLSS-G) 与 AMD FSR 3.1/4 运行库。"
+            "3. 选择游戏目录（含 ${bt}game_scarlett_master.exe${bt}），NVIDIA 显卡首次使用可顺手点 **「NV 2GB 显存堆」**，然后点击 **「启动游戏」** 即可满血运行。"
             ''
             '### SHA-256'
             "${fence}text"

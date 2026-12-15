@@ -4,7 +4,7 @@
 [![Latest Release](https://img.shields.io/github/v/release/lixiangwuxian/NaiLarp?label=latest%20stable)](https://github.com/lixiangwuxian/NaiLarp/releases/latest)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-> **NaiLarp** 是基于 `larp-amd` 的性能优化分支。仓库内置轻量级 Windows 图形化启动器，双击 [`launcher/NaiLarpLauncher.cmd`](launcher/NaiLarpLauncher.cmd) 即可配置路径、主机模式、分辨率、超分/帧生成及常用参数并直接启动（零额外依赖）。
+> **NaiLarp** 是基于 `larp-amd` 的性能优化分支。从 [Releases](https://github.com/lixiangwuxian/NaiLarp/releases/latest) 下载便携包解压到任意目录，双击 [`NaiLarpLauncher.cmd`](launcher/NaiLarpLauncher.cmd) 即可打开图形启动器——支持**一键从微软 / NVIDIA / AMD 官方源自动补全 DirectX 12 Agility SDK 1.620.2、DLSS / Streamline (DLSS-G)、AMD FSR 3.1/4 与 SDL3 运行库**，无需覆盖旧包即可满血运行。
 
 由氖基米负责调优，防御龙负责质量控制。
 

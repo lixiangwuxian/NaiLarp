@@ -2,9 +2,10 @@
 .SYNOPSIS
     NaiLarp Windows GUI Launcher (WPF / PowerShell 5.1+).
 .DESCRIPTION
-    Provides a lightweight, dependency-free dark-theme GUI to configure and launch
-    larp.exe with verified CLI flags, options.ini keys, and documented LARP_*
-    environment variables.
+    Provides a lightweight, dependency-free dark-theme GUI to configure, complete
+    official third-party runtime DLLs (Microsoft D3D12 Agility SDK, NVIDIA DLSS /
+    Streamline, AMD FidelityFX FSR, optional SDL3), and launch larp.exe with
+    verified CLI flags, options.ini keys, and documented LARP_* variables.
 #>
 param(
     [string]$RootDir,
@@ -18,6 +19,8 @@ Add-Type -AssemblyName PresentationFramework
 Add-Type -AssemblyName PresentationCore
 Add-Type -AssemblyName WindowsBase
 Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
 
 # ---------------------------------------------------------------------------
 # Path & Mode Resolution (Packaged Folder vs Source Tree)
@@ -85,6 +88,138 @@ function Find-DefaultLarpExe {
 }
 
 # ---------------------------------------------------------------------------
+# Official Third-Party Runtime DLL Manifest & Inspection
+# ---------------------------------------------------------------------------
+$script:RuntimeSources = [ordered]@{
+    AgilityUrl       = 'https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/1.620.2/microsoft.direct3d.d3d12.1.620.2.nupkg'
+    DlssSrUrl        = 'https://raw.githubusercontent.com/NVIDIA/DLSS/main/lib/Windows_x86_64/rel/nvngx_dlss.dll'
+    StreamlineUrl    = 'https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip'
+    FsrLoaderUrl     = 'https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/main/Kits/FidelityFX/signedbin/amd_fidelityfx_loader_dx12.dll'
+    FsrUpscalerUrl   = 'https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/main/Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_dx12.dll'
+    FsrFgUrl         = 'https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/main/Kits/FidelityFX/signedbin/amd_fidelityfx_framegeneration_dx12.dll'
+    Sdl3Url          = 'https://github.com/libsdl-org/SDL/releases/download/release-3.4.22/SDL3-3.4.22-win32-x64.zip'
+    VcRedistUrl      = 'https://aka.ms/vs/17/release/vc_redist.x64.exe'
+}
+
+function Resolve-MirrorUrl {
+    param([string]$Url, [string]$GitHubProxy)
+    $p = if ($null -eq $GitHubProxy) { '' } else { $GitHubProxy.Trim() }
+    if (-not $p) { return $Url }
+    if ($Url -match '^https://(github\.com|raw\.githubusercontent\.com)/') {
+        if (-not $p.EndsWith('/')) { $p += '/' }
+        return ($p + $Url)
+    }
+    return $Url
+}
+
+function Test-NonEmptyPeFile {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+    try {
+        $fi = Get-Item -LiteralPath $Path -ErrorAction Stop
+        if ($fi.Length -lt 64) { return $false }
+        $fs = [System.IO.File]::OpenRead($Path)
+        try {
+            $b0 = $fs.ReadByte()
+            $b1 = $fs.ReadByte()
+            return ($b0 -eq 0x4D -and $b1 -eq 0x5A) # 'MZ'
+        } finally {
+            $fs.Dispose()
+        }
+    } catch {
+        return $false
+    }
+}
+
+function Get-RuntimeDllStatus {
+    param([string]$LarpExePath)
+
+    $binDir = if ($LarpExePath) { Split-Path -Parent $LarpExePath } else { '' }
+    $sys32  = Join-Path $env:SystemRoot 'System32'
+
+    $agilityOk = $false
+    $dlssOk    = $false
+    $slOk      = $false
+    $fsrOk     = $false
+    $sdl3Ok    = $false
+
+    if ($binDir) {
+        $agilityOk = Test-Path -LiteralPath (Join-Path $binDir 'D3D12\D3D12Core.dll') -PathType Leaf
+        $dlssOk    = Test-Path -LiteralPath (Join-Path $binDir 'dlss\nvngx_dlss.dll') -PathType Leaf
+        $slOk      = (Test-Path -LiteralPath (Join-Path $binDir 'dlss\nvngx_dlssg.dll') -PathType Leaf) -and
+                     (Test-Path -LiteralPath (Join-Path $binDir 'streamline\sl.interposer.dll') -PathType Leaf) -and
+                     (Test-Path -LiteralPath (Join-Path $binDir 'streamline\sl.common.dll') -PathType Leaf) -and
+                     (Test-Path -LiteralPath (Join-Path $binDir 'streamline\sl.dlss_g.dll') -PathType Leaf) -and
+                     (Test-Path -LiteralPath (Join-Path $binDir 'streamline\sl.reflex.dll') -PathType Leaf) -and
+                     (Test-Path -LiteralPath (Join-Path $binDir 'streamline\sl.pcl.dll') -PathType Leaf)
+        $fsrOk     = (Test-Path -LiteralPath (Join-Path $binDir 'fsr\amd_fidelityfx_loader_dx12.dll') -PathType Leaf) -and
+                     (Test-Path -LiteralPath (Join-Path $binDir 'fsr\amd_fidelityfx_upscaler_dx12.dll') -PathType Leaf) -and
+                     (Test-Path -LiteralPath (Join-Path $binDir 'fsr\amd_fidelityfx_framegeneration_dx12.dll') -PathType Leaf)
+        $sdl3Ok    = Test-Path -LiteralPath (Join-Path $binDir 'SDL3.dll') -PathType Leaf
+    }
+
+    $vcLocal = $binDir -and
+               (Test-Path -LiteralPath (Join-Path $binDir 'msvcp140.dll') -PathType Leaf) -and
+               (Test-Path -LiteralPath (Join-Path $binDir 'vcruntime140_1.dll') -PathType Leaf)
+    $vcSys   = (Test-Path -LiteralPath (Join-Path $sys32 'msvcp140.dll') -PathType Leaf) -and
+               (Test-Path -LiteralPath (Join-Path $sys32 'vcruntime140_1.dll') -PathType Leaf)
+    $vcOk    = $vcLocal -or $vcSys
+
+    $missingCore = New-Object System.Collections.Generic.List[string]
+    if (-not $agilityOk) { $missingCore.Add('D3D12 Agility SDK 1.620.2') }
+    if (-not $dlssOk)    { $missingCore.Add('NVIDIA DLSS') }
+    if (-not $slOk)      { $missingCore.Add('NVIDIA Streamline / DLSS-G') }
+    if (-not $fsrOk)     { $missingCore.Add('AMD FSR 3.1/4') }
+
+    return [pscustomobject]@{
+        BinDir      = $binDir
+        Agility     = $agilityOk
+        Dlss        = $dlssOk
+        Streamline  = $slOk
+        Fsr         = $fsrOk
+        Sdl3        = $sdl3Ok
+        VcRuntime   = $vcOk
+        MissingCore = $missingCore.ToArray()
+    }
+}
+
+function Extract-ZipEntriesToMap {
+    param(
+        [string]$ZipPath,
+        [System.Collections.IDictionary]$EntryToTargets
+    )
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+    try {
+        $extracted = 0
+        foreach ($entry in $archive.Entries) {
+            $norm = $entry.FullName.Replace('\', '/')
+            foreach ($pattern in $EntryToTargets.Keys) {
+                if ($norm.Equals($pattern, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    $targets = @($EntryToTargets[$pattern])
+                    foreach ($dest in $targets) {
+                        $parent = Split-Path -Parent $dest
+                        if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+                            New-Item -ItemType Directory -Force -Path $parent | Out-Null
+                        }
+                        $tmp = "$dest.tmp"
+                        [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $tmp, $true)
+                        if (-not (Test-NonEmptyPeFile -Path $tmp)) {
+                            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+                            throw "Extracted file failed PE header check: $dest"
+                        }
+                        Move-Item -LiteralPath $tmp -Destination $dest -Force
+                        $extracted++
+                    }
+                }
+            }
+        }
+        return $extracted
+    } finally {
+        $archive.Dispose()
+    }
+}
+
+# ---------------------------------------------------------------------------
 # INI Helpers (Preserves Existing Comments & Unknown Keys in options.ini)
 # ---------------------------------------------------------------------------
 function Read-SimpleIni {
@@ -96,7 +231,6 @@ function Read-SimpleIni {
     foreach ($line in (Get-Content -LiteralPath $Path -Encoding UTF8)) {
         $clean = ($line -replace '^\s*[;#].*$', '').Trim()
         if (-not $clean) { continue }
-        # Strip inline comment only when preceded by whitespace to avoid breaking values
         if ($clean -match '^([^=]+?)=(.*)$') {
             $k = $Matches[1].Trim().ToLowerInvariant()
             $v = ($Matches[2] -replace '\s+[;#].*$', '').Trim()
@@ -157,6 +291,7 @@ function Get-DefaultConfig {
     return [ordered]@{
         game_dir         = ''
         larp_exe         = (Find-DefaultLarpExe -Ctx $Ctx)
+        github_proxy     = ''
         console          = 'series-x'
         frame_rate       = '60'
         display_mode     = 'borderless'
@@ -197,7 +332,7 @@ function Load-LauncherConfig {
 
     $lch = Read-SimpleIni -Path $Ctx.LauncherIni
     foreach ($key in @(
-        'larp_exe', 'console', 'display_mode', 'resolution', 'upscaler',
+        'larp_exe', 'github_proxy', 'console', 'display_mode', 'resolution', 'upscaler',
         'upscaler_scale', 'dlss_preset', 'frame_generation', 'frame_generator',
         'controls', 'language', 'perf_overlay', 'extra_env'
     )) {
@@ -215,7 +350,6 @@ function Load-LauncherConfig {
         }
     }
 
-    # If saved larp_exe no longer exists, fall back to auto-detected exe if present
     if (-not (Test-Path -LiteralPath $cfg['larp_exe'] -PathType Leaf)) {
         $autoExe = Find-DefaultLarpExe -Ctx $Ctx
         if (Test-Path -LiteralPath $autoExe -PathType Leaf) {
@@ -250,6 +384,11 @@ function Validate-LauncherConfig {
         if ($pw -notmatch '^[1-9][0-9]{0,3}$' -or [int]$pw -gt 1000) {
             $errors.Add("管线等待上限必须为 default / off / 0~1000 的整数 ms（当前: $($Cfg['pipeline_wait_ms'])）。")
         }
+    }
+
+    $proxy = ([string]$Cfg['github_proxy']).Trim()
+    if ($proxy -and $proxy -notmatch '^https?://') {
+        $errors.Add("GitHub 加速前缀必须以 https:// 或 http:// 开头（或留空直连官方源）。")
     }
 
     $extra = ([string]$Cfg['extra_env']).Trim()
@@ -297,7 +436,6 @@ function Save-LauncherConfig {
         [System.IO.File]::WriteAllText($Ctx.GameDirFile, ($gameDir + [Environment]::NewLine), $utf8NoBom)
     }
 
-    # Sync compatible keys into options.ini without breaking existing CLI scripts
     $optUpdates = [ordered]@{}
     $fr = ([string]$Cfg['frame_rate']).Trim().ToLowerInvariant()
     if ($fr -match '^[1-9][0-9]{0,3}$' -and [int]$fr -le 1000) {
@@ -316,6 +454,7 @@ function Save-LauncherConfig {
 
     $lchUpdates = [ordered]@{
         larp_exe         = ([string]$Cfg['larp_exe']).Trim()
+        github_proxy     = ([string]$Cfg['github_proxy']).Trim()
         console          = ([string]$Cfg['console']).Trim().ToLowerInvariant()
         frame_rate       = if ($fr) { $fr } else { 'default' }
         display_mode     = ([string]$Cfg['display_mode']).Trim().ToLowerInvariant()
@@ -354,10 +493,14 @@ function Build-LaunchPlan {
     $envMap['LARP_CACHE_DIR'] = $Ctx.CacheDir
     $envMap['LARP_DATA_DIR']  = $Ctx.DataDir
 
-    # Auto-wire DLSS / FSR directories beside larp.exe if present
+    # Auto-wire DLSS / Streamline / FSR directories beside larp.exe if present
     $dlssDir = Join-Path $exeDir 'dlss'
     if (Test-Path -LiteralPath $dlssDir -PathType Container) {
         $envMap['LARP_DLSS_PATH'] = $dlssDir
+    }
+    $slDir = Join-Path $exeDir 'streamline'
+    if (Test-Path -LiteralPath (Join-Path $slDir 'sl.interposer.dll') -PathType Leaf) {
+        $envMap['LARP_STREAMLINE_DIR'] = $slDir
     }
     $fsrDir = Join-Path $exeDir 'fsr'
     if (Test-Path -LiteralPath $fsrDir -PathType Container) {
@@ -426,7 +569,6 @@ function Build-LaunchPlan {
         }
     }
 
-    # Build larp.exe CLI arguments
     $console = ([string]$Cfg['console']).Trim().ToLowerInvariant()
     if ($console -notin @('series-x', 'series-s')) { $console = 'series-x' }
 
@@ -488,14 +630,254 @@ function Write-SystemLog {
 }
 
 # ---------------------------------------------------------------------------
+# Background Official DLL Downloader ScriptBlock (Non-Blocking Runspace)
+# ---------------------------------------------------------------------------
+$script:DownloadWorkerBlock = {
+    param(
+        [string]$BinDir,
+        [hashtable]$Sources,
+        [string]$GitHubProxy,
+        [string[]]$Targets,
+        [hashtable]$Shared
+    )
+
+    $ErrorActionPreference = 'Stop'
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    try {
+        [System.Net.ServicePointManager]::SecurityProtocol =
+            [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
+    } catch { }
+
+    function Apply-Proxy {
+        param([string]$Url, [string]$Proxy)
+        $p = if ($null -eq $Proxy) { '' } else { $Proxy.Trim() }
+        if (-not $p) { return $Url }
+        if ($Url -match '^https://(github\.com|raw\.githubusercontent\.com)/') {
+            if (-not $p.EndsWith('/')) { $p += '/' }
+            return ($p + $Url)
+        }
+        return $Url
+    }
+
+    function Test-Pe {
+        param([string]$Path)
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+        $fi = Get-Item -LiteralPath $Path
+        if ($fi.Length -lt 64) { return $false }
+        $fs = [System.IO.File]::OpenRead($Path)
+        try { return ($fs.ReadByte() -eq 0x4D -and $fs.ReadByte() -eq 0x5A) } finally { $fs.Dispose() }
+    }
+
+    function Download-Stream {
+        param([string]$Label, [string]$Url, [string]$DestPath, [double]$StepBase, [double]$StepSpan)
+
+        $finalUrl = Apply-Proxy -Url $Url -Proxy $GitHubProxy
+        $parent = Split-Path -Parent $DestPath
+        if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+            New-Item -ItemType Directory -Force -Path $parent | Out-Null
+        }
+        $tmp = "$DestPath.download.tmp"
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+
+        $Shared['Status'] = "正在连接：$Label ..."
+        $req = [System.Net.HttpWebRequest]::Create($finalUrl)
+        $req.UserAgent = 'NaiLarpLauncher/1.0'
+        $req.Timeout = 30000
+        $req.ReadWriteTimeout = 60000
+        $req.AllowAutoRedirect = $true
+
+        $resp = $req.GetResponse()
+        try {
+            $total = $resp.ContentLength
+            $inStream = $resp.GetResponseStream()
+            $outStream = [System.IO.File]::Create($tmp)
+            try {
+                $buf = New-Object byte[] 65536
+                [long]$readTotal = 0
+                $sw = [System.Diagnostics.Stopwatch]::StartNew()
+                while ($true) {
+                    if ($Shared['Cancel']) {
+                        throw [System.OperationCanceledException]::new('用户已取消下载')
+                    }
+                    $n = $inStream.Read($buf, 0, $buf.Length)
+                    if ($n -le 0) { break }
+                    $outStream.Write($buf, 0, $n)
+                    $readTotal += $n
+                    if ($sw.ElapsedMilliseconds -ge 120) {
+                        $sw.Restart()
+                        $mb = $readTotal / 1MB
+                        if ($total -gt 0) {
+                            $totMb = $total / 1MB
+                            $frac = [Math]::Min(1.0, [double]$readTotal / [double]$total)
+                            $Shared['Percent'] = [int]($StepBase + $StepSpan * $frac)
+                            $Shared['Status']  = ("正在下载 {0}: {1:N1} / {2:N1} MB ({3:N0}%)" -f $Label, $mb, $totMb, ($frac * 100.0))
+                        } else {
+                            $Shared['Status']  = ("正在下载 {0}: {1:N1} MB ..." -f $Label, $mb)
+                        }
+                    }
+                }
+            } finally {
+                $outStream.Dispose()
+                $inStream.Dispose()
+            }
+        } finally {
+            $resp.Close()
+        }
+
+        if ($Shared['Cancel']) {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+            throw [System.OperationCanceledException]::new('用户已取消下载')
+        }
+        Move-Item -LiteralPath $tmp -Destination $DestPath -Force
+    }
+
+    function Extract-FromZip {
+        param([string]$ZipPath, [hashtable]$Map)
+        $arch = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+        try {
+            $found = 0
+            foreach ($entry in $arch.Entries) {
+                $norm = $entry.FullName.Replace('\', '/')
+                foreach ($key in $Map.Keys) {
+                    if ($norm.Equals($key, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        foreach ($dest in @($Map[$key])) {
+                            $parent = Split-Path -Parent $dest
+                            if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+                                New-Item -ItemType Directory -Force -Path $parent | Out-Null
+                            }
+                            $tmp = "$dest.tmp"
+                            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $tmp, $true)
+                            if (-not (Test-Pe -Path $tmp)) {
+                                Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+                                throw "解压校验失败（非有效 DLL）: $dest"
+                            }
+                            Move-Item -LiteralPath $tmp -Destination $dest -Force
+                            $found++
+                        }
+                    }
+                }
+            }
+            if ($found -eq 0) { throw "压缩包中未找到预期的 DLL 文件: $ZipPath" }
+        } finally {
+            $arch.Dispose()
+        }
+    }
+
+    $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("nailarp-dlls-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
+
+    try {
+        $count = [Math]::Max(1, $Targets.Count)
+        $span  = 100.0 / $count
+        $idx   = 0
+
+        foreach ($t in $Targets) {
+            if ($Shared['Cancel']) { throw [System.OperationCanceledException]::new('用户已取消下载') }
+            $base = $idx * $span
+
+            switch ($t) {
+                'agility' {
+                    $pkg = Join-Path $tempDir 'agility.nupkg'
+                    Download-Stream -Label 'DirectX 12 Agility SDK 1.620.2' -Url $Sources['AgilityUrl'] -DestPath $pkg -StepBase $base -StepSpan ($span * 0.85)
+                    $Shared['Status'] = '正在解压 DirectX 12 Agility SDK (x64)...'
+                    Extract-FromZip -ZipPath $pkg -Map @{
+                        'build/native/bin/x64/D3D12Core.dll'      = (Join-Path $BinDir 'D3D12\D3D12Core.dll')
+                        'build/native/bin/x64/d3d12SDKLayers.dll' = (Join-Path $BinDir 'D3D12\d3d12SDKLayers.dll')
+                    }
+                }
+                'dlss' {
+                    $dst = Join-Path $BinDir 'dlss\nvngx_dlss.dll'
+                    $tmp = Join-Path $tempDir 'nvngx_dlss.dll'
+                    Download-Stream -Label 'NVIDIA DLSS (nvngx_dlss.dll)' -Url $Sources['DlssSrUrl'] -DestPath $tmp -StepBase $base -StepSpan $span
+                    if (-not (Test-Pe -Path $tmp)) { throw 'nvngx_dlss.dll 校验失败（可能网络被拦截）' }
+                    $p = Split-Path -Parent $dst
+                    if (-not (Test-Path -LiteralPath $p)) { New-Item -ItemType Directory -Force -Path $p | Out-Null }
+                    Move-Item -LiteralPath $tmp -Destination $dst -Force
+                }
+                'streamline' {
+                    $zip = Join-Path $tempDir 'streamline.zip'
+                    Download-Stream -Label 'NVIDIA Streamline + DLSS-G (v2.14.16)' -Url $Sources['StreamlineUrl'] -DestPath $zip -StepBase $base -StepSpan ($span * 0.85)
+                    $Shared['Status'] = '正在解压 NVIDIA Streamline 与 DLSS 帧生成 DLL...'
+                    $map = @{
+                        'bin/x64/nvngx_dlssg.dll'   = @(
+                            (Join-Path $BinDir 'dlss\nvngx_dlssg.dll'),
+                            (Join-Path $BinDir 'streamline\nvngx_dlssg.dll')
+                        )
+                        'bin/x64/sl.interposer.dll' = (Join-Path $BinDir 'streamline\sl.interposer.dll')
+                        'bin/x64/sl.common.dll'     = (Join-Path $BinDir 'streamline\sl.common.dll')
+                        'bin/x64/sl.dlss_g.dll'     = (Join-Path $BinDir 'streamline\sl.dlss_g.dll')
+                        'bin/x64/sl.reflex.dll'     = (Join-Path $BinDir 'streamline\sl.reflex.dll')
+                        'bin/x64/sl.pcl.dll'        = (Join-Path $BinDir 'streamline\sl.pcl.dll')
+                    }
+                    # Also populate nvngx_dlss.dll from the same archive if not yet present
+                    $dlssDst = Join-Path $BinDir 'dlss\nvngx_dlss.dll'
+                    if (-not (Test-Path -LiteralPath $dlssDst -PathType Leaf)) {
+                        $map['bin/x64/nvngx_dlss.dll'] = $dlssDst
+                    }
+                    Extract-FromZip -ZipPath $zip -Map $map
+                }
+                'fsr' {
+                    $files = @(
+                        @{ Name = 'amd_fidelityfx_loader_dx12.dll';          Url = $Sources['FsrLoaderUrl'];   Share = 0.05 },
+                        @{ Name = 'amd_fidelityfx_upscaler_dx12.dll';        Url = $Sources['FsrUpscalerUrl']; Share = 0.60 },
+                        @{ Name = 'amd_fidelityfx_framegeneration_dx12.dll'; Url = $Sources['FsrFgUrl'];       Share = 0.35 }
+                    )
+                    $fsrDir = Join-Path $BinDir 'fsr'
+                    if (-not (Test-Path -LiteralPath $fsrDir)) { New-Item -ItemType Directory -Force -Path $fsrDir | Out-Null }
+                    $subBase = $base
+                    foreach ($f in $files) {
+                        $dst = Join-Path $fsrDir $f.Name
+                        $subSpan = $span * $f.Share
+                        if (-not (Test-Path -LiteralPath $dst -PathType Leaf)) {
+                            $tmp = Join-Path $tempDir $f.Name
+                            Download-Stream -Label ("AMD FSR (" + $f.Name + ")") -Url $f.Url -DestPath $tmp -StepBase $subBase -StepSpan $subSpan
+                            if (-not (Test-Pe -Path $tmp)) { throw "$($f.Name) 校验失败" }
+                            Move-Item -LiteralPath $tmp -Destination $dst -Force
+                        }
+                        $subBase += $subSpan
+                    }
+                }
+                'sdl3' {
+                    $zip = Join-Path $tempDir 'sdl3.zip'
+                    Download-Stream -Label 'SDL3 手柄运行库 (3.4.22)' -Url $Sources['Sdl3Url'] -DestPath $zip -StepBase $base -StepSpan ($span * 0.85)
+                    $Shared['Status'] = '正在解压 SDL3.dll...'
+                    Extract-FromZip -ZipPath $zip -Map @{
+                        'SDL3.dll' = (Join-Path $BinDir 'SDL3.dll')
+                    }
+                }
+            }
+
+            $idx++
+            $Shared['Percent'] = [int][Math]::Min(100, $idx * $span)
+        }
+
+        $Shared['Percent'] = 100
+        $Shared['Status']  = '第三方运行库补全完成！'
+        $Shared['Success'] = $true
+    } catch [System.OperationCanceledException] {
+        $Shared['Error']  = '已取消下载。'
+        $Shared['Status'] = '已取消下载。'
+    } catch {
+        $Shared['Error']  = $_.Exception.Message
+        $Shared['Status'] = "下载失败：$($_.Exception.Message)"
+    } finally {
+        $Shared['Done'] = $true
+        if (Test-Path -LiteralPath $tempDir) {
+            Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+# ---------------------------------------------------------------------------
 # WPF XAML Layout (Dark Modern Slate Theme, .NET 4.x / PS 5.1 Compatible)
 # ---------------------------------------------------------------------------
 $xamlText = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="NaiLarp 启动器"
-        Width="790" Height="730"
-        MinWidth="740" MinHeight="660"
+        Width="810" Height="790"
+        MinWidth="760" MinHeight="690"
         WindowStartupLocation="CenterScreen"
         Background="#0F141C"
         Foreground="#E5E7EB"
@@ -511,6 +893,7 @@ $xamlText = @'
         <SolidColorBrush x:Key="TextPrimary"   Color="#F1F5F9"/>
         <SolidColorBrush x:Key="TextMuted"     Color="#94A3B8"/>
         <SolidColorBrush x:Key="AccentBlue"    Color="#2563EB"/>
+        <SolidColorBrush x:Key="AccentBlueHv"  Color="#1D4ED8"/>
         <SolidColorBrush x:Key="AccentGreen"   Color="#10B981"/>
         <SolidColorBrush x:Key="AccentGreenHv" Color="#059669"/>
 
@@ -534,6 +917,15 @@ $xamlText = @'
             <Setter Property="Foreground" Value="{StaticResource TextMuted}"/>
             <Setter Property="FontSize" Value="12"/>
             <Setter Property="Margin" Value="0,0,0,4"/>
+        </Style>
+
+        <Style x:Key="DllPill" TargetType="Border">
+            <Setter Property="Background" Value="#0D121A"/>
+            <Setter Property="BorderBrush" Value="#263347"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="CornerRadius" Value="5"/>
+            <Setter Property="Padding" Value="8,5"/>
+            <Setter Property="Margin" Value="0,0,8,6"/>
         </Style>
 
         <Style TargetType="TextBox">
@@ -733,6 +1125,35 @@ $xamlText = @'
             </Setter>
         </Style>
 
+        <Style x:Key="PrimaryBlueButton" TargetType="Button" BasedOn="{StaticResource SecButton}">
+            <Setter Property="Background" Value="{StaticResource AccentBlue}"/>
+            <Setter Property="BorderBrush" Value="#60A5FA"/>
+            <Setter Property="Foreground" Value="#FFFFFF"/>
+            <Setter Property="FontWeight" Value="SemiBold"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Button">
+                        <Border x:Name="Bd"
+                                Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="1"
+                                CornerRadius="6"
+                                Padding="{TemplateBinding Padding}">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Bd" Property="Background" Value="{StaticResource AccentBlueHv}"/>
+                            </Trigger>
+                            <Trigger Property="IsEnabled" Value="False">
+                                <Setter Property="Opacity" Value="0.5"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
         <Style x:Key="LaunchButton" TargetType="Button" BasedOn="{StaticResource SecButton}">
             <Setter Property="Background" Value="{StaticResource AccentGreen}"/>
             <Setter Property="BorderBrush" Value="#34D399"/>
@@ -817,7 +1238,78 @@ $xamlText = @'
                     </StackPanel>
                 </Border>
 
-                <!-- Card 2: Core Graphics & Console -->
+                <!-- Card 2: Runtime Third-Party DLLs -->
+                <Border Style="{StaticResource CardBorder}">
+                    <StackPanel>
+                        <DockPanel Margin="0,0,0,8">
+                            <TextBlock Text="运行库与第三方 DLL（官方源一键补全）" Style="{StaticResource SectionTitle}" Margin="0"/>
+                            <TextBlock x:Name="TxtDllSummary" DockPanel.Dock="Right" Text="检测中..." FontSize="12" Foreground="#94A3B8" VerticalAlignment="Center"/>
+                        </DockPanel>
+
+                        <WrapPanel Margin="0,0,0,6">
+                            <Border Style="{StaticResource DllPill}">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="D3D12 Agility 1.620.2: " FontSize="12" Foreground="#94A3B8"/>
+                                    <TextBlock x:Name="TxtDllAgility" Text="检测中" FontSize="12" FontWeight="SemiBold"/>
+                                </StackPanel>
+                            </Border>
+                            <Border Style="{StaticResource DllPill}">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="NVIDIA DLSS: " FontSize="12" Foreground="#94A3B8"/>
+                                    <TextBlock x:Name="TxtDllDlss" Text="检测中" FontSize="12" FontWeight="SemiBold"/>
+                                </StackPanel>
+                            </Border>
+                            <Border Style="{StaticResource DllPill}">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="Streamline / DLSS-G: " FontSize="12" Foreground="#94A3B8"/>
+                                    <TextBlock x:Name="TxtDllStreamline" Text="检测中" FontSize="12" FontWeight="SemiBold"/>
+                                </StackPanel>
+                            </Border>
+                            <Border Style="{StaticResource DllPill}">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="AMD FSR 3.1/4: " FontSize="12" Foreground="#94A3B8"/>
+                                    <TextBlock x:Name="TxtDllFsr" Text="检测中" FontSize="12" FontWeight="SemiBold"/>
+                                </StackPanel>
+                            </Border>
+                            <Border Style="{StaticResource DllPill}">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="SDL3 手柄(可选): " FontSize="12" Foreground="#94A3B8"/>
+                                    <TextBlock x:Name="TxtDllSdl3" Text="检测中" FontSize="12" FontWeight="SemiBold"/>
+                                </StackPanel>
+                            </Border>
+                            <Border Style="{StaticResource DllPill}">
+                                <StackPanel Orientation="Horizontal">
+                                    <TextBlock Text="VC++ 运行库: " FontSize="12" Foreground="#94A3B8"/>
+                                    <TextBlock x:Name="TxtDllVc" Text="检测中" FontSize="12" FontWeight="SemiBold"/>
+                                </StackPanel>
+                            </Border>
+                        </WrapPanel>
+
+                        <Grid Margin="0,2,0,8">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Grid.Column="0" Orientation="Horizontal">
+                                <Button x:Name="BtnFetchCore"   Content="一键补全缺失核心 DLL" Style="{StaticResource PrimaryBlueButton}" Margin="0,0,8,0" Padding="14,6" ToolTip="从微软 NuGet、NVIDIA 与 AMD 官方仓库下载缺失的 Agility SDK、DLSS、Streamline/DLSS-G、FSR DLL"/>
+                                <Button x:Name="BtnFetchSdl3"   Content="补全 SDL3"           Style="{StaticResource SecButton}" Margin="0,0,8,0" Padding="10,6" ToolTip="从 libsdl-org 官方下载 SDL3.dll（Switch Pro / 8BitDo 等通用手柄支持）"/>
+                                <Button x:Name="BtnInstallVc"   Content="下载 VC++ 运行库"     Style="{StaticResource SecButton}" Margin="0,0,8,0" Padding="10,6" ToolTip="打开微软官方 Visual C++ 2015-2022 x64 运行库下载"/>
+                                <Button x:Name="BtnRefreshDlls" Content="重新检测"             Style="{StaticResource SecButton}" Padding="10,6"/>
+                            </StackPanel>
+                            <Button x:Name="BtnCancelFetch" Grid.Column="1" Content="取消下载" Style="{StaticResource SecButton}" Padding="10,6" Visibility="Collapsed"/>
+                        </Grid>
+
+                        <StackPanel x:Name="PnlDownloadProgress" Visibility="Collapsed" Margin="0,0,0,8">
+                            <ProgressBar x:Name="PrgDownload" Height="8" Minimum="0" Maximum="100" Value="0" Background="#0D121A" Foreground="#3B82F6" BorderThickness="0"/>
+                            <TextBlock x:Name="TxtDownloadStatus" Text="" FontSize="11.5" Foreground="#93C5FD" Margin="0,4,0,0" TextTrimming="CharacterEllipsis"/>
+                        </StackPanel>
+
+                        <TextBlock Text="GitHub 下载加速前缀（可选，留空则直连微软 / NVIDIA / AMD 官方源，支持系统代理）" Style="{StaticResource FieldLabel}"/>
+                        <TextBox x:Name="TxtGitHubProxy" Height="28"/>
+                    </StackPanel>
+                </Border>
+
+                <!-- Card 3: Core Graphics & Console -->
                 <Border Style="{StaticResource CardBorder}">
                     <StackPanel>
                         <TextBlock Text="画质与运行配置" Style="{StaticResource SectionTitle}"/>
@@ -877,7 +1369,7 @@ $xamlText = @'
                     </StackPanel>
                 </Border>
 
-                <!-- Card 3: Controls, Perf & Advanced -->
+                <!-- Card 4: Controls, Perf & Advanced -->
                 <Border Style="{StaticResource CardBorder}">
                     <StackPanel>
                         <TextBlock Text="输入、性能与高级选项" Style="{StaticResource SectionTitle}"/>
@@ -944,7 +1436,7 @@ $xamlText = @'
                 <RowDefinition Height="Auto"/>
                 <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
-            <TextBlock x:Name="TxtStatus" Grid.Row="0" Text="提示：修改后点击「保存配置」或直接「启动游戏」；游戏内按 F10 打开实时设置菜单。"
+            <TextBlock x:Name="TxtStatus" Grid.Row="0" Text="提示：首次使用请先点击「一键补全缺失核心 DLL」；游戏内按 F10 打开实时设置菜单。"
                        FontSize="12" Foreground="#94A3B8" Margin="0,0,0,8" TextTrimming="CharacterEllipsis"/>
             <DockPanel Grid.Row="1" LastChildFill="False">
                 <StackPanel Orientation="Horizontal" DockPanel.Dock="Left">
@@ -1078,6 +1570,9 @@ function Initialize-LauncherWindow {
 
     $ctrlNames = @(
         'TxtHardware', 'TxtModeBadge', 'TxtGameDir', 'BtnBrowseGame', 'TxtLarpExe', 'BtnBrowseExe',
+        'TxtDllSummary', 'TxtDllAgility', 'TxtDllDlss', 'TxtDllStreamline', 'TxtDllFsr', 'TxtDllSdl3', 'TxtDllVc',
+        'BtnFetchCore', 'BtnFetchSdl3', 'BtnInstallVc', 'BtnRefreshDlls', 'BtnCancelFetch',
+        'PnlDownloadProgress', 'PrgDownload', 'TxtDownloadStatus', 'TxtGitHubProxy',
         'CmbConsole', 'CmbFrameRate', 'CmbDisplayMode', 'CmbResolution', 'CmbUpscaler', 'CmbUpscalerScale',
         'CmbFrameGen', 'CmbFrameGenBackend', 'CmbControls', 'CmbDlssPreset', 'CmbStreamBudget', 'CmbPipelineWait',
         'CmbLanguage', 'CmbPerfOverlay', 'ChkSkipIntro', 'ChkHdr', 'ChkNoTearing', 'ChkGpuDebug', 'TxtExtraEnv',
@@ -1124,6 +1619,7 @@ function Apply-ConfigToUI {
     param([hashtable]$UI, [System.Collections.IDictionary]$Cfg)
     $UI['TxtGameDir'].Text       = [string]$Cfg['game_dir']
     $UI['TxtLarpExe'].Text       = [string]$Cfg['larp_exe']
+    $UI['TxtGitHubProxy'].Text   = [string]$Cfg['github_proxy']
     Select-ComboValue $UI['CmbConsole']         ([string]$Cfg['console'])
     $UI['CmbFrameRate'].Text     = [string]$Cfg['frame_rate']
     Select-ComboValue $UI['CmbDisplayMode']     ([string]$Cfg['display_mode'])
@@ -1150,6 +1646,7 @@ function Read-ConfigFromUI {
     return [ordered]@{
         game_dir         = $UI['TxtGameDir'].Text.Trim()
         larp_exe         = $UI['TxtLarpExe'].Text.Trim()
+        github_proxy     = $UI['TxtGitHubProxy'].Text.Trim()
         console          = (Get-ComboValue $UI['CmbConsole'] 'series-x')
         frame_rate       = $UI['CmbFrameRate'].Text.Trim()
         display_mode     = (Get-ComboValue $UI['CmbDisplayMode'] 'borderless')
@@ -1172,6 +1669,46 @@ function Read-ConfigFromUI {
     }
 }
 
+function Update-DllStatusUI {
+    param([hashtable]$UI, [string]$LarpExePath)
+    $st = Get-RuntimeDllStatus -LarpExePath $LarpExePath
+    $bc = New-Object System.Windows.Media.BrushConverter
+    $cGreen = $bc.ConvertFromString('#34D399')
+    $cAmber = $bc.ConvertFromString('#FBBF24')
+    $cRed   = $bc.ConvertFromString('#F87171')
+    $cMuted = $bc.ConvertFromString('#94A3B8')
+
+    $setPill = {
+        param($tb, [bool]$ok, [string]$missText, $missBrush)
+        if ($ok) {
+            $tb.Text = '已就绪'
+            $tb.Foreground = $cGreen
+        } else {
+            $tb.Text = $missText
+            $tb.Foreground = $missBrush
+        }
+    }
+
+    & $setPill $UI['TxtDllAgility']    $st.Agility    '缺失'   $cAmber
+    & $setPill $UI['TxtDllDlss']       $st.Dlss       '缺失'   $cAmber
+    & $setPill $UI['TxtDllStreamline'] $st.Streamline '缺失'   $cAmber
+    & $setPill $UI['TxtDllFsr']        $st.Fsr        '缺失'   $cAmber
+    & $setPill $UI['TxtDllSdl3']       $st.Sdl3       '未安装' $cMuted
+    & $setPill $UI['TxtDllVc']         $st.VcRuntime  '缺失'   $cRed
+
+    if ($st.MissingCore.Count -eq 0) {
+        $UI['TxtDllSummary'].Text = '核心运行库已全部就绪'
+        $UI['TxtDllSummary'].Foreground = $cGreen
+        $UI['BtnFetchCore'].Content = '核心 DLL 已齐全'
+    } else {
+        $UI['TxtDllSummary'].Text = "缺失 $($st.MissingCore.Count) 项核心组件"
+        $UI['TxtDllSummary'].Foreground = $cAmber
+        $UI['BtnFetchCore'].Content = "一键补全缺失核心 DLL ($($st.MissingCore.Count))"
+    }
+    $UI['BtnFetchSdl3'].Content = if ($st.Sdl3) { 'SDL3 已就绪' } else { '补全 SDL3 (可选)' }
+    return $st
+}
+
 # ---------------------------------------------------------------------------
 # Automated Self-Test Mode (Non-Interactive Verification)
 # ---------------------------------------------------------------------------
@@ -1181,9 +1718,11 @@ function Invoke-SelfTest {
         $fakeGame = Join-Path $tempRoot 'fake_game'
         $fakeBin  = Join-Path $tempRoot 'bin'
         $fakeDlss = Join-Path $fakeBin 'dlss'
-        New-Item -ItemType Directory -Force -Path $fakeGame, $fakeBin, $fakeDlss | Out-Null
+        $fakeSl   = Join-Path $fakeBin 'streamline'
+        New-Item -ItemType Directory -Force -Path $fakeGame, $fakeBin, $fakeDlss, $fakeSl | Out-Null
         Set-Content -LiteralPath (Join-Path $fakeGame 'game_scarlett_master.exe') -Value '' -Encoding ASCII
         Set-Content -LiteralPath (Join-Path $fakeBin 'larp.exe') -Value '' -Encoding ASCII
+        Set-Content -LiteralPath (Join-Path $fakeSl 'sl.interposer.dll') -Value '' -Encoding ASCII
 
         # Pre-seed options.ini with a comment and an unknown key to verify preservation
         $seedIni = @(
@@ -1198,7 +1737,7 @@ function Invoke-SelfTest {
         $winObj = Initialize-LauncherWindow
         $ui = $winObj.UI
 
-        # 1. Verify Chinese title loaded cleanly (no encoding corruption) and visual tree renders cleanly
+        # 1. Verify Chinese title loaded cleanly and visual tree renders cleanly
         if ($winObj.Window.Title -ne 'NaiLarp 启动器') {
             throw "Unexpected window title (encoding check failed): $($winObj.Window.Title)"
         }
@@ -1211,16 +1750,51 @@ function Invoke-SelfTest {
             throw "Unexpected window layout size: $($winObj.Window.ActualWidth)x$($winObj.Window.ActualHeight)"
         }
 
-        # 2. Load initial config & apply to UI
+        # 2. Verify DLL status detection & ZIP extractor with synthetic PE ('MZ') file
+        $stBefore = Update-DllStatusUI -UI $ui -LarpExePath (Join-Path $fakeBin 'larp.exe')
+        if ($stBefore.Agility -or $stBefore.MissingCore.Count -ne 4) {
+            throw "Expected 4 missing core DLL groups before extraction, got $($stBefore.MissingCore.Count)"
+        }
+
+        $zipSrcDir = Join-Path $tempRoot 'zip_src'
+        $zipSubDir = Join-Path $zipSrcDir 'build\native\bin\x64'
+        New-Item -ItemType Directory -Force -Path $zipSubDir | Out-Null
+        $fakePe = New-Object byte[] 128
+        $fakePe[0] = 0x4D; $fakePe[1] = 0x5A # 'MZ'
+        [System.IO.File]::WriteAllBytes((Join-Path $zipSubDir 'D3D12Core.dll'), $fakePe)
+        $fakeZip = Join-Path $tempRoot 'fake_agility.zip'
+        [System.IO.Compression.ZipFile]::CreateFromDirectory($zipSrcDir, $fakeZip)
+
+        $extCount = Extract-ZipEntriesToMap -ZipPath $fakeZip -EntryToTargets @{
+            'build/native/bin/x64/D3D12Core.dll' = (Join-Path $fakeBin 'D3D12\D3D12Core.dll')
+        }
+        if ($extCount -ne 1 -or -not (Test-NonEmptyPeFile -Path (Join-Path $fakeBin 'D3D12\D3D12Core.dll'))) {
+            throw "Synthetic ZIP PE extraction failed (count=$extCount)"
+        }
+        $stAfter = Update-DllStatusUI -UI $ui -LarpExePath (Join-Path $fakeBin 'larp.exe')
+        if (-not $stAfter.Agility -or $stAfter.MissingCore.Count -ne 3) {
+            throw "Expected Agility=true and 3 missing core groups after extraction"
+        }
+
+        # Verify mirror URL helper only wraps GitHub URLs, leaving NuGet direct
+        $mGh = Resolve-MirrorUrl -Url $script:RuntimeSources['DlssSrUrl'] -GitHubProxy 'https://mirror.example.com'
+        $mNu = Resolve-MirrorUrl -Url $script:RuntimeSources['AgilityUrl'] -GitHubProxy 'https://mirror.example.com'
+        if ($mGh -ne ('https://mirror.example.com/' + $script:RuntimeSources['DlssSrUrl']) -or
+            $mNu -ne $script:RuntimeSources['AgilityUrl']) {
+            throw "Mirror URL resolution mismatch: gh=$mGh nu=$mNu"
+        }
+
+        # 3. Load initial config & apply to UI
         $cfg = Load-LauncherConfig -Ctx $ctx
         if ($cfg['frame_rate'] -ne '40') {
             throw "Expected pre-seeded frame_rate=40, got $($cfg['frame_rate'])"
         }
         Apply-ConfigToUI -UI $ui -Cfg $cfg
 
-        # 3. Mutate UI controls, read back, validate, save, and reload
+        # 4. Mutate UI controls, read back, validate, save, and reload
         $ui['TxtGameDir'].Text = $fakeGame
         $ui['TxtLarpExe'].Text = (Join-Path $fakeBin 'larp.exe')
+        $ui['TxtGitHubProxy'].Text = 'https://mirror.example.com/'
         Select-ComboValue $ui['CmbConsole'] 'series-x'
         $ui['CmbFrameRate'].Text = '80'
         Select-ComboValue $ui['CmbResolution'] '2560x1440'
@@ -1242,7 +1816,6 @@ function Invoke-SelfTest {
 
         Save-LauncherConfig -Ctx $ctx -Cfg $edited
 
-        # Verify options.ini preserved comments & unrelated key wave_lanes=64
         $rawOpt = Get-Content -LiteralPath $ctx.OptionsIni -Raw -Encoding UTF8
         if ($rawOpt -notmatch '; User custom header comment' -or $rawOpt -notmatch 'wave_lanes = 64') {
             throw "options.ini comment or unrelated key was lost!"
@@ -1251,9 +1824,9 @@ function Invoke-SelfTest {
             throw "options.ini updates were not written!"
         }
 
-        # Reload from disk and assert exact round-trip
         $reloaded = Load-LauncherConfig -Ctx $ctx
         if ($reloaded['game_dir'] -ne $fakeGame -or
+            $reloaded['github_proxy'] -ne 'https://mirror.example.com/' -or
             $reloaded['frame_rate'] -ne '80' -or
             $reloaded['resolution'] -ne '2560x1440' -or
             $reloaded['upscaler_scale'] -ne 'native' -or
@@ -1263,7 +1836,7 @@ function Invoke-SelfTest {
             throw "Config reload round-trip mismatch!"
         }
 
-        # 4. Verify launch plan CLI args & environment map
+        # 5. Verify launch plan CLI args & environment map (including LARP_STREAMLINE_DIR)
         $plan = Build-LaunchPlan -Ctx $ctx -Cfg $reloaded
         $argStr = $plan.Arguments -join ' '
         if ($argStr -notmatch '--execute --console series-x --stream-budget 3000 -- -skipToIIS') {
@@ -1279,22 +1852,24 @@ function Invoke-SelfTest {
             $env['LARP_PIPELINE_WAIT_MS'] -ne '8' -or
             $env['LARP_D3D12_DRED'] -ne '1' -or
             $env['LARP_DLSS_PATH'] -ne $fakeDlss -or
+            $env['LARP_STREAMLINE_DIR'] -ne $fakeSl -or
             $env['LARP_REFLEX'] -ne 'boost' -or
             $env['LARP_EXPOSURE'] -ne '0.1') {
             throw "Launch plan environment mismatch!"
         }
 
-        # 5. Verify validation rejects bad inputs cleanly
+        # 6. Verify validation rejects bad inputs cleanly
         $bad = [ordered]@{}
         foreach ($k in $reloaded.Keys) { $bad[$k] = $reloaded[$k] }
         $bad['frame_rate'] = '9999'
+        $bad['github_proxy'] = 'not-a-url'
         $bad['extra_env'] = 'INVALID_TOKEN'
         $badErrs = @(Validate-LauncherConfig -Cfg $bad)
-        if ($badErrs.Count -lt 2) {
-            throw "Expected validation to reject invalid frame_rate and extra_env"
+        if ($badErrs.Count -lt 3) {
+            throw "Expected validation to reject invalid frame_rate, github_proxy, and extra_env"
         }
 
-        # 6. Verify source-tree context redirects cache/data outside repo
+        # 7. Verify source-tree context redirects cache/data outside repo
         $repoCtx = Resolve-LauncherContext
         if ($repoCtx.IsSourceTree -and $repoCtx.CacheDir.StartsWith($repoCtx.PackageRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
             throw "Source-tree mode must not place cache inside the repo!"
@@ -1322,17 +1897,24 @@ $winObj = Initialize-LauncherWindow
 $window = $winObj.Window
 $ui     = $winObj.UI
 
-$ui['TxtHardware'].Text = Get-GpuSummary
+$gpuText = Get-GpuSummary
+$ui['TxtHardware'].Text = $gpuText
 $ui['TxtModeBadge'].Text = if ($ctx.IsSourceTree) { '源码模式 (数据位于 AppData\Local\larp)' } else { '便携模式 (本地目录)' }
 
 $initialCfg = Load-LauncherConfig -Ctx $ctx
 Apply-ConfigToUI -UI $ui -Cfg $initialCfg
+[void](Update-DllStatusUI -UI $ui -LarpExePath $initialCfg['larp_exe'])
 
 $state = @{
     RunningProcess = $null
     LogFile        = $null
     ErrFile        = $null
     Timer          = $null
+    DlPs           = $null
+    DlAsync        = $null
+    DlShared       = $null
+    DlTimer        = $null
+    LaunchAfterDl  = $false
 }
 
 function Set-Status {
@@ -1340,6 +1922,175 @@ function Set-Status {
     $ui['TxtStatus'].Text = $Message
     $ui['TxtStatus'].Foreground = (New-Object System.Windows.Media.BrushConverter).ConvertFromString($ColorHex)
 }
+
+function Set-DownloadButtonsState {
+    param([bool]$Busy)
+    $ui['BtnFetchCore'].IsEnabled   = -not $Busy
+    $ui['BtnFetchSdl3'].IsEnabled   = -not $Busy
+    $ui['BtnRefreshDlls'].IsEnabled = -not $Busy
+    $ui['BtnLaunch'].IsEnabled      = (-not $Busy) -and ($null -eq $state.RunningProcess -or $state.RunningProcess.HasExited)
+    $ui['BtnCancelFetch'].Visibility = if ($Busy) { 'Visible' } else { 'Collapsed' }
+    $ui['PnlDownloadProgress'].Visibility = if ($Busy) { 'Visible' } else { 'Collapsed' }
+}
+
+function Start-RuntimeDownload {
+    param([string[]]$Targets, [switch]$LaunchOnComplete)
+
+    if ($null -ne $state.DlPs) { return }
+    $exePath = $ui['TxtLarpExe'].Text.Trim()
+    if (-not $exePath) {
+        [System.Windows.MessageBox]::Show('请先指定 larp.exe 路径。', '无法下载', 'OK', 'Warning') | Out-Null
+        return
+    }
+    $binDir = Split-Path -Parent $exePath
+    if (-not $binDir) {
+        [System.Windows.MessageBox]::Show('无效的 larp.exe 所在目录。', '无法下载', 'OK', 'Warning') | Out-Null
+        return
+    }
+    $proxy = $ui['TxtGitHubProxy'].Text.Trim()
+    if ($proxy -and $proxy -notmatch '^https?://') {
+        [System.Windows.MessageBox]::Show('GitHub 加速前缀必须以 https:// 或 http:// 开头（或留空直连）。', '配置无效', 'OK', 'Warning') | Out-Null
+        return
+    }
+
+    if (-not (Test-Path -LiteralPath $binDir)) {
+        New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+    }
+
+    $shared = [hashtable]::Synchronized(@{
+        Status  = '正在准备下载任务...'
+        Percent = 0
+        Cancel  = $false
+        Done    = $false
+        Success = $false
+        Error   = ''
+    })
+
+    $srcCopy = @{}
+    foreach ($k in $script:RuntimeSources.Keys) { $srcCopy[$k] = $script:RuntimeSources[$k] }
+    $ps = [powershell]::Create()
+    [void]$ps.AddScript($script:DownloadWorkerBlock)
+    [void]$ps.AddArgument($binDir)
+    [void]$ps.AddArgument($srcCopy)
+    [void]$ps.AddArgument($proxy)
+    [void]$ps.AddArgument($Targets)
+    [void]$ps.AddArgument($shared)
+
+    $state.DlShared      = $shared
+    $state.DlPs          = $ps
+    $state.LaunchAfterDl = [bool]$LaunchOnComplete
+    $ui['PrgDownload'].Value = 0
+    $ui['TxtDownloadStatus'].Text = '正在初始化官方源下载...'
+    Set-DownloadButtonsState -Busy $true
+    Set-Status '正在从微软 / NVIDIA / AMD 官方源补全第三方运行库，请稍候...' '#60A5FA'
+
+    $state.DlAsync = $ps.BeginInvoke()
+    $state.DlTimer.Start()
+}
+
+# Download Progress Polling Timer
+$dlTimer = New-Object System.Windows.Threading.DispatcherTimer
+$dlTimer.Interval = [TimeSpan]::FromMilliseconds(150)
+$dlTimer.Add_Tick({
+    $shared = $state.DlShared
+    if ($null -eq $shared) {
+        $dlTimer.Stop()
+        return
+    }
+    $ui['PrgDownload'].Value = [double]$shared['Percent']
+    $ui['TxtDownloadStatus'].Text = [string]$shared['Status']
+
+    if ($shared['Done'] -or ($null -ne $state.DlAsync -and $state.DlAsync.IsCompleted)) {
+        $dlTimer.Stop()
+        try {
+            if ($null -ne $state.DlPs -and $null -ne $state.DlAsync) {
+                [void]$state.DlPs.EndInvoke($state.DlAsync)
+            }
+        } catch { }
+        try { if ($null -ne $state.DlPs) { $state.DlPs.Dispose() } } catch { }
+        $ok  = [bool]$shared['Success']
+        $err = [string]$shared['Error']
+        $autoLaunch = [bool]$state.LaunchAfterDl
+
+        $state.DlPs          = $null
+        $state.DlAsync       = $null
+        $state.DlShared      = $null
+        $state.LaunchAfterDl = $false
+
+        Set-DownloadButtonsState -Busy $false
+        [void](Update-DllStatusUI -UI $ui -LarpExePath $ui['TxtLarpExe'].Text.Trim())
+
+        if ($ok) {
+            Set-Status '第三方运行库已全部补全并校验通过！' '#34D399'
+            if ($autoLaunch) {
+                $ui['BtnLaunch'].RaiseEvent((New-Object System.Windows.RoutedEventArgs([System.Windows.Controls.Button]::ClickEvent)))
+            }
+        } else {
+            Set-Status "补全未完成：$err" '#F87171'
+            if ($err -and $err -ne '已取消下载。') {
+                [System.Windows.MessageBox]::Show(
+                    "下载或解压过程中发生错误：`n$err`n`n提示：如果国内直连 GitHub 较慢或超时，可在「GitHub 下载加速前缀」中填写可用代理前缀，或开启系统代理后重试。",
+                    '补全运行库失败', 'OK', 'Warning'
+                ) | Out-Null
+            }
+        }
+    }
+})
+$state.DlTimer = $dlTimer
+
+# Cancel Download
+$ui['BtnCancelFetch'].Add_Click({
+    if ($null -ne $state.DlShared) {
+        $state.DlShared['Cancel'] = $true
+        $ui['TxtDownloadStatus'].Text = '正在取消下载...'
+    }
+})
+
+# Fetch Missing Core DLLs
+$ui['BtnFetchCore'].Add_Click({
+    $st = Update-DllStatusUI -UI $ui -LarpExePath $ui['TxtLarpExe'].Text.Trim()
+    $targets = New-Object System.Collections.Generic.List[string]
+    if (-not $st.Agility)    { $targets.Add('agility') }
+    # Note: Streamline archive also contains nvngx_dlss.dll, so only queue standalone dlss when streamline is already present
+    if (-not $st.Streamline) {
+        $targets.Add('streamline')
+    } elseif (-not $st.Dlss) {
+        $targets.Add('dlss')
+    }
+    if (-not $st.Fsr)        { $targets.Add('fsr') }
+
+    if ($targets.Count -eq 0) {
+        Set-Status '所有核心第三方 DLL 已就绪，无需重复下载。' '#34D399'
+        return
+    }
+    Start-RuntimeDownload -Targets $targets.ToArray()
+})
+
+# Fetch Optional SDL3
+$ui['BtnFetchSdl3'].Add_Click({
+    $st = Update-DllStatusUI -UI $ui -LarpExePath $ui['TxtLarpExe'].Text.Trim()
+    if ($st.Sdl3) {
+        Set-Status 'SDL3.dll 已存在于 bin 目录中。' '#34D399'
+        return
+    }
+    Start-RuntimeDownload -Targets @('sdl3')
+})
+
+# Open Official Microsoft VC++ Redistributable Download
+$ui['BtnInstallVc'].Add_Click({
+    Start-Process $script:RuntimeSources['VcRedistUrl']
+    Set-Status '已打开微软官方 Visual C++ 2015-2022 x64 运行库下载链接。' '#60A5FA'
+})
+
+# Refresh DLL Status
+$ui['BtnRefreshDlls'].Add_Click({
+    $st = Update-DllStatusUI -UI $ui -LarpExePath $ui['TxtLarpExe'].Text.Trim()
+    if ($st.MissingCore.Count -eq 0) {
+        Set-Status '检测完成：核心运行库 DLL 已全部就绪。' '#34D399'
+    } else {
+        Set-Status ("检测完成：缺失 " + ($st.MissingCore -join '、')) '#FBBF24'
+    }
+})
 
 # Browse Game Directory
 $ui['BtnBrowseGame'].Add_Click({
@@ -1369,6 +2120,7 @@ $ui['BtnBrowseExe'].Add_Click({
     }
     if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
         $ui['TxtLarpExe'].Text = $dlg.FileName
+        [void](Update-DllStatusUI -UI $ui -LarpExePath $dlg.FileName)
         Set-Status "已选择核心程序：$($dlg.FileName)" '#34D399'
     }
 })
@@ -1475,7 +2227,7 @@ $timer.Add_Tick({
             }
         } catch { }
         $state.RunningProcess = $null
-        $ui['BtnLaunch'].IsEnabled = $true
+        $ui['BtnLaunch'].IsEnabled = ($null -eq $state.DlPs)
         $ui['BtnLaunch'].Content = '启动游戏'
         if ($code -eq 0) {
             Set-Status "游戏已正常退出（退出码 0）。日志：$($state.LogFile)" '#34D399'
@@ -1491,12 +2243,49 @@ $ui['BtnLaunch'].Add_Click({
     if ($null -ne $state.RunningProcess -and -not $state.RunningProcess.HasExited) {
         return
     }
+    if ($null -ne $state.DlPs) {
+        return
+    }
 
     $cfg = Read-ConfigFromUI -UI $ui
     $errs = @(Validate-LauncherConfig -Cfg $cfg -RequirePaths)
     if ($errs.Count -gt 0) {
         [System.Windows.MessageBox]::Show(($errs -join "`n"), '无法启动', 'OK', 'Warning') | Out-Null
         return
+    }
+
+    # Check if essential performance/upscaler DLLs are missing and offer one-click official completion
+    $st = Update-DllStatusUI -UI $ui -LarpExePath $cfg['larp_exe']
+    $needed = New-Object System.Collections.Generic.List[string]
+    $neededNames = New-Object System.Collections.Generic.List[string]
+    if (-not $st.Agility) {
+        $needed.Add('agility')
+        $neededNames.Add('D3D12 Agility SDK 1.620.2')
+    }
+    $isNvidia = $gpuText -match '(?i)NVIDIA|GeForce|RTX|GTX'
+    $isAmd    = $gpuText -match '(?i)AMD|Radeon'
+    if ($isNvidia -and -not $st.Streamline) {
+        $needed.Add('streamline')
+        $neededNames.Add('NVIDIA DLSS / Streamline')
+    } elseif ($isNvidia -and -not $st.Dlss) {
+        $needed.Add('dlss')
+        $neededNames.Add('NVIDIA DLSS')
+    }
+    if (($isAmd -or -not $isNvidia) -and -not $st.Fsr) {
+        $needed.Add('fsr')
+        $neededNames.Add('AMD FSR 3.1/4')
+    }
+    if ($needed.Count -gt 0) {
+        $ans = [System.Windows.MessageBox]::Show(
+            ("检测到缺少以下第三方运行库组件：`n• " + ($neededNames -join "`n• ") + "`n`n缺少这些 DLL 会导致无法开启完整 D3D12 优化或 DLSS/FSR 超分。`n是否现在从微软 / NVIDIA / AMD 官方源一键自动补全并在完成后启动？"),
+            '缺少第三方运行库', 'YesNoCancel', 'Question'
+        )
+        if ($ans -eq 'Cancel') { return }
+        if ($ans -eq 'Yes') {
+            Save-LauncherConfig -Ctx $ctx -Cfg $cfg
+            Start-RuntimeDownload -Targets $needed.ToArray() -LaunchOnComplete
+            return
+        }
     }
 
     try {
@@ -1508,7 +2297,6 @@ $ui['BtnLaunch'].Add_Click({
         $logFile = Join-Path $ctx.LogsDir 'play.log'
         $errFile = "$logFile.err"
 
-        # Temporarily apply clean LARP_* environment for the child process, then restore launcher env
         $savedEnv = @{}
         foreach ($item in (Get-ChildItem env:LARP_* -ErrorAction SilentlyContinue)) {
             $savedEnv[$item.Name] = $item.Value
