@@ -3018,12 +3018,13 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             return;
         };
         let (resource, gpu) = (block, dest);
-        // The copy's positions: for BLAS copies/compactions (`!top`), share the source's
-        // position-pool range zero-copy via COW (`CowRange` increments `owners`, so any
-        // subsequent in-place position update allocates a fresh range instead of mutating
-        // shared bytes, eliminating the `COPY` compute dispatch and `_pool` UAV barriers).
-        // For TLAS copies (`top`), keep a dedicated copy of the instance array.
-        let (range, copy_positions) = if !top {
+        // The copy's positions: for static non-updatable BLAS copies/compactions
+        // (`!top && !from.updatable`), share the source's position-pool range
+        // zero-copy via COW (`CowRange` increments `owners`, and static BLASes
+        // are never updated in-place, eliminating the `COPY` compute dispatch
+        // and `_pool` UAV barriers). For TLAS or updatable BLAS copies, keep a
+        // dedicated copy of the positions/instance array.
+        let (range, copy_positions) = if !top && !from.updatable {
             (from_range.clone(), false)
         } else {
             let fits = |s: &Structure| {
@@ -4903,8 +4904,8 @@ fn rt_enhanced_barrier_scopes(kind: RtEnhancedKind) -> (([u32; 2], [u32; 2]), ([
             ([rt_sync, SYNC_ALL], [ACCESS_SHADER_RESOURCE, BUFFER_ACCESS_MASK]),
         ),
         RtEnhancedKind::ScratchOnly => (
-            ([SYNC_ALL, SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE], [BUFFER_ACCESS_MASK, ACCESS_UNORDERED_ACCESS]),
-            ([SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE, SYNC_ALL], [ACCESS_UNORDERED_ACCESS, BUFFER_ACCESS_MASK]),
+            ([SYNC_ALL, rt_sync], [BUFFER_ACCESS_MASK, ACCESS_UNORDERED_ACCESS]),
+            ([rt_sync, SYNC_ALL], [ACCESS_UNORDERED_ACCESS, BUFFER_ACCESS_MASK]),
         ),
         RtEnhancedKind::ScratchAndRead => (
             ([SYNC_ALL, rt_sync], [BUFFER_ACCESS_MASK, ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS]),
@@ -4915,14 +4916,14 @@ fn rt_enhanced_barrier_scopes(kind: RtEnhancedKind) -> (([u32; 2], [u32; 2]), ([
 
 /// Mid-batch scratch-reuse `([SyncBefore, SyncAfter], [AccessBefore, AccessAfter])`
 /// for Enhanced title scratch buffers in [`record_jobs`] (narrowed to
-/// `SYNC_BUILD_RTAS -> SYNC_BUILD_RTAS` / `UAV -> UAV`, zero graphics/pixel stall).
+/// `rt_sync -> rt_sync` / `UAV -> UAV`, D3D12-valid with zero graphics/pixel stall).
 #[inline]
 fn rt_enhanced_mid_scratch_scope() -> ([u32; 2], [u32; 2]) {
-    use crate::barriers::{ACCESS_UNORDERED_ACCESS, SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE};
-    (
-        [SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE, SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE],
-        [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
-    )
+    use crate::barriers::{
+        ACCESS_UNORDERED_ACCESS, SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE, SYNC_COMPUTE_SHADING,
+    };
+    let rt_sync = SYNC_COMPUTE_SHADING | SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE;
+    ([rt_sync, rt_sync], [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS])
 }
 
 /// Deduplicates and classifies Enhanced title shadow buffers across read-only
@@ -8813,13 +8814,13 @@ void main(uint3 id : SV_DispatchThreadID) {
         assert_eq!(ro_post_a, [ACCESS_SHADER_RESOURCE, BUFFER_ACCESS_MASK]);
 
         let ((sc_pre_s, sc_pre_a), (sc_post_s, sc_post_a)) = rt_enhanced_barrier_scopes(RtEnhancedKind::ScratchOnly);
-        assert_eq!(sc_pre_s, [SYNC_ALL, SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE]);
+        assert_eq!(sc_pre_s, [SYNC_ALL, rt_sync]);
         assert_eq!(sc_pre_a, [BUFFER_ACCESS_MASK, ACCESS_UNORDERED_ACCESS]);
-        assert_eq!(sc_post_s, [SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE, SYNC_ALL]);
+        assert_eq!(sc_post_s, [rt_sync, SYNC_ALL]);
         assert_eq!(sc_post_a, [ACCESS_UNORDERED_ACCESS, BUFFER_ACCESS_MASK]);
 
         let (mid_s, mid_a) = rt_enhanced_mid_scratch_scope();
-        assert_eq!(mid_s, [SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE, SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE]);
+        assert_eq!(mid_s, [rt_sync, rt_sync]);
         assert_eq!(mid_a, [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS]);
         assert_ne!(mid_a[0], ACCESS_COMMON);
         assert_ne!(mid_a[1], ACCESS_COMMON);

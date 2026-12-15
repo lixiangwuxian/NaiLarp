@@ -10373,6 +10373,7 @@ impl Host {
         crate::cardzones::layer_close(&small.list);
         // SAFETY: an open list of ours; closed before submission or return.
         let closed = unsafe { small.list.Close() }.is_ok();
+        crate::barriers::clear_list_buffers(&small.list7);
         let out = closed.then(|| small.cmd.clone());
         keep_small(number, (lease, small), Vec::new());
         out
@@ -15906,6 +15907,7 @@ impl HostList {
                     "a host command list did not close ({e}): a command recorded into it was invalid"
                 ));
             }
+            crate::barriers::clear_list_buffers(&self.list7);
             self.closed_side(LEASE_LIST);
             self.has_recorded_cmd.store(true, Ordering::Release);
         } else {
@@ -16108,6 +16110,7 @@ impl HostList {
     /// list's last submission finished.
     fn clear(&self) {
         self._alive.used();
+        crate::barriers::clear_list_buffers(&self.list7);
         self.id.store(fresh_id(), Ordering::Relaxed);
         let prev_bits = self.summary_bits.swap(0, Ordering::AcqRel);
         if prev_bits & (SUMMARY_HAS_COPIES | SUMMARY_HAS_COPIES_HELD) != 0 {
@@ -16520,9 +16523,6 @@ impl HostList {
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
     ) -> bool {
-        if !twin.colour_asked() {
-            return false;
-        }
         let copied = self.twin_copy(depth, twin, sub, true);
         if copied {
             #[cfg(feature = "diagnostics")]
@@ -16654,7 +16654,9 @@ impl HostList {
                     .collect();
                 list.ResourceBarrier(&read);
                 crate::cardzones::layer_close(list);
-                list.Close()
+                let r = list.Close();
+                crate::barriers::clear_list_buffers(list7);
+                r
             })
         };
         if let Err(e) = recorded {
@@ -17030,19 +17032,10 @@ impl HostList {
             // `*readable`).
             let enhanced_shadow = crate::barriers::is_enhanced_shadow(shadow);
             if enhanced_shadow {
-                let shadow_barrier = uav_to_buffer_barrier(
-                    &shadow.buffer,
-                    D3D12_BARRIER_SYNC_COPY,
-                    D3D12_BARRIER_ACCESS_COPY_SOURCE,
+                crate::barriers::record_buffers_7(
+                    &self.list7,
+                    &[crate::barriers::Buffer::open_copy(&shadow.buffer, crate::barriers::ACCESS_COPY_SOURCE)],
                 );
-                let group = D3D12_BARRIER_GROUP {
-                    Type: D3D12_BARRIER_TYPE_BUFFER,
-                    NumBarriers: 1,
-                    Anonymous: D3D12_BARRIER_GROUP_0 {
-                        pBufferBarriers: &shadow_barrier,
-                    },
-                };
-                self.list7.Barrier(&[group]);
                 if *readable {
                     self.list.ResourceBarrier(&[transition(buffer, constants, D3D12_RESOURCE_STATE_COPY_DEST)]);
                 }
@@ -17378,7 +17371,9 @@ impl HostList {
                 crate::cardzones::layer(list, false, "layer: copies back behind the lists");
                 record(list, list7);
                 crate::cardzones::layer_close(list);
-                list.Close()
+                let r = list.Close();
+                crate::barriers::clear_list_buffers(list7);
+                r
             })
         };
         if let Err(e) = recorded {

@@ -696,11 +696,11 @@ pub(crate) fn record_fused(
         let hdr = crate::hdr::hdr_active();
         let exposure_mul = exposure_ev().exp2();
         let paper_white = crate::hdr::paper_white();
+        let window_viewport = aspect_viewport(size);
         let mut flags: u32 = if hdr { 3 } else { 0 };
-        if whole {
+        if whole && window_viewport.is_none() {
             flags |= 4;
         }
-        let window_viewport = aspect_viewport(size);
         let vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
             TopLeftX: 0.0,
             TopLeftY: 0.0,
