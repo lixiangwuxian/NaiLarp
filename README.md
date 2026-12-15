@@ -8,6 +8,10 @@
 
 由氖基米负责调优，防御龙负责质量控制。
 
+**实机演示视频（Bilibili）：**
+- [实机演示 1 — 原生 70 帧演示 (BV1QCUwzhEKh)](https://www.bilibili.com/video/BV1QCUwzhEKh/)
+- [实机演示 2 — 原生 60 帧演示 (BV1trCkz4ENB)](https://www.bilibili.com/video/BV1trCkz4ENB/)
+
 以下是基于实机基准测试整理的性能表现汇总。
 
 **测试平台与口径：** AMD Ryzen 9 7950X3D + NVIDIA RTX 5090 D (32 GB, Driver `32.0.16.1074`) + 64 GB RAM，Windows 11，Xbox Series X Profile，`2560×1440` 输出，**零画质/玩法妥协**（无删减渲染、无降精度 hack）。
