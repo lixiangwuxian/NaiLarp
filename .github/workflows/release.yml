@@ -1,0 +1,200 @@
+name: Release (Windows x64)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v1.0.0)'
+        required: true
+        type: string
+      prerelease:
+        description: 'Mark as pre-release'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build & Publish Windows x64 Release
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release metadata
+        id: meta
+        shell: pwsh
+        run: |
+          if ('${{ github.event_name }}' -eq 'workflow_dispatch') {
+            $tag = '${{ inputs.tag }}'.Trim()
+            $pre = if ('${{ inputs.prerelease }}' -eq 'true') { 'true' } else { 'false' }
+          } else {
+            $tag = '${{ github.ref_name }}'
+            $pre = if ($tag -match '-(alpha|beta|rc|pre|test)') { 'true' } else { 'false' }
+          }
+          if (-not $tag) { throw 'Release tag is empty' }
+          $sha = (git rev-parse --short=12 HEAD).Trim()
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "prerelease=$pre" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sha=$sha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Release tag: $tag (prerelease=$pre, commit=$sha)"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify GUI launcher syntax and self-test
+        shell: cmd
+        run: launcher\NaiLarpLauncher.cmd -SelfTest
+
+      - name: Verify PR #376 PSO blob scoping invariant
+        shell: pwsh
+        run: cargo test -p larp-gpu --lib legacy_windows_blobs_are_ignored_and_incomplete_identity_reuses_only_memory
+
+      - name: Build portable release-max binary
+        shell: pwsh
+        env:
+          LARP_BUILD: ${{ steps.meta.outputs.tag }}
+          LARP_COMMIT: ${{ steps.meta.outputs.sha }}
+        run: |
+          cargo build --profile release-max -p larp --locked
+          if (-not (Test-Path 'target\release-max\larp.exe')) {
+            throw 'target\release-max\larp.exe was not produced'
+          }
+          if (-not (Test-Path 'target\shader-replace')) {
+            throw 'target\shader-replace was not produced'
+          }
+
+      - name: Stage release package and checksums
+        shell: pwsh
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          SHA: ${{ steps.meta.outputs.sha }}
+        run: |
+          $dist  = Join-Path $PWD 'dist'
+          $stage = Join-Path $dist 'stage'
+          $bin   = Join-Path $stage 'bin'
+          $srDst = Join-Path $bin 'shader-replace'
+
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $dist
+          New-Item -ItemType Directory -Force -Path $bin, $srDst | Out-Null
+
+          Copy-Item 'target\release-max\larp.exe' (Join-Path $bin 'larp.exe')
+          Copy-Item 'target\release-max\larp.exe' (Join-Path $dist 'larp.exe')
+
+          # Copy compiled replacement shaders (excluding diagnostic-only rt-counts/)
+          Get-ChildItem 'target\shader-replace' -File | ForEach-Object {
+            Copy-Item $_.FullName (Join-Path $srDst $_.Name)
+          }
+
+          # Include GUI launcher at package root
+          Copy-Item 'launcher\NaiLarpLauncher.cmd' (Join-Path $stage 'NaiLarpLauncher.cmd')
+          Copy-Item 'launcher\NaiLarpLauncher.ps1' (Join-Path $stage 'NaiLarpLauncher.ps1')
+          Copy-Item 'README.md' (Join-Path $stage 'README.md')
+          Copy-Item 'LICENSE'   (Join-Path $stage 'LICENSE')
+
+          $exeInfo = Get-Item (Join-Path $bin 'larp.exe')
+          $exeHash = (Get-FileHash -Algorithm SHA256 $exeInfo.FullName).Hash.ToLowerInvariant()
+          $builtUtc = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ')
+          $srCount = (Get-ChildItem $srDst -File).Count
+
+          @(
+            "NaiLarp $env:TAG"
+            "commit:          $env:SHA"
+            "profile:         release-max (fat LTO, codegen-units=1, portable x86_64)"
+            "built_utc:       $builtUtc"
+            "larp_exe_bytes:  $($exeInfo.Length)"
+            "larp_exe_sha256: $exeHash"
+            "shader_replace:  $srCount files"
+          ) | Set-Content -Path (Join-Path $stage 'BUILD.txt') -Encoding utf8
+
+          $zipName = "NaiLarp-$env:TAG-windows-x64.zip"
+          $zipPath = Join-Path $dist $zipName
+          Compress-Archive -Path (Join-Path $stage '*') -DestinationPath $zipPath -CompressionLevel Optimal
+
+          $zipHash = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLowerInvariant()
+          @(
+            "$zipHash  $zipName"
+            "$exeHash  larp.exe"
+          ) | Set-Content -Path (Join-Path $dist 'SHA256SUMS.txt') -Encoding ascii
+
+          Write-Host "Packaged $zipName ($((Get-Item $zipPath).Length) bytes), shader-replace=$srCount files"
+          Get-Content (Join-Path $dist 'SHA256SUMS.txt')
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          SHA: ${{ steps.meta.outputs.sha }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+        run: |
+          $zipName = "NaiLarp-$env:TAG-windows-x64.zip"
+          $notesFile = Join-Path $PWD 'dist\RELEASE_NOTES.md'
+          $sums = (Get-Content 'dist\SHA256SUMS.txt' -Raw).Trim()
+          $bt = '`'
+          $fence = '```'
+
+          $notesLines = @(
+            "## NaiLarp $env:TAG"
+            ''
+            "Built from commit ${bt}$env:SHA${bt} using ${bt}--profile release-max${bt} (fat LTO, portable x86_64 with runtime AVX2/AVX-512 dispatch)."
+            ''
+            '### 包含文件 / Package Contents'
+            "- ${bt}$zipName${bt} — 便携更新包，内含："
+            "  - ${bt}NaiLarpLauncher.cmd${bt} + ${bt}NaiLarpLauncher.ps1${bt}（Windows 图形化启动器）"
+            "  - ${bt}bin\larp.exe${bt}（已优化编译的核心程序）"
+            "  - ${bt}bin\shader-replace\${bt}（已用 Windows SDK ${bt}dxc.exe${bt} 预编译的替换着色器）"
+            "  - ${bt}BUILD.txt${bt} / ${bt}README.md${bt} / ${bt}LICENSE${bt}"
+            "- ${bt}larp.exe${bt} — 单独核心文件，可直接覆盖到现有 ${bt}Larp\bin\larp.exe${bt}"
+            "- ${bt}SHA256SUMS.txt${bt} — SHA-256 校验值"
+            ''
+            '### 使用说明 / Quick Usage'
+            "1. 将 ${bt}$zipName${bt} 解压覆盖到你现有的 ${bt}Larp\${bt} 目录（保留原有 ${bt}bin\dlss\${bt}、${bt}bin\fsr\${bt}、${bt}bin\D3D12\${bt}、${bt}data\${bt} 和 ${bt}cache\${bt}）。"
+            "2. 双击 ${bt}NaiLarpLauncher.cmd${bt} 即可通过图形界面配置路径、分辨率、超分/帧生成与帧率上限并启动。"
+            "3. 如首次运行或升级后出现旧缓存异常，可清理 ${bt}cache\${bt} 目录重新生成。"
+            ''
+            '### SHA-256'
+            "${fence}text"
+            $sums
+            $fence
+          )
+          $notesLines | Set-Content -Path $notesFile -Encoding utf8
+
+          $exists = $false
+          gh release view $env:TAG --repo '${{ github.repository }}' *> $null
+          if ($LASTEXITCODE -eq 0) { $exists = $true }
+
+          $assets = @(
+            "dist\$zipName",
+            'dist\larp.exe',
+            'dist\SHA256SUMS.txt'
+          )
+
+          if ($exists) {
+            gh release upload $env:TAG @assets --repo '${{ github.repository }}' --clobber
+            gh release edit $env:TAG --repo '${{ github.repository }}' --notes-file $notesFile
+          } else {
+            $argsList = @(
+              'release', 'create', $env:TAG,
+              '--repo', '${{ github.repository }}',
+              '--title', "NaiLarp $env:TAG",
+              '--notes-file', $notesFile
+            )
+            if ($env:PRERELEASE -eq 'true') { $argsList += '--prerelease' }
+            $argsList += $assets
+            gh @argsList
+          }
