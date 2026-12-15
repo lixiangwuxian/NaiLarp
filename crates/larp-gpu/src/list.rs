@@ -2292,9 +2292,10 @@ pub(crate) fn copy_into_block(
     footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
-    let (Some(list), Some(texture)) = (host_list(this), crate::resource::host_resource(resource)) else {
+    let (Some(list), Some((copy, _))) = (host_list(this), crate::resource::host_side(resource)) else {
         return false;
     };
+    let texture = &copy.texture;
     #[cfg(feature = "diagnostics")]
     if crate::texture::title_written(texture) {
         crate::texture::used(resource);
@@ -2303,8 +2304,16 @@ pub(crate) fn copy_into_block(
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
     list.ensure_open();
-    // SAFETY: an open list; a live texture and our buffer, which the list
-    // keeps until it is reset; the footprint lies in the buffer.
+    let (there, back) = crate::barriers::bracket_in_list(
+        list,
+        &copy,
+        Some(subresource),
+        crate::barriers::ACCESS_COPY_SOURCE,
+    );
+    crate::barriers::record_textures(&list.list, &there);
+    // SAFETY: an open list; a live texture (bracketed into a copy-source
+    // compatible layout above) and our buffer, which the list keeps until it
+    // is reset; the footprint lies in the buffer.
     unsafe {
         let to = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::transmute_copy(buffer),
@@ -2318,6 +2327,7 @@ pub(crate) fn copy_into_block(
         };
         list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
     }
+    crate::barriers::record_textures(&list.list, &back);
     list.keep(buffer);
     true
 }

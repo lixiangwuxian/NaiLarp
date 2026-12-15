@@ -386,12 +386,17 @@ fn written_layout(layout: u32) -> bool {
 }
 
 /// Whether title `LAYOUT_SHADER_RESOURCE` barriers must be widened to
-/// `LAYOUT_GENERIC_READ` + `ACCESS_COPY_SOURCE` + `SYNC_COPY` so unbracketed
-/// layer copies (`texture::alias` on format-alias pairs, `list::copy_into_block`,
-/// `copyback` reads of exposure targets, and `dlssfg::dispatched`) remain valid.
+/// `LAYOUT_GENERIC_READ` + `ACCESS_COPY_SOURCE` + `SYNC_COPY`.
+///
+/// Always `false`: all layer-internal copy sites that can read a title texture
+/// in `LAYOUT_SHADER_RESOURCE` (`list::copy_into_block`, `texture::alias`,
+/// `dlssfg::dispatched`, `copyback::build_brackets`, `hudless`, `capture`)
+/// explicitly bracket their copies with Enhanced Barriers (`bracket_in_list` /
+/// `bracket` / `around`), keeping title SRV transitions in compressed
+/// `LAYOUT_SHADER_RESOURCE` (preserving DCC / Hi-Z) without `SYNC_COPY`.
 #[inline]
 fn widen_srv_for_copy() -> bool {
-    true
+    false
 }
 
 /// Whether `layout` is any D3D12 unordered-access layout (generic, direct-queue,
@@ -570,10 +575,310 @@ pub(crate) fn state_layout(state: u32) -> u32 {
 fn holds(layout: u32, access: u32) -> bool {
     match access {
         ACCESS_SHADER_RESOURCE => matches!(layout, 0 | 1 | 6 | 18 | 19 | 21),
-        ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22),
+        ACCESS_COPY_SOURCE => matches!(
+            layout,
+            LAYOUT_COPY_SOURCE | LAYOUT_DIRECT_QUEUE_COPY_SOURCE | LAYOUT_COMPUTE_QUEUE_COPY_SOURCE
+        ),
         ACCESS_COPY_DEST => matches!(layout, 0 | 8 | 18 | 23),
         _ => false,
     }
+}
+
+/// Whether `layout` is a multi-access layout that already permits `access`
+/// without a layout transition, so only a same-layout sync/access bracket is
+/// needed to ensure D3D12 synchronization and cache visibility (e.g. when the
+/// preceding barrier in the same `ExecuteCommandLists` only exposed
+/// `ACCESS_SHADER_RESOURCE` / `SYNC_PIXEL_SHADING`).
+#[inline]
+fn same_layout_holds_copy(layout: u32, access: u32) -> bool {
+    match access {
+        ACCESS_COPY_SOURCE => matches!(
+            layout,
+            LAYOUT_COMMON | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_QUEUE_COMMON | LAYOUT_DIRECT_GENERIC_READ
+        ),
+        ACCESS_COPY_DEST => matches!(layout, LAYOUT_COMMON | LAYOUT_DIRECT_QUEUE_COMMON),
+        _ => false,
+    }
+}
+
+/// Same-layout sync/access bracket on a multi-access copy-compatible layout
+/// (`COMMON`, `GENERIC_READ`, `DIRECT_QUEUE_COMMON`, `DIRECT_GENERIC_READ`):
+/// avoids any layout transition while guaranteeing `SYNC_ALL`/`ACCESS_COMMON`
+/// Sequential Barriers containment into `SYNC_COPY`/`access` and restoring
+/// [`layout_sync_access`]`(layout)` afterward.
+fn same_layout_around_fields(layout: u32, access: u32) -> ([[u32; 2]; 2], [[u32; 2]; 2], [[u32; 2]; 2]) {
+    let (sync_back, held_back) = layout_sync_access(layout);
+    (
+        [[SYNC_ALL, SYNC_COPY], [SYNC_COPY, sync_back]],
+        [[ACCESS_COMMON, access], [access, held_back]],
+        [[layout, layout], [layout, layout]],
+    )
+}
+
+fn same_layout_around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, access: u32) -> [Texture; 2] {
+    use windows::core::Interface;
+    let resource = texture.as_raw();
+    let ([to_sync, back_sync], [to_access, back_access], [to_layout, back_layout]) =
+        same_layout_around_fields(layout, access);
+    [
+        Texture { sync: to_sync, access: to_access, layout: to_layout, resource, sub, flags: 0 },
+        Texture { sync: back_sync, access: back_access, layout: back_layout, resource, sub, flags: 0 },
+    ]
+}
+
+/// Computes the optional `(there, back)` Enhanced Barrier pair needed to use
+/// subresource range `sub` of `texture` (currently in `layout`) with `access`.
+///
+/// - Dedicated target layouts already synced for `access` return `None`.
+/// - Multi-access layouts (`COMMON`, `GENERIC_READ`, and direct-queue variants)
+///   use a zero-transition same-layout sync/access bracket for `ACCESS_COPY_SOURCE`
+///   (and for `ACCESS_COPY_DEST` when `in_list` is true).
+/// - All other layouts (including compressed `LAYOUT_SHADER_RESOURCE`) use
+///   [`around`] to transition to `COPY_SOURCE` / `COPY_DEST` / `SHADER_RESOURCE`
+///   and restore `layout`.
+fn bracket_pair_for_layout(
+    texture: &ID3D12Resource,
+    sub: [u32; 6],
+    layout: u32,
+    access: u32,
+    in_list: bool,
+) -> Option<[Texture; 2]> {
+    match access {
+        ACCESS_COPY_SOURCE => {
+            if matches!(
+                layout,
+                LAYOUT_COPY_SOURCE | LAYOUT_DIRECT_QUEUE_COPY_SOURCE | LAYOUT_COMPUTE_QUEUE_COPY_SOURCE
+            ) {
+                None
+            } else if same_layout_holds_copy(layout, access) {
+                Some(same_layout_around(texture, sub, layout, access))
+            } else {
+                Some(around(texture, sub, layout, access))
+            }
+        }
+        ACCESS_COPY_DEST => {
+            if matches!(
+                layout,
+                LAYOUT_COPY_DEST | LAYOUT_DIRECT_QUEUE_COPY_DEST | LAYOUT_COMPUTE_QUEUE_COPY_DEST
+            ) {
+                None
+            } else if same_layout_holds_copy(layout, access) {
+                if in_list { Some(same_layout_around(texture, sub, layout, access)) } else { None }
+            } else {
+                Some(around(texture, sub, layout, access))
+            }
+        }
+        _ => {
+            if holds(layout, access) {
+                None
+            } else {
+                Some(around(texture, sub, layout, access))
+            }
+        }
+    }
+}
+
+/// Bounded per-list multi-subresource layout tracker (16 shards) so
+/// [`bracket_in_list`] knows the exact in-list layout of multi-mip / array /
+/// depth-stencil textures (`shape != [1, 1, 1]`) without touching `host.rs`.
+const MULTI_LAYOUT_SHARDS: usize = 16;
+const MULTI_LAYOUT_CAP: usize = 16;
+
+struct MultiListEntry {
+    list_id: u64,
+    entries: Vec<(usize, [u32; 6], u32)>,
+}
+
+static MULTI_LIST_LAYOUTS: [std::sync::Mutex<Vec<MultiListEntry>>; MULTI_LAYOUT_SHARDS] =
+    [const { std::sync::Mutex::new(Vec::new()) }; MULTI_LAYOUT_SHARDS];
+
+#[inline]
+fn multi_layout_shard(list_id: u64) -> usize {
+    (list_id as usize) & (MULTI_LAYOUT_SHARDS - 1)
+}
+
+fn record_list_multi_layouts(list_id: u64, stated: &[StatedEntry]) {
+    let mut any = false;
+    for &(_, copy_ptr, _, _, _) in stated {
+        // SAFETY: `copy_ptr` is alive for the duration of `title_groups`.
+        if unsafe { &*copy_ptr }.shape() != [1, 1, 1] {
+            any = true;
+            break;
+        }
+    }
+    if !any {
+        return;
+    }
+    let mut shard = MULTI_LIST_LAYOUTS[multi_layout_shard(list_id)]
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let slot = if let Some(pos) = shard.iter().position(|e| e.list_id == list_id) {
+        &mut shard[pos]
+    } else {
+        if shard.len() >= MULTI_LAYOUT_CAP
+            && let Some((oldest, _)) = shard.iter().enumerate().min_by_key(|(_, e)| e.list_id)
+        {
+            shard.swap_remove(oldest);
+        }
+        shard.push(MultiListEntry { list_id, entries: Vec::new() });
+        shard.last_mut().unwrap()
+    };
+    for &(_, copy_ptr, sub, layout, _) in stated {
+        // SAFETY: `copy_ptr` is alive for the duration of `title_groups`.
+        if unsafe { &*copy_ptr }.shape() != [1, 1, 1] {
+            slot.entries.push((copy_ptr as usize, sub, layout));
+        }
+    }
+}
+
+fn apply_subresource_layout(shape: [u32; 3], all: &mut u32, each: &mut Vec<u32>, sub: [u32; 6], layout: u32) {
+    if sub[1] == 0 && sub[0] == ALL_SUBRESOURCES {
+        *all = layout;
+        each.clear();
+        return;
+    }
+    let [mips, slices, planes] = shape;
+    let Some(total) = (mips as usize)
+        .checked_mul(slices as usize)
+        .and_then(|n| n.checked_mul(planes as usize))
+    else {
+        return;
+    };
+    if total == 0 {
+        return;
+    }
+    if sub[1] == 0 {
+        let index = sub[0] as usize;
+        if index >= total {
+            return;
+        }
+        if each.is_empty() {
+            if *all == layout {
+                return;
+            }
+            *each = vec![*all; total];
+        }
+        if let Some(l) = each.get_mut(index) {
+            *l = layout;
+        }
+    } else {
+        let p_end = sub[4].saturating_add(sub[5]).min(planes);
+        let s_end = sub[2].saturating_add(sub[3]).min(slices);
+        let m_end = sub[0].saturating_add(sub[1]).min(mips);
+        if sub[4] >= p_end || sub[2] >= s_end || sub[0] >= m_end {
+            return;
+        }
+        if sub[4] == 0 && p_end == planes && sub[2] == 0 && s_end == slices && sub[0] == 0 && m_end == mips {
+            *all = layout;
+            each.clear();
+            return;
+        }
+        if each.is_empty() {
+            if *all == layout {
+                return;
+            }
+            *each = vec![*all; total];
+        }
+        let mips_len = mips as usize;
+        let plane_stride = mips_len * (slices as usize);
+        for plane in sub[4]..p_end {
+            for slice in sub[2]..s_end {
+                let row = (slice as usize) * mips_len + (plane as usize) * plane_stride;
+                for mip in sub[0]..m_end {
+                    if let Some(l) = each.get_mut(row + (mip as usize)) {
+                        *l = layout;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Computes `(there, back)` Enhanced Barriers for a layer-internal copy recorded
+/// inside a live title command list `list` (`list::copy_into_block`,
+/// `texture::alias`, `dlssfg::dispatched`).
+///
+/// - Layer-owned legacy textures (`copy.rest().is_some()`) return empty vectors
+///   (they are managed via `HostList::own_use`).
+/// - Single-subresource textures (`shape == [1, 1, 1]`) query `list.layout_now(copy)`
+///   directly with zero locking.
+/// - Multi-subresource textures replay any in-list transitions recorded on `list`
+///   onto `copy.layouts()` and bracket either `sub_opt` (`Some(sub)`) or all
+///   subresources (`None`).
+pub(crate) fn bracket_in_list(
+    list: &HostList,
+    copy: &std::sync::Arc<crate::resource::HostTexture>,
+    sub_opt: Option<u32>,
+    access: u32,
+) -> (Vec<Texture>, Vec<Texture>) {
+    if copy.rest().is_some() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut there = Vec::new();
+    let mut back = Vec::new();
+    let shape = copy.shape();
+    if shape == [1, 1, 1] {
+        if let Some(layout) = list.layout_now(copy) {
+            let sub = sub_opt.map_or(WHOLE, |i| [i, 0, 0, 0, 0, 0]);
+            if let Some([to, from]) = bracket_pair_for_layout(&copy.texture, sub, layout, access, true) {
+                there.push(to);
+                back.push(from);
+            }
+        }
+    } else {
+        let initial = copy.layouts();
+        let mut all = LAYOUT_COMMON;
+        let mut each = Vec::new();
+        if initial.len() == 1 && initial[0].0 == WHOLE {
+            all = initial[0].1;
+        } else {
+            each = initial.iter().map(|&(_, l)| l).collect();
+        }
+        let list_id = list.id();
+        let target = std::sync::Arc::as_ptr(copy) as usize;
+        {
+            let shard = MULTI_LIST_LAYOUTS[multi_layout_shard(list_id)]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = shard.iter().find(|e| e.list_id == list_id) {
+                for &(ptr, sub, layout) in &entry.entries {
+                    if ptr == target {
+                        apply_subresource_layout(shape, &mut all, &mut each, sub, layout);
+                    }
+                }
+            }
+        }
+        if let Some(sub_idx) = sub_opt {
+            let layout = if each.is_empty() {
+                all
+            } else {
+                each.get(sub_idx as usize).copied().unwrap_or(all)
+            };
+            if let Some([to, from]) =
+                bracket_pair_for_layout(&copy.texture, [sub_idx, 0, 0, 0, 0, 0], layout, access, true)
+            {
+                there.push(to);
+                back.push(from);
+            }
+        } else if each.is_empty() {
+            if let Some([to, from]) = bracket_pair_for_layout(&copy.texture, WHOLE, all, access, true) {
+                there.push(to);
+                back.push(from);
+            }
+        } else {
+            for (idx, &layout) in each.iter().enumerate() {
+                if let Some([to, from]) =
+                    bracket_pair_for_layout(&copy.texture, [idx as u32, 0, 0, 0, 0, 0], layout, access, true)
+                {
+                    there.push(to);
+                    back.push(from);
+                }
+            }
+        }
+    }
+    #[cfg(feature = "diagnostics")]
+    stats::add(stats::BRACKETS, there.len() as u64);
+    (there, back)
 }
 
 /// The texture barriers that take host texture `texture` of a title
@@ -582,19 +887,17 @@ fn holds(layout: u32, access: u32) -> bool {
 /// layout in which a list of the layer's may use it with `access`
 /// ([`ACCESS_COPY_SOURCE`], [`ACCESS_COPY_DEST`] or, for a shader of the
 /// layer's that reads it, [`ACCESS_SHADER_RESOURCE`]), and those that take
-/// it back: none for a subresource whose layout holds the access. One in
-/// no layout (the title's last barrier left it UNDEFINED) is taken from
+/// it back: none for a subresource whose layout already holds the access.
+/// One in no layout (the title's last barrier left it UNDEFINED) is taken from
 /// and back to UNDEFINED with no access, as the specification asks.
 pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (Vec<Texture>, Vec<Texture>) {
     let mut there = Vec::new();
     let mut back = Vec::new();
     for (sub, layout) in texture.layouts() {
-        if holds(layout, access) {
-            continue;
+        if let Some([to, from]) = bracket_pair_for_layout(&texture.texture, sub, layout, access, false) {
+            there.push(to);
+            back.push(from);
         }
-        let [to, from] = around(&texture.texture, sub, layout, access);
-        there.push(to);
-        back.push(from);
     }
     #[cfg(feature = "diagnostics")]
     stats::add(stats::BRACKETS, there.len() as u64);
@@ -785,6 +1088,7 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
         0x4 => LAYOUT_RENDER_TARGET,
         0x8 if !depth => LAYOUT_UNORDERED_ACCESS,
         0x10 => LAYOUT_DEPTH_STENCIL_WRITE,
+        0x40 | 0x80 | 0xc0 if !widen_srv_for_copy() => LAYOUT_SHADER_RESOURCE,
         _ => return None,
     };
     Some(around(texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE))
@@ -808,20 +1112,107 @@ pub(crate) fn record_global_7(list7: &ID3D12GraphicsCommandList7, sync: [u32; 2]
     record(list7, std::slice::from_ref(&g), &[], &[]);
 }
 
+/// Per-buffer Enhanced Barriers Sequential Barriers containment tracker.
+///
+/// Tracks the last emitted `(SyncAfter, AccessAfter)` for each Enhanced
+/// `ID3D12Resource` buffer pointer across command lists and `ExecuteCommandLists`
+/// scopes. Whenever a subsequent narrow `D3D12_BUFFER_BARRIER` on the same
+/// buffer has a `SyncBefore` or `AccessBefore` that does not contain the
+/// previous barrier's `(SyncAfter, AccessAfter)` (for example, right after a
+/// `close_copy` or `Buffer::resting` barrier left `SyncAfter == SYNC_ALL`, or
+/// after an indirect-clamped barrier widened `SyncAfter`), only its before-side
+/// is widened to contain the previous after-side while its after-side stays
+/// narrow.
+const BUFFER_CONTAINMENT_SHARDS: usize = 16;
+const BUFFER_CONTAINMENT_CAP: usize = 4096;
+
+struct BufferContainmentTracker {
+    shards: [std::sync::Mutex<Option<std::collections::HashMap<usize, (u32, u32)>>>; BUFFER_CONTAINMENT_SHARDS],
+}
+
+impl BufferContainmentTracker {
+    const fn new() -> Self {
+        Self {
+            shards: [const { std::sync::Mutex::new(None) }; BUFFER_CONTAINMENT_SHARDS],
+        }
+    }
+
+    #[inline]
+    fn shard_idx(raw: usize) -> usize {
+        ((raw >> 6).wrapping_mul(0x9E37_79B9_7F4A_7C15usize) >> (usize::BITS - 4)) & (BUFFER_CONTAINMENT_SHARDS - 1)
+    }
+
+    /// Widens `b`'s before-side `(sync[0], access[0])` ONLY when required to
+    /// contain the previous emitted `(SyncAfter, AccessAfter)` on `b.resource`,
+    /// preserving `b`'s narrow after-side `(sync[1], access[1])`, and records
+    /// `(b.sync[1], b.access[1])` as the new active after-side.
+    fn contain_and_update(&self, mut b: Buffer) -> Buffer {
+        let raw = b.resource as usize;
+        let mut guard = self.shards[Self::shard_idx(raw)]
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(std::collections::HashMap::new);
+        if let Some(&(prev_sync, prev_access)) = map.get(&raw) {
+            if !sync_covers(b.sync[0], prev_sync) || !access_covers(b.access[0], prev_access) {
+                b.sync[0] = union_sync(b.sync[0], prev_sync);
+                b.access[0] = union_buffer_access(b.access[0], prev_access);
+                if b.access[0] == BUFFER_ACCESS_MASK {
+                    b.sync[0] = SYNC_ALL;
+                }
+            }
+        }
+        if map.len() >= BUFFER_CONTAINMENT_CAP && !map.contains_key(&raw) {
+            map.retain(|_, &mut (sync_after, _)| sync_after == SYNC_ALL);
+            if map.len() >= BUFFER_CONTAINMENT_CAP {
+                map.clear();
+            }
+        }
+        map.insert(raw, (b.sync[1], b.access[1]));
+        b
+    }
+}
+
+static BUFFER_CONTAINMENT: BufferContainmentTracker = BufferContainmentTracker::new();
+
+/// Applies [`BUFFER_CONTAINMENT`] across `barriers` without heap allocation
+/// for slices up to 16 entries, invoking `f` with the contained slice.
+#[inline]
+fn with_contained_buffers<R>(barriers: &[Buffer], f: impl FnOnce(&[Buffer]) -> R) -> R {
+    if barriers.is_empty() {
+        return f(&[]);
+    }
+    const STACK: usize = 16;
+    if barriers.len() <= STACK {
+        let mut buf = [barriers[0]; STACK];
+        for (dst, &src) in buf.iter_mut().zip(barriers.iter()) {
+            *dst = BUFFER_CONTAINMENT.contain_and_update(src);
+        }
+        f(&buf[..barriers.len()])
+    } else {
+        let contained: Vec<Buffer> = barriers
+            .iter()
+            .map(|&src| BUFFER_CONTAINMENT.contain_and_update(src))
+            .collect();
+        f(&contained)
+    }
+}
+
 /// One `Barrier` call of the buffer barriers `barriers` into `list7` (nothing
 /// for none).
 pub(crate) fn record_buffers_7(list7: &ID3D12GraphicsCommandList7, barriers: &[Buffer]) {
     if barriers.is_empty() {
         return;
     }
-    let group = D3D12_BARRIER_GROUP {
-        Type: D3D12_BARRIER_TYPE_BUFFER,
-        NumBarriers: barriers.len() as u32,
-        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: barriers.as_ptr().cast() },
-    };
-    // SAFETY: an open list; `Buffer` has `D3D12_BUFFER_BARRIER`'s layout,
-    // the slice outlives the call, and the buffers are held by the caller.
-    unsafe { list7.Barrier(std::slice::from_ref(&group)) };
+    with_contained_buffers(barriers, |contained| {
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: contained.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: contained.as_ptr().cast() },
+        };
+        // SAFETY: an open list; `Buffer` has `D3D12_BUFFER_BARRIER`'s layout,
+        // the slice outlives the call, and the buffers are held by the caller.
+        unsafe { list7.Barrier(std::slice::from_ref(&group)) };
+    });
 }
 
 /// One `Barrier` call of the buffer barriers `barriers` into `list`, a
@@ -1475,28 +1866,58 @@ impl Read {
         self.kept.push(g);
     }
 
-    /// Inserts a targeted `D3D12_BUFFER_BARRIER` on an Enhanced `Shadow`
-    /// resource at `[SYNC_ALL, SYNC_ALL]` / `[BUFFER_ACCESS_MASK, BUFFER_ACCESS_MASK]`,
-    /// preserving single-buffer scope (instead of a GPU-wide global barrier)
-    /// while upholding the global resting invariant:
-    /// - Every resting Enhanced `Shadow` begins and ends at
-    ///   `(SYNC_ALL, BUFFER_ACCESS_MASK)` across command lists, coalesced
-    ///   batches, and `ExecuteCommandLists` scopes.
-    /// - Every internal copy/RTAS bracket opens `[SYNC_ALL, S]` /
-    ///   `[BUFFER_ACCESS_MASK, A]` and closes `[S, SYNC_ALL]` /
-    ///   `[A, BUFFER_ACCESS_MASK]`.
-    /// - Explicit `BUFFER_ACCESS_MASK` (instead of `ACCESS_COMMON = 0`) ensures
-    ///   NVIDIA Blackwell flushes/invalidates UAV/SRV/VB/IB/Indirect caches on
-    ///   targeted `D3D12_BUFFER_BARRIER`s and covers LARP's internal reads.
+    /// Inserts a targeted narrow `D3D12_BUFFER_BARRIER` on an Enhanced `Shadow`
+    /// resource, preserving the title's exact narrow `(g.sync, g.access)` while
+    /// enforcing:
+    /// - `g.sync` masked to [`BUFFER_SYNC_MASK`] (and `SYNC_ALL` collapsed),
+    ///   with `SYNC_EXECUTE_INDIRECT |= SYNC_COMPUTE_SHADING` and
+    ///   `ACCESS_INDIRECT_ARGUMENT |= ACCESS_SHADER_RESOURCE` for our compute
+    ///   indirect-clamp pass, plus `ACCESS_SHADER_RESOURCE` on VB/CB reads for
+    ///   LARP's internal SRV paths (`raw_at` / `root_srv`, zero extra sync bits).
+    /// - **CRITICAL BLACKWELL DRIVER 610.74 INVARIANT**: never emit
+    ///   `ACCESS_COMMON (0)` on a `D3D12_BUFFER_BARRIER` — whenever
+    ///   `g.access[i] == ACCESS_COMMON (0)`, substitute [`BUFFER_ACCESS_MASK`]
+    ///   (and widen `g.sync[i]` to [`SYNC_ALL`] so every bit in
+    ///   `BUFFER_ACCESS_MASK` has a compatible D3D12 sync scope).
+    /// - Sequential Barriers containment behind any earlier `SYNC_ALL` or
+    ///   wider-after barrier on the same buffer is enforced at record time by
+    ///   [`BUFFER_CONTAINMENT`], widening `SyncBefore` ONLY when needed.
     /// - Duplicate barriers on the same resource merge into one entry via
     ///   [`merge_buffer_barrier`].
-    fn keep_buffer(&mut self, raw: *mut core::ffi::c_void, g: Global) {
+    fn keep_buffer(&mut self, raw: *mut core::ffi::c_void, mut g: Global) {
         self.orders_indirect |= g.orders_indirect();
+        let before = g;
+        if g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
+            g.sync[1] |= SYNC_COMPUTE_SHADING;
+        }
+        if g.access[1] & ACCESS_INDIRECT_ARGUMENT != 0 {
+            g.access[1] |= ACCESS_SHADER_RESOURCE;
+        }
+        if g.access[1] & (ACCESS_VERTEX_BUFFER | ACCESS_CONSTANT_BUFFER) != 0 {
+            g.access[1] |= ACCESS_SHADER_RESOURCE;
+        }
+        for i in 0..2 {
+            g.sync[i] &= BUFFER_SYNC_MASK;
+            if g.access[i] == ACCESS_COMMON {
+                g.access[i] = BUFFER_ACCESS_MASK;
+                g.sync[i] = SYNC_ALL;
+            } else {
+                g.access[i] &= BUFFER_ACCESS_MASK;
+            }
+            if g.sync[i] & SYNC_ALL != 0 {
+                g.sync[i] = SYNC_ALL;
+            }
+        }
+        self.widened += u32::from(g != before);
+        debug_assert!(
+            g.access[0] != ACCESS_COMMON && g.access[1] != ACCESS_COMMON,
+            "D3D12_BUFFER_BARRIER must use explicit non-zero access bits"
+        );
         merge_buffer_barrier(
             &mut self.buffers,
             Buffer {
-                sync: [SYNC_ALL, SYNC_ALL],
-                access: [BUFFER_ACCESS_MASK, BUFFER_ACCESS_MASK],
+                sync: g.sync,
+                access: g.access,
                 resource: raw,
                 offset: 0,
                 size: u64::MAX,
@@ -1855,6 +2276,42 @@ fn is_readonly_or_no_access(access: u32) -> bool {
     access == ACCESS_NO_ACCESS || (access != ACCESS_COMMON && (access & !READ_ONLY) == 0)
 }
 
+/// Whether two `D3D12_BARRIER_SUBRESOURCE_RANGE` descriptors (`[first_mip,
+/// num_mips, first_slice, num_slices, first_plane, num_planes]`) overlap.
+///
+/// - `WHOLE` (`num_mips == 0 && first_mip == u32::MAX`) overlaps everything.
+/// - Two single-subresource indices (`num_mips == 0`) overlap iff equal.
+/// - Two 3D subresource ranges (`num_mips > 0`) overlap iff all three axes
+///   (mip, array slice, plane) overlap (zero counts treated conservatively as
+///   overlapping).
+/// - A single flat subresource index vs a 3D range cannot be decoded without
+///   the texture's shape, so it conservatively returns `true`.
+#[inline]
+fn subresources_overlap(a: [u32; 6], b: [u32; 6]) -> bool {
+    let a_whole = a[1] == 0 && a[0] == ALL_SUBRESOURCES;
+    let b_whole = b[1] == 0 && b[0] == ALL_SUBRESOURCES;
+    if a_whole || b_whole {
+        return true;
+    }
+    if a[1] == 0 && b[1] == 0 {
+        return a[0] == b[0];
+    }
+    if a[1] == 0 || b[1] == 0 {
+        return true;
+    }
+    let axis_overlaps = |s0: u32, n0: u32, s1: u32, n1: u32| -> bool {
+        if n0 == 0 || n1 == 0 {
+            return true;
+        }
+        let e0 = u64::from(s0) + u64::from(n0);
+        let e1 = u64::from(s1) + u64::from(n1);
+        u64::from(s0) < e1 && u64::from(s1) < e0
+    };
+    axis_overlaps(a[0], a[1], b[0], b[1])
+        && axis_overlaps(a[2], a[3], b[2], b[3])
+        && axis_overlaps(a[4], a[5], b[4], b[5])
+}
+
 /// Whether two consecutive texture barriers with zero intervening GPU commands
 /// can peephole-fold (`A -> B` + `B -> C` => `A -> C`) without dropping any
 /// `sync[0]` / `access[0]` wait or intermediate write visibility.
@@ -1947,8 +2404,10 @@ impl CoalescedBarriers {
     }
 
     /// Appends one barrier call's `(globals, buffers, textures)` into `self`,
-    /// folding into the active batch where legal and splitting BEFORE merging
-    /// globals/buffers whenever any texture conflicts with the active batch.
+    /// folding into the active batch where legal, batching disjoint subresource
+    /// transitions of the same texture in one `Barrier()` call, and splitting
+    /// BEFORE merging globals/buffers whenever any overlapping texture
+    /// subresource conflicts with the active batch.
     pub(crate) fn push_group(&mut self, globals: &[Global], buffers: &[Buffer], textures: &[Texture]) {
         if globals.is_empty() && buffers.is_empty() && textures.is_empty() {
             return;
@@ -1958,9 +2417,14 @@ impl CoalescedBarriers {
                 && textures.iter().enumerate().any(|(i, t)| {
                     let mask = resource_bloom_bits(t.resource);
                     (cur.tex_bloom & mask) == mask
-                        && cur.textures.iter().find(|prev| prev.resource == t.resource).is_some_and(|prev| {
-                            !can_peephole_fold_texture(prev, t)
-                                || textures[..i].iter().any(|earlier| earlier.resource == t.resource)
+                        && cur.textures.iter().any(|prev| {
+                            prev.resource == t.resource
+                                && subresources_overlap(prev.sub, t.sub)
+                                && (!can_peephole_fold_texture(prev, t)
+                                    || textures[..i].iter().any(|earlier| {
+                                        earlier.resource == t.resource
+                                            && subresources_overlap(earlier.sub, t.sub)
+                                    }))
                         })
                 })
         });
@@ -1979,23 +2443,36 @@ impl CoalescedBarriers {
         for &t in textures {
             let mask = resource_bloom_bits(t.resource);
             let cur = self.batches.last_mut().unwrap();
-            if (cur.tex_bloom & mask) == mask
-                && let Some(existing) = cur.textures.iter_mut().find(|prev| prev.resource == t.resource)
-            {
-                if can_peephole_fold_texture(existing, &t) {
+            if (cur.tex_bloom & mask) == mask {
+                let mut fold_idx = None;
+                let mut conflict = false;
+                for (idx, prev) in cur.textures.iter().enumerate() {
+                    if prev.resource == t.resource && subresources_overlap(prev.sub, t.sub) {
+                        if fold_idx.is_none() && can_peephole_fold_texture(prev, &t) {
+                            fold_idx = Some(idx);
+                        } else {
+                            conflict = true;
+                            break;
+                        }
+                    }
+                }
+                if conflict {
+                    let mut next = BarrierBatch::default();
+                    next.tex_bloom = mask;
+                    next.textures.push(t);
+                    self.batches.push(next);
+                    continue;
+                }
+                if let Some(idx) = fold_idx {
+                    let existing = &mut cur.textures[idx];
                     existing.sync[1] = t.sync[1];
                     existing.access[1] = t.access[1];
                     existing.layout[1] = t.layout[1];
                     continue;
                 }
-                let mut next = BarrierBatch::default();
-                next.tex_bloom = mask;
-                next.textures.push(t);
-                self.batches.push(next);
-            } else {
-                cur.tex_bloom |= mask;
-                cur.textures.push(t);
             }
+            cur.tex_bloom |= mask;
+            cur.textures.push(t);
         }
     }
 
@@ -2073,43 +2550,45 @@ pub(crate) fn record(
     buffers: &[Buffer],
     textures: &[Texture],
 ) {
-    let mut groups = [
-        D3D12_BARRIER_GROUP::default(),
-        D3D12_BARRIER_GROUP::default(),
-        D3D12_BARRIER_GROUP::default(),
-    ];
-    let mut count = 0;
-    if !globals.is_empty() {
-        groups[count] = D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_GLOBAL,
-            NumBarriers: globals.len() as u32,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: globals.as_ptr().cast() },
-        };
-        count += 1;
-    }
-    if !buffers.is_empty() {
-        groups[count] = D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_BUFFER,
-            NumBarriers: buffers.len() as u32,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: buffers.as_ptr().cast() },
-        };
-        count += 1;
-    }
-    if !textures.is_empty() {
-        groups[count] = D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_TEXTURE,
-            NumBarriers: textures.len() as u32,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: textures.as_ptr().cast() },
-        };
-        count += 1;
-    }
-    if count == 0 {
+    if globals.is_empty() && buffers.is_empty() && textures.is_empty() {
         return;
     }
-    // SAFETY: an open list; `Global`, `Buffer`, and `Texture` match their
-    // D3D12 enhanced barrier layouts, the barriers outlive the call, and the
-    // resources they borrow are held by the caller.
-    unsafe { list7.Barrier(&groups[..count]) };
+    with_contained_buffers(buffers, |contained| {
+        let mut groups = [
+            D3D12_BARRIER_GROUP::default(),
+            D3D12_BARRIER_GROUP::default(),
+            D3D12_BARRIER_GROUP::default(),
+        ];
+        let mut count = 0;
+        if !globals.is_empty() {
+            groups[count] = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: globals.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: globals.as_ptr().cast() },
+            };
+            count += 1;
+        }
+        if !contained.is_empty() {
+            groups[count] = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_BUFFER,
+                NumBarriers: contained.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: contained.as_ptr().cast() },
+            };
+            count += 1;
+        }
+        if !textures.is_empty() {
+            groups[count] = D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_TEXTURE,
+                NumBarriers: textures.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: textures.as_ptr().cast() },
+            };
+            count += 1;
+        }
+        // SAFETY: an open list; `Global`, `Buffer`, and `Texture` match their
+        // D3D12 enhanced barrier layouts, the barriers outlive the call, and the
+        // resources they borrow are held by the caller.
+        unsafe { list7.Barrier(&groups[..count]) };
+    });
 }
 
 /// A title call `(count, groups)` on `list`: read, and recorded as one
@@ -2145,6 +2624,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         stated(list, read);
         if !read.stated.is_empty() {
             list.stated_many(&read.stated);
+            record_list_multi_layouts(list.id(), &read.stated);
         }
         if !read.buffer_copies.is_empty() {
             list.keep_shadows(&read.buffer_copies);
@@ -2347,15 +2827,10 @@ const EXPOSURE_FLUSH: Global = Global {
     sync: [SYNC_ALL, SYNC_COMPUTE_SHADING],
     access: [ACCESS_COMMON, ACCESS_COMMON],
 };
-const EXPOSURE_WAIT: Global = Global {
-    sync: [SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING],
-    access: [ACCESS_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS],
-};
 
 fn exposure_barriers_for(hash: &str) -> &'static [Global] {
     match hash {
-        EXPOSURE_SUMS => &[EXPOSURE_FLUSH, EXPOSURE_WAIT],
-        EXPOSURE_METERS => &[EXPOSURE_FLUSH],
+        EXPOSURE_SUMS | EXPOSURE_METERS => &[EXPOSURE_FLUSH],
         _ => &[],
     }
 }
@@ -2473,7 +2948,7 @@ fn layout_holds(layout: u32) -> u32 {
         4 => 0x10 | 0x20,
         5 => 0x20,
         // (GENERIC_READ on the host, [`side`].)
-        6 => SHADER | 0x800,
+        6 => if widen_srv_for_copy() { SHADER | 0x800 } else { SHADER },
         7 => 0x800,
         8 => 0x400,
         9 => 0x2000,
@@ -3139,42 +3614,68 @@ mod tests {
     }
 
     #[test]
-    fn widen_srv_for_copy_decision_and_freeze() {
-        assert!(widen_srv_for_copy());
-        assert_eq!(made_in(LAYOUT_SHADER_RESOURCE, false), LAYOUT_GENERIC_READ);
+    fn widen_srv_for_copy_preserves_narrow_shader_resource_and_copy_brackets() {
+        assert!(!widen_srv_for_copy());
+        assert_eq!(made_in(LAYOUT_SHADER_RESOURCE, false), LAYOUT_SHADER_RESOURCE);
         assert_eq!(
             side(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_PIXEL_SHADING, false, widen_srv_for_copy()),
-            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_PIXEL_SHADING | SYNC_COPY),
+            (LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_PIXEL_SHADING),
         );
         assert_eq!(
             side(LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false, widen_srv_for_copy()),
-            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_COMPUTE_SHADING | SYNC_COPY),
+            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING),
         );
         assert_eq!(
             side(LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_ALL_SHADING, false, widen_srv_for_copy()),
-            (LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_ALL_SHADING | SYNC_COPY),
+            (LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_ALL_SHADING),
         );
+        // Dedicated COPY_SOURCE skips bracketing; multi-access COMMON / GENERIC_READ use zero-transition
+        // same-layout sync/access brackets; LAYOUT_SHADER_RESOURCE uses full `around` into COPY_SOURCE.
+        assert!(holds(LAYOUT_COPY_SOURCE, ACCESS_COPY_SOURCE));
+        assert!(!holds(LAYOUT_SHADER_RESOURCE, ACCESS_COPY_SOURCE));
+        assert!(!holds(LAYOUT_GENERIC_READ, ACCESS_COPY_SOURCE));
+        assert!(same_layout_holds_copy(LAYOUT_GENERIC_READ, ACCESS_COPY_SOURCE));
+        assert!(same_layout_holds_copy(LAYOUT_DIRECT_GENERIC_READ, ACCESS_COPY_SOURCE));
+        assert!(same_layout_holds_copy(LAYOUT_COMMON, ACCESS_COPY_SOURCE));
+        assert!(!same_layout_holds_copy(LAYOUT_SHADER_RESOURCE, ACCESS_COPY_SOURCE));
+
+        let ([to_s, back_s], [to_a, back_a], [to_l, back_l]) =
+            same_layout_around_fields(LAYOUT_GENERIC_READ, ACCESS_COPY_SOURCE);
+        assert_eq!(to_l, [LAYOUT_GENERIC_READ, LAYOUT_GENERIC_READ]);
+        assert_eq!(back_l, [LAYOUT_GENERIC_READ, LAYOUT_GENERIC_READ]);
+        assert_eq!(to_s, [SYNC_ALL, SYNC_COPY]);
+        assert_eq!(to_a, [ACCESS_COMMON, ACCESS_COPY_SOURCE]);
+        assert_eq!(back_s, [SYNC_COPY, SYNC_ALL_SHADING | SYNC_DEPTH_STENCIL | SYNC_COPY | SYNC_RESOLVE]);
+        assert_eq!(back_a, [ACCESS_COPY_SOURCE, ACCESS_COMMON]);
+
+        // Multi-subresource in-list layout replay tracks per-mip/per-slice transitions accurately.
+        let mut all = LAYOUT_COMMON;
+        let mut each = Vec::new();
+        apply_subresource_layout([3, 2, 1], &mut all, &mut each, [1, 1, 0, 2, 0, 1], LAYOUT_SHADER_RESOURCE);
+        assert_eq!(each, vec![
+            LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE, LAYOUT_COMMON,
+            LAYOUT_COMMON, LAYOUT_SHADER_RESOURCE, LAYOUT_COMMON,
+        ]);
+        apply_subresource_layout([3, 2, 1], &mut all, &mut each, WHOLE, LAYOUT_COPY_SOURCE);
+        assert_eq!(all, LAYOUT_COPY_SOURCE);
+        assert!(each.is_empty());
     }
 
     #[test]
     fn exposure_barriers_for_matches_known_programs_only() {
-        assert_eq!(exposure_barriers_for(EXPOSURE_SUMS), &[EXPOSURE_FLUSH, EXPOSURE_WAIT]);
+        assert_eq!(exposure_barriers_for(EXPOSURE_SUMS), &[EXPOSURE_FLUSH]);
         assert_eq!(exposure_barriers_for(EXPOSURE_METERS), &[EXPOSURE_FLUSH]);
         assert!(exposure_barriers_for("0000000000000000").is_empty());
         assert!(exposure_barriers_for("").is_empty());
     }
 
     #[test]
-    fn keep_buffer_emits_resting_sync_all_common_and_merges_same_resource_in_place() {
+    fn keep_buffer_preserves_narrow_sync_access_and_blackwell_invariant() {
         let buf_a = 0x1000usize as *mut core::ffi::c_void;
         let buf_b = 0x2000usize as *mut core::ffi::c_void;
+        let buf_c = 0x3000usize as *mut core::ffi::c_void;
 
-        // Every targeted Enhanced Shadow GROUP_BUFFER barrier emits resting
-        // `[SYNC_ALL, SYNC_ALL]` / `[BUFFER_ACCESS_MASK, BUFFER_ACCESS_MASK]`
-        // (explicit non-zero buffer accesses covering CBV/VB/IB/Indirect/SRV/UAV/Copy
-        // and satisfying Sequential Barriers containment across command lists,
-        // coalesced batches, and ECL scopes), while keeping single-buffer scope
-        // and tracking `orders_indirect`.
+        // 1. Narrow title sync and explicit non-zero access are preserved verbatim.
         let mut r = Read::default();
         r.keep_buffer(
             buf_a,
@@ -3185,11 +3686,13 @@ mod tests {
         );
         assert_eq!(r.buffers.len(), 1);
         assert_eq!(r.buffers[0].resource, buf_a);
-        assert_eq!(r.buffers[0].sync, [SYNC_ALL, SYNC_ALL]);
-        assert_eq!(r.buffers[0].access, [BUFFER_ACCESS_MASK, BUFFER_ACCESS_MASK]);
+        assert_eq!(r.buffers[0].sync, [SYNC_COMPUTE_SHADING, SYNC_INDEX_INPUT]);
+        assert_eq!(r.buffers[0].access, [ACCESS_UNORDERED_ACCESS, ACCESS_INDEX_BUFFER]);
         assert!(!r.orders_indirect);
 
-        // Indirect ordering flag is still tracked accurately.
+        // 2. Indirect-argument barrier widens SyncAfter with SYNC_COMPUTE_SHADING and
+        //    AccessAfter with ACCESS_SHADER_RESOURCE for our indirect clamp pass, and
+        //    merges into the same resource in place without dropping explicit bits.
         r.keep_buffer(
             buf_a,
             Global {
@@ -3198,12 +3701,17 @@ mod tests {
             },
         );
         assert!(r.orders_indirect);
-        // Same resource merges into ONE barrier instead of duplicating.
         assert_eq!(r.buffers.len(), 1);
-        assert_eq!(r.buffers[0].sync, [SYNC_ALL, SYNC_ALL]);
-        assert_eq!(r.buffers[0].access, [BUFFER_ACCESS_MASK, BUFFER_ACCESS_MASK]);
+        assert_eq!(
+            r.buffers[0].sync,
+            [SYNC_COMPUTE_SHADING, SYNC_INDEX_INPUT | SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING]
+        );
+        assert_eq!(
+            r.buffers[0].access,
+            [ACCESS_UNORDERED_ACCESS, ACCESS_INDEX_BUFFER | ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE]
+        );
 
-        // Distinct resources keep separate targeted buffer barriers.
+        // 3. Distinct resource keeps its own narrow barrier.
         r.keep_buffer(
             buf_b,
             Global {
@@ -3213,8 +3721,22 @@ mod tests {
         );
         assert_eq!(r.buffers.len(), 2);
         assert_eq!(r.buffers[1].resource, buf_b);
-        assert_eq!(r.buffers[1].sync, [SYNC_ALL, SYNC_ALL]);
-        assert_eq!(r.buffers[1].access, [BUFFER_ACCESS_MASK, BUFFER_ACCESS_MASK]);
+        assert_eq!(r.buffers[1].sync, [SYNC_COPY, SYNC_COMPUTE_SHADING]);
+        assert_eq!(r.buffers[1].access, [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS]);
+
+        // 4. CRITICAL BLACKWELL DRIVER 610.74 INVARIANT: ACCESS_COMMON (0) on either
+        //    side MUST substitute BUFFER_ACCESS_MASK (and SYNC_ALL for spec validity),
+        //    while keeping the other explicit non-zero side narrow.
+        r.keep_buffer(
+            buf_c,
+            Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+                access: [ACCESS_COMMON, ACCESS_SHADER_RESOURCE],
+            },
+        );
+        assert_eq!(r.buffers.len(), 3);
+        assert_eq!(r.buffers[2].sync, [SYNC_ALL, SYNC_PIXEL_SHADING]);
+        assert_eq!(r.buffers[2].access, [BUFFER_ACCESS_MASK, ACCESS_SHADER_RESOURCE]);
 
         // Regression: merging explicit buffer access with `ACCESS_COMMON` (0)
         // must promote to `BUFFER_ACCESS_MASK` + `SYNC_ALL`, never collapse to 0.
@@ -3241,67 +3763,60 @@ mod tests {
     }
 
     #[test]
-    fn keep_buffer_resting_invariant_contains_all_paired_brackets_and_coalescing() {
-        let buf_a = 0x1000usize as *mut core::ffi::c_void;
-        let mut r_group = Read::default();
-        r_group.keep_buffer(
-            buf_a,
-            Global {
-                sync: [SYNC_COMPUTE_SHADING, SYNC_INDEX_INPUT],
-                access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDEX_BUFFER],
-            },
-        );
-        let title_b = r_group.buffers[0];
-        let copy_open = Buffer {
-            sync: [SYNC_ALL, SYNC_COPY],
-            access: [BUFFER_ACCESS_MASK, ACCESS_COPY_SOURCE],
-            resource: buf_a,
-            offset: 0,
-            size: u64::MAX,
-        };
-        let copy_close = Buffer {
-            sync: [SYNC_COPY, SYNC_ALL],
-            access: [ACCESS_COPY_SOURCE, BUFFER_ACCESS_MASK],
-            resource: buf_a,
-            offset: 0,
-            size: u64::MAX,
-        };
-        let rt_resting = Buffer {
-            sync: [SYNC_ALL, SYNC_ALL],
-            access: [BUFFER_ACCESS_MASK, BUFFER_ACCESS_MASK],
-            resource: buf_a,
-            offset: 0,
-            size: u64::MAX,
-        };
-        // Every adjacent transition satisfies Sequential Barriers containment:
-        // title -> copy_open -> copy_close -> title -> rt_resting -> title.
-        for [prev, next] in [
-            [title_b, copy_open],
-            [copy_open, copy_close],
-            [copy_close, title_b],
-            [title_b, rt_resting],
-            [rt_resting, title_b],
-            [title_b, title_b],
-        ] {
-            assert!(
-                sync_covers(next.sync[0], prev.sync[1]),
-                "containment violated: prev.sync[1]={:#x} not covered by next.sync[0]={:#x}",
-                prev.sync[1],
-                next.sync[0]
-            );
-            assert!(
-                access_covers(next.access[0], prev.access[1]),
-                "access containment violated: prev.access[1]={:#x} not covered by next.access[0]={:#x}",
-                prev.access[1],
-                next.access[0]
-            );
+    fn buffer_containment_widens_sync_before_only_when_required() {
+        let tracker = BufferContainmentTracker::new();
+        let buf_a = 0x1100usize as *mut core::ffi::c_void;
+        let mk = |sync, access| Buffer { sync, access, resource: buf_a, offset: 0, size: u64::MAX };
+
+        // 1. First narrow barrier on a fresh buffer stays 100% narrow.
+        let b1 = tracker.contain_and_update(mk(
+            [SYNC_COMPUTE_SHADING, SYNC_INDEX_INPUT],
+            [ACCESS_UNORDERED_ACCESS, ACCESS_INDEX_BUFFER],
+        ));
+        assert_eq!(b1.sync, [SYNC_COMPUTE_SHADING, SYNC_INDEX_INPUT]);
+        assert_eq!(b1.access, [ACCESS_UNORDERED_ACCESS, ACCESS_INDEX_BUFFER]);
+
+        // 2. Copy bracket opens with SYNC_ALL (contains SYNC_INDEX_INPUT) and closes to SYNC_ALL.
+        let open = tracker.contain_and_update(mk([SYNC_ALL, SYNC_COPY], [BUFFER_ACCESS_MASK, ACCESS_COPY_SOURCE]));
+        assert_eq!(open.sync, [SYNC_ALL, SYNC_COPY]);
+        let close = tracker.contain_and_update(mk([SYNC_COPY, SYNC_ALL], [ACCESS_COPY_SOURCE, BUFFER_ACCESS_MASK]));
+        assert_eq!(close.sync, [SYNC_COPY, SYNC_ALL]);
+
+        // 3. Narrow barrier immediately after `close_copy` widens ONLY SyncBefore/AccessBefore
+        //    to (SYNC_ALL, BUFFER_ACCESS_MASK) for Sequential Barriers containment, keeping
+        //    SyncAfter/AccessAfter narrow!
+        let b2 = tracker.contain_and_update(mk(
+            [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+            [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        ));
+        assert_eq!(b2.sync, [SYNC_ALL, SYNC_PIXEL_SHADING]);
+        assert_eq!(b2.access, [BUFFER_ACCESS_MASK, ACCESS_SHADER_RESOURCE]);
+
+        // 4. Subsequent narrow barrier whose SyncBefore covers b2's narrow SyncAfter stays
+        //    100% narrow on BOTH sides!
+        let b3 = tracker.contain_and_update(mk(
+            [SYNC_PIXEL_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING],
+            [ACCESS_SHADER_RESOURCE, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
+        ));
+        assert_eq!(b3.sync, [SYNC_PIXEL_SHADING, SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING]);
+        assert_eq!(b3.access, [ACCESS_SHADER_RESOURCE, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE]);
+
+        // 5. Follow-up after an indirect-widened barrier widens SyncBefore minimally to
+        //    (EXECUTE_INDIRECT | COMPUTE_SHADING) — NOT SYNC_ALL!
+        let b4 = tracker.contain_and_update(mk(
+            [SYNC_EXECUTE_INDIRECT, SYNC_COMPUTE_SHADING],
+            [ACCESS_INDIRECT_ARGUMENT, ACCESS_UNORDERED_ACCESS],
+        ));
+        assert_eq!(b4.sync, [SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING, SYNC_COMPUTE_SHADING]);
+        assert_eq!(b4.access, [ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS]);
+
+        // Every consecutive pair in the emitted sequence satisfies Sequential Barriers containment.
+        for [prev, next] in [[b1, open], [open, close], [close, b2], [b2, b3], [b3, b4]] {
+            assert!(sync_covers(next.sync[0], prev.sync[1]));
+            assert!(access_covers(next.access[0], prev.access[1]));
+            assert_ne!(next.access[0], ACCESS_COMMON);
+            assert_ne!(next.access[1], ACCESS_COMMON);
         }
-        // Coalescing two `title_b` barriers preserves resting `(SYNC_ALL, ACCESS_COMMON)`.
-        let mut cb = CoalescedBarriers::default();
-        cb.push_group(&[], &[title_b], &[]);
-        cb.push_group(&[], &[title_b], &[]);
-        assert_eq!(cb.batches.len(), 1);
-        assert_eq!(cb.batches[0].buffers, vec![title_b]);
     }
 
     #[test]
@@ -3904,7 +4419,25 @@ mod tests {
                 record(l7, &[], &[], &[close2]);
                 record(l7, &[], &[], &[discard]);
             });
-            check_case("keep_buffer resting SYNC_ALL/BUFFER_ACCESS_MASK paired with copy & RTAS brackets on D3D12", &mut |l, l7| {
+            let plain_gen_read = mk_plain(LAYOUT_GENERIC_READ);
+            let plain_direct_gen_read = mk_plain(LAYOUT_DIRECT_GENERIC_READ);
+            let depth_common = mk_depth(LAYOUT_COMMON);
+            let depth_direct_gen = mk_depth(LAYOUT_DIRECT_GENERIC_READ);
+            check_case("same_layout_around copy brackets validate on D3D12", &mut |_, l7| {
+                for (tex, lay, acc) in [
+                    (&plain_tex, LAYOUT_COMMON, ACCESS_COPY_SOURCE),
+                    (&plain_tex, LAYOUT_COMMON, ACCESS_COPY_DEST),
+                    (&plain_gen_read, LAYOUT_GENERIC_READ, ACCESS_COPY_SOURCE),
+                    (&plain_direct_gen_read, LAYOUT_DIRECT_GENERIC_READ, ACCESS_COPY_SOURCE),
+                    (&depth_common, LAYOUT_COMMON, ACCESS_COPY_SOURCE),
+                    (&depth_direct_gen, LAYOUT_DIRECT_GENERIC_READ, ACCESS_COPY_SOURCE),
+                ] {
+                    let [to, back] = same_layout_around(tex, WHOLE, lay, acc);
+                    record(l7, &[], &[], &[to]);
+                    record(l7, &[], &[], &[back]);
+                }
+            });
+            check_case("narrow keep_buffer paired with copy & RTAS brackets and containment on D3D12", &mut |l, l7| {
                 let mut r_in = Read::default();
                 r_in.keep_buffer(
                     enh_buf.as_raw(),
@@ -3913,9 +4446,23 @@ mod tests {
                         access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDEX_BUFFER],
                     },
                 );
-                assert_eq!(r_in.buffers[0].sync, [SYNC_ALL, SYNC_ALL]);
-                assert_eq!(r_in.buffers[0].access, [BUFFER_ACCESS_MASK, BUFFER_ACCESS_MASK]);
-                // Resting GROUP_BUFFER -> copy open -> CopyBufferRegion -> copy close -> resting GROUP_BUFFER -> RT resting.
+                assert_eq!(r_in.buffers[0].sync, [SYNC_COMPUTE_SHADING, SYNC_INDEX_INPUT]);
+                assert_eq!(r_in.buffers[0].access, [ACCESS_UNORDERED_ACCESS, ACCESS_INDEX_BUFFER]);
+
+                let mut r_next = Read::default();
+                r_next.keep_buffer(
+                    enh_buf.as_raw(),
+                    Global {
+                        sync: [SYNC_INDEX_INPUT, SYNC_COMPUTE_SHADING],
+                        access: [ACCESS_INDEX_BUFFER, ACCESS_UNORDERED_ACCESS],
+                    },
+                );
+                assert_eq!(r_next.buffers[0].sync, [SYNC_INDEX_INPUT, SYNC_COMPUTE_SHADING]);
+                assert_eq!(r_next.buffers[0].access, [ACCESS_INDEX_BUFFER, ACCESS_UNORDERED_ACCESS]);
+
+                // Narrow GROUP_BUFFER -> copy open -> CopyBufferRegion -> copy close (SYNC_ALL)
+                // -> narrow GROUP_BUFFER (auto-contained SyncBefore=SYNC_ALL, narrow SyncAfter)
+                // -> narrow GROUP_BUFFER (both sides narrow) -> RT resting -> narrow GROUP_BUFFER.
                 let copy_open = Buffer::open_copy(&enh_buf, ACCESS_COPY_DEST);
                 let copy_close = Buffer::close_copy(&enh_buf, ACCESS_COPY_DEST);
                 let rt_resting = Buffer::resting(&enh_buf);
@@ -3924,14 +4471,14 @@ mod tests {
                 l.CopyBufferRegion(&enh_buf, 0, &legacy_buf, 0, 256);
                 record(l7, &[], &[copy_close], &[]);
                 record(l7, &[], &r_in.buffers, &[]);
-                record(l7, &[], &[rt_resting], &[]);
+                record(l7, &[], &r_next.buffers, &[]);
                 record(l7, &[], &[rt_resting], &[]);
                 record(l7, &[], &r_in.buffers, &[]);
 
-                // Coalesced resting GROUP_BUFFER barriers remain valid across coalesced batches.
+                // Coalesced narrow GROUP_BUFFER barriers remain valid across coalesced batches.
                 let mut cb = CoalescedBarriers::default();
                 cb.push_group(&[], &r_in.buffers, &[]);
-                cb.push_group(&[], &r_in.buffers, &[]);
+                cb.push_group(&[], &r_next.buffers, &[]);
                 cb.record_into(l7);
             });
 
@@ -4041,9 +4588,10 @@ mod tests {
             // 5c. True cross-list Enhanced buffer containment across two command
             // lists submitted in a single `ExecuteCommandLists` batch: list A
             // runs a symmetric copy bracket ending in `SYNC_ALL`, list B runs a
-            // resting `GROUP_BUFFER` barrier beginning in `SYNC_ALL`.
+            // narrow `GROUP_BUFFER` barrier (auto-widened on SyncBefore only)
+            // followed by a second narrow `GROUP_BUFFER` barrier.
             {
-                let label = "GROUP_BUFFER resting Enhanced buffer barrier across two lists in one ECL";
+                let label = "GROUP_BUFFER narrow Enhanced buffer containment across two lists in one ECL";
                 let alloc_b: ID3D12CommandAllocator =
                     host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
                 alloc.Reset().unwrap();
@@ -4055,10 +4603,26 @@ mod tests {
                 let l7_b: ID3D12GraphicsCommandList7 = list_b.cast().unwrap();
                 let open_copy = Buffer::open_copy(&enh_buf, ACCESS_COPY_DEST);
                 let close_copy = Buffer::close_copy(&enh_buf, ACCESS_COPY_DEST);
-                let resting = Buffer::resting(&enh_buf);
+                let mut r_b1 = Read::default();
+                r_b1.keep_buffer(
+                    enh_buf.as_raw(),
+                    Global {
+                        sync: [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+                        access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+                    },
+                );
+                let mut r_b2 = Read::default();
+                r_b2.keep_buffer(
+                    enh_buf.as_raw(),
+                    Global {
+                        sync: [SYNC_PIXEL_SHADING, SYNC_COMPUTE_SHADING],
+                        access: [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS],
+                    },
+                );
                 record(&l7_a, &[], &[open_copy], &[]);
                 record(&l7_a, &[], &[close_copy], &[]);
-                record(&l7_b, &[], &[resting], &[]);
+                record(&l7_b, &[], &r_b1.buffers, &[]);
+                record(&l7_b, &[], &r_b2.buffers, &[]);
                 if let Err(e) = list_a.Close().and_then(|()| list_b.Close()) {
                     failures.push(format!("REJECTED '{label}': {e:?}"));
                 } else {
@@ -4418,8 +4982,112 @@ mod tests {
     }
 
     #[test]
+    fn coalesced_barriers_batches_disjoint_subresources_and_splits_overlapping() {
+        let tex_a = 0x1000usize as *mut core::ffi::c_void;
+        let mk_tex = |sub: [u32; 6], lay: [u32; 2], sync: [u32; 2], access: [u32; 2]| Texture {
+            sync,
+            access,
+            layout: lay,
+            resource: tex_a,
+            sub,
+            flags: 0,
+        };
+
+        // `subresources_overlap` unit matrix.
+        assert!(subresources_overlap(WHOLE, WHOLE));
+        assert!(subresources_overlap(WHOLE, [0, 0, 0, 0, 0, 0]));
+        assert!(subresources_overlap([0, 1, 0, 1, 0, 1], WHOLE));
+        assert!(subresources_overlap([2, 0, 0, 0, 0, 0], [2, 0, 0, 0, 0, 0]));
+        assert!(!subresources_overlap([0, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 0]));
+        assert!(!subresources_overlap([0, 1, 0, 1, 0, 1], [1, 1, 0, 1, 0, 1])); // disjoint mip
+        assert!(!subresources_overlap([0, 1, 0, 1, 0, 1], [0, 1, 1, 1, 0, 1])); // disjoint slice
+        assert!(!subresources_overlap([0, 1, 0, 1, 0, 1], [0, 1, 0, 1, 1, 1])); // disjoint plane
+        assert!(subresources_overlap([0, 2, 0, 1, 0, 1], [1, 2, 0, 1, 0, 1])); // overlapping mip
+        assert!(subresources_overlap([0, 0, 0, 0, 0, 0], [0, 1, 0, 1, 0, 1])); // flat index vs range (conservative)
+
+        // Disjoint mip transitions on the same texture batch into ONE `Barrier()` call,
+        // even across multiple `push_group` calls!
+        let mut cb = CoalescedBarriers::default();
+        let mip0 = mk_tex(
+            [0, 1, 0, 1, 0, 1],
+            [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+            [SYNC_ALL, SYNC_PIXEL_SHADING],
+            [ACCESS_COMMON, ACCESS_SHADER_RESOURCE],
+        );
+        let mip1 = mk_tex(
+            [1, 1, 0, 1, 0, 1],
+            [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE],
+            [SYNC_ALL, SYNC_PIXEL_SHADING],
+            [ACCESS_COMMON, ACCESS_SHADER_RESOURCE],
+        );
+        let slice1 = mk_tex(
+            [0, 1, 1, 1, 0, 1],
+            [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
+            [SYNC_COMPUTE_SHADING, SYNC_PIXEL_SHADING],
+            [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+        );
+        cb.push_group(&[], &[], &[mip0, mip1]);
+        cb.push_group(&[], &[], &[slice1]);
+        assert_eq!(cb.batches.len(), 1, "disjoint mip/slice transitions must batch into 1 Barrier call");
+        assert_eq!(cb.batches[0].textures.len(), 3);
+
+        // A foldable follow-up on mip1 folds directly into mip1 while keeping mip0 and slice1 untouched.
+        let mip1_copy = mk_tex(
+            [1, 1, 0, 1, 0, 1],
+            [LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE],
+            [SYNC_PIXEL_SHADING, SYNC_COPY],
+            [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE],
+        );
+        cb.push_group(&[], &[], &[mip1_copy]);
+        assert_eq!(cb.batches.len(), 1);
+        assert_eq!(cb.batches[0].textures.len(), 3);
+        assert_eq!(cb.batches[0].textures[1].layout, [LAYOUT_RENDER_TARGET, LAYOUT_COPY_SOURCE]);
+
+        // An overlapping range covering mips 0..2 MUST split into a second batch!
+        let mips_01 = mk_tex(
+            [0, 2, 0, 1, 0, 1],
+            [LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS],
+            [SYNC_PIXEL_SHADING, SYNC_COMPUTE_SHADING],
+            [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS],
+        );
+        cb.push_group(&[], &[], &[mips_01]);
+        assert_eq!(cb.batches.len(), 2, "overlapping subresource range must split into a new batch");
+        assert_eq!(cb.batches[1].textures.len(), 1);
+        assert_eq!(cb.batches[1].textures[0].sub, [0, 2, 0, 1, 0, 1]);
+
+        // Disjoint single-index subresources (e.g. legacy per-subresource transitions) also batch into 1 call.
+        let mut cb_idx = CoalescedBarriers::default();
+        let s0 = mk_tex(
+            [0, 0, 0, 0, 0, 0],
+            [LAYOUT_COPY_DEST, LAYOUT_SHADER_RESOURCE],
+            [SYNC_COPY, SYNC_PIXEL_SHADING],
+            [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+        );
+        let s1 = mk_tex(
+            [1, 0, 0, 0, 0, 0],
+            [LAYOUT_COPY_DEST, LAYOUT_SHADER_RESOURCE],
+            [SYNC_COPY, SYNC_PIXEL_SHADING],
+            [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
+        );
+        cb_idx.push_group(&[], &[], &[s0]);
+        cb_idx.push_group(&[], &[], &[s1]);
+        assert_eq!(cb_idx.batches.len(), 1);
+        assert_eq!(cb_idx.batches[0].textures.len(), 2);
+
+        // WHOLE overlaps every single-index subresource -> splits into batch 2.
+        let whole = mk_tex(
+            WHOLE,
+            [LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS],
+            [SYNC_PIXEL_SHADING, SYNC_COMPUTE_SHADING],
+            [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS],
+        );
+        cb_idx.push_group(&[], &[], &[whole]);
+        assert_eq!(cb_idx.batches.len(), 2);
+    }
+
+    #[test]
     fn coalesced_barriers_bloom_filter_matches_linear_reference_bit_for_bit() {
-        // Pure un-bloomed linear reference matching the original `CoalescedBarriers::push_group`.
+        // Pure un-bloomed linear reference matching `CoalescedBarriers::push_group`.
         #[derive(Default)]
         struct RefBatch {
             globals: Vec<Global>,
@@ -4432,9 +5100,13 @@ mod tests {
             }
             let needs_split = batches.last().is_some_and(|cur| {
                 textures.iter().enumerate().any(|(i, t)| {
-                    cur.textures.iter().find(|prev| prev.resource == t.resource).is_some_and(|prev| {
-                        !can_peephole_fold_texture(prev, t)
-                            || textures[..i].iter().any(|earlier| earlier.resource == t.resource)
+                    cur.textures.iter().any(|prev| {
+                        prev.resource == t.resource
+                            && subresources_overlap(prev.sub, t.sub)
+                            && (!can_peephole_fold_texture(prev, t)
+                                || textures[..i].iter().any(|earlier| {
+                                    earlier.resource == t.resource && subresources_overlap(earlier.sub, t.sub)
+                                }))
                     })
                 })
             });
@@ -4464,16 +5136,27 @@ mod tests {
             }
             for &t in textures {
                 let cur = batches.last_mut().unwrap();
-                if let Some(existing) = cur.textures.iter_mut().find(|prev| prev.resource == t.resource) {
-                    if can_peephole_fold_texture(existing, &t) {
-                        existing.sync[1] = t.sync[1];
-                        existing.access[1] = t.access[1];
-                        existing.layout[1] = t.layout[1];
-                        continue;
+                let mut fold_idx = None;
+                let mut conflict = false;
+                for (idx, prev) in cur.textures.iter().enumerate() {
+                    if prev.resource == t.resource && subresources_overlap(prev.sub, t.sub) {
+                        if fold_idx.is_none() && can_peephole_fold_texture(prev, &t) {
+                            fold_idx = Some(idx);
+                        } else {
+                            conflict = true;
+                            break;
+                        }
                     }
+                }
+                if conflict {
                     let mut next = RefBatch::default();
                     next.textures.push(t);
                     batches.push(next);
+                } else if let Some(idx) = fold_idx {
+                    let existing = &mut cur.textures[idx];
+                    existing.sync[1] = t.sync[1];
+                    existing.access[1] = t.access[1];
+                    existing.layout[1] = t.layout[1];
                 } else {
                     cur.textures.push(t);
                 }
@@ -4482,7 +5165,8 @@ mod tests {
 
         let mut cb = CoalescedBarriers::default();
         let mut ref_batches: Vec<RefBatch> = Vec::new();
-        // Exercise 80 distinct + repeated buffers and textures (forcing bloom saturation & false positives).
+        // Exercise 80 distinct + repeated buffers and textures (forcing bloom saturation & false positives)
+        // across WHOLE, disjoint mip/slice ranges, overlapping ranges, and flat subresource indices.
         let mut seed = 0x1234_5678_9ABC_DEF0u64;
         let mut next_u64 = || {
             seed ^= seed << 13;
@@ -4494,6 +5178,15 @@ mod tests {
         let buf_accesses = [ACCESS_COMMON, ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE];
         let layouts = [LAYOUT_RENDER_TARGET, LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE, LAYOUT_UNORDERED_ACCESS];
         let tex_accesses = [ACCESS_COMMON, ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE, ACCESS_UNORDERED_ACCESS];
+        let subs = [
+            WHOLE,
+            [0, 1, 0, 1, 0, 1],
+            [1, 1, 0, 1, 0, 1],
+            [0, 1, 1, 1, 0, 1],
+            [0, 2, 0, 1, 0, 1],
+            [0, 0, 0, 0, 0, 0],
+            [1, 0, 0, 0, 0, 0],
+        ];
 
         for _step in 0..80 {
             let nb = (next_u64() % 5) as usize;
@@ -4519,7 +5212,7 @@ mod tests {
                     access: [tex_accesses[l0], tex_accesses[l1]],
                     layout: [layouts[l0], layouts[l1]],
                     resource: id as *mut core::ffi::c_void,
-                    sub: if next_u64() % 5 == 0 { [0, 1, 0, 1, 0, 1] } else { WHOLE },
+                    sub: subs[(next_u64() as usize) % subs.len()],
                     flags: 0,
                 });
             }

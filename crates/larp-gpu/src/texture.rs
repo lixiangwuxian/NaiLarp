@@ -97,12 +97,16 @@ static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
-    let (Some(to), Some(from)) = (
-        crate::resource::host_resource(placed),
-        crate::resource::host_resource(source),
+    let (Some((to_copy, _)), Some((from_copy, _))) = (
+        crate::resource::host_side(placed),
+        crate::resource::host_side(source),
     ) else {
         return false;
     };
+    if Arc::ptr_eq(&to_copy, &from_copy) {
+        return true;
+    }
+    let (to, from) = (&to_copy.texture, &from_copy.texture);
     let Some(host) = host() else { return false };
     // SAFETY: live textures.
     let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
@@ -206,11 +210,10 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     let first = list.first_use(placed as usize);
     // Copied at the list's first use of the view and again after a write
     // of the source in the list (its last use is then another than this
-    // read). The copy stands where the title reads the view: the source in
-    // a layout shaders read it in, which holds a copy's read
-    // (`crate::barriers`); the view's own texture is one the title does
-    // not track, in the common layout, which holds the copy's write.
-    let written = crate::resource::host_side(source).is_some_and(|(copy, _)| list.uses(source, &copy, COPY_SOURCE));
+    // read). Explicit Enhanced Barriers below bracket `from_copy` into
+    // `COPY_SOURCE` and `to_copy` into `COPY_DEST` around the copies so
+    // title textures can remain in compressed `LAYOUT_SHADER_RESOURCE`.
+    let written = list.uses(source, &from_copy, COPY_SOURCE);
     if !first && !written {
         return true;
     }
@@ -273,8 +276,25 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             ),
         );
     }
-    // SAFETY: an open list and live resources; the buffer is as big as
-    // the footprints and rests in the common state between copies.
+    list.ensure_open();
+    let (mut there, mut back) = crate::barriers::bracket_in_list(
+        list,
+        &from_copy,
+        None,
+        crate::barriers::ACCESS_COPY_SOURCE,
+    );
+    let (to_there, to_back) = crate::barriers::bracket_in_list(
+        list,
+        &to_copy,
+        None,
+        crate::barriers::ACCESS_COPY_DEST,
+    );
+    there.extend(to_there);
+    back.extend(to_back);
+    crate::barriers::record_textures(&list.list, &there);
+    // SAFETY: an open list and live resources; `from` and `to` are bracketed
+    // into copy-compatible layouts above and restored below; the buffer is as
+    // big as the footprints and rests in the common state between copies.
     unsafe {
         list.list
             .ResourceBarrier(&[crate::host::transition(buffer, common, written)]);
@@ -291,6 +311,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         list.list
             .ResourceBarrier(&[crate::host::transition(buffer, read, common)]);
     }
+    crate::barriers::record_textures(&list.list, &back);
     list.keep(buffer);
     true
 }
