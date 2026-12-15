@@ -63,6 +63,7 @@ RaytracingAccelerationStructure scene_q : register(t250, space1);
 // console's view (larp_shader::emit::SLOT_SHIFTS, t253 space1): added to every byte offset through a
 // view from the heap, except where the sum passes 2^32, as the translation does.
 ByteAddressBuffer view_shifts : register(t253, space1);
+uint shifted_by(uint s, uint off) { uint b = off + s; return b < s ? off : b; }
 uint shifted(uint slot, uint off) { uint s = view_shifts.Load<uint>(min(slot, 2097151u) * 4); uint b = off + s; return b < s ? off : b; }
 ByteAddressBuffer heap_srv_raw(uint i) { ByteAddressBuffer r = ResourceDescriptorHeap[i]; return r; }
 Texture2D<float4> heap_tex2d(uint i) { Texture2D<float4> r = ResourceDescriptorHeap[i]; return r; }
@@ -702,49 +703,45 @@ void comp_main()
                                     uint _6686 = _6685 + (16383u & asuint(asfloat(_6582)));
                                     uint _6687 = _6686 * 116u;
                                     uint _6695 = min(asuint(asfloat(_39.Load<uint>((_3924 >> 2u) * 4 + 0))), NULL_SLOT);
-                                    bool _6704 = 0u == (32u & asuint(asfloat(heap_srv_raw(_6695).Load<uint>(shifted(_6695, (min((_6687 + 4u), 2147483584u) >> 2u) * 4 + 0)))));
-                                    uint _6724;
-                                    if (_6704)
-                                    {
-                                        uint _6710 = min(asuint(asfloat(_39.Load<uint>((_3924 >> 2u) * 4 + 0))), NULL_SLOT);
-                                        _6724 = (_6524 && (_6525 && (_6527 && (3u == (7u & asuint(asfloat(heap_srv_raw(_6710).Load<uint>(shifted(_6710, (min(_6687, 2147483584u) >> 2u) * 4 + 0))))))))) ? 4294967295u : 0u;
-                                    }
-                                    else
-                                    {
-                                        _6724 = _6686;
-                                    }
+                                    uint _rec_sh = view_shifts.Load<uint>(min(_6695, 2097151u) * 4u);
+                                    ByteAddressBuffer _rec_buf = heap_srv_raw(_6695);
+                                    uint2 _rec04 = _rec_buf.Load2(shifted_by(_rec_sh, min(_6687, 2147483584u) & ~3u));
+                                    bool _6704 = 0u == (32u & _rec04.y);
                                     uint _6998;
                                     if (_6704)
                                     {
-                                        _6998 = _6724;
+                                        _6998 = (3u == (7u & _rec04.x)) ? 4294967295u : 0u;
                                     }
                                     else
                                     {
                                         float _6735 = mad(_691, _6521, _4042);
-                                        // instance +48 (console 0x230C): the candidate's InstanceID (the mask << 24 above it;
-                                        // the body reads bits 0-22).
                                         uint _6770 = rq2.CandidateInstanceID();
                                         float _6777 = mad(_671, _6521, _4041);
                                         uint _6778 = ((_6770 >> 10u) & 8191u) * 68u;
                                         uint _6786 = min(asuint(asfloat(_39.Load<uint>((min((((_147 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
+                                        uint _t32_sh = view_shifts.Load<uint>(min(_6786, 2097151u) * 4u);
+                                        ByteAddressBuffer _t32_buf = heap_srv_raw(_6786);
+                                        uint4 _t32_48_60 = _t32_buf.Load4(shifted_by(_t32_sh, min(_6778 + 48u, 2147483584u) & ~3u));
                                         float _6803 = mad(_674, _6521, _4039);
-                                        uint _6804 = ((asuint(asfloat(heap_srv_raw(_6786).Load<uint>(shifted(_6786, (min((_6778 + 60u), 2147483584u) >> 2u) * 4 + 0)))) >> 16u) + (1023u & _6770)) << 5u;
+                                        uint _6804 = ((_t32_48_60.w >> 16u) + (1023u & _6770)) << 5u;
                                         uint _6810 = min(asuint(asfloat(_39.Load<uint>((min((((_147 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
-                                        // (the alpha texture: a bindless descriptor the console loads by scalar; lanes here may
-                                        // sit in different candidates)
-                                        Texture2D<float4> rq2_alpha = ResourceDescriptorHeap[NonUniformResourceIndex(min(min(((asuint(asfloat(heap_srv_raw(_6786).Load<uint>(shifted(_6786, (min((_6778 + 48u), 2147483584u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))];
-                                        float4 _6873 = rq2_alpha.SampleLevel(_55, float2(mad(asfloat(heap_srv_raw(_6810).Load<uint>(shifted(_6810, (min(_6804, 2147483584u) >> 2u) * 4 + 0))), _6735, mad(asfloat(heap_srv_raw(_6810).Load<uint>(shifted(_6810, (min((_6804 + 4u), 2147483584u) >> 2u) * 4 + 0))), _6777, mad(asfloat(heap_srv_raw(_6810).Load<uint>(shifted(_6810, (min((_6804 + 8u), 2147483584u) >> 2u) * 4 + 0))), _6803, asfloat(heap_srv_raw(_6810).Load<uint>(shifted(_6810, (min((_6804 + 12u), 2147483584u) >> 2u) * 4 + 0)))))), mad(asfloat(heap_srv_raw(_6810).Load<uint>(shifted(_6810, (min((_6804 + 16u), 2147483584u) >> 2u) * 4 + 0))), _6735, mad(asfloat(heap_srv_raw(_6810).Load<uint>(shifted(_6810, (min((_6804 + 20u), 2147483584u) >> 2u) * 4 + 0))), _6777, mad(asfloat(heap_srv_raw(_6810).Load<uint>(shifted(_6810, (min((_6804 + 24u), 2147483584u) >> 2u) * 4 + 0))), _6803, asfloat(heap_srv_raw(_6810).Load<uint>(shifted(_6810, (min((_6804 + 28u), 2147483584u) >> 2u) * 4 + 0))))))), 0.0f);
+                                        uint _mat_sh = view_shifts.Load<uint>(min(_6810, 2097151u) * 4u);
+                                        ByteAddressBuffer _mat_buf = heap_srv_raw(_6810);
+                                        float4 _mat0 = asfloat(_mat_buf.Load4(shifted_by(_mat_sh, min(_6804, 2147483584u) & ~3u)));
+                                        float4 _mat1 = asfloat(_mat_buf.Load4(shifted_by(_mat_sh, min(_6804 + 16u, 2147483584u) & ~3u)));
+                                        Texture2D<float4> rq2_alpha = ResourceDescriptorHeap[NonUniformResourceIndex(min(min(((_t32_48_60.x << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))];
+                                        float4 _6873 = rq2_alpha.SampleLevel(_55, float2(mad(_mat0.x, _6735, mad(_mat0.y, _6777, mad(_mat0.z, _6803, _mat0.w))), mad(_mat1.x, _6735, mad(_mat1.y, _6777, mad(_mat1.z, _6803, _mat1.w)))), 0.0f);
                                         uint _6876 = asuint(_6873.x);
                                         uint _6929 = asuint(_6873.y);
-                                        uint _6982 = min(asuint(asfloat(_39.Load<uint>((_3924 >> 2u) * 4 + 0))), NULL_SLOT);
                                         uint _6990 = ((uint(asuint16(float16_t(asfloat(_6876)))) | (uint(asuint16(float16_t(asfloat(_6929)))) << 16u)) >> 16u) & 65535u;
-                                        _6998 = (_6524 && (_6525 && (_6527 && (spvUnpackHalf2x16(_6990).x >= asfloat(heap_srv_raw(_6982).Load<uint>(shifted(_6982, (min(((_6724 * 116u) + 84u), 2147483584u) >> 2u) * 4 + 0))))))) ? 4294967295u : 0u;
+                                        _6998 = (spvUnpackHalf2x16(_6990).x >= asfloat(_rec_buf.Load<uint>(shifted_by(_rec_sh, min(_6687 + 84u, 2147483584u) & ~3u)))) ? 4294967295u : 0u;
                                     }
                                     bool _7002 = _6524 && (_6525 && (_6527 && (4294967295u == _6998)));
                                     if (_7002)
                                     {
                                         rq2.CommitNonOpaqueTriangleHit();
                                         rq2.Abort();
+                                        break;
                                     }
                                 }
                                 if (rq2.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
@@ -919,53 +916,52 @@ void comp_main()
                                             uint _10160 = _10159 + (16383u & asuint(asfloat(_10057)));
                                             uint _10161 = _10160 * 116u;
                                             uint _10168 = min(asuint(asfloat(_39.Load<uint>((_3924 >> 2u) * 4 + 0))), NULL_SLOT);
-                                            bool _10177 = 0u == (32u & asuint(asfloat(heap_srv_raw(_10168).Load<uint>(shifted(_10168, (min((_10161 + 4u), 2147483584u) >> 2u) * 4 + 0)))));
-                                            uint _10197;
-                                            if (_10177)
-                                            {
-                                                uint _10183 = min(asuint(asfloat(_39.Load<uint>((_3924 >> 2u) * 4 + 0))), NULL_SLOT);
-                                                _10197 = (_10000 && (_10001 && (_10003 && (3u == (7u & asuint(asfloat(heap_srv_raw(_10183).Load<uint>(shifted(_10183, (min(_10161, 2147483584u) >> 2u) * 4 + 0))))))))) ? 4294967295u : 0u;
-                                            }
-                                            else
-                                            {
-                                                _10197 = _10160;
-                                            }
+                                            uint _rec3_sh = view_shifts.Load<uint>(min(_10168, 2097151u) * 4u);
+                                            ByteAddressBuffer _rec3_buf = heap_srv_raw(_10168);
+                                            uint2 _rec3_04 = _rec3_buf.Load2(shifted_by(_rec3_sh, min(_10161, 2147483584u) & ~3u));
+                                            bool _10177 = 0u == (32u & _rec3_04.y);
                                             uint _10457;
                                             if (_10177)
                                             {
-                                                _10457 = _10197;
+                                                _10457 = (3u == (7u & _rec3_04.x)) ? 4294967295u : 0u;
                                             }
                                             else
                                             {
                                                 float _10207 = mad(_691, _9997, _4042);
-                                                // instance +48 (console 0x340C): the candidate's InstanceID (the mask << 24 above it;
-                                                // the body reads bits 0-22).
                                                 uint _10242 = rq3.CandidateInstanceID();
                                                 float _10247 = mad(_671, _9997, _4041);
                                                 uint _10248 = ((_10242 >> 10u) & 8191u) * 68u;
                                                 uint _10256 = min(asuint(asfloat(_39.Load<uint>((min((((_147 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
+                                                uint _t32_sh3 = view_shifts.Load<uint>(min(_10256, 2097151u) * 4u);
+                                                ByteAddressBuffer _t32_buf3 = heap_srv_raw(_10256);
+                                                uint4 _t32_48_60_3 = _t32_buf3.Load4(shifted_by(_t32_sh3, min(_10248 + 48u, 2147483584u) & ~3u));
                                                 float _10273 = mad(_674, _9997, _4039);
-                                                uint _10274 = ((asuint(asfloat(heap_srv_raw(_10256).Load<uint>(shifted(_10256, (min((_10248 + 60u), 2147483584u) >> 2u) * 4 + 0)))) >> 16u) + (1023u & _10242)) << 5u;
+                                                uint _10274 = ((_t32_48_60_3.w >> 16u) + (1023u & _10242)) << 5u;
                                                 uint _10280 = min(asuint(asfloat(_39.Load<uint>((min((((_147 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0))), NULL_SLOT);
-                                                // (the alpha texture: a bindless descriptor the console loads by scalar; lanes here may
-                                                // sit in different candidates)
-                                                Texture2D<float4> rq3_alpha = ResourceDescriptorHeap[NonUniformResourceIndex(min(min(((asuint(asfloat(heap_srv_raw(_10256).Load<uint>(shifted(_10256, (min((_10248 + 48u), 2147483584u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))];
-                                                float4 _10342 = rq3_alpha.SampleLevel(_55, float2(mad(asfloat(heap_srv_raw(_10280).Load<uint>(shifted(_10280, (min(_10274, 2147483584u) >> 2u) * 4 + 0))), _10207, mad(asfloat(heap_srv_raw(_10280).Load<uint>(shifted(_10280, (min((_10274 + 4u), 2147483584u) >> 2u) * 4 + 0))), _10247, mad(asfloat(heap_srv_raw(_10280).Load<uint>(shifted(_10280, (min((_10274 + 8u), 2147483584u) >> 2u) * 4 + 0))), _10273, asfloat(heap_srv_raw(_10280).Load<uint>(shifted(_10280, (min((_10274 + 12u), 2147483584u) >> 2u) * 4 + 0)))))), mad(asfloat(heap_srv_raw(_10280).Load<uint>(shifted(_10280, (min((_10274 + 16u), 2147483584u) >> 2u) * 4 + 0))), _10207, mad(asfloat(heap_srv_raw(_10280).Load<uint>(shifted(_10280, (min((_10274 + 20u), 2147483584u) >> 2u) * 4 + 0))), _10247, mad(asfloat(heap_srv_raw(_10280).Load<uint>(shifted(_10280, (min((_10274 + 24u), 2147483584u) >> 2u) * 4 + 0))), _10273, asfloat(heap_srv_raw(_10280).Load<uint>(shifted(_10280, (min((_10274 + 28u), 2147483584u) >> 2u) * 4 + 0))))))), 0.0f);
+                                                uint _mat_sh3 = view_shifts.Load<uint>(min(_10280, 2097151u) * 4u);
+                                                ByteAddressBuffer _mat_buf3 = heap_srv_raw(_10280);
+                                                float4 _mat3_0 = asfloat(_mat_buf3.Load4(shifted_by(_mat_sh3, min(_10274, 2147483584u) & ~3u)));
+                                                float4 _mat3_1 = asfloat(_mat_buf3.Load4(shifted_by(_mat_sh3, min(_10274 + 16u, 2147483584u) & ~3u)));
+                                                Texture2D<float4> rq3_alpha = ResourceDescriptorHeap[NonUniformResourceIndex(min(min(((_t32_48_60_3.x << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))];
+                                                float4 _10342 = rq3_alpha.SampleLevel(_55, float2(mad(_mat3_0.x, _10207, mad(_mat3_0.y, _10247, mad(_mat3_0.z, _10273, _mat3_0.w))), mad(_mat3_1.x, _10207, mad(_mat3_1.y, _10247, mad(_mat3_1.z, _10273, _mat3_1.w)))), 0.0f);
                                                 uint _10345 = asuint(_10342.x);
                                                 uint _10389 = asuint(_10342.y);
-                                                uint _10441 = min(asuint(asfloat(_39.Load<uint>((_3924 >> 2u) * 4 + 0))), NULL_SLOT);
                                                 uint _10449 = ((uint(asuint16(float16_t(asfloat(_10345)))) | (uint(asuint16(float16_t(asfloat(_10389)))) << 16u)) >> 16u) & 65535u;
-                                                _10457 = (_10000 && (_10001 && (_10003 && (spvUnpackHalf2x16(_10449).x >= asfloat(heap_srv_raw(_10441).Load<uint>(shifted(_10441, (min(((_10197 * 116u) + 84u), 2147483584u) >> 2u) * 4 + 0))))))) ? 4294967295u : 0u;
+                                                _10457 = (spvUnpackHalf2x16(_10449).x >= asfloat(_rec3_buf.Load<uint>(shifted_by(_rec3_sh, min(_10161 + 84u, 2147483584u) & ~3u)))) ? 4294967295u : 0u;
                                             }
                                             bool _10461 = _10000 && (_10001 && (_10003 && (4294967295u == _10457)));
                                             if (_10461)
                                             {
                                                 rq3.CommitNonOpaqueTriangleHit();
                                                 rq3.Abort();
+                                                break;
                                             }
                                         }
                                         rq3_hit = rq3.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-                                        rq3_t = rq3.CommittedRayT();
+                                        if (rq3_hit)
+                                        {
+                                            rq3_t = rq3.CommittedRayT();
+                                        }
                                     }
                                     _10666 = rq3_hit ? asuint(rq3_t) : _7493;
                                     _10667 = rq3_hit ? 1u : 0u;

@@ -85,10 +85,6 @@ struct SPIRV_Cross_Input
     uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
-groupshared uint _50[512];
-static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1226;
-static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1240;
-static RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _1353;
 
 uint spvPackHalf2x16(float2 value)
 {
@@ -103,6 +99,7 @@ float2 spvUnpackHalf2x16(uint value)
 
 void comp_main()
 {
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> _rq;
     uint _68 = WaveReadLaneFirst(gl_LocalInvocationIndex);
     uint _74 = ((_68 & 4294967264u) + WaveGetLaneIndex()) % 32u;
     uint4 _79 = asuint(_46_m0[1u]);
@@ -414,19 +411,18 @@ void comp_main()
                 bool _1418;
                 if (_1124 ? false : _1123)
                 {
-                    _50[(countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u] = 4294967295u;
                     bool _1359;
                     if (((((((_1148 <= _1149) && (!(isnan(_876) || isnan(_876)))) && (!(isnan(_879) || isnan(_879)))) && (!(isnan(_880) || isnan(_880)))) && (!(isnan(_1177) || isnan(_1177)))) && (!(isnan(_1178) || isnan(_1178)))) && (!(isnan(_1179) || isnan(_1179))))
                     {
                         RayDesc _6ident = {float3(_876, _879, _880), _1148, float3(_1177, _1178, _1179), _1149};
                         // One of sites 2, 3 (not told apart: the same structure view 1, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0x40).
-                        _1353.TraceRayInline(_40, 21u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 64u, _6ident);
+                        _rq.TraceRayInline(_40, 21u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 64u, _6ident);
                         bool _1356;
                         do
                         {
-                            _1356 = _1353.Proceed();
+                            _1356 = _rq.Proceed();
                         } while (_1356);
-                        uint _1357 = _1353.CommittedStatus();
+                        uint _1357 = _rq.CommittedStatus();
                         _1359 = _1357 == 1u;
                     }
                     else
@@ -462,20 +458,19 @@ void comp_main()
                 else
                 {
                     uint _1190 = (countbits((WaveGetLaneIndex() >= 32u) ? 4294967295u : ((1u << (WaveGetLaneIndex() & 31u)) - 1u)) << 2u) >> 2u;
-                    _50[_1190] = 4294967295u;
                     bool _1223 = ((((((_1148 <= _1149) && (!(isnan(_876) || isnan(_876)))) && (!(isnan(_879) || isnan(_879)))) && (!(isnan(_880) || isnan(_880)))) && (!(isnan(_1177) || isnan(_1177)))) && (!(isnan(_1178) || isnan(_1178)))) && (!(isnan(_1179) || isnan(_1179)));
                     bool _1234;
                     if (_1223)
                     {
                         RayDesc _7ident = {float3(_876, _879, _880), _1148, float3(_1177, _1178, _1179), _1149};
                         // Site 1 (console entry 0x6e0): structure view 0, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH, mask 0x80.
-                        _1226.TraceRayInline(_39, 5u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 128u, _7ident);
+                        _rq.TraceRayInline(_39, 5u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 128u, _7ident);
                         bool _1231;
                         do
                         {
-                            _1231 = _1226.Proceed();
+                            _1231 = _rq.Proceed();
                         } while (_1231);
-                        uint _1232 = _1226.CommittedStatus();
+                        uint _1232 = _rq.CommittedStatus();
                         _1234 = _1232 == 1u;
                     }
                     else
@@ -511,19 +506,18 @@ void comp_main()
                         }
                         else
                         {
-                            _50[_1190] = 4294967295u;
                             bool _1247;
                             if (_1223)
                             {
                                 RayDesc _8ident = {float3(_876, _879, _880), _1148, float3(_1177, _1178, _1179), _1149};
                                 // One of sites 2, 3 (not told apart: the same structure view 1, flags RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_CULL_BACK_FACING_TRIANGLES, mask 0x40).
-                                _1240.TraceRayInline(_40, 21u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 64u, _8ident);
+                                _rq.TraceRayInline(_40, 21u | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 64u, _8ident);
                                 bool _1244;
                                 do
                                 {
-                                    _1244 = _1240.Proceed();
+                                    _1244 = _rq.Proceed();
                                 } while (_1244);
-                                uint _1245 = _1240.CommittedStatus();
+                                uint _1245 = _rq.CommittedStatus();
                                 _1247 = _1245 == 1u;
                             }
                             else
