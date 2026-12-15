@@ -1310,7 +1310,7 @@ extern "system" fn close(this: This) -> HRESULT {
         unsafe { list.state.borrow_mut() }.flush_counts();
         if let Some(host) = list.host.as_ref() {
             crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
-            host.seal_title();
+            host.close();
         }
     }
     S_OK
@@ -1480,6 +1480,8 @@ fn host_barrier(
         if prefer_twin
             && let Some(twin) = twin
         {
+            #[cfg(feature = "diagnostics")]
+            let _ = crate::resource::twin_resource(r);
             return Some(LegacyBarrierHost::Twin(
                 twin.colour.texture.as_raw().cast_const().cast(),
                 twin.clone(),

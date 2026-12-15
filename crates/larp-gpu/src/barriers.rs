@@ -467,15 +467,6 @@ fn adjust_depth_twin_sides(
     }
 }
 
-/// Target `(layout, access, sync)` for a skipped `TwinIn` barrier when
-/// `twin.colour_asked()` is false at record time: strictly satisfies D3D12
-/// Sequential Barriers containment against any later `TwinOut`, `depth_written`,
-/// or `UavBarrier` exit (all of which cover `SYNC_COPY`).
-#[inline]
-fn skipped_twin_in_after() -> (u32, u32, u32) {
-    (LAYOUT_COMMON, ACCESS_COMMON, SYNC_COPY)
-}
-
 /// Closing barrier emitted on `depth.texture` immediately after `twin_in`:
 /// preserves `entry_sync_after` on `SyncBefore` (matching the entry barrier's
 /// `SyncAfter`) and steps `SyncAfter` down to `SYNC_COPY` / `ACCESS_COMMON` so
@@ -1545,50 +1536,32 @@ impl Read {
         let copy_ptr = std::sync::Arc::as_ptr(copy);
         if let Some(twin) = twin {
             let action = classify_twin_barrier(r.layout[0], r.layout[1], r.sync);
-            if action == TwinAction::TwinIn && !twin.colour_asked() && twin.colour_unused_proven() {
-                after = skipped_twin_in_after();
-                twin.mark_unseeded_uav();
-                if twin.plane.is_some()
-                    && twin.plane_asked()
-                    && !self.twin_uavs.iter().any(|t| std::sync::Arc::ptr_eq(t, twin))
-                {
-                    self.twin_uavs.push(twin.clone());
+            adjust_depth_twin_sides(
+                action,
+                is_uav_layout(r.layout[0]),
+                is_uav_layout(r.layout[1]),
+                &mut before,
+                &mut after,
+            );
+            match action {
+                TwinAction::None => {}
+                TwinAction::TwinIn => {
+                    // Depth+stencil twins have a separate `twin.plane` texture
+                    // that `twin_in`'s `own_use(&twin.colour, ...)` does not
+                    // synchronize; emit a targeted UAV barrier before use.
+                    if twin.plane.is_some()
+                        && !self.twin_uavs.iter().any(|t| std::sync::Arc::ptr_eq(t, twin))
+                    {
+                        self.twin_uavs.push(twin.clone());
+                    }
+                    self.twins.push((true, copy_arc_ptr, twin.clone(), r.sub, after.2));
                 }
-            } else {
-                adjust_depth_twin_sides(
-                    action,
-                    is_uav_layout(r.layout[0]),
-                    is_uav_layout(r.layout[1]),
-                    &mut before,
-                    &mut after,
-                );
-                match action {
-                    TwinAction::None => {}
-                    TwinAction::TwinIn => {
-                        twin.clear_unseeded_uav();
-                        // Depth+stencil twins have a separate `twin.plane` texture
-                        // that `twin_in`'s `own_use(&twin.colour, ...)` does not
-                        // synchronize; emit a targeted UAV barrier before use.
-                        if twin.plane.is_some()
-                            && twin.plane_asked()
-                            && !self.twin_uavs.iter().any(|t| std::sync::Arc::ptr_eq(t, twin))
-                        {
-                            self.twin_uavs.push(twin.clone());
-                        }
-                        self.twins.push((true, copy_arc_ptr, twin.clone(), r.sub, after.2));
-                    }
-                    TwinAction::TwinOut => {
-                        if !twin.colour_asked() && !(twin.plane.is_some() && twin.plane_asked()) {
-                            twin.clear_unseeded_uav();
-                            twin.mark_colour_unused_proven();
-                        } else {
-                            self.twins.push((false, copy_arc_ptr, twin.clone(), r.sub, 0));
-                        }
-                    }
-                    TwinAction::UavBarrier => {
-                        if !self.twin_uavs.iter().any(|t| std::sync::Arc::ptr_eq(t, twin)) {
-                            self.twin_uavs.push(twin.clone());
-                        }
+                TwinAction::TwinOut => {
+                    self.twins.push((false, copy_arc_ptr, twin.clone(), r.sub, 0));
+                }
+                TwinAction::UavBarrier => {
+                    if !self.twin_uavs.iter().any(|t| std::sync::Arc::ptr_eq(t, twin)) {
+                        self.twin_uavs.push(twin.clone());
                     }
                 }
             }
@@ -3632,14 +3605,6 @@ mod tests {
         assert!(sync_covers(mid_b.2, close.sync[1]));
         assert_eq!(mid_a, (LAYOUT_COMMON, ACCESS_COMMON, SYNC_COPY));
         assert!(sync_covers(disc_b.2, mid_a.2));
-
-        // 4. Skipped TwinIn (`!twin.colour_asked()`): after is clamped to
-        //    `(LAYOUT_COMMON, ACCESS_COMMON, SYNC_COPY)` and must satisfy
-        //    Sequential Barriers containment against `TwinOut` exit and `UavBarrier` exit.
-        let skipped_a = skipped_twin_in_after();
-        assert_eq!(skipped_a, (LAYOUT_COMMON, ACCESS_COMMON, SYNC_COPY));
-        assert!(sync_covers(exit_b.2, skipped_a.2), "TwinOut.SyncBefore must contain skipped TwinIn SYNC_COPY");
-        assert!(sync_covers(disc_b.2, skipped_a.2), "UavBarrier exit SyncBefore must contain skipped TwinIn SYNC_COPY");
     }
 
     #[test]
@@ -4205,58 +4170,6 @@ mod tests {
                 record(l7, &[], &[], &[enter2, twin_dest2]);
                 l.CopyResource(twin_tex, dtex2);
                 record(l7, &[], &[], &[close2]);
-                record(l7, &[], &[], &[discard]);
-            });
-            check_case("skipped TwinIn containment into TwinOut and UAV->UNDEFINED on D3D12", &mut |_, l7| {
-                // Skipped TwinIn (`!twin.colour_asked()`): [DSW -> (COMMON, COMMON, SYNC_COPY)] -> TwinOut [COMMON -> SRV].
-                let dtex = &twin_depth_a;
-                let enter_b = side(LAYOUT_DEPTH_STENCIL_WRITE, ACCESS_DEPTH_STENCIL_WRITE, SYNC_DEPTH_STENCIL, true, true);
-                let enter_a = skipped_twin_in_after();
-                let enter = Texture {
-                    sync: [enter_b.2, enter_a.2],
-                    access: [enter_b.1, enter_a.1],
-                    layout: [enter_b.0, enter_a.0],
-                    resource: dtex.as_raw(),
-                    sub: WHOLE,
-                    flags: 0,
-                };
-                let mut exit_b =
-                    side(LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, SYNC_COMPUTE_SHADING, true, true);
-                let mut exit_a = side(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_PIXEL_SHADING, true, true);
-                adjust_depth_twin_sides(TwinAction::TwinOut, true, false, &mut exit_b, &mut exit_a);
-                let exit = Texture {
-                    sync: [exit_b.2, exit_a.2],
-                    access: [exit_b.1, exit_a.1],
-                    layout: [exit_b.0, exit_a.0],
-                    resource: dtex.as_raw(),
-                    sub: WHOLE,
-                    flags: 0,
-                };
-                record(l7, &[], &[], &[enter]);
-                record(l7, &[], &[], &[exit]);
-
-                // Skipped TwinIn -> UAV->UNDEFINED (SYNC_NONE) on second depth texture.
-                let dtex2 = &twin_depth_b;
-                let enter2 = Texture {
-                    sync: [enter_b.2, enter_a.2],
-                    access: [enter_b.1, enter_a.1],
-                    layout: [enter_b.0, enter_a.0],
-                    resource: dtex2.as_raw(),
-                    sub: WHOLE,
-                    flags: 0,
-                };
-                let mut disc_b = side(LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS, ACCESS_NO_ACCESS, SYNC_NONE, true, true);
-                let mut disc_a = side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, true, true);
-                adjust_depth_twin_sides(TwinAction::UavBarrier, true, false, &mut disc_b, &mut disc_a);
-                let discard = Texture {
-                    sync: [disc_b.2, disc_a.2],
-                    access: [disc_b.1, disc_a.1],
-                    layout: [disc_b.0, disc_a.0],
-                    resource: dtex2.as_raw(),
-                    sub: WHOLE,
-                    flags: 0,
-                };
-                record(l7, &[], &[], &[enter2]);
                 record(l7, &[], &[], &[discard]);
             });
             check_case("narrow keep_buffer paired with copy & RTAS brackets and containment on D3D12", &mut |l, l7| {

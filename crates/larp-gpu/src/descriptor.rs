@@ -1805,15 +1805,7 @@ pub(crate) extern "system" fn create_uav(
     handle: u64,
 ) {
     let _zone = larp_tracy::zone_fine!("views: the title creates a view");
-    let desc_words = words(desc);
-    if !resource.is_null()
-        && crate::resource::depth_and_unordered(resource)
-        && let Some(twin) = crate::resource::twin_colour_lookup(resource)
-        && crate::resource::twin_uav_targets_colour(twin, desc_words.as_ref())
-    {
-        twin.mark_colour_asked();
-    }
-    let view = View::Unordered(resource as usize, counter as usize, desc_words);
+    let view = View::Unordered(resource as usize, counter as usize, words(desc));
     record(handle, view);
 }
 

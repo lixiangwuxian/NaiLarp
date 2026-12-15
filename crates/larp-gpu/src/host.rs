@@ -4022,34 +4022,6 @@ struct TextureTrack {
     named: FastMap<usize, Named>,
 }
 
-/// Cap on title [`HostList`]s kept open in `pending_close` between `list::close`
-/// and submission so per-thread command allocator memory stays tightly bounded.
-const OPEN_PENDING_CAP: usize = 32;
-static OPEN_PENDING_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-#[inline]
-fn try_acquire_open_pending() -> bool {
-    let mut cur = OPEN_PENDING_COUNT.load(Ordering::Acquire);
-    while cur < OPEN_PENDING_CAP {
-        match OPEN_PENDING_COUNT.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return true,
-            Err(next) => cur = next,
-        }
-    }
-    false
-}
-
-#[cfg(test)]
-pub(crate) fn open_pending_count_for_test() -> usize {
-    OPEN_PENDING_COUNT.load(Ordering::Acquire)
-}
-
-impl Drop for HostList {
-    fn drop(&mut self) {
-        self.finish_close();
-    }
-}
-
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
@@ -4122,14 +4094,8 @@ pub(crate) struct HostList {
     /// (has an active `LEASE_LIST` and needs `Close()`). Title lists start
     /// closed after `reset_lazy()` and open on the first real GPU command.
     opened: std::sync::atomic::AtomicBool,
-    /// True after [`HostList::seal_title`] sealed title-side bookkeeping while
-    /// keeping the underlying D3D12 `self.list` open so `larp-emit` (or sync
-    /// `Host::submit`) can tail-append `DeferredBarriers` / `BehindCopyback`
-    /// before calling [`HostList::finish_close`].
-    pending_close: std::sync::atomic::AtomicBool,
-    /// True after `close()` or `seal_title()` finalized a D3D12 `self.list`
-    /// that was actually opened and recorded into (`self.cmd` is ready once
-    /// [`HostList::finish_close`] completes).
+    /// True after `close()` closed a D3D12 `self.list` that was actually
+    /// opened and recorded into (`self.cmd` is ready to execute).
     has_recorded_cmd: std::sync::atomic::AtomicBool,
     /// Buffered Enhanced Barriers recorded on a lazily unopened title list,
     /// either flushed when `ensure_open()` runs or coalesced across consecutive
@@ -8752,11 +8718,8 @@ type CardFill = (ID3D12Resource, u64, std::sync::Arc<crate::shadow::Shadow>, u64
 /// Ordered submission-time command stream emitted by Phase A and materialized
 /// onto D3D12 command lists by `larp-emit` (Phase B).
 enum EmitOp {
-    /// A title or layer D3D12 command list. `detached_idx` is `Some(idx)` into
-    /// `EmitSubmit::detached` when the list may remain open (`pending_close`)
-    /// so `larp-emit` can tail-append trailing `DeferredBarriers` or
-    /// `BehindCopyback` directly onto it before closing.
-    List { detached_idx: Option<usize>, cmd: ID3D12CommandList },
+    /// An already-recorded D3D12 command list (`HostList::cmd`, `behind`, etc.).
+    List(ID3D12CommandList),
     /// Deferred `HostList::prelude` fills recorded onto `larp-emit` instead of
     /// Phase A, preserving exact `run_idx` ordering for `cardzones`.
     Prelude { run_idx: usize, fills: Vec<CardFill> },
@@ -8887,23 +8850,8 @@ struct EmitPresent {
 // SAFETY: D3D12 resources and `Arc<HostTexture>` are free-threaded.
 unsafe impl Send for EmitPresent {}
 
-/// Early copy-queue kick detached at the start of Phase A in
-/// [`Host::execute_late_split`] so `larp-emit` submits DMA uploads and signals
-/// `copy_fence` while Phase A runs CPU preparation (`AskOnce`..`Snapshots`).
-struct EmitEarlyCopy {
-    number: u64,
-    pieces: Vec<CopyUp>,
-    owned_up: Vec<crate::shadow::OwnedSend>,
-    heap: Option<crate::heapfeed::DetachedSend>,
-}
-
-// SAFETY: `CopyUp`, `OwnedSend`, and `DetachedSend` are safe to transfer
-// exclusively to the single ordered `larp-emit` worker.
-unsafe impl Send for EmitEarlyCopy {}
-
 #[allow(clippy::large_enum_variant)]
 enum EmitItem {
-    EarlyCopyKick(EmitEarlyCopy),
     Submit(EmitSubmit),
     Signal(crate::fence::FenceRef, u64),
     FlushCopyback(u64, crate::copyback::Prepared),
@@ -9061,7 +9009,6 @@ fn emit_worker() {
             }
         };
         match item {
-            EmitItem::EarlyCopyKick(kick) => host.emit_early_copy(kick),
             EmitItem::Submit(packet) => host.emit_submit(packet),
             EmitItem::Signal(fence, value) => {
                 let immediate = {
@@ -10256,7 +10203,6 @@ impl Host {
                 has_away: std::sync::atomic::AtomicBool::new(false),
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
                 opened: std::sync::atomic::AtomicBool::new(lease.is_some()),
-                pending_close: std::sync::atomic::AtomicBool::new(false),
                 has_recorded_cmd: std::sync::atomic::AtomicBool::new(false),
                 pending_barriers: Mutex::default(),
                 has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
@@ -13585,36 +13531,6 @@ impl Host {
             }
             crate::shadow::preparing(this_submission);
             let started = std::time::Instant::now();
-            // Early-kick queued `pieces`, non-readback `owned_sends`, and
-            // `heapfeed` onto `larp-emit` BEFORE `AskOnce`..`Snapshots` so
-            // `larp-emit` stays the sole `copy_queue` submitter while DMA
-            // overlaps with Phase A CPU prep.
-            let mut early_owned_readback = Vec::new();
-            if crate::perf_flags::opt_copy_batch() {
-                let early_pieces = crate::pieces::take();
-                let early_owned_all = if crate::shadow::owned_sends_waiting() {
-                    crate::shadow::owned_sends(this_submission)
-                } else {
-                    Vec::new()
-                };
-                let (readback, early_owned_up): (Vec<_>, Vec<_>) = early_owned_all
-                    .into_iter()
-                    .partition(|send| send.copy.readback().is_some());
-                early_owned_readback = readback;
-                let early_heap = if crate::heapfeed::queued() {
-                    crate::heapfeed::detach_for_send_early(this_submission)
-                } else {
-                    None
-                };
-                if !early_pieces.is_empty() || !early_owned_up.is_empty() || early_heap.is_some() {
-                    emit_enqueue(EmitItem::EarlyCopyKick(EmitEarlyCopy {
-                        number: this_submission,
-                        pieces: early_pieces,
-                        owned_up: early_owned_up,
-                        heap: early_heap,
-                    }));
-                }
-            }
             let objects = self.capture_objects();
             #[cfg(feature = "diagnostics")]
             let (lock_us, before_us) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
@@ -13777,44 +13693,33 @@ impl Host {
                 }
                 crate::cardzones::layers_before(i, queue);
                 if list.released() {
-                    list.finish_close();
                     crate::allocators::skipped();
-                } else {
-                    if !list.has_recorded_cmd() {
-                        list.finish_close();
-                        if list.has_pending_barriers() {
-                            list.layouts_submitted();
-                            let pending = list.take_pending_barriers();
-                            if !pending.is_empty() {
-                                emit_ops.push(EmitOp::DeferredBarriers(pending));
-                            }
-                            crate::hudless::submitted(list.take_hudless());
-                        } else {
-                            #[cfg(feature = "diagnostics")]
-                            crate::allocators::skipped_untouched();
-                            crate::cardzones::discard(list);
-                            crate::hudless::submitted(list.take_hudless());
+                } else if !list.has_recorded_cmd() {
+                    if list.has_pending_barriers() {
+                        list.layouts_submitted();
+                        let pending = list.take_pending_barriers();
+                        if !pending.is_empty() {
+                            emit_ops.push(EmitOp::DeferredBarriers(pending));
                         }
-                    } else if crate::perf_flags::opt_skip_untouched_lists()
-                        && list.is_title()
-                        && list.skippable_after_steps()
-                    {
-                        list.finish_close();
+                        crate::hudless::submitted(list.take_hudless());
+                    } else {
                         #[cfg(feature = "diagnostics")]
                         crate::allocators::skipped_untouched();
                         crate::cardzones::discard(list);
                         crate::hudless::submitted(list.take_hudless());
-                    } else {
-                        list.layouts_submitted();
-                        let detached_idx = if repeat.again {
-                            list.finish_close();
-                            None
-                        } else {
-                            Some(order[i])
-                        };
-                        emit_ops.push(EmitOp::List { detached_idx, cmd: list.cmd.clone() });
-                        crate::hudless::submitted(list.take_hudless());
                     }
+                } else if crate::perf_flags::opt_skip_untouched_lists()
+                    && list.is_title()
+                    && list.skippable_after_steps()
+                {
+                    #[cfg(feature = "diagnostics")]
+                    crate::allocators::skipped_untouched();
+                    crate::cardzones::discard(list);
+                    crate::hudless::submitted(list.take_hudless());
+                } else {
+                    list.layouts_submitted();
+                    emit_ops.push(EmitOp::List(list.cmd.clone()));
+                    crate::hudless::submitted(list.take_hudless());
                 }
                 if track_groups {
                     groups_of.push(end_groups_count);
@@ -13855,11 +13760,9 @@ impl Host {
             } else {
                 Vec::new()
             };
-            let (tail_readback, owned_up): (Vec<_>, Vec<_>) = owned_all
+            let (owned_readback, owned_up): (Vec<_>, Vec<_>) = owned_all
                 .into_iter()
                 .partition(|send| send.copy.readback().is_some());
-            early_owned_readback.extend(tail_readback);
-            let owned_readback = early_owned_readback;
             // Hazard-gate deferred readback copybacks: only flush earlier
             // pending readback buffer copies when an incoming CPU->GPU
             // readback upload overlaps one of them, then record them inline
@@ -14013,25 +13916,6 @@ impl Host {
         }
     }
 
-    /// Processes an [`EmitItem::EarlyCopyKick`] on `larp-emit`: materializes
-    /// detached `heapfeed` staging, submits `pieces` + `owned_up` + `heap` in
-    /// one `copy_queue` batch under `self.submitted`, and signals `copy_fence`
-    /// immediately ahead of the matching `EmitItem::Submit`.
-    fn emit_early_copy(&self, kick: EmitEarlyCopy) {
-        let _zone = larp_tracy::zone!("larp-emit: early_copy_kick");
-        let heap = kick.heap.and_then(crate::heapfeed::DetachedSend::materialize);
-        let _submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = self.emit_copies_and_readbacks(
-            kick.number,
-            kick.pieces,
-            Vec::new(),
-            kick.owned_up,
-            heap,
-            None,
-        );
-        self.signal_copies();
-    }
-
     /// Phase B (ordered `larp-emit` worker) of split async submit-emit: runs
     /// WC upload materialization, single-submit copy-queue ECL + signal,
     /// `texture_send`, `sparse::send`, `card_before`, `Touch`, `behind_copies`
@@ -14102,36 +13986,9 @@ impl Host {
 
         crate::sparse::send(self);
         let card = self.card_before_with_copies(&packet.back, packet.card_copies, true);
-        let mut ref_counts = vec![0u32; packet.detached.len()];
-        for &idx in &packet.order {
-            if let Some(c) = ref_counts.get_mut(idx) {
-                *c = c.saturating_add(1);
-            }
-        }
-        for (idx, &count) in ref_counts.iter().enumerate() {
-            if count != 1 {
-                packet.detached[idx].host().finish_close();
-            }
-        }
         let mut cmd_lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(packet.emit_ops.len() + 1);
         let mut ends: Vec<usize> = Vec::new();
         let mut pending_barriers = crate::barriers::CoalescedBarriers::default();
-        let mut open_tail: Option<usize> = None;
-        let close_open_tail = |open_tail: &mut Option<usize>,
-                               pending: &mut crate::barriers::CoalescedBarriers,
-                               detached: &[crate::list::Detached],
-                               cmd_lists: &mut Vec<Option<ID3D12CommandList>>| {
-            if let Some(tail_idx) = open_tail.take() {
-                let tail = detached[tail_idx].host();
-                if !pending.is_empty() {
-                    crate::cardzones::own(tail, "layer: coalesced barriers");
-                    pending.record_into(&tail.list7);
-                    pending.clear();
-                }
-                tail.finish_close();
-                cmd_lists.push(Some(tail.cmd.clone()));
-            }
-        };
         let flush_barriers = |pending: &mut crate::barriers::CoalescedBarriers,
                               cmd_lists: &mut Vec<Option<ID3D12CommandList>>| {
             if !pending.is_empty() {
@@ -14147,7 +14004,6 @@ impl Host {
             match op {
                 EmitOp::DeferredBarriers(b) => pending_barriers.extend_from(b),
                 EmitOp::Prelude { run_idx, fills } => {
-                    close_open_tail(&mut open_tail, &mut pending_barriers, &packet.detached, &mut cmd_lists);
                     let host_list = packet.detached[packet.order[run_idx]].host();
                     let leading = (!pending_barriers.is_empty()).then_some(&pending_barriers);
                     let cmd = host_list.record_prelude_fills(fills, leading);
@@ -14156,69 +14012,41 @@ impl Host {
                     cmd_lists.push(Some(cmd));
                 }
                 EmitOp::BehindCopyback { run_idx, prepared } => {
-                    if let Some(tail_idx) = open_tail.take() {
-                        let tail = packet.detached[tail_idx].host();
+                    let host_list = packet.detached[packet.order[run_idx]].host();
+                    let mut prepared = Some(prepared);
+                    let mut recorded_backs: Option<crate::copyback::RecordedBacks> = None;
+                    let cmd = host_list.record_behind_with_list7(|list, list7| {
                         if !pending_barriers.is_empty() {
-                            crate::cardzones::own(tail, "layer: coalesced barriers");
-                            pending_barriers.record_into(&tail.list7);
+                            pending_barriers.record_into(list7);
                             pending_barriers.clear();
                         }
-                        crate::cardzones::own(tail, "layer: copies back behind the lists");
-                        let backs = prepared.record(&tail.list);
-                        texture_backs.extend(backs.texture_backs);
-                        readback_backs.extend(backs.readback_backs);
-                        tail.finish_close();
-                        cmd_lists.push(Some(tail.cmd.clone()));
-                    } else {
-                        let host_list = packet.detached[packet.order[run_idx]].host();
-                        let mut prepared = Some(prepared);
-                        let mut recorded_backs: Option<crate::copyback::RecordedBacks> = None;
-                        let cmd = host_list.record_behind_with_list7(|list, list7| {
-                            if !pending_barriers.is_empty() {
-                                pending_barriers.record_into(list7);
-                                pending_barriers.clear();
-                            }
+                        if let Some(p) = prepared.take() {
+                            recorded_backs = Some(p.record(list));
+                        }
+                    });
+                    match (cmd, recorded_backs) {
+                        (Some(cmd), Some(backs)) => {
+                            texture_backs.extend(backs.texture_backs);
+                            readback_backs.extend(backs.readback_backs);
+                            cmd_lists.push(Some(cmd));
+                        }
+                        _ => {
                             if let Some(p) = prepared.take() {
-                                recorded_backs = Some(p.record(list));
-                            }
-                        });
-                        match (cmd, recorded_backs) {
-                            (Some(cmd), Some(backs)) => {
-                                texture_backs.extend(backs.texture_backs);
-                                readback_backs.extend(backs.readback_backs);
-                                cmd_lists.push(Some(cmd));
-                            }
-                            _ => {
-                                if let Some(p) = prepared.take() {
-                                    p.not_recorded();
-                                }
+                                p.not_recorded();
                             }
                         }
                     }
                 }
-                EmitOp::List { detached_idx, cmd } => {
-                    close_open_tail(&mut open_tail, &mut pending_barriers, &packet.detached, &mut cmd_lists);
+                EmitOp::List(cmd) => {
                     flush_barriers(&mut pending_barriers, &mut cmd_lists);
-                    if let Some(idx) = detached_idx
-                        && ref_counts.get(idx).copied().unwrap_or(0) == 1
-                        && packet.detached[idx].host().is_pending_close()
-                    {
-                        open_tail = Some(idx);
-                    } else {
-                        if let Some(idx) = detached_idx {
-                            packet.detached[idx].host().finish_close();
-                        }
-                        cmd_lists.push(Some(cmd));
-                    }
+                    cmd_lists.push(Some(cmd));
                 }
                 EmitOp::GroupEnd => {
-                    close_open_tail(&mut open_tail, &mut pending_barriers, &packet.detached, &mut cmd_lists);
                     flush_barriers(&mut pending_barriers, &mut cmd_lists);
                     ends.push(cmd_lists.len());
                 }
             }
         }
-        close_open_tail(&mut open_tail, &mut pending_barriers, &packet.detached, &mut cmd_lists);
         flush_barriers(&mut pending_barriers, &mut cmd_lists);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             cmd_lists.push(Some(check));
@@ -14737,7 +14565,6 @@ impl Host {
             }
             self.graphics_lists(&touch, 0);
         }
-        list.finish_close();
         let fence = crate::submitzones::host(|| {
             self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[Some(list.cmd.clone())])
         });
@@ -15128,54 +14955,44 @@ impl Host {
             // title list submitted again with no reset) is not run: its
             // allocator may have been reset since.
             if list.released() {
-                list.finish_close();
                 crate::allocators::skipped();
-            } else {
-                if !list.has_recorded_cmd() && list.is_title() && !own {
-                    list.finish_close();
-                    if list.has_pending_barriers() {
-                        list.layouts_submitted();
-                        let pending = list.take_pending_barriers();
-                        pending_barriers.extend_from(pending);
-                        crate::hudless::submitted(list.take_hudless());
-                    } else {
-                        #[cfg(feature = "diagnostics")]
-                        crate::allocators::skipped_untouched();
-                        crate::cardzones::discard(list);
-                        crate::hudless::submitted(list.take_hudless());
-                    }
-                } else if crate::perf_flags::opt_skip_untouched_lists()
-                    && !crate::pix::capturing()
-                    && !own
-                    && list.is_title()
-                    && list.skippable_after_steps()
-                {
-                    list.finish_close();
-                    // Skip empty or purely CPU-deferred title-owned command lists
-                    // (`Step::Copy`, `Step::Run`, `Step::Host`, `Step::HostRead`,
-                    // `deferred.writes` — `run_deferred()` already ran above and
-                    // `writes` are still collected below). Never skips internal
-                    // layer lists or any list with GPU commands, barriers, queries,
-                    // or texture transitions. Kept in `runs` for allocator reset.
+            } else if !list.has_recorded_cmd() && list.is_title() && !own {
+                if list.has_pending_barriers() {
+                    list.layouts_submitted();
+                    let pending = list.take_pending_barriers();
+                    pending_barriers.extend_from(pending);
+                    crate::hudless::submitted(list.take_hudless());
+                } else {
                     #[cfg(feature = "diagnostics")]
                     crate::allocators::skipped_untouched();
                     crate::cardzones::discard(list);
                     crate::hudless::submitted(list.take_hudless());
-                } else {
-                    flush_sync_barriers(&mut pending_barriers, &mut lists);
-                    // Its title barriers run, in this order: the layouts they
-                    // leave are the textures' from here.
-                    list.layouts_submitted();
-                    // Never tail-append onto borrowed `runs: &[&HostList]` in
-                    // synchronous `Host::submit` (a reusable title list may be
-                    // resubmitted later); deferred-close tail-append runs only
-                    // in async `emit_submit` on owned `packet.detached` lists.
-                    list.finish_close();
-                    lists.push(Some(list.cmd.clone()));
-                    // Frame generation's colour without the interface: a copy this list recorded
-                    // before the title's interface composite is the frame's (`crate::hudless`).
-                    crate::hudless::submitted(list.take_hudless());
                 }
+            } else if crate::perf_flags::opt_skip_untouched_lists()
+                && !crate::pix::capturing()
+                && !own
+                && list.is_title()
+                && list.skippable_after_steps()
+            {
+                // Skip empty or purely CPU-deferred title-owned command lists
+                // (`Step::Copy`, `Step::Run`, `Step::Host`, `Step::HostRead`,
+                // `deferred.writes` — `run_deferred()` already ran above and
+                // `writes` are still collected below). Never skips internal
+                // layer lists or any list with GPU commands, barriers, queries,
+                // or texture transitions. Kept in `runs` for allocator reset.
+                #[cfg(feature = "diagnostics")]
+                crate::allocators::skipped_untouched();
+                crate::cardzones::discard(list);
+                crate::hudless::submitted(list.take_hudless());
+            } else {
+                flush_sync_barriers(&mut pending_barriers, &mut lists);
+                // Its title barriers run, in this order: the layouts they
+                // leave are the textures' from here.
+                list.layouts_submitted();
+                lists.push(Some(list.cmd.clone()));
+                // Frame generation's colour without the interface: a copy this list recorded
+                // before the title's interface composite is the frame's (`crate::hudless`).
+                crate::hudless::submitted(list.take_hudless());
             }
             // A list that ends at a bottom-of-pipe value write a queue may
             // wait for ends a group: the fence is signalled behind it, and
@@ -15188,10 +15005,10 @@ impl Host {
                 }
             }
         }
+        flush_sync_barriers(&mut pending_barriers, &mut lists);
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
-        flush_sync_barriers(&mut pending_barriers, &mut lists);
         if !own {
             // Never defer copyback past its producing submission.
             if let Some(behind) =
@@ -16049,40 +15866,7 @@ impl HostList {
         self.closed_summary.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    #[inline]
-    fn can_defer_close(&self) -> bool {
-        if !self.title || dred_on() || crate::pix::capturing() {
-            return false;
-        }
-        #[cfg(feature = "diagnostics")]
-        if timing_on() {
-            return false;
-        }
-        true
-    }
-
-    fn close_open_d3d_list(&self) {
-        crate::cardzones::close(self);
-        #[cfg(feature = "diagnostics")]
-        if let Some((heap, back)) = self.stamps() {
-            let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
-            // SAFETY: an open list, our heap and read-back buffer.
-            unsafe {
-                self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
-                self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
-            }
-        }
-        // SAFETY: our list.
-        if let Err(e) = unsafe { self.list.Close() } {
-            fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
-            ));
-        }
-        crate::barriers::clear_list_buffers(&self.list7);
-        self.closed_side(LEASE_LIST);
-    }
-
-    fn seal_title_inner(&self, allow_defer: bool) {
+    pub(crate) fn close(&self) {
         let was_open = self.opened.swap(false, Ordering::AcqRel);
         if was_open {
             crate::query::close(self);
@@ -16102,16 +15886,29 @@ impl HostList {
             }
             // After everything else the list records.
             self.own_back();
+            crate::cardzones::close(self);
             let open = self.pix_depth.swap(0, Ordering::Relaxed);
             for _ in 0..open {
                 // SAFETY: an open host list; balances open BeginEvent calls before Close.
                 unsafe { self.list.EndEvent() };
             }
-            if allow_defer && self.can_defer_close() && try_acquire_open_pending() {
-                self.pending_close.store(true, Ordering::Release);
-            } else {
-                self.close_open_d3d_list();
+            #[cfg(feature = "diagnostics")]
+            if let Some((heap, back)) = self.stamps() {
+                let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
+                // SAFETY: an open list, our heap and read-back buffer.
+                unsafe {
+                    self.list.EndQuery(heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
+                    self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
+                }
             }
+            // SAFETY: our list.
+            if let Err(e) = unsafe { self.list.Close() } {
+                fail(format_args!(
+                    "a host command list did not close ({e}): a command recorded into it was invalid"
+                ));
+            }
+            crate::barriers::clear_list_buffers(&self.list7);
+            self.closed_side(LEASE_LIST);
             self.has_recorded_cmd.store(true, Ordering::Release);
         } else {
             self.has_recorded_cmd.store(false, Ordering::Release);
@@ -16131,35 +15928,6 @@ impl HostList {
         self.summary_bits.store(bits | SUMMARY_CLOSED, Ordering::Release);
     }
 
-    /// Seals title-side list state on `ID3D12GraphicsCommandList::Close()`,
-    /// deferring the D3D12 `Close()` call when eligible (within
-    /// [`OPEN_PENDING_CAP`]) so `larp-emit` / `Host::submit` can tail-append
-    /// `DeferredBarriers` and `BehindCopyback` directly onto `self.list`.
-    pub(crate) fn seal_title(&self) {
-        self.seal_title_inner(true);
-    }
-
-    /// Completes a deferred D3D12 `Close()` started by [`HostList::seal_title`].
-    /// Idempotent: only the first caller closes `self.list`, clears
-    /// `BUFFER_CONTAINMENT`, releases `LEASE_LIST`'s recording bit, and
-    /// decrements [`OPEN_PENDING_COUNT`].
-    pub(crate) fn finish_close(&self) {
-        if self.pending_close.swap(false, Ordering::AcqRel) {
-            self.close_open_d3d_list();
-            OPEN_PENDING_COUNT.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-
-    #[inline]
-    pub(crate) fn is_pending_close(&self) -> bool {
-        self.pending_close.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn close(&self) {
-        self.seal_title_inner(false);
-        self.finish_close();
-    }
-
     /// Opens the list for recording on one of this thread's allocators,
     /// with nothing of its last recording kept. Only after the list's last
     /// submission finished (a host list is submitted again only after
@@ -16168,7 +15936,6 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self._alive.used();
-        self.finish_close();
         if !crate::perf_flags::opt_list_reuse() || self.dirty.load(Ordering::Relaxed) {
             self.clear();
         }
@@ -16185,7 +15952,6 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         self._alive.used();
-        self.finish_close();
         if self.opened.swap(false, Ordering::AcqRel) {
             // Defensive: if a title resets an unclosed list, close it first.
             let _ = unsafe { self.list.Close() };
@@ -16218,7 +15984,6 @@ impl HostList {
 
     #[cold]
     fn ensure_open_slow(&self) {
-        self.finish_close();
         self.open();
         if self.title {
             crate::cardzones::own(self, crate::cardzones::START);
@@ -16298,7 +16063,6 @@ impl HostList {
     /// allocators back. It stays closed and holds nothing to run
     /// ([`HostList::released`]) until it is opened again.
     pub(crate) fn release(&self) {
-        self.finish_close();
         self.clear();
         *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None];
         self.opened.store(false, Ordering::Release);
@@ -16346,7 +16110,6 @@ impl HostList {
     /// list's last submission finished.
     fn clear(&self) {
         self._alive.used();
-        self.finish_close();
         crate::barriers::clear_list_buffers(&self.list7);
         self.id.store(fresh_id(), Ordering::Relaxed);
         let prev_bits = self.summary_bits.swap(0, Ordering::AcqRel);
@@ -16786,17 +16549,12 @@ impl HostList {
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         let mut copied_colour = false;
         if twin.colour_asked() {
-            if !twin.take_unseeded_uav() {
-                if !self.twin_copy(depth, twin, sub, false) {
-                    return;
-                }
-                copied_colour = true;
-                #[cfg(feature = "diagnostics")]
-                crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
+            if !self.twin_copy(depth, twin, sub, false) {
+                return;
             }
-        } else {
-            twin.clear_unseeded_uav();
-            twin.mark_colour_unused_proven();
+            copied_colour = true;
+            #[cfg(feature = "diagnostics")]
+            crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
         }
         let Some(plane) = &twin.plane else { return };
         if !twin.plane_asked() {
@@ -25961,7 +25719,6 @@ pub(crate) mod pix_test_support {
             has_away: std::sync::atomic::AtomicBool::new(false),
             has_barrier: std::sync::atomic::AtomicBool::new(false),
             opened: std::sync::atomic::AtomicBool::new(true),
-            pending_close: std::sync::atomic::AtomicBool::new(false),
             has_recorded_cmd: std::sync::atomic::AtomicBool::new(false),
             pending_barriers: Mutex::default(),
             has_pending_barriers: std::sync::atomic::AtomicBool::new(false),
@@ -26885,152 +26642,6 @@ mod recording_overhead_tests {
         assert_eq!(taken.batches[0].globals, vec![crate::barriers::FULL]);
         assert!(!host_list.has_pending_barriers());
         log.assert_no_failures();
-    }
-
-    #[test]
-    fn host_list_deferred_close_seal_finish_cap_and_drop_cleanup() {
-        static OPEN_PENDING_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = OPEN_PENDING_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let base_pending = super::open_pending_count_for_test();
-
-        // 1. Title list `seal_title()` defers D3D12 `Close()` while incrementing `OPEN_PENDING_COUNT`.
-        let (mut list, log) = mock_host_list();
-        list.mark_title();
-        let before_ops = log.ops.lock().unwrap().len();
-        list.seal_title();
-        assert!(list.has_recorded_cmd());
-        assert!(!list.is_opened_for_test());
-        if list.can_defer_close() {
-            assert!(list.is_pending_close());
-            assert_eq!(super::open_pending_count_for_test(), base_pending + 1);
-            assert_eq!(log.ops.lock().unwrap().len(), before_ops, "Close() must be deferred until finish_close()");
-
-            // `finish_close()` closes once and is idempotent.
-            list.finish_close();
-            assert!(!list.is_pending_close());
-            assert_eq!(super::open_pending_count_for_test(), base_pending);
-            let after_close_ops = log.ops.lock().unwrap().len();
-            assert_eq!(after_close_ops, before_ops + 1);
-            list.finish_close();
-            assert_eq!(log.ops.lock().unwrap().len(), after_close_ops);
-            assert_eq!(super::open_pending_count_for_test(), base_pending);
-        }
-        log.assert_no_failures();
-
-        // 2. Non-title list `seal_title()` closes immediately (never enters `pending_close`).
-        let (non_title, non_title_log) = mock_host_list();
-        non_title.seal_title();
-        assert!(!non_title.is_pending_close());
-        assert_eq!(super::open_pending_count_for_test(), base_pending);
-        assert_eq!(non_title_log.ops.lock().unwrap().len(), 1);
-        non_title_log.assert_no_failures();
-
-        // 3. `Drop` of a `pending_close` list always closes and releases `OPEN_PENDING_COUNT`.
-        let drop_log = {
-            let (mut drop_list, drop_log) = mock_host_list();
-            drop_list.mark_title();
-            drop_list.seal_title();
-            if drop_list.can_defer_close() {
-                assert!(drop_list.is_pending_close());
-                assert_eq!(super::open_pending_count_for_test(), base_pending + 1);
-            }
-            drop_log
-        };
-        assert_eq!(super::open_pending_count_for_test(), base_pending);
-        assert_eq!(drop_log.ops.lock().unwrap().len(), 1);
-        drop_log.assert_no_failures();
-
-        // 4. `OPEN_PENDING_CAP` bounds concurrent pending-close lists and falls back to immediate close.
-        let mut held = Vec::with_capacity(super::OPEN_PENDING_CAP);
-        for _ in 0..super::OPEN_PENDING_CAP {
-            let (mut l, l_log) = mock_host_list();
-            l.mark_title();
-            l.seal_title();
-            held.push((l, l_log));
-        }
-        if held[0].0.can_defer_close() {
-            assert_eq!(super::open_pending_count_for_test(), super::OPEN_PENDING_CAP);
-            let (mut overflow, overflow_log) = mock_host_list();
-            overflow.mark_title();
-            overflow.seal_title();
-            assert!(!overflow.is_pending_close(), "overflow past OPEN_PENDING_CAP must close immediately");
-            assert_eq!(overflow_log.ops.lock().unwrap().len(), 1);
-            assert_eq!(super::open_pending_count_for_test(), super::OPEN_PENDING_CAP);
-            overflow_log.assert_no_failures();
-        }
-        drop(held);
-        assert_eq!(super::open_pending_count_for_test(), base_pending);
-    }
-
-    #[test]
-    fn twin_cycle1_proven_unused_and_unseeded_uav_guard() {
-        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
-        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_SAMPLE_DESC};
-        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
-
-        let device: ID3D12Device = unsafe {
-            let mut dev: Option<ID3D12Device> = None;
-            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev).is_ok()
-                && let Some(d) = dev
-            {
-                d
-            } else {
-                let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("CreateDXGIFactory1");
-                let warp: IDXGIAdapter = factory.EnumWarpAdapter().expect("EnumWarpAdapter");
-                let mut wdev: Option<ID3D12Device> = None;
-                D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_12_0, &mut wdev).expect("WARP D3D12CreateDevice");
-                wdev.expect("WARP device")
-            }
-        };
-        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            Width: 4,
-            Height: 4,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: DXGI_FORMAT_R32_TYPELESS,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            ..Default::default()
-        };
-        let mut res: Option<ID3D12Resource> = None;
-        unsafe {
-            device
-                .CreateCommittedResource(
-                    &heap,
-                    D3D12_HEAP_FLAG_NONE,
-                    &desc,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    None,
-                    &mut res,
-                )
-                .expect("CreateCommittedResource");
-        }
-        let twin = Arc::new(crate::resource::Twin::new_for_test(
-            Arc::new(crate::resource::HostTexture::own_for_test(res.unwrap(), 0x8)),
-            None,
-            None,
-        ));
-
-        // Cycle 1: not yet proven unused, so TwinIn runs inline.
-        assert!(!twin.colour_asked());
-        assert!(!twin.colour_unused_proven());
-        assert!(!twin.take_unseeded_uav());
-
-        // End of Cycle 1 with !colour_asked(): latch proven_unused.
-        twin.mark_colour_unused_proven();
-        assert!(twin.colour_unused_proven());
-
-        // Cycle 2 entry skips TwinIn and marks unseeded_uav.
-        twin.mark_unseeded_uav();
-        // Cross-submission bindless UAV created mid-UAV-window before TwinOut:
-        twin.mark_colour_asked();
-        assert!(twin.colour_asked());
-        // TwinOut sees unseeded_uav == true once and clears it so unseeded
-        // twin.colour is not copied back over depth; Cycle 3 runs TwinIn inline.
-        assert!(twin.take_unseeded_uav());
-        assert!(!twin.take_unseeded_uav());
     }
 
     #[test]
