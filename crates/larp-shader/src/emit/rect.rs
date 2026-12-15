@@ -48,16 +48,31 @@ const MAX_SCALARS: u32 = 1024;
 /// primitive id gets the rectangle's number, which the host leaves to the
 /// geometry stage when there is one.
 pub fn rect_list_gs(vs: &[u8], ps: Option<&[u8]>) -> Result<Vec<u8>, ShaderError> {
-    let sig = |dxil: &[u8], fourcc| -> Result<Vec<SigElement>, ShaderError> {
+    let sig = |dxil: &[u8], fourcc, with_psv_interp: bool| -> Result<Vec<SigElement>, ShaderError> {
         let c = Container::parse(dxil)?;
-        match c.part(fourcc) {
-            Some(part) => super::signature(part.data, true),
-            None => Ok(Vec::new()),
+        let mut els = match c.part(fourcc) {
+            Some(part) => super::signature(part.data, true)?,
+            None => Vec::new(),
+        };
+        if with_psv_interp
+            && let Some(psv) = c.part(FourCC::PSV0)
+            && let Some(interps) = super::psv_interps(psv.data, true)
+        {
+            for e in &mut els {
+                let key = match e.row {
+                    Some(row) => (true, row, e.col, 0),
+                    None => (false, 0, 0, e.kind),
+                };
+                if let Some(&mode) = interps.get(&key) {
+                    e.interp = mode;
+                }
+            }
         }
+        Ok(els)
     };
-    let outputs = sig(vs, FourCC::OSG1)?;
+    let outputs = sig(vs, FourCC::OSG1, false)?;
     let wanted = match ps {
-        Some(ps) => sig(ps, FourCC::ISG1)?,
+        Some(ps) => sig(ps, FourCC::ISG1, true)?,
         None => Vec::new(),
     };
     build(outputs, &wanted)

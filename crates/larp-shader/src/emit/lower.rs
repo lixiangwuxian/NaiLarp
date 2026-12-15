@@ -10156,6 +10156,48 @@ impl<'a> Lower<'a> {
     /// host wave: the console reads the first lane of EXEC, and a lane that got here with
     /// EXEC clear (a guard, not a branch) is not one. With none, `x` of the wave's first
     /// lane here.
+    /// Whether physical lane 0 is guaranteed active at `self.cur_ir`:
+    /// non-pixel shader outside any `guard_depth > 0`, `all_lane_blocks` marks
+    /// `cur_ir` whole, AND `cur_ir` is not a divergent branch block that can
+    /// reach itself in a cycle (since default `all_lane_blocks` excludes the
+    /// branching block `d` itself from its own non-post-dominated region).
+    fn lane0_active(&self) -> bool {
+        if self.s.pixel || self.guard_depth != 0 {
+            return false;
+        }
+        let b = self.cur_ir;
+        let whole = if self.exchange.is_some() {
+            self.all_lanes(b)
+        } else {
+            self.whole_blocks()
+                .is_some_and(|all| all.get(b).copied().unwrap_or(false))
+        };
+        if !whole {
+            return false;
+        }
+        if let LaneExit::Branch { taken, not_taken, .. } = self.x.st.exits[b] {
+            let n = self.x.st.exits.len();
+            let mut seen = vec![false; n];
+            let mut stack = vec![taken, not_taken];
+            while let Some(next) = stack.pop() {
+                if next == b {
+                    return false;
+                }
+                if next < n && !std::mem::replace(&mut seen[next], true) {
+                    match self.x.st.exits[next] {
+                        LaneExit::Jump(t) => stack.push(t),
+                        LaneExit::Branch { taken, not_taken, .. } => {
+                            stack.push(taken);
+                            stack.push(not_taken);
+                        }
+                        LaneExit::End | LaneExit::Indirect => {}
+                    }
+                }
+            }
+        }
+        true
+    }
+
     fn first_lane(&mut self, x: V, guard: Option<V>) -> (V, V, Option<V>) {
         let c = self.cur;
         let i32t = self.s.t.i32;
@@ -10184,19 +10226,9 @@ impl<'a> Lower<'a> {
             let lane = self.s.m.select(c, in_lo, flo, fhi);
             (any, lane)
         };
-        // When lane 0 is guaranteed active in this host wave (every lane runs
-        // `cur_ir` in a compute/mesh shader, or `LANE_PAIRS`), `read_lane(x, 0)`
-        // equals `waveReadLaneFirst(x)`, saving one full wave shuffle!
-        let lane0_active = LANE_PAIRS.get()
-            || (!self.s.pixel
-                && self.guard_depth == 0
-                && if self.exchange.is_some() {
-                    self.all_lanes(self.cur_ir)
-                } else {
-                    all_lane_blocks(self.x.st)
-                        .is_some_and(|all| all.get(self.cur_ir).copied().unwrap_or(false))
-                });
-        if lane0_active {
+        // When lane 0 is guaranteed active in this host wave, `read_lane(x, 0)`
+        // equals `waveReadLaneFirst(x)`, saving one full wave shuffle.
+        if self.lane0_active() {
             let lane = self.s.m.select(c, any, lane, z);
             let at = self.read_lane(x, lane);
             return (at, any, Some(lo));
@@ -10218,16 +10250,7 @@ impl<'a> Lower<'a> {
         let z = self.s.m.i32(0);
         let flo = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[half_ballot]);
         let any = self.s.m.cmp(c, pred::NE, half_ballot, z);
-        let lane0_active = LANE_PAIRS.get()
-            || (!self.s.pixel
-                && self.guard_depth == 0
-                && if self.exchange.is_some() {
-                    self.all_lanes(self.cur_ir)
-                } else {
-                    all_lane_blocks(self.x.st)
-                        .is_some_and(|all| all.get(self.cur_ir).copied().unwrap_or(false))
-                });
-        if lane0_active {
+        if self.lane0_active() {
             let lane = self.s.m.select(c, any, flo, z);
             return self.read_lane(x, lane);
         }
@@ -19541,26 +19564,23 @@ impl<'a> Lower<'a> {
         if !self.s.pixel {
             return;
         }
-        // Restore Early-Z (`ForceEarlyDepthStencil`) on opaque pixel shaders
-        // that only have `dx.op.discard` in the loop-watchdog `abort_block`:
-        // valid with `dx.op.discard` in D3D12/DXIL when `DB_SHADER_CONTROL`
-        // has no kill/depth/stencil/mask export, no depth/stencil/coverage
-        // outputs, no non-abort `discard`, no quad-mask kill, and no
-        // UAV/buffer/image writes.
+        // Restore Early-Z (`ForceEarlyDepthStencil`) ONLY when the guest itself
+        // requested `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` (bit 12) with no
+        // kill/depth/stencil/coverage exports, no quad-mask kill, and no
+        // non-abort discards or writes. Forcing Early-Z without guest
+        // `DEPTH_BEFORE_SHADER` would let depth write happen before watchdog
+        // `dx.op.discard(true)`.
         let quad_mask = QUAD_MASK.get();
         const KILL_ENABLE: u32 = 1 << 6;
-        const EXPORTS: u32 = 0b111 | (1 << 8);
-        let db_ok = matches!(
+        let no_kill = matches!(
             self.x.native.io,
-            StageIo::Ps { db_shader_control, .. }
-                if (db_shader_control & (KILL_ENABLE | EXPORTS)) == 0
+            StageIo::Ps { db_shader_control, .. } if (db_shader_control & KILL_ENABLE) == 0
         );
-        let no_depth_stencil_cov = !self
-            .s
-            .outputs
-            .iter()
-            .any(|o| matches!(o.kind, 14 | 17 | 18 | 19 | 20));
-        if !quad_mask && db_ok && no_depth_stencil_cov && !self.s.m.has_discard_or_write() {
+        if !quad_mask
+            && no_kill
+            && early_depth(&self.x.native.io, &self.s.outputs)
+            && !self.s.m.has_discard_or_write()
+        {
             self.s.flags |= flags::EARLY_DEPTH;
         }
         let t = self.s.m.bool(true);
@@ -21881,12 +21901,22 @@ mod w2_shader_opt_tests {
             "opaque PS abort_block must NOT emit zeroed storeOutput.f32 (only normal 4 RGBA exports): {counts:?}"
         );
         assert_eq!(dxil_rets(&lowered.dxil), 2, "normal return + abort_block return");
+        assert_eq!(
+            super::super::shader::last_shader_flags() & super::flags::EARLY_DEPTH,
+            0,
+            "opaque PS without guest DEPTH_BEFORE_SHADER must NOT force EARLY_DEPTH over watchdog discard"
+        );
+        validate_dxil(&lowered.dxil, "opaque PS with abort_block");
+
+        // When guest explicitly sets DEPTH_BEFORE_SHADER (1 << 12) with no kill/exports/writes,
+        // EARLY_DEPTH IS restored despite watchdog discard.
+        let early = lower_ps(&words, layout.clone(), Vec::new(), 1 << 12, 0xf, vec![sv_target0()]);
         assert_ne!(
             super::super::shader::last_shader_flags() & super::flags::EARLY_DEPTH,
             0,
-            "opaque PS with abort_block must restore EARLY_DEPTH (ForceEarlyDepthStencil)"
+            "opaque PS with guest DEPTH_BEFORE_SHADER and abort_block must set EARLY_DEPTH"
         );
-        validate_dxil(&lowered.dxil, "opaque PS with abort_block");
+        validate_dxil(&early.dxil, "opaque PS with guest DEPTH_BEFORE_SHADER + abort_block");
 
         {
             let _lock = super::super::host::GPU_TEST_LOCK

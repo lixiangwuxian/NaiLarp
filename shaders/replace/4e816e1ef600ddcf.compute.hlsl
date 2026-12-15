@@ -84,15 +84,14 @@ bool ray_valid(RayDesc r)
 }
 
 static uint3 gl_WorkGroupID;
-static uint gl_LocalInvocationIndex;
 struct SPIRV_Cross_Input
 {
     uint3 gl_WorkGroupID : SV_GroupID;
-    uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
-// Dword 0: the program's own (console LDS dword 0: 0xc4, 0x1ef0, 0x2238, 0x2334).
-groupshared uint _65[1];
+// Dword 0: the program's own (console LDS dword 0: 0xc4, 0x1ef0, 0x2238, 0x2334); dword 1: the host waves'
+// counter (two host waves of 32 per console wave take their first console lane from it).
+groupshared uint _65[2];
 
 uint spvPackHalf2x16(float2 value)
 {
@@ -108,8 +107,13 @@ float2 spvUnpackHalf2x16(uint value)
 void comp_main()
 {
     uint4 _78 = asuint(_58_m0[1u]);
-    uint _96 = gl_LocalInvocationIndex % 8u;
-    uint _101 = (gl_LocalInvocationIndex / 8u) % 8u;
+    _65[1u] = 0u;
+    GroupMemoryBarrierWithGroupSync();
+    uint _93;
+    InterlockedAdd(_65[1u], (WaveGetLaneIndex() == 0u) ? 32u : 0u, _93);
+    uint _94 = WaveReadLaneFirst(_93);
+    uint _96 = (_94 + WaveGetLaneIndex()) % 8u;
+    uint _101 = ((_94 + WaveGetLaneIndex()) / 8u) % 8u;
     uint _102 = _78.y;
     uint _121 = asuint(asfloat(table_lists.Load<uint>((min((((_102 + 224u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
     uint _122 = min(_121, NULL_SLOT);
@@ -129,7 +133,7 @@ void comp_main()
     uint _191 = WaveReadLaneFirst(_189);
     uint _192 = WaveReadLaneFirst(_187);
     GroupMemoryBarrierWithGroupSync();
-    uint _204 = gl_LocalInvocationIndex & 63u;
+    uint _204 = (_94 + WaveGetLaneIndex()) & 63u;
     uint4 _208 = asuint(_58_m0[2u]);
     uint _209 = _208.x;
     uint _210 = _208.y;
@@ -2195,6 +2199,5 @@ void comp_main()
 void main(SPIRV_Cross_Input stage_input)
 {
     gl_WorkGroupID = stage_input.gl_WorkGroupID;
-    gl_LocalInvocationIndex = stage_input.gl_LocalInvocationIndex;
     comp_main();
 }

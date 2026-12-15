@@ -4389,10 +4389,7 @@ impl Module {
             };
             if let Some((off_v, s_val, g)) =
                 match_clamped_shift(x, y).or_else(|| match_clamped_shift(y, x))
-                && (has_inner_offset(off_v)
-                    || u64::from(self.known_u32_max(off_v, 12))
-                        + u64::from(self.known_u32_max(s_val, 12))
-                        <= u64::from(g))
+                && has_inner_offset(off_v)
             {
                 guard = Some(g);
                 shift = Some(s_val);
@@ -4704,11 +4701,18 @@ impl Module {
                 if max_delta == 0 || max_delta > 192 {
                     continue;
                 }
-                // Round `max_delta` up to `known_align(base)` (<= 16, and 192 % 16 == 0)
+                // Prove `base + delta` cannot wrap u32 for any `delta <= max_delta`:
+                // either `max_delta < known_align(base)` (low alignment bits of `base`
+                // are zero, so `base + delta` cannot carry out of the aligned block)
+                // or `known_u32_max(base) <= u32::MAX - max_delta`.
+                let align = self.known_align(base, 12);
+                if max_delta >= align && self.known_u32_max(base, 12) > u32::MAX - max_delta {
+                    continue;
+                }
+                // Round `max_delta` up to `align` (<= 16, and 192 % 16 == 0)
                 // so `top = CAP - aligned_delta >= 0x7fff_ff00 > CONSTANTS_REACH` stays
                 // aligned to `base`, preserving `known_align` on `UMin(base, hoist_cap)`
                 // while guaranteeing every hoisted offset `<= CAP = 0x7fff_ffc0`!
-                let align = self.known_align(base, 12);
                 let aligned_delta = (max_delta + align - 1) & !(align - 1);
                 let top = CAP - aligned_delta;
                 if let Some(sv) = shift
@@ -10859,23 +10863,23 @@ mod tests {
             })
             .collect();
 
-        // Expected surviving rawBufferLoad.i32 calls (15 total):
+        // Expected surviving rawBufferLoad.i32 calls (16 total):
         //  1) h_tbl @ c0 mask=3 (r_wide; r_n1 & r_n3 narrowed into it, dead lanes 2..3 trimmed!)
         //  2) h_tbl @ c0 mask=1  (r_status; kept because lane 4 status is extracted!)
         //  3) h_tbl @ base16 mask=15 align=16 (4 scalar loads coalesced into 1!)
         //  4) h_heap @ base16 mask=3 align=8 (2 direct heap_view_slot scalar loads coalesced, capped to 8B width!)
         //  5) h_const @ at_sel mask=3 align=8 (generic heap raw SRV coalesced, capped to 8B width!)
         //  6-7) h_heap_uav @ c0 mask=1 AND c4 mask=1 (heap UAV NOT coalesced!)
-        //  8) h_tbl @ hoisted UMin(v_st0, CAP-4) mask=3 (hoist_base_chain_umin + coalesce!)
-        //  9) h_heap @ c32 mask=3 align=8 (AlignedGranule16 OOO within same 16B granule coalesces!)
-        // 10) h_tbl @ c32 mask=3 align=8 (HostTable reverse order hoists c32 before c36 & coalesces!)
-        // 11) h_tbl @ c64 mask=3 align=8 (HostTable coalesces across 26 padding ops!)
-        // 12-13) h_heap @ c64 mask=1 AND h_heap @ c68 mask=1 (AlignedGranule16 distance > 24 NOT coalesced!)
-        // 14) h_uav @ c0 mask=1 (uav_n_before narrowed into uav_w, dead lanes 1..3 trimmed!)
-        // 15) h_uav @ c0 mask=1  (after store, NOT narrowed across store!)
+        //  8-9) h_tbl @ UMin(v_st0, CAP) AND UMin(v_st0 + 4, CAP) (unbounded v_st0 + 4 can wrap u32 -> NOT hoisted!)
+        // 10) h_heap @ c32 mask=3 align=8 (AlignedGranule16 OOO within same 16B granule coalesces!)
+        // 11) h_tbl @ c32 mask=3 align=8 (HostTable reverse order hoists c32 before c36 & coalesces!)
+        // 12) h_tbl @ c64 mask=3 align=8 (HostTable coalesces across 26 padding ops!)
+        // 13-14) h_heap @ c64 mask=1 AND h_heap @ c68 mask=1 (AlignedGranule16 distance > 24 NOT coalesced!)
+        // 15) h_uav @ c0 mask=1 (uav_n_before narrowed into uav_w, dead lanes 1..3 trimmed!)
+        // 16) h_uav @ c0 mask=1  (after store, NOT narrowed across store!)
         assert_eq!(
             raw_loads.len(),
-            15,
+            16,
             "unexpected rawBufferLoad.i32 count: {raw_loads:?}"
         );
         assert!(
@@ -14635,9 +14639,9 @@ mod tests {
         let (undef, mask1, mask3, mask15) = (s.m.undef(s.t.i32), s.m.i8(1), s.m.i8(3), s.m.i8(15));
         let cap = s.m.i32(0x7fff_ffc0);
 
-        // 1. `t253` shift bounds (`max <= 128`, `align >= 4`) + unaligned base `hoist_base_chain_umin`
-        //    + non-scalar `3 + 3 -> 15` coalescing.
-        let tid = s.op(b, "threadId.i32", Attr::ReadNone, s.t.i32, 93, &[c0]);
+        // 1. `t253` shift bounds (`max <= 128`, `align >= 4`) + bounded unaligned base
+        //    `hoist_base_chain_umin` + non-scalar `3 + 3 -> 15` coalescing.
+        let tid = s.op(b, "threadIdInGroup.i32", Attr::ReadNone, s.t.i32, 95, &[c0]);
         let t253_ld = s.op(
             b,
             "rawBufferLoad.i32",

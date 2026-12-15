@@ -237,7 +237,8 @@ impl<'a> Counted<'a> {
     /// Whether `cur` is produced by draining a 32-bit bitmask from `target_phi`
     /// such that every non-zero value strictly loses at least one set bit (or
     /// shifts right by `>= 1`), guaranteeing termination in `<= 32` passes:
-    /// - `s_bitset0_b32 m, s_ff1_i32_b32(m)` (or `s_flbit_i32_b32(m)`)
+    /// - `s_bitset0_b32 m, s_ff1_i32_b32(m)`
+    /// - `s_andn2_b32 m, (1 << s_ff1_i32_b32(m))`
     /// - `s_and_b32 m, (m - 1)` (Kernighan lowest-bit clear)
     /// - `s_lshr_b32 m, k` (`1 <= (k & 31) <= 31`)
     fn is_bitmask_drain(&self, cur: Value, target_phi: Value, depth: u32) -> bool {
@@ -271,7 +272,7 @@ impl<'a> Counted<'a> {
                 let Some(binst) = self.inst(self.source(bit)) else {
                     return false;
                 };
-                if matches!(binst.name(), "s_ff1_i32_b32" | "s_flbit_i32_b32")
+                if binst.name() == "s_ff1_i32_b32"
                     && let [(Reg::S(_), ff_arg)] = binst.reads.as_slice()
                 {
                     return self.source(*ff_arg) == old;
@@ -336,7 +337,7 @@ impl<'a> Counted<'a> {
                     && immediate(*one_op) == Some(1)
                     && let Some(fv) = sh_inst.read(Reg::S(*fc))
                     && let Some(ff_inst) = self.inst(self.source(fv))
-                    && matches!(ff_inst.name(), "s_ff1_i32_b32" | "s_flbit_i32_b32")
+                    && ff_inst.name() == "s_ff1_i32_b32"
                     && let [(Reg::S(_), ff_arg)] = ff_inst.reads.as_slice()
                 {
                     return self.source(*ff_arg) == m;
