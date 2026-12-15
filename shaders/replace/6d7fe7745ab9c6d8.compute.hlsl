@@ -1377,7 +1377,7 @@ void comp_main()
                                                                 precise float _15346 = _15345 + _15344;
                                                                 uint _15347 = asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_14851 + 52u) >> 2u) * 4 + 0)))) << 5u;
                                                                 Texture2D<float4> _alpha_tex = heap_tex2d(NonUniformResourceIndex((min((_15347 >> 5u), TITLE_LIMIT))));
-                                                                bool _15455 = _14707 && (_14708 && (3u == (7u & _14639)));
+                                                                bool _15455 = _14707 && (_14708 && (3u == (7u & asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, (_14851 >> 2u) * 4 + 0)))))));
                                                                 float _alpha_lod = asfloat(1077936128u);
                                                                 if (!_15455)
                                                                 {
@@ -3311,7 +3311,7 @@ void comp_main()
                                                                     precise float _19969 = _19968 + _19967;
                                                                     uint _19970 = asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_19474 + 52u) >> 2u) * 4 + 0)))) << 5u;
                                                                     Texture2D<float4> _alpha_tex = heap_tex2d(NonUniformResourceIndex((min((_19970 >> 5u), TITLE_LIMIT))));
-                                                                    bool _20078 = _17096 && (_19331 && (3u == (7u & _19073)));
+                                                                    bool _20078 = _17096 && (_19331 && (3u == (7u & asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, (_19474 >> 2u) * 4 + 0)))))));
                                                                     uint _20061 = 0u;
                                                                     float _alpha_lod = asfloat(1077936128u);
                                                                     if (!_20078)
@@ -3920,7 +3920,7 @@ void comp_main()
                                                                                 precise float _22992 = _22991 + _22990;
                                                                                 uint _22993 = asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_22497 + 52u) >> 2u) * 4 + 0)))) << 5u;
                                                                                 Texture2D<float4> _alpha_tex = heap_tex2d(NonUniformResourceIndex((min((_22993 >> 5u), TITLE_LIMIT))));
-                                                                                bool _23101 = _17096 && (_22354 && (3u == (7u & _22280)));
+                                                                                bool _23101 = _17096 && (_22354 && (3u == (7u & asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, (_22497 >> 2u) * 4 + 0)))))));
                                                                                 float _alpha_lod = asfloat(1077936128u);
                                                                                 if (!_23101)
                                                                                 {

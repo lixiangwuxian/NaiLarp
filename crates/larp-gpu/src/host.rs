@@ -4050,47 +4050,6 @@ impl Drop for HostList {
     }
 }
 
-/// A skipped `TwinIn` copy recorded when `twin.colour_asked()` was false.
-pub(crate) type SkippedTwinIn = (
-    std::sync::Arc<crate::resource::HostTexture>,
-    std::sync::Arc<crate::resource::Twin>,
-    [u32; 6],
-);
-
-/// One-time prelude `twin_in` seed batch prepared in Phase A (using exact
-/// pre-list host texture layouts) when a skipped `TwinIn`'s colour twin had a
-/// UAV created after list recording.
-struct PreparedTwinSeed {
-    seeds: Vec<SkippedTwinIn>,
-    to: Vec<crate::barriers::Texture>,
-    from: Vec<crate::barriers::Texture>,
-}
-
-// SAFETY: `Arc<HostTexture>`, `Arc<Twin>`, and `barriers::Texture` (referencing
-// resources kept alive in `seeds`) are safe to transfer exclusively to `larp-emit`.
-unsafe impl Send for PreparedTwinSeed {}
-
-fn prepare_twin_seeds(mut seeds: Vec<SkippedTwinIn>) -> Option<PreparedTwinSeed> {
-    seeds.retain(|(_, twin, sub)| !(twin.through.is_some() && *sub != crate::barriers::WHOLE));
-    if seeds.is_empty() {
-        return None;
-    }
-    let mut to = Vec::new();
-    let mut from = Vec::new();
-    let mut seen_depths: Vec<usize> = Vec::with_capacity(seeds.len());
-    for (depth, _, _) in &seeds {
-        let ptr = std::sync::Arc::as_ptr(depth) as usize;
-        if seen_depths.contains(&ptr) {
-            continue;
-        }
-        seen_depths.push(ptr);
-        let (there, back) = crate::barriers::bracket(depth, crate::barriers::ACCESS_COPY_SOURCE);
-        to.extend(there);
-        from.extend(back);
-    }
-    Some(PreparedTwinSeed { seeds, to, from })
-}
-
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
@@ -4196,11 +4155,6 @@ pub(crate) struct HostList {
     /// True when `twins` may be non-empty, so [`HostList::clear`] skips locking
     /// `twins` on lists that never named a depth twin.
     has_twins: std::sync::atomic::AtomicBool,
-    /// `TwinIn` copies skipped at record time because `twin.colour_asked()` was
-    /// false; rechecked after `descriptor::make_waiting()` at submission time.
-    skipped_twin_ins: Mutex<Vec<SkippedTwinIn>>,
-    /// True when `skipped_twin_ins` is non-empty.
-    has_skipped_twin_ins: std::sync::atomic::AtomicBool,
     /// The pass that draws a depth plane's twin into the plane was
     /// recorded and left the list with its own heap, graphics root
     /// signature, pipeline, target, viewport, scissor and topology
@@ -8814,9 +8768,6 @@ enum EmitOp {
     /// sync); consecutive entries coalesce into ONE shared `small_list` on
     /// `larp-emit` with peephole texture folding (`A->B->C => A->C`).
     DeferredBarriers(crate::barriers::CoalescedBarriers),
-    /// One-time prelude `twin_in` copy emitted ahead of a list whose skipped
-    /// `TwinIn` had a colour UAV created after recording.
-    SeedTwinIn(PreparedTwinSeed),
     /// Boundary after a list with `ends_at_write()`, flushing any pending
     /// coalesced barriers before recording the group split index.
     GroupEnd,
@@ -10314,8 +10265,6 @@ impl Host {
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 twins: Mutex::default(),
                 has_twins: std::sync::atomic::AtomicBool::new(false),
-                skipped_twin_ins: Mutex::default(),
-                has_skipped_twin_ins: std::sync::atomic::AtomicBool::new(false),
                 pass_state: std::sync::atomic::AtomicBool::new(false),
                 uses_changed: std::sync::atomic::AtomicU64::new(0),
                 texture_writes: std::sync::atomic::AtomicU64::new(0),
@@ -10481,41 +10430,6 @@ impl Host {
         crate::barriers::clear_list_buffers(&small.list7);
         let out = closed.then(|| small.cmd.clone());
         keep_small(number, (lease, small), Vec::new());
-        out
-    }
-
-    /// Records a one-time prelude `twin_in` seed batch onto a `small_list`
-    /// ahead of a list whose skipped `TwinIn` had a colour UAV created between
-    /// list recording and submission.
-    fn record_seed_twin_ins(&self, number: u64, prepared: PreparedTwinSeed) -> Option<ID3D12CommandList> {
-        let (lease, small) = self.small_list()?;
-        crate::cardzones::layer(&small.list, false, "layer: depth textures and their twins");
-        crate::barriers::record_textures(&small.list, &prepared.to);
-        for (depth, twin, sub) in &prepared.seeds {
-            let to_dest = [transition(
-                &twin.colour.texture,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-            )];
-            let to_uav = [transition(
-                &twin.colour.texture,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            )];
-            // SAFETY: an open list and live depth/twin textures in `prepared.seeds`.
-            unsafe { small.list.ResourceBarrier(&to_dest) };
-            record_twin_copy(&small.list, depth, twin, *sub, true);
-            // SAFETY: restores `twin.colour` to its resting UAV state.
-            unsafe { small.list.ResourceBarrier(&to_uav) };
-        }
-        crate::barriers::record_textures(&small.list, &prepared.from);
-        crate::cardzones::layer_close(&small.list);
-        // SAFETY: an open list of ours; closed before submission or return.
-        let closed = unsafe { small.list.Close() }.is_ok();
-        crate::barriers::clear_list_buffers(&small.list7);
-        let out = closed.then(|| small.cmd.clone());
-        keep_small(number, (lease, small), Vec::new());
-        retire_release(0, prepared.seeds);
         out
     }
 
@@ -13866,9 +13780,6 @@ impl Host {
                     list.finish_close();
                     crate::allocators::skipped();
                 } else {
-                    if let Some(prepared) = prepare_twin_seeds(list.take_triggered_twin_in_seeds()) {
-                        emit_ops.push(EmitOp::SeedTwinIn(prepared));
-                    }
                     if !list.has_recorded_cmd() {
                         list.finish_close();
                         if list.has_pending_barriers() {
@@ -14235,13 +14146,6 @@ impl Host {
         for op in packet.emit_ops {
             match op {
                 EmitOp::DeferredBarriers(b) => pending_barriers.extend_from(b),
-                EmitOp::SeedTwinIn(prepared) => {
-                    close_open_tail(&mut open_tail, &mut pending_barriers, &packet.detached, &mut cmd_lists);
-                    flush_barriers(&mut pending_barriers, &mut cmd_lists);
-                    if let Some(cmd) = self.record_seed_twin_ins(packet.number, prepared) {
-                        cmd_lists.push(Some(cmd));
-                    }
-                }
                 EmitOp::Prelude { run_idx, fills } => {
                     close_open_tail(&mut open_tail, &mut pending_barriers, &packet.detached, &mut cmd_lists);
                     let host_list = packet.detached[packet.order[run_idx]].host();
@@ -15171,20 +15075,6 @@ impl Host {
             buckets
         });
         let mut pending_barriers = crate::barriers::CoalescedBarriers::default();
-        let mut open_tail: Option<&HostList> = None;
-        let close_sync_tail = |open_tail: &mut Option<&HostList>,
-                               pending: &mut crate::barriers::CoalescedBarriers,
-                               lists: &mut Vec<Option<ID3D12CommandList>>| {
-            if let Some(tail) = open_tail.take() {
-                if !pending.is_empty() {
-                    crate::cardzones::own(tail, "layer: coalesced barriers");
-                    pending.record_into(&tail.list7);
-                    pending.clear();
-                }
-                tail.finish_close();
-                lists.push(Some(tail.cmd.clone()));
-            }
-        };
         let flush_sync_barriers = |pending: &mut crate::barriers::CoalescedBarriers,
                                    lists: &mut Vec<Option<ID3D12CommandList>>| {
             if !pending.is_empty() {
@@ -15194,17 +15084,6 @@ impl Host {
                 pending.clear();
             }
         };
-        let mut dup_ptrs: FastMap<usize, u32> = FastMap::default();
-        if runs.len() > 1 {
-            for &r in runs {
-                *dup_ptrs.entry(std::ptr::from_ref(r) as usize).or_insert(0) += 1;
-            }
-            for &r in runs {
-                if dup_ptrs.get(&(std::ptr::from_ref(r) as usize)).copied().unwrap_or(0) > 1 {
-                    r.finish_close();
-                }
-            }
-        }
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
             // Fills of this list to be done on the CPU once the flights
@@ -15236,13 +15115,11 @@ impl Host {
                 if !crate::pix::capturing() {
                     pending_barriers.extend_from(crate::barriers::CoalescedBarriers::single_full());
                 } else if let Some(sync) = self.sync_list(this_submission) {
-                    close_sync_tail(&mut open_tail, &mut pending_barriers, &mut lists);
                     flush_sync_barriers(&mut pending_barriers, &mut lists);
                     lists.push(Some(sync));
                 }
             }
             if let Some(prelude) = list.prelude(&mut noted) {
-                close_sync_tail(&mut open_tail, &mut pending_barriers, &mut lists);
                 flush_sync_barriers(&mut pending_barriers, &mut lists);
                 lists.push(Some(prelude));
             }
@@ -15254,15 +15131,6 @@ impl Host {
                 list.finish_close();
                 crate::allocators::skipped();
             } else {
-                if !own
-                    && let Some(prepared) = prepare_twin_seeds(list.take_triggered_twin_in_seeds())
-                {
-                    close_sync_tail(&mut open_tail, &mut pending_barriers, &mut lists);
-                    flush_sync_barriers(&mut pending_barriers, &mut lists);
-                    if let Some(cmd) = self.record_seed_twin_ins(this_submission, prepared) {
-                        lists.push(Some(cmd));
-                    }
-                }
                 if !list.has_recorded_cmd() && list.is_title() && !own {
                     list.finish_close();
                     if list.has_pending_barriers() {
@@ -15294,18 +15162,16 @@ impl Host {
                     crate::cardzones::discard(list);
                     crate::hudless::submitted(list.take_hudless());
                 } else {
-                    close_sync_tail(&mut open_tail, &mut pending_barriers, &mut lists);
                     flush_sync_barriers(&mut pending_barriers, &mut lists);
                     // Its title barriers run, in this order: the layouts they
                     // leave are the textures' from here.
                     list.layouts_submitted();
-                    let is_dup = dup_ptrs.get(&(std::ptr::from_ref(*list) as usize)).copied().unwrap_or(0) > 1;
-                    if !own && !is_dup && !repeat.again && list.is_pending_close() {
-                        open_tail = Some(*list);
-                    } else {
-                        list.finish_close();
-                        lists.push(Some(list.cmd.clone()));
-                    }
+                    // Never tail-append onto borrowed `runs: &[&HostList]` in
+                    // synchronous `Host::submit` (a reusable title list may be
+                    // resubmitted later); deferred-close tail-append runs only
+                    // in async `emit_submit` on owned `packet.detached` lists.
+                    list.finish_close();
+                    lists.push(Some(list.cmd.clone()));
                     // Frame generation's colour without the interface: a copy this list recorded
                     // before the title's interface composite is the frame's (`crate::hudless`).
                     crate::hudless::submitted(list.take_hudless());
@@ -15317,7 +15183,6 @@ impl Host {
             if track_groups {
                 groups_of.push(ends.len());
                 if list.ends_at_write() {
-                    close_sync_tail(&mut open_tail, &mut pending_barriers, &mut lists);
                     flush_sync_barriers(&mut pending_barriers, &mut lists);
                     ends.push(lists.len());
                 }
@@ -15326,33 +15191,14 @@ impl Host {
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
+        flush_sync_barriers(&mut pending_barriers, &mut lists);
         if !own {
-            if let Some(tail) = open_tail.take() {
-                if !pending_barriers.is_empty() {
-                    crate::cardzones::own(tail, "layer: coalesced barriers");
-                    pending_barriers.record_into(&tail.list7);
-                    pending_barriers.clear();
-                }
-                if let Some(prepared) = crate::copyback::prepare_behind(self, runs, this_submission, &mut noted.moves) {
-                    crate::cardzones::own(tail, "layer: copies back behind the lists");
-                    let backs = prepared.record(&tail.list);
-                    tail.defer_texture_backs(backs.texture_backs);
-                    tail.defer_readback_backs(backs.readback_backs);
-                }
-                tail.finish_close();
-                lists.push(Some(tail.cmd.clone()));
-            } else {
-                flush_sync_barriers(&mut pending_barriers, &mut lists);
-                // Never defer copyback past its producing submission.
-                if let Some(behind) =
-                    crate::copyback::behind_or_defer(self, runs, this_submission, &mut noted.moves, false)
-                {
-                    lists.push(Some(behind));
-                }
+            // Never defer copyback past its producing submission.
+            if let Some(behind) =
+                crate::copyback::behind_or_defer(self, runs, this_submission, &mut noted.moves, false)
+            {
+                lists.push(Some(behind));
             }
-        } else {
-            close_sync_tail(&mut open_tail, &mut pending_barriers, &mut lists);
-            flush_sync_barriers(&mut pending_barriers, &mut lists);
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
         batch.flush();
@@ -16559,9 +16405,6 @@ impl HostList {
         if self.has_twins.swap(false, Ordering::AcqRel) {
             self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
-        if self.has_skipped_twin_ins.swap(false, Ordering::AcqRel) {
-            self.skipped_twin_ins.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        }
         self.pass_state.store(false, Ordering::Relaxed);
         if track_pipelines() {
             self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -16864,50 +16707,6 @@ impl HostList {
         self.has_twins.store(true, Ordering::Release);
     }
 
-    /// Records `TwinIn` copies skipped at record time because `twin.colour_asked()`
-    /// was false, without marking `has_twins` (so barrier-only lists stay deferrable).
-    pub(crate) fn note_skipped_twin_ins(&self, skipped: &mut Vec<SkippedTwinIn>) {
-        if skipped.is_empty() {
-            return;
-        }
-        self.skipped_twin_ins
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .append(skipped);
-        self.has_skipped_twin_ins.store(true, Ordering::Release);
-    }
-
-    /// Drains any skipped `TwinIn` entries whose `twin.colour_asked()` became
-    /// true after list recording (e.g. concurrent bindless UAV creation before
-    /// `descriptor::make_waiting()`), deduplicated by `(depth, twin, sub)`.
-    pub(crate) fn take_triggered_twin_in_seeds(&self) -> Vec<SkippedTwinIn> {
-        if !self.has_skipped_twin_ins.load(Ordering::Acquire) {
-            return Vec::new();
-        }
-        let mut guard = self.skipped_twin_ins.lock().unwrap_or_else(|e| e.into_inner());
-        let mut out: Vec<SkippedTwinIn> = Vec::new();
-        let mut i = 0;
-        while i < guard.len() {
-            if guard[i].1.colour_asked() {
-                let entry = guard.remove(i);
-                let dup = out.iter().any(|(d, t, s)| {
-                    std::sync::Arc::ptr_eq(d, &entry.0)
-                        && std::sync::Arc::ptr_eq(t, &entry.1)
-                        && *s == entry.2
-                });
-                if !dup {
-                    out.push(entry);
-                }
-            } else {
-                i += 1;
-            }
-        }
-        if guard.is_empty() {
-            self.has_skipped_twin_ins.store(false, Ordering::Release);
-        }
-        out
-    }
-
     /// Records the copy of the subresources `sub` of depth texture `depth`
     /// into its colour twin (`colour`) or of the twin's into the depth
     /// texture, the depth texture in the common layout
@@ -16987,12 +16786,17 @@ impl HostList {
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
         let mut copied_colour = false;
         if twin.colour_asked() {
-            if !self.twin_copy(depth, twin, sub, false) {
-                return;
+            if !twin.take_unseeded_uav() {
+                if !self.twin_copy(depth, twin, sub, false) {
+                    return;
+                }
+                copied_colour = true;
+                #[cfg(feature = "diagnostics")]
+                crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
             }
-            copied_colour = true;
-            #[cfg(feature = "diagnostics")]
-            crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
+        } else {
+            twin.clear_unseeded_uav();
+            twin.mark_colour_unused_proven();
         }
         let Some(plane) = &twin.plane else { return };
         if !twin.plane_asked() {
@@ -26166,8 +25970,6 @@ pub(crate) mod pix_test_support {
             dirty: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),
             has_twins: std::sync::atomic::AtomicBool::new(false),
-            skipped_twin_ins: Mutex::default(),
-            has_skipped_twin_ins: std::sync::atomic::AtomicBool::new(false),
             pass_state: std::sync::atomic::AtomicBool::new(false),
             uses_changed: std::sync::atomic::AtomicU64::new(0),
             texture_writes: std::sync::atomic::AtomicU64::new(0),
@@ -27161,9 +26963,9 @@ mod recording_overhead_tests {
     }
 
     #[test]
-    fn host_list_skipped_twin_ins_fallback_triggers_only_when_colour_asked() {
+    fn twin_cycle1_proven_unused_and_unseeded_uav_guard() {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
-        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_TYPELESS, DXGI_SAMPLE_DESC};
         use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
 
         let device: ID3D12Device = unsafe {
@@ -27180,64 +26982,55 @@ mod recording_overhead_tests {
                 wdev.expect("WARP device")
             }
         };
-        let make_tex = |fmt, flags, state| -> ID3D12Resource {
-            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
-            let desc = D3D12_RESOURCE_DESC {
-                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                Width: 4,
-                Height: 4,
-                DepthOrArraySize: 1,
-                MipLevels: 1,
-                Format: fmt,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Flags: flags,
-                ..Default::default()
-            };
-            let mut res: Option<ID3D12Resource> = None;
-            unsafe {
-                device
-                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut res)
-                    .expect("CreateCommittedResource");
-            }
-            res.unwrap()
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 4,
+            Height: 4,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
         };
-
-        let depth = Arc::new(crate::resource::HostTexture::new_for_test(
-            make_tex(DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_COMMON),
-            crate::barriers::LAYOUT_COMMON,
-        ));
-        let twin = Arc::new(crate::resource::Twin::new_for_test(
-            Arc::new(crate::resource::HostTexture::own_for_test(
-                make_tex(
-                    DXGI_FORMAT_R32_TYPELESS,
-                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        let mut res: Option<ID3D12Resource> = None;
+        unsafe {
+            device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                ),
-                0x8,
-            )),
+                    None,
+                    &mut res,
+                )
+                .expect("CreateCommittedResource");
+        }
+        let twin = Arc::new(crate::resource::Twin::new_for_test(
+            Arc::new(crate::resource::HostTexture::own_for_test(res.unwrap(), 0x8)),
             None,
             None,
         ));
 
-        let (mut list, _log) = mock_host_list();
-        list.mark_title();
-        list.reset_lazy();
-        let mut skipped = vec![
-            (Arc::clone(&depth), Arc::clone(&twin), crate::barriers::WHOLE),
-            (Arc::clone(&depth), Arc::clone(&twin), crate::barriers::WHOLE),
-        ];
-        list.note_skipped_twin_ins(&mut skipped);
-        assert!(skipped.is_empty());
-        assert!(!list.has_twins.load(Ordering::Acquire), "skipped TwinIn must not set has_twins");
-        assert!(list.take_triggered_twin_in_seeds().is_empty(), "must not trigger while !colour_asked()");
+        // Cycle 1: not yet proven unused, so TwinIn runs inline.
+        assert!(!twin.colour_asked());
+        assert!(!twin.colour_unused_proven());
+        assert!(!twin.take_unseeded_uav());
 
-        // Simulate post-record bindless UAV creation before `descriptor::make_waiting()`.
+        // End of Cycle 1 with !colour_asked(): latch proven_unused.
+        twin.mark_colour_unused_proven();
+        assert!(twin.colour_unused_proven());
+
+        // Cycle 2 entry skips TwinIn and marks unseeded_uav.
+        twin.mark_unseeded_uav();
+        // Cross-submission bindless UAV created mid-UAV-window before TwinOut:
         twin.mark_colour_asked();
-        let seeds = list.take_triggered_twin_in_seeds();
-        assert_eq!(seeds.len(), 1, "triggered seeds must be deduplicated");
-        assert!(Arc::ptr_eq(&seeds[0].0, &depth));
-        assert!(Arc::ptr_eq(&seeds[0].1, &twin));
-        assert!(list.take_triggered_twin_in_seeds().is_empty(), "triggered seeds must drain once");
+        assert!(twin.colour_asked());
+        // TwinOut sees unseeded_uav == true once and clears it so unseeded
+        // twin.colour is not copied back over depth; Cycle 3 runs TwinIn inline.
+        assert!(twin.take_unseeded_uav());
+        assert!(!twin.take_unseeded_uav());
     }
 
     #[test]

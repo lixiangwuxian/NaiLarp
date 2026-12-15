@@ -387,6 +387,17 @@ pub(crate) struct Twin {
     /// to skip `twin_in`/`twin_out`/`record_plane_pass` when a depth texture's
     /// twin plane was never bound as a UAV, and in diagnostics [`census`].
     asked: [std::sync::atomic::AtomicBool; 2],
+    /// Whether this twin has completed at least one full `TwinIn -> TwinOut`
+    /// cycle with `!colour_asked()`. Before this latches true (Cycle 1),
+    /// `TwinIn` always runs inline so lazy raw-written bindless UAVs are seeded
+    /// safely; once proven unused, subsequent `TwinIn` copies are skipped while
+    /// `!colour_asked()`.
+    proven_unused: std::sync::atomic::AtomicBool,
+    /// True while `depth` is inside a UAV window whose `TwinIn` copy was
+    /// skipped because `proven_unused && !colour_asked()`. Guards `TwinOut`
+    /// against copying unseeded `twin.colour` back over `depth` if a colour
+    /// UAV is bound mid-window across submissions.
+    unseeded_uav: std::sync::atomic::AtomicBool,
 }
 
 impl Twin {
@@ -414,6 +425,36 @@ impl Twin {
         self.asked[1].store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// Whether at least one `TwinIn -> TwinOut` cycle completed with `!colour_asked()`.
+    #[inline]
+    pub(crate) fn colour_unused_proven(&self) -> bool {
+        self.proven_unused.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Latches `proven_unused` after a `TwinOut` observed `!colour_asked()`.
+    #[inline]
+    pub(crate) fn mark_colour_unused_proven(&self) {
+        self.proven_unused.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Marks that the current UAV window skipped `twin_in`.
+    #[inline]
+    pub(crate) fn mark_unseeded_uav(&self) {
+        self.unseeded_uav.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Clears `unseeded_uav` when leaving a UAV window or running `twin_in`.
+    #[inline]
+    pub(crate) fn clear_unseeded_uav(&self) {
+        self.unseeded_uav.store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Atomically reads and clears `unseeded_uav` at `TwinOut`.
+    #[inline]
+    pub(crate) fn take_unseeded_uav(&self) -> bool {
+        self.unseeded_uav.swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
     #[cfg(test)]
     pub(crate) fn new_for_test(
         colour: std::sync::Arc<HostTexture>,
@@ -426,6 +467,8 @@ impl Twin {
             through_rows: Box::new([]),
             plane,
             asked: Default::default(),
+            proven_unused: std::sync::atomic::AtomicBool::new(false),
+            unseeded_uav: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -646,6 +689,8 @@ fn twin_texture(
         through_rows,
         plane,
         asked: Default::default(),
+        proven_unused: std::sync::atomic::AtomicBool::new(false),
+        unseeded_uav: std::sync::atomic::AtomicBool::new(false),
     }))
 }
 
@@ -2208,14 +2253,6 @@ impl HostTexture {
         let mut own = HostTexture::new(texture, crate::barriers::LAYOUT_COMMON);
         own.rest = Some(rest);
         own
-    }
-
-    #[cfg(test)]
-    pub(crate) fn new_for_test(
-        texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
-        layout: u32,
-    ) -> HostTexture {
-        HostTexture::new(texture, layout)
     }
 
     #[cfg(test)]
@@ -4726,6 +4763,8 @@ mod layout_tests {
             through_rows: Box::new([]),
             plane: Some(Arc::new(HostTexture::own(make_tex(), 0x8))),
             asked: Default::default(),
+            proven_unused: std::sync::atomic::AtomicBool::new(false),
+            unseeded_uav: std::sync::atomic::AtomicBool::new(false),
         };
         assert!(!twin.colour_asked());
         assert!(!twin.plane_asked());

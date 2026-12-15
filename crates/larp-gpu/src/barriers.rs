@@ -1322,10 +1322,6 @@ pub(crate) struct Read {
     /// UAV->UAV or UNDEFINED<->UAV transitions where `twin_in`/`twin_out`
     /// do not run), avoiding a global `[ACCESS_COMMON, ACCESS_COMMON]` flush.
     twin_uavs: Vec<std::sync::Arc<crate::resource::Twin>>,
-    /// Skipped `TwinIn` copies where `twin.colour_asked()` was false at record
-    /// time, forwarded to `HostList::note_skipped_twin_ins` so submission time
-    /// can emit a one-time prelude copy if a colour UAV is created later.
-    skipped_twin_ins: Vec<crate::host::SkippedTwinIn>,
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
@@ -1360,7 +1356,6 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.stated.clear();
     read.twins.clear();
     read.twin_uavs.clear();
-    read.skipped_twin_ins.clear();
     read.refused = 0;
     let widen_srv = widen_srv_for_copy();
     #[cfg(feature = "diagnostics")]
@@ -1550,15 +1545,15 @@ impl Read {
         let copy_ptr = std::sync::Arc::as_ptr(copy);
         if let Some(twin) = twin {
             let action = classify_twin_barrier(r.layout[0], r.layout[1], r.sync);
-            if action == TwinAction::TwinIn && !twin.colour_asked() {
+            if action == TwinAction::TwinIn && !twin.colour_asked() && twin.colour_unused_proven() {
                 after = skipped_twin_in_after();
+                twin.mark_unseeded_uav();
                 if twin.plane.is_some()
                     && twin.plane_asked()
                     && !self.twin_uavs.iter().any(|t| std::sync::Arc::ptr_eq(t, twin))
                 {
                     self.twin_uavs.push(twin.clone());
                 }
-                self.skipped_twin_ins.push((copy.clone(), twin.clone(), r.sub));
             } else {
                 adjust_depth_twin_sides(
                     action,
@@ -1570,6 +1565,7 @@ impl Read {
                 match action {
                     TwinAction::None => {}
                     TwinAction::TwinIn => {
+                        twin.clear_unseeded_uav();
                         // Depth+stencil twins have a separate `twin.plane` texture
                         // that `twin_in`'s `own_use(&twin.colour, ...)` does not
                         // synchronize; emit a targeted UAV barrier before use.
@@ -1582,7 +1578,12 @@ impl Read {
                         self.twins.push((true, copy_arc_ptr, twin.clone(), r.sub, after.2));
                     }
                     TwinAction::TwinOut => {
-                        self.twins.push((false, copy_arc_ptr, twin.clone(), r.sub, 0));
+                        if !twin.colour_asked() && !(twin.plane.is_some() && twin.plane_asked()) {
+                            twin.clear_unseeded_uav();
+                            twin.mark_colour_unused_proven();
+                        } else {
+                            self.twins.push((false, copy_arc_ptr, twin.clone(), r.sub, 0));
+                        }
                     }
                     TwinAction::UavBarrier => {
                         if !self.twin_uavs.iter().any(|t| std::sync::Arc::ptr_eq(t, twin)) {
@@ -2403,9 +2404,6 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         if !read.buffer_copies.is_empty() {
             list.keep_shadows(&read.buffer_copies);
         }
-        if !read.skipped_twin_ins.is_empty() {
-            list.note_skipped_twin_ins(&mut read.skipped_twin_ins);
-        }
         let has_twins = !read.twins.is_empty() || !read.twin_uavs.is_empty();
         if !has_twins && list.can_defer_barriers() {
             if !(read.kept.is_empty() && read.buffers.is_empty() && read.textures.is_empty()) {
@@ -2496,7 +2494,6 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.stated.clear();
         read.twins.clear();
         read.twin_uavs.clear();
-        read.skipped_twin_ins.clear();
         read.orders_indirect
     })
 }
