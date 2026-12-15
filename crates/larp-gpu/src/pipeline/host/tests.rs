@@ -841,18 +841,17 @@ fn live_d3d12_debug_layer_canonical_rootsigs_and_psos_zero_errors() {
         if let Some(pair) = agility_device {
             pair
         } else {
-            let mut debug: Option<ID3D12Debug> = None;
-            let dbg_on = if D3D12GetDebugInterface(&mut debug).is_ok()
-                && let Some(debug) = debug
-            {
-                debug.EnableDebugLayer();
-                true
-            } else {
-                false
-            };
+            // Never call process-global `D3D12GetDebugInterface()->EnableDebugLayer()`
+            // inside the shared `cargo test` process: D3D12 removes every already-created
+            // `ID3D12Device` in the process (including `crate::host::host()`), causing
+            // `DXGI_ERROR_DEVICE_REMOVED` in sibling GPU tests on runners with Graphics Tools.
             let mut dev: Option<ID3D12Device> = None;
             match D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev) {
-                Ok(()) => (dev.expect("D3D12 device"), dbg_on),
+                Ok(()) => {
+                    let dev = dev.expect("D3D12 device");
+                    let dbg_on = dev.cast::<ID3D12InfoQueue>().is_ok();
+                    (dev, dbg_on)
+                }
                 Err(e) => {
                     // Allow headless CI runners with no D3D12 adapter to pass cleanly.
                     eprintln!("skipping live D3D12 canonical rootsig test (no adapter): {e}");
