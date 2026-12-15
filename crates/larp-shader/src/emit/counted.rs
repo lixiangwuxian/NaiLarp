@@ -136,10 +136,14 @@ fn stepped(inst: &Inst) -> Option<(Value, u32)> {
 pub(super) struct Counted<'a> {
     p: &'a Program,
     made: HashMap<Value, (usize, usize)>,
+    guards: Option<&'a [Vec<Option<crate::structure::Bool>>]>,
 }
 
 impl<'a> Counted<'a> {
-    pub(super) fn new(p: &'a Program) -> Self {
+    pub(super) fn new(
+        p: &'a Program,
+        guards: Option<&'a [Vec<Option<crate::structure::Bool>>]>,
+    ) -> Self {
         let mut made = HashMap::new();
         for (b, block) in p.blocks.iter().enumerate() {
             for (i, inst) in block.insts.iter().enumerate() {
@@ -148,7 +152,7 @@ impl<'a> Counted<'a> {
                 }
             }
         }
-        Self { p, made }
+        Self { p, made, guards }
     }
 
     fn inst(&self, v: Value) -> Option<&'a Inst> {
@@ -239,8 +243,30 @@ impl<'a> Counted<'a> {
     /// shifts right by `>= 1`), guaranteeing termination in `<= 32` passes:
     /// - `s_bitset0_b32 m, s_ff1_i32_b32(m)`
     /// - `s_andn2_b32 m, (1 << s_ff1_i32_b32(m))`
+    /// - `s_xor_b32 m, (1 << s_ff1_i32_b32(m))`
     /// - `s_and_b32 m, (m - 1)` (Kernighan lowest-bit clear)
     /// - `s_lshr_b32 m, k` (`1 <= (k & 31) <= 31`)
+    ///
+    /// Also looks through `v_readfirstlane_b32` scalarizing a uniform VGPR
+    /// bitmask when `target_phi` is updated via an unguarded copy from the
+    /// drained scalar in the branch/latch block.
+    fn bitmask_source(&self, mut v: Value) -> Value {
+        for _ in 0..8 {
+            v = self.source(v);
+            let Some(inst) = self.inst(v) else { break };
+            if inst.name() == "v_readfirstlane_b32"
+                && let Fields::Valu(valu) = &inst.fields
+                && let [Operand::Vector { reg, dwords: 1 }] = valu.src.as_slice()
+                && let Some(src_v) = inst.read(Reg::V(*reg))
+            {
+                v = src_v;
+                continue;
+            }
+            break;
+        }
+        v
+    }
+
     fn is_bitmask_drain(&self, cur: Value, target_phi: Value, depth: u32) -> bool {
         if depth == 0 {
             return false;
@@ -253,8 +279,47 @@ impl<'a> Counted<'a> {
             return false;
         };
         let reaches_phi = |base: Value| -> bool {
-            let b = self.source(base);
+            let b = self.bitmask_source(base);
             b == target_phi || self.is_bitmask_drain(b, target_phi, depth - 1)
+        };
+        let is_one_shl_ff1_of = |bv: Value, m: Value| -> bool {
+            let Some(sh_inst) = self.inst(self.source(bv)) else {
+                return false;
+            };
+            if sh_inst.name() == "s_lshl_b32"
+                && let Fields::Sop { src: ssrc, .. } = &sh_inst.fields
+                && let [one_op, Operand::Scalar { code: fc, dwords: 1 }] = ssrc.as_slice()
+                && immediate(*one_op) == Some(1)
+                && let Some(mut fv) = sh_inst.read(Reg::S(*fc))
+            {
+                // Unwrap optional `s_and_b32 x, 31` masking the shift count (redundant
+                // with `s_lshl_b32`'s low-5-bit shift amount).
+                if let Some(and_inst) = self.inst(self.source(fv))
+                    && and_inst.name() == "s_and_b32"
+                    && let Fields::Sop { src: asrc, .. } = &and_inst.fields
+                {
+                    match asrc.as_slice() {
+                        [Operand::Scalar { code: xc, dwords: 1 }, k] if immediate(*k) == Some(31) => {
+                            if let Some(xv) = and_inst.read(Reg::S(*xc)) {
+                                fv = xv;
+                            }
+                        }
+                        [k, Operand::Scalar { code: xc, dwords: 1 }] if immediate(*k) == Some(31) => {
+                            if let Some(xv) = and_inst.read(Reg::S(*xc)) {
+                                fv = xv;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(ff_inst) = self.inst(self.source(fv))
+                    && ff_inst.name() == "s_ff1_i32_b32"
+                    && let [(Reg::S(_), ff_arg)] = ff_inst.reads.as_slice()
+                {
+                    return self.bitmask_source(*ff_arg) == m;
+                }
+            }
+            false
         };
         match (inst.name(), src.as_slice()) {
             // `s_bitset0_b32 sdst, bit_idx` where `bit_idx = s_ff1_i32_b32(old_sdst)`.
@@ -265,7 +330,7 @@ impl<'a> Counted<'a> {
                 let (Some(old), Some(bit)) = (inst.read(Reg::S(*dcode)), inst.read(Reg::S(*bcode))) else {
                     return false;
                 };
-                let old = self.source(old);
+                let old_s = self.bitmask_source(old);
                 if !reaches_phi(old) {
                     return false;
                 }
@@ -275,7 +340,7 @@ impl<'a> Counted<'a> {
                 if binst.name() == "s_ff1_i32_b32"
                     && let [(Reg::S(_), ff_arg)] = binst.reads.as_slice()
                 {
-                    return self.source(*ff_arg) == old;
+                    return self.bitmask_source(*ff_arg) == old_s;
                 }
                 false
             }
@@ -324,25 +389,21 @@ impl<'a> Counted<'a> {
                 let (Some(mv), Some(bv)) = (inst.read(Reg::S(*mc)), inst.read(Reg::S(*bc))) else {
                     return false;
                 };
-                let m = self.source(mv);
-                if !reaches_phi(m) {
+                let m = self.bitmask_source(mv);
+                if !reaches_phi(mv) {
                     return false;
                 }
-                let Some(sh_inst) = self.inst(self.source(bv)) else {
+                is_one_shl_ff1_of(bv, m)
+            }
+            // `s_xor_b32 m, (1 << ff1(m))` (either operand order): clears the lowest
+            // set bit for every `m != 0` (`<= 32` passes), and for `m == 0` produces
+            // `0x8000_0000` which clears to `0` on the very next pass (`2` passes).
+            ("s_xor_b32", [Operand::Scalar { code: c0, dwords: 1 }, Operand::Scalar { code: c1, dwords: 1 }]) => {
+                let (Some(v0), Some(v1)) = (inst.read(Reg::S(*c0)), inst.read(Reg::S(*c1))) else {
                     return false;
                 };
-                if sh_inst.name() == "s_lshl_b32"
-                    && let Fields::Sop { src: ssrc, .. } = &sh_inst.fields
-                    && let [one_op, Operand::Scalar { code: fc, dwords: 1 }] = ssrc.as_slice()
-                    && immediate(*one_op) == Some(1)
-                    && let Some(fv) = sh_inst.read(Reg::S(*fc))
-                    && let Some(ff_inst) = self.inst(self.source(fv))
-                    && ff_inst.name() == "s_ff1_i32_b32"
-                    && let [(Reg::S(_), ff_arg)] = ff_inst.reads.as_slice()
-                {
-                    return self.source(*ff_arg) == m;
-                }
-                false
+                (reaches_phi(v0) && is_one_shl_ff1_of(v1, self.bitmask_source(v0)))
+                    || (reaches_phi(v1) && is_one_shl_ff1_of(v0, self.bitmask_source(v1)))
             }
             _ => false,
         }
@@ -371,16 +432,40 @@ impl<'a> Counted<'a> {
         let scc = branch.reads.iter().find(|r| r.0 == Reg::Scc)?.1;
         let scc_inst = self.inst(scc)?;
 
+        // Unwrap a VGPR back-edge value written by an unguarded `v_mov_b32 v, s`
+        // in `branch_blk` or `latch` (so every lane taking the back-edge gets
+        // the exact drained scalar `s`).
+        let latch = h.preds[at];
+        let unwrap_back_scalar = |v: Value| -> Value {
+            if let Some(&(db, di)) = self.made.get(&v)
+                && (db == branch_blk || db == latch)
+                && self.guards.is_some_and(|g| g[db][di].is_none())
+            {
+                let inst = &self.p.blocks[db].insts[di];
+                if inst.name() == "v_mov_b32"
+                    && let Fields::Valu(valu) = &inst.fields
+                    && let [Operand::Scalar { code, dwords: 1 }] = valu.src.as_slice()
+                    && let Some(sv) = inst.read(Reg::S(*code))
+                {
+                    return self.source(sv);
+                }
+            }
+            self.source(v)
+        };
+
         // 1. Implicit SCC from a draining scalar op (`s_and_b32`, `s_lshr_b32`,
-        //    `s_andn2_b32`): SCC is `(result != 0)`, so `stays == true` loops
-        //    while the drained bitmask is non-zero (`<= 32` passes).
+        //    `s_andn2_b32`, `s_xor_b32`): SCC is `(result != 0)`, so `stays == true`
+        //    loops while the drained bitmask is non-zero (`<= 32` passes).
         if stays
-            && matches!(scc_inst.name(), "s_and_b32" | "s_lshr_b32" | "s_andn2_b32")
+            && matches!(
+                scc_inst.name(),
+                "s_and_b32" | "s_lshr_b32" | "s_andn2_b32" | "s_xor_b32"
+            )
             && let Some(&(_, dst_v)) = scc_inst.writes.iter().find(|&&(r, _)| matches!(r, Reg::S(_)))
         {
             for phi in &h.phis {
                 if phi.args.len() == h.preds.len()
-                    && self.source(phi.args[at]) == self.source(dst_v)
+                    && unwrap_back_scalar(phi.args[at]) == self.source(dst_v)
                     && self.is_bitmask_drain(dst_v, phi.value, 8)
                 {
                     return Some(32);
@@ -397,13 +482,14 @@ impl<'a> Counted<'a> {
                 || (!signed && matches!(rel, Rel::Gt) && stays)
                 || (!signed && matches!(rel, Rel::Le) && !stays);
             if stays_while_nonzero {
-                let tested = self.source(lhs);
+                let tested = self.bitmask_source(lhs);
+                let tested_s = self.source(lhs);
                 for phi in &h.phis {
                     if phi.args.len() != h.preds.len() {
                         continue;
                     }
-                    let back_v = phi.args[at];
-                    if (tested == phi.value || tested == self.source(back_v))
+                    let back_v = unwrap_back_scalar(phi.args[at]);
+                    if (tested == phi.value || tested_s == back_v)
                         && self.is_bitmask_drain(back_v, phi.value, 8)
                     {
                         return Some(if tested == phi.value { 33 } else { 32 });
@@ -519,11 +605,8 @@ impl<'a> Counted<'a> {
         {
             return Some(n);
         }
-        // Top-tested loop: `header` branches to an exit outside the natural loop
-        // body while the latch jumps back unconditionally (or tests another break).
-        if latch != header
-            && let Exit::Branch { taken, not_taken } = h.exit
-        {
+        // Compute the natural loop body once for trampoline bottom-test and top-test checks.
+        if latch != header {
             let mut in_loop = vec![false; self.p.blocks.len()];
             in_loop[header] = true;
             in_loop[latch] = true;
@@ -536,7 +619,28 @@ impl<'a> Counted<'a> {
                     }
                 }
             }
-            if in_loop[taken] != in_loop[not_taken] {
+            // Bottom-tested loop with a single-predecessor `Jump(header)` trampoline latch.
+            if self.p.blocks[latch].exit == Exit::Jump(header)
+                && self.p.blocks[latch].preds.len() == 1
+            {
+                let pred = self.p.blocks[latch].preds[0];
+                if pred != latch
+                    && let Exit::Branch { taken, not_taken } = self.p.blocks[pred].exit
+                    && (taken == latch) != (not_taken == latch)
+                {
+                    let other = if taken == latch { not_taken } else { taken };
+                    if !in_loop[other]
+                        && let Some(n) = self.try_branch(header, at, pred, taken == latch)
+                    {
+                        return Some(n);
+                    }
+                }
+            }
+            // Top-tested loop: `header` branches to an exit outside the natural loop
+            // body while the latch jumps back unconditionally (or tests another break).
+            if let Exit::Branch { taken, not_taken } = h.exit
+                && in_loop[taken] != in_loop[not_taken]
+            {
                 return self.try_branch(header, at, header, in_loop[taken]);
             }
         }
@@ -577,7 +681,7 @@ mod tests {
         for (i, &b) in order.iter().enumerate() {
             rpo[b] = i;
         }
-        let counted = Counted::new(&p);
+        let counted = Counted::new(&p, None);
         for &b in &order {
             let back = |q: usize| rpo[q] != usize::MAX && rpo[b] <= rpo[q];
             if p.blocks[b].preds.iter().any(|&q| back(q)) {
@@ -722,5 +826,68 @@ mod tests {
             S_ENDPGM,
         ];
         assert_eq!(header_passes(&ne_unsafe), None);
+    }
+
+    const fn vop1(op: u32, vdst: u8, src0: u16) -> u32 {
+        0x7E00_0000 | (vdst as u32) << 17 | op << 9 | src0 as u32
+    }
+
+    #[test]
+    fn bitmask_drain_xor_readfirstlane_and_trampoline_latch() {
+        // 1. `s_xor_b32 m, (1 << (s_ff1_i32_b32(m) & 31))` with a trampoline Jump latch.
+        let xor_tramp = [
+            s_mov_b32(0, 2),                // 0: s0 = s2
+            sop1(0x13, 1, 0),               // 1: s1 = s_ff1_i32_b32 s0
+            sop2(0x0e, 1, 1, 128 + 31),     // 2: s1 = s_and_b32 s1, 31
+            sop2(0x1e, 1, 129, 1),          // 3: s1 = s_lshl_b32 1, s1
+            sop2(0x12, 0, 0, 1),            // 4: s0 = s_xor_b32 s0, s1 (sets SCC = s0 != 0)
+            s_cbranch_scc0(1),              // 5: if s0 == 0 -> exit (7)
+            s_branch(-6),                   // 6: trampoline -> header (1)
+            S_ENDPGM,                       // 7: exit
+        ];
+        assert_eq!(header_passes(&xor_tramp), Some(32));
+
+        // 2. `v_readfirstlane_b32` scalarizing a VGPR bitmask updated via unguarded `v_mov_b32`.
+        let rfl_drain = [
+            vop1(0x001, 4, 2),              // 0: v4 = v_mov_b32 s2
+            vop1(0x002, 0, 256 + 4),        // 1: s0 = v_readfirstlane_b32 v4
+            sop1(0x13, 1, 0),               // 2: s1 = s_ff1_i32_b32 s0
+            sop2(0x1e, 1, 129, 1),          // 3: s1 = s_lshl_b32 1, s1
+            sop2(0x12, 0, 0, 1),            // 4: s0 = s_xor_b32 s0, s1 (sets SCC = s0 != 0)
+            vop1(0x001, 4, 0),              // 5: v4 = v_mov_b32 s0 (unguarded)
+            s_cbranch_scc0(1),              // 6: if s0 == 0 -> exit (8)
+            s_branch(-7),                   // 7: trampoline -> header (1)
+            S_ENDPGM,                       // 8: exit
+        ];
+        let code: Vec<u8> = rfl_drain.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = ir::build(&code, false, 8).expect("ir::build");
+        let st = crate::structure::structure(&p).expect("structure");
+        let order = ir::reverse_postorder(&p.blocks);
+        let mut rpo = vec![usize::MAX; p.blocks.len()];
+        for (i, &b) in order.iter().enumerate() {
+            rpo[b] = i;
+        }
+        let counted = Counted::new(&p, Some(&st.guards));
+        let hdr = order
+            .iter()
+            .copied()
+            .find(|&b| p.blocks[b].preds.iter().any(|&q| rpo[q] != usize::MAX && rpo[b] <= rpo[q]))
+            .expect("loop header");
+        assert_eq!(
+            counted.passes(hdr, |q| rpo[q] != usize::MAX && rpo[hdr] <= rpo[q]),
+            Some(32),
+            "v_readfirstlane_b32 + s_xor_b32 bitmask drain must be proved <= 32"
+        );
+
+        // 3. NEGATIVE: `s_flbit_i32_b32` (leading-zero count, NOT bit index!) must stay uncounted!
+        let flbit_unsafe = [
+            s_mov_b32(0, 2),                // 0: s0 = s2
+            sop1(0x16, 1, 0),               // 1: s1 = s_flbit_i32_b32 s0
+            sop1(0x1b, 0, 1),               // 2: s0 = s_bitset0_b32 s0, s1
+            s_cmp_u32(0x07, 0, 128),        // 3: s_cmp_lg_u32 s0, 0
+            s_cbranch_scc1(-4),             // 4: if s0 != 0 -> 1
+            S_ENDPGM,
+        ];
+        assert_eq!(header_passes(&flbit_unsafe), None);
     }
 }

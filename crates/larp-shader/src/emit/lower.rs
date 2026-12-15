@@ -872,6 +872,17 @@ struct Lower<'a> {
     /// Loop headers' iteration counters (see [`LOOP_LIMIT`]): the phi by
     /// IR block, and its incoming (value, DXIL block) pairs.
     counters: HashMap<usize, (V, Vec<(V, usize)>)>,
+    /// Top-tested loop headers whose iteration watchdog is folded into the
+    /// header's own exit branch (`header -> exit_ir_block`), avoiding a
+    /// synthetic `abort_block` (`dx.op.discard(true)`) on `Jump(header)` latches.
+    header_guards: HashMap<usize, usize>,
+    /// Bottom-tested loop branches whose sole-predecessor `Jump(header)`
+    /// trampoline latch has its iteration watchdog folded into the branch
+    /// (`branch_ir_block -> (trampoline_ir_block, header_ir_block)`).
+    tramp_guards: HashMap<usize, (usize, usize)>,
+    /// Next iteration count computed at a `tramp_guards` branch, wired into
+    /// `counters[&header]` when the trampoline emits `Term::Br(header)`.
+    tramp_next: HashMap<usize, (usize, V)>,
     /// The block a loop stopped by [`LOOP_LIMIT`] leaves the program from.
     abort: Option<usize>,
     /// What is overridden for this one program ([`super::by_hash`]).
@@ -3658,6 +3669,7 @@ pub(super) fn lane_uniform(
     st: &Structured,
     all: &[bool],
     waterfall_reads: &[Value],
+    waterfall_loads: &[(usize, usize)],
 ) -> (HashSet<Value>, HashSet<Value>) {
     let rpo = crate::ir::reverse_postorder(&p.blocks);
     let mut non_uniform_s: HashSet<Value> = st
@@ -3732,26 +3744,96 @@ pub(super) fn lane_uniform(
         }
         for (i, inst) in block.insts.iter().enumerate() {
             let name = inst.name();
-            if let Fields::Valu(v) = &inst.fields
-                && v.dpp.is_none()
-                && v.sdwa.is_none()
-                && !name.starts_with("v_mbcnt")
-                && !name.starts_with("v_cmpx")
-                && !name.starts_with("v_interp")
-                && !name.starts_with("v_read")
-                && !name.starts_with("v_movrel")
-                && !name.starts_with("v_swaprel")
-                && !name.contains("lane")
-                && st.guards[b][i].is_none()
-            {
-                // Check EVERY register read (including implicit VCC on VOP2
-                // `v_cndmask_b32` / `v_add_co_ci_u32` and all multi-dword VGPR operands).
-                let alike = inst.reads.iter().all(|&(r, rv)| match r {
+            let reads_uniform = |inst: &crate::ir::Inst| {
+                inst.reads.iter().all(|&(r, rv)| match r {
                     Reg::V(_) => same.contains(&rv),
                     Reg::S(c) if c == EXEC || c == EXEC + 1 => true,
                     Reg::S(_) | Reg::Scc => !non_uniform_s.contains(&rv) || same.contains(&rv),
-                });
-                if alike {
+                })
+            };
+            let op_uniform = |inst: &crate::ir::Inst, op: &Operand| -> bool {
+                match *op {
+                    Operand::Const(251 | 252) => false, // VCCZ / EXECZ
+                    Operand::Const(253) => inst
+                        .read(Reg::Scc)
+                        .is_some_and(|rv| !non_uniform_s.contains(&rv) || same.contains(&rv)),
+                    Operand::Const(_) | Operand::Literal(_) => true,
+                    Operand::Scalar { code: NULL, .. } => true,
+                    Operand::Scalar { code, dwords } => {
+                        if code == EXEC
+                            || code == EXEC + 1
+                            || code == crate::ir::VCC
+                            || code == crate::ir::VCC + 1
+                        {
+                            return false;
+                        }
+                        (0..dwords).all(|k| {
+                            inst.read(Reg::S(code + k)).is_some_and(|rv| {
+                                !non_uniform_s.contains(&rv) || same.contains(&rv)
+                            })
+                        })
+                    }
+                    Operand::Vector { reg, dwords } => (0..dwords).all(|k| {
+                        inst.read(Reg::V(reg + k))
+                            .is_some_and(|rv| same.contains(&rv))
+                    }),
+                    _ => false,
+                }
+            };
+            if st.guards[b][i].is_none() {
+                let uniform_op = match &inst.fields {
+                    Fields::Valu(v) => {
+                        v.dpp.is_none()
+                            && v.sdwa.is_none()
+                            && !name.starts_with("v_mbcnt")
+                            && !name.starts_with("v_cmpx")
+                            && !name.starts_with("v_interp")
+                            && !name.starts_with("v_read")
+                            && !name.starts_with("v_movrel")
+                            && !name.starts_with("v_swaprel")
+                            && !name.contains("lane")
+                            && reads_uniform(inst)
+                    }
+                    Fields::Buffer {
+                        addr,
+                        rsrc,
+                        soffset,
+                        offen,
+                        idxen,
+                        lds,
+                        tfe,
+                        cache,
+                        ..
+                    } => {
+                        !lds
+                            && !tfe
+                            && !cache.glc
+                            && !waterfall_loads.contains(&(b, i))
+                            && !super::made::partial(name)
+                            && (name.starts_with("buffer_load_")
+                                || name.starts_with("tbuffer_load_"))
+                            && op_uniform(inst, rsrc)
+                            && op_uniform(inst, soffset)
+                            && (!(*offen || *idxen) || op_uniform(inst, addr))
+                    }
+                    Fields::Flat {
+                        addr,
+                        saddr,
+                        lds,
+                        cache,
+                        ..
+                    } => {
+                        !lds
+                            && !cache.glc
+                            && !waterfall_loads.contains(&(b, i))
+                            && !super::made::partial(name)
+                            && name.starts_with("global_load_")
+                            && addr.as_ref().is_none_or(|op| op_uniform(inst, op))
+                            && saddr.as_ref().is_none_or(|op| op_uniform(inst, op))
+                    }
+                    _ => false,
+                };
+                if uniform_op {
                     same.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
                 }
             }
@@ -5629,7 +5711,7 @@ impl<'a> Lower<'a> {
         let cur = s.entry;
         let (uniform, non_uniform_s) = match &exchange {
             Some((_, false, all)) if !LOCAL_WAVES.get() => {
-                lane_uniform(p, x.st, all, &x.res.waterfall.reads)
+                lane_uniform(p, x.st, all, &x.res.waterfall.reads, &x.res.waterfall.loads)
             }
             None | Some((_, true, _)) => {
                 let all_slice = fixed
@@ -5637,7 +5719,13 @@ impl<'a> Lower<'a> {
                     .get_or_init(|| all_lane_blocks(x.st))
                     .as_deref()
                     .unwrap_or(&[]);
-                lane_uniform(p, x.st, all_slice, &x.res.waterfall.reads)
+                lane_uniform(
+                    p,
+                    x.st,
+                    all_slice,
+                    &x.res.waterfall.reads,
+                    &x.res.waterfall.loads,
+                )
             }
             _ => (HashSet::new(), HashSet::new()),
         };
@@ -5744,6 +5832,9 @@ impl<'a> Lower<'a> {
             section_out: HashSet::new(),
             code_table: None,
             counters: HashMap::new(),
+            header_guards: HashMap::new(),
+            tramp_guards: HashMap::new(),
+            tramp_next: HashMap::new(),
             abort: None,
             rules: super::by_hash::current(),
             meets: Vec::new(),
@@ -6374,11 +6465,114 @@ impl<'a> Lower<'a> {
         for &b in &order {
             let back = |q: usize| self.block[q].is_some() && self.rpo[b] <= self.rpo[q];
             let header = p.blocks[b].preds.iter().any(|&q| back(q))
-                && counted.get_or_insert_with(|| super::counted::Counted::new(p)).passes(b, back).is_none();
+                && counted.get_or_insert_with(|| super::counted::Counted::new(p, Some(&self.x.st.guards))).passes(b, back).is_none();
             if header {
                 let blk = self.block[b].expect("reachable");
                 let phi = self.s.m.phi(blk, self.s.t.i32);
                 self.counters.insert(b, (phi, Vec::new()));
+            }
+        }
+        // For counted-watchdog loops with `LaneExit::Jump(h)` latches, fold the
+        // watchdog exit into either the header's own loop-exiting branch (top-tested
+        // loops) or the sole predecessor branch of a `Jump(h)` trampoline latch
+        // (bottom-tested loops like deferred lighting slice/light loops). That exits
+        // cleanly along the loop's existing exit edge without synthesizing an
+        // `abort_block` (`dx.op.discard(true)`), keeping hardware Early-Z/Early-Stencil.
+        for &h in &order {
+            if !self.counters.contains_key(&h) {
+                continue;
+            }
+            let latches: Vec<usize> = p.blocks[h]
+                .preds
+                .iter()
+                .copied()
+                .filter(|&q| self.block[q].is_some() && self.rpo[h] <= self.rpo[q])
+                .collect();
+            let jump_latches: Vec<usize> = latches
+                .iter()
+                .copied()
+                .filter(|&q| matches!(self.x.st.exits[q], LaneExit::Jump(t) if t == h))
+                .collect();
+            if jump_latches.is_empty() {
+                continue;
+            }
+            // Compute natural loop body for `h`; reject irreducible cycles escaping above `h`.
+            let mut in_loop = vec![false; p.blocks.len()];
+            in_loop[h] = true;
+            let mut stack = Vec::new();
+            let mut reducible = true;
+            for &q in &latches {
+                if !in_loop[q] {
+                    in_loop[q] = true;
+                    stack.push(q);
+                }
+            }
+            while let Some(cur) = stack.pop() {
+                for &pr in &p.blocks[cur].preds {
+                    if self.block[pr].is_none() {
+                        continue;
+                    }
+                    if self.rpo[pr] < self.rpo[h] {
+                        reducible = false;
+                        break;
+                    }
+                    if !in_loop[pr] {
+                        in_loop[pr] = true;
+                        stack.push(pr);
+                    }
+                }
+                if !reducible {
+                    break;
+                }
+            }
+            if !reducible {
+                continue;
+            }
+            // Case 1: Top-tested loop where `h` itself exits `in_loop` cleanly.
+            if let LaneExit::Branch { taken, not_taken, .. } = self.x.st.exits[h]
+                && taken != not_taken
+                && self.block[taken].is_some()
+                && self.block[not_taken].is_some()
+                && self.rpo[taken] > self.rpo[h]
+                && self.rpo[not_taken] > self.rpo[h]
+                && in_loop[taken] != in_loop[not_taken]
+            {
+                let exit_blk = if in_loop[taken] { not_taken } else { taken };
+                self.header_guards.insert(h, exit_blk);
+                continue;
+            }
+            // Case 2: Bottom-tested loop with a sole-predecessor `Jump(h)` trampoline latch
+            // whose predecessor branches between the trampoline and a loop exit.
+            for q in jump_latches {
+                let mut reach_preds = p.blocks[q]
+                    .preds
+                    .iter()
+                    .copied()
+                    .filter(|&pr| self.block[pr].is_some());
+                let Some(pred) = reach_preds.next() else {
+                    continue;
+                };
+                if reach_preds.next().is_some()
+                    || pred == q
+                    || pred == h
+                    || self.rpo[pred] >= self.rpo[q]
+                    || self.header_guards.contains_key(&pred)
+                    || self.tramp_guards.contains_key(&pred)
+                {
+                    continue;
+                }
+                if let LaneExit::Branch { taken, not_taken, .. } = self.x.st.exits[pred]
+                    && (taken == q) != (not_taken == q)
+                    && self.block[taken].is_some()
+                    && self.block[not_taken].is_some()
+                    && self.rpo[taken] > self.rpo[pred]
+                    && self.rpo[not_taken] > self.rpo[pred]
+                {
+                    let exit_blk = if taken == q { not_taken } else { taken };
+                    if !in_loop[exit_blk] {
+                        self.tramp_guards.insert(pred, (q, h));
+                    }
+                }
             }
         }
         if !self.left.is_empty() {
@@ -11510,8 +11704,14 @@ impl<'a> Lower<'a> {
                         ones
                     };
                     self.set(lo, Val::I32(r));
-                    let z = self.s.m.i32(0);
-                    let s = self.s.m.cmp(c, pred::NE, r, z);
+                    let s = if name == "s_bcnt1_i32_b64" {
+                        // `Countbits(a) + Countbits(b) != 0` iff `(a | b) != 0`; avoids
+                        // keeping both `Countbits` live when only SCC is consumed.
+                        nonzero(self, a, b)
+                    } else {
+                        let z = self.s.m.i32(0);
+                        self.s.m.cmp(c, pred::NE, r, z)
+                    };
                     self.set(scc, Val::Bit(s));
                     Ok(())
                 }
@@ -19342,9 +19542,30 @@ impl<'a> Lower<'a> {
             .map_or(self.x.p.blocks[b].offset, |i| i.machine.offset);
         let term = match self.x.st.exits[b] {
             LaneExit::Jump(t) if self.counters.contains_key(&t) && self.rpo[t] <= self.rpo[b] => {
-                let ok = self.count_iteration(t, pred::IULT);
-                let abort = self.abort_block();
-                Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                if let Some(&(header, next)) = self.tramp_next.get(&b)
+                    && header == t
+                {
+                    self.counters
+                        .get_mut(&t)
+                        .expect("header")
+                        .1
+                        .push((next, self.cur));
+                    Term::Br(self.block[t].expect("reachable"))
+                } else if self.header_guards.contains_key(&t) {
+                    let (phi, _) = self.counters[&t];
+                    let one = self.s.m.i32(1);
+                    let next = self.s.m.bin(self.cur, Bin::Add, phi, one);
+                    self.counters
+                        .get_mut(&t)
+                        .expect("header")
+                        .1
+                        .push((next, self.cur));
+                    Term::Br(self.block[t].expect("reachable"))
+                } else {
+                    let ok = self.count_iteration(t, pred::IULT);
+                    let abort = self.abort_block();
+                    Term::CondBr(ok, self.block[t].expect("reachable"), abort)
+                }
             }
             LaneExit::Jump(t) => {
                 self.enter_loop(b, t, self.cur);
@@ -19441,12 +19662,56 @@ impl<'a> Lower<'a> {
                     |l: &Self, to: usize| l.counters.contains_key(&to) && l.rpo[to] <= l.rpo[b];
                 // (No `xor` of a compare: a loop exit testing one hung the
                 // AMD driver.)
-                let cond = if back(self, taken) {
-                    let ok = self.count_iteration(taken, pred::IULT);
-                    self.s.m.bin(self.cur, Bin::And, cond, ok)
+                let cond = if let Some(&exit_blk) = self.header_guards.get(&b) {
+                    if exit_blk == not_taken {
+                        let ok = self.check_header_limit(b, pred::IULT);
+                        self.s.m.bin(self.cur, Bin::And, cond, ok)
+                    } else {
+                        debug_assert_eq!(exit_blk, taken);
+                        let stop = self.check_header_limit(b, pred::IUGE);
+                        self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                    }
+                } else if let Some(&(tramp, header)) = self.tramp_guards.get(&b) {
+                    if tramp == taken {
+                        let (ok, next) = self.count_iteration_val(header, pred::IULT);
+                        self.tramp_next.insert(tramp, (header, next));
+                        self.s.m.bin(self.cur, Bin::And, cond, ok)
+                    } else {
+                        debug_assert_eq!(tramp, not_taken);
+                        let (stop, next) = self.count_iteration_val(header, pred::IUGE);
+                        self.tramp_next.insert(tramp, (header, next));
+                        self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                    }
+                } else if back(self, taken) {
+                    if self.header_guards.contains_key(&taken) {
+                        let (phi, _) = self.counters[&taken];
+                        let one = self.s.m.i32(1);
+                        let next = self.s.m.bin(self.cur, Bin::Add, phi, one);
+                        self.counters
+                            .get_mut(&taken)
+                            .expect("header")
+                            .1
+                            .push((next, self.cur));
+                        cond
+                    } else {
+                        let ok = self.count_iteration(taken, pred::IULT);
+                        self.s.m.bin(self.cur, Bin::And, cond, ok)
+                    }
                 } else if back(self, not_taken) {
-                    let stop = self.count_iteration(not_taken, pred::IUGE);
-                    self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                    if self.header_guards.contains_key(&not_taken) {
+                        let (phi, _) = self.counters[&not_taken];
+                        let one = self.s.m.i32(1);
+                        let next = self.s.m.bin(self.cur, Bin::Add, phi, one);
+                        self.counters
+                            .get_mut(&not_taken)
+                            .expect("header")
+                            .1
+                            .push((next, self.cur));
+                        cond
+                    } else {
+                        let stop = self.count_iteration(not_taken, pred::IUGE);
+                        self.s.m.bin(self.cur, Bin::Or, cond, stop)
+                    }
                 } else {
                     cond
                 };
@@ -19495,10 +19760,35 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// A back edge to header `to` (a back edge keeps its block, no
-    /// critical-edge block): the count goes up; the result compares it with
-    /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
-    fn count_iteration(&mut self, to: usize, p: u8) -> V {
+    fn stage_loop_limit(&self) -> u32 {
+        match super::loop_limit() {
+            LOOP_LIMIT if self.s.pixel => 1 << 7,
+            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
+            LOOP_LIMIT => 1 << 12,
+            named => named,
+        }
+    }
+
+    /// Checks header `to`'s current iteration counter against [`Self::stage_loop_limit`]
+    /// for a header-guarded top-tested loop (without pushing a back-edge phi entry).
+    fn check_header_limit(&mut self, to: usize, p: u8) -> V {
+        let c = self.cur;
+        let (phi, _) = self.counters[&to];
+        let limit = self.s.m.i32(self.stage_loop_limit());
+        let over = self.s.m.cmp(c, p, phi, limit);
+        if super::loop_report() {
+            let stop = if p == pred::IUGE { over } else { self.s.m.cmp(c, pred::IUGE, phi, limit) };
+            let at = self.begin_guarded(Some(stop));
+            let offset = self.x.p.blocks[to].offset as u32;
+            self.s.report_loop(self.cur, super::by_hash::current_hash(), offset);
+            self.end_guarded(at, &[]);
+        }
+        over
+    }
+
+    /// Increments header `to`'s counter and compares `next` with [`Self::stage_loop_limit`],
+    /// returning `(cmp, next)` without pushing into `self.counters[&to]`.
+    fn count_iteration_val(&mut self, to: usize, p: u8) -> (V, V) {
         let c = self.cur;
         let (phi, _) = self.counters[&to];
         let one = self.s.m.i32(1);
@@ -19514,13 +19804,7 @@ impl<'a> Lower<'a> {
         // 14-25 frames in, in a minimap or shadow mesh draw; with every
         // loop cut at 64 it ran 90 frames. Raise them again once shaders
         // stop reading data that is not there yet.)
-        let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => 1 << 7,
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => 1 << 8,
-            LOOP_LIMIT => 1 << 12,
-            named => named,
-        };
-        let limit = self.s.m.i32(limit);
+        let limit = self.s.m.i32(self.stage_loop_limit());
         let over = self.s.m.cmp(c, p, next, limit);
         if super::loop_report() {
             // The loop report: the lanes the limit stops here say which
@@ -19532,6 +19816,14 @@ impl<'a> Lower<'a> {
             self.s.report_loop(self.cur, super::by_hash::current_hash(), offset);
             self.end_guarded(at, &[]);
         }
+        (over, next)
+    }
+
+    /// A back edge to header `to` (a back edge keeps its block, no
+    /// critical-edge block): the count goes up; the result compares it with
+    /// [`LOOP_LIMIT`] by `p` (below: go on; at or above: stop).
+    fn count_iteration(&mut self, to: usize, p: u8) -> V {
+        let (over, next) = self.count_iteration_val(to, p);
         self.counters
             .get_mut(&to)
             .expect("header")
@@ -19649,7 +19941,9 @@ impl<'a> Lower<'a> {
                     continue;
                 }
                 let mut k = Vec::new();
-                let way = self.ways.get(q).copied().flatten().is_some_and(|w| w.to == b);
+                let way = self.ways.get(q).copied().flatten().is_some_and(|w| w.to == b)
+                    || self.header_guards.get(&q) == Some(&b)
+                    || self.tramp_guards.get(&q).is_some_and(|&(tramp, _)| tramp != b);
                 // Forward edges out of a block that is no loop's latch.
                 if let LaneExit::Branch {
                     when,
@@ -21867,7 +22161,19 @@ mod w2_shader_opt_tests {
 
     #[test]
     fn abort_block_emits_discard_on_opaque_ps_and_creates_pso() {
-        let words = [
+        let layout = vec![RootParam {
+            root: RootType::Constants,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 0,
+            slot: 0,
+        }];
+
+        // 1. Top-tested single-exit loop: watchdog folds into the header's own
+        //    exit branch -> ZERO `dx.op.discard`, 1 `ret`, restoring hardware
+        //    Early-Z/Early-Stencil on opaque pixel shaders.
+        let top_tested = [
             s_mov_b32(1, 128),
             vop1(0x001, 4, 128),
             s_cmp_ge_u32(1, 0),
@@ -21880,20 +22186,70 @@ mod w2_shader_opt_tests {
             0x0404_0404,
             S_ENDPGM,
         ];
-        let layout = vec![RootParam {
-            root: RootType::Constants,
-            table_offset_dwords: 0,
-            sgprs: 1,
-            base_register: 0,
-            user_data: 0,
-            slot: 0,
-        }];
+        let top_lowered =
+            lower_ps(&top_tested, layout.clone(), Vec::new(), 0, 0xf, vec![sv_target0()]);
+        let top_counts = dxil_call_counts(&top_lowered.dxil);
+        assert_eq!(
+            top_counts.get("dx.op.discard").copied().unwrap_or(0),
+            0,
+            "top-tested single-exit opaque PS must fold watchdog into header exit with ZERO discard: {top_counts:?}"
+        );
+        assert_eq!(
+            top_counts.get("dx.op.storeOutput.f32").copied().unwrap_or(0),
+            4,
+            "top-tested opaque PS must keep its 4 RGBA exports: {top_counts:?}"
+        );
+        assert_eq!(dxil_rets(&top_lowered.dxil), 1, "single clean return without abort_block");
+        validate_dxil(&top_lowered.dxil, "top-tested opaque PS without abort_block");
+
+        // 2. Bottom-tested loop with a `Jump(header)` trampoline latch (deferred
+        //    lighting slice/light loop shape): watchdog folds into the branch
+        //    preceding the trampoline -> ZERO `dx.op.discard`, 1 `ret`.
+        let trampoline = [
+            s_mov_b32(1, 128),
+            vop1(0x001, 4, 128),
+            // header (word 2):
+            vop2(0x25, 4, 4, 129),
+            s_add_u32(1, 1, 129),
+            s_cmp_ge_u32(1, 0),
+            s_cbranch_scc1(1), // exit -> word 7
+            s_branch(-5),      // sole-pred trampoline -> header (word 2)
+            vop1(0x006, 4, 256 + 4),
+            0xF800_180F,
+            0x0404_0404,
+            S_ENDPGM,
+        ];
+        let tramp_lowered =
+            lower_ps(&trampoline, layout.clone(), Vec::new(), 0, 0xf, vec![sv_target0()]);
+        let tramp_counts = dxil_call_counts(&tramp_lowered.dxil);
+        assert_eq!(
+            tramp_counts.get("dx.op.discard").copied().unwrap_or(0),
+            0,
+            "trampoline-latch opaque PS must emit ZERO discard: {tramp_counts:?}"
+        );
+        assert_eq!(dxil_rets(&tramp_lowered.dxil), 1);
+        validate_dxil(&tramp_lowered.dxil, "trampoline-latch opaque PS without abort_block");
+
+        // 3. Fallback infinite/no-exit-arm loop: still synthesizes `abort_block`
+        //    with `dx.op.discard(true)` and valid D3D12 PSO.
+        let words = [
+            s_mov_b32(1, 128),
+            vop1(0x001, 4, 128),
+            s_cmp_eq_u32(0, 128),
+            s_cbranch_scc1(2),
+            vop2(0x25, 4, 4, 129),
+            s_branch(-2),
+            vop1(0x006, 4, 256 + 4),
+            0xF800_180F,
+            0x0404_0404,
+            S_ENDPGM,
+        ];
         let lowered = lower_ps(&words, layout.clone(), Vec::new(), 0, 0xf, vec![sv_target0()]);
         let counts = dxil_call_counts(&lowered.dxil);
         assert_eq!(
             counts.get("dx.op.discard").copied().unwrap_or(0),
             1,
-            "opaque PS abort_block must unconditionally emit dx.op.discard(true): {counts:?}"
+            "opaque PS fallback abort_block must unconditionally emit dx.op.discard(true): {counts:?}"
         );
         assert_eq!(
             counts.get("dx.op.storeOutput.f32").copied().unwrap_or(0),
@@ -21923,34 +22279,35 @@ mod w2_shader_opt_tests {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             if let Ok(host) = super::super::host::Host::new() {
-                let ps = HostShader {
-                    stage: HwStage::Ps,
-                    dxil: lowered.dxil.clone(),
-                    user_data: lowered.user_data.clone(),
-                    samplers: lowered.samplers.clone(),
-                    static_samplers: Vec::new(),
-                    root_cbvs: lowered.root_cbvs.clone(),
-                    root_srvs: lowered.root_srvs.clone(),
-                    root_uavs: lowered.root_uavs.clone(),
-                    root_indexed_views: Vec::new(),
-                    half_views: Vec::new(),
-                    half_accesses: 0,
-                    lds_meetings: [0; 2],
-                    constant_reads: Vec::new(),
-                    slot_views: Vec::new(),
-                };
-                let vs = super::super::host::stub_vs(&ps).expect("stub_vs");
-                host.pipeline(&vs, &ps)
-                    .expect("opaque PS with discard in abort_block must create a valid D3D12 PSO");
+                for (tag, l) in [("top-tested", &top_lowered), ("abort-fallback", &lowered)] {
+                    let ps = HostShader {
+                        stage: HwStage::Ps,
+                        dxil: l.dxil.clone(),
+                        user_data: l.user_data.clone(),
+                        samplers: l.samplers.clone(),
+                        static_samplers: Vec::new(),
+                        root_cbvs: l.root_cbvs.clone(),
+                        root_srvs: l.root_srvs.clone(),
+                        root_uavs: l.root_uavs.clone(),
+                        root_indexed_views: Vec::new(),
+                        half_views: Vec::new(),
+                        half_accesses: 0,
+                        lds_meetings: [0; 2],
+                        constant_reads: Vec::new(),
+                        slot_views: Vec::new(),
+                    };
+                    let vs = super::super::host::stub_vs(&ps).expect("stub_vs");
+                    host.pipeline(&vs, &ps)
+                        .unwrap_or_else(|e| panic!("{tag} opaque PS must create a valid D3D12 PSO: {e:?}"));
+                }
             }
         }
 
         let z_only = [
-            s_mov_b32(1, 128),
-            s_cmp_ge_u32(1, 0),
+            s_cmp_eq_u32(0, 128),
             s_cbranch_scc1(2),
             s_add_u32(1, 1, 129),
-            s_branch(-4),
+            s_branch(-2),
             0xF800_1890,
             0x0000_0000,
             S_ENDPGM,
@@ -21958,7 +22315,7 @@ mod w2_shader_opt_tests {
         let z_lowered = lower_ps(&z_only, layout, Vec::new(), 0, 0, Vec::new());
         assert!(
             dxil_names(&z_lowered.dxil).iter().any(|n| n == "dx.op.discard"),
-            "depth-only prepass PS abort_block must emit dx.op.discard(true)"
+            "depth-only prepass PS fallback abort_block must emit dx.op.discard(true)"
         );
         validate_dxil(&z_lowered.dxil, "depth-only PS with abort_block");
     }
@@ -21975,14 +22332,13 @@ mod w2_shader_opt_tests {
         }];
         let kill_ps = [
             s_cmp_eq_u32(1, 128),
-            s_cbranch_scc1(9),
+            s_cbranch_scc1(8),
             s_mov_b32(2, 128),
             vop1(0x001, 4, 128),
-            s_cmp_ge_u32(2, 0),
-            s_cbranch_scc1(3),
+            s_cmp_eq_u32(0, 128),
+            s_cbranch_scc1(2),
             vop2(0x25, 4, 4, 129),
-            s_add_u32(2, 2, 129),
-            s_branch(-5),
+            s_branch(-2),
             0xF800_180F,
             0x0404_0404,
             S_ENDPGM,
@@ -21999,11 +22355,10 @@ mod w2_shader_opt_tests {
         let depth_ps = [
             s_mov_b32(1, 128),
             vop1(0x001, 4, 128),
-            s_cmp_ge_u32(1, 0),
-            s_cbranch_scc1(3),
+            s_cmp_eq_u32(0, 128),
+            s_cbranch_scc1(2),
             vop2(0x25, 4, 4, 129),
-            s_add_u32(1, 1, 129),
-            s_branch(-5),
+            s_branch(-2),
             vop1(0x006, 4, 256 + 4),
             0xF800_1881,
             0x0000_0004,
@@ -22023,11 +22378,10 @@ mod w2_shader_opt_tests {
         uav_ps.extend_from_slice(&[
             s_mov_b32(1, 128),
             vop1(0x001, 4, 128),
-            s_cmp_ge_u32(1, 0),
-            s_cbranch_scc1(3),
+            s_cmp_eq_u32(0, 128),
+            s_cbranch_scc1(2),
             vop2(0x25, 4, 4, 129),
-            s_add_u32(1, 1, 129),
-            s_branch(-5),
+            s_branch(-2),
         ]);
         uav_ps.extend_from_slice(&buffer_store_dword(4, 8, 0));
         uav_ps.extend_from_slice(&[vop1(0x006, 4, 256 + 4), 0xF800_180F, 0x0404_0404, S_ENDPGM]);
@@ -22067,6 +22421,42 @@ mod w2_shader_opt_tests {
             "UAV-writing PS must NOT set EARLY_DEPTH"
         );
         validate_dxil(&uav_l.dxil, "UAV-writing PS with abort_block");
+    }
+
+    #[test]
+    fn lane_uniform_buffer_load_and_s_bcnt1_nonzero_scc() {
+        // 1. Unguarded non-glc `buffer_load_dword` with uniform `rsrc` and `soffset`
+        //    must be marked wave-uniform even when old dst `v4` holds a per-lane value
+        //    (`v0`), while `glc=1` or waterfall loads MUST stay non-uniform.
+        let buf_load_plain: [u32; 2] = [0xE030_0000, (0u32 << 24) | ((4u32 / 4) << 16) | (4u32 << 8)];
+        let buf_load_glc: [u32; 2] = [0xE030_4000, (0u32 << 24) | ((4u32 / 4) << 16) | (5u32 << 8)];
+        let mut words = vec![
+            vop1(0x001, 4, 256 + 0), // v4 = v0 (per-lane old dst!)
+            vop1(0x001, 5, 256 + 0), // v5 = v0
+        ];
+        words.extend_from_slice(&buf_load_plain); // v4 = buffer_load_dword(rsrc=s[4..7], off=0)
+        words.extend_from_slice(&buf_load_glc);   // v5 = buffer_load_dword glc
+        words.push(S_ENDPGM);
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let p = crate::ir::build(&code, true, 8).expect("ir::build");
+        let st = crate::structure::structure(&p).expect("structure");
+        let all = vec![true; p.blocks.len()];
+        let (same, _) = super::lane_uniform(&p, &st, &all, &[], &[]);
+        let v4_val = p.blocks[0].insts[2].writes[0].1;
+        let v5_val = p.blocks[0].insts[3].writes[0].1;
+        assert!(
+            same.contains(&v4_val),
+            "unguarded non-glc uniform buffer_load_dword must be wave-uniform despite per-lane old dst"
+        );
+        assert!(
+            !same.contains(&v5_val),
+            "glc=1 buffer_load_dword must NOT be marked wave-uniform"
+        );
+        let (same_wf, _) = super::lane_uniform(&p, &st, &all, &[], &[(0, 2)]);
+        assert!(
+            !same_wf.contains(&v4_val),
+            "waterfall buffer_load_dword must NOT be marked wave-uniform"
+        );
     }
 
     #[test]
@@ -22343,7 +22733,7 @@ mod w2_shader_opt_tests {
         let p = ir::build(&code, false, 4).expect("ir::build loop");
         let st = structure::structure(&p).expect("structure loop");
         let all = super::all_lane_blocks(&st).expect("all_lane_blocks");
-        let (same, non_uniform_s) = super::lane_uniform(&p, &st, &all, &[]);
+        let (same, non_uniform_s) = super::lane_uniform(&p, &st, &all, &[], &[]);
 
         // Find the loop-header scalar PHI for `s1` and the `v_mov_b32 v0, s1` value.
         let s1_phi = p
@@ -22382,7 +22772,7 @@ mod w2_shader_opt_tests {
         let mr_p = ir::build(&mr_code, false, 4).expect("ir::build movreld");
         let mr_st = structure::structure(&mr_p).expect("structure movreld");
         let mr_all = super::all_lane_blocks(&mr_st).expect("all_lane_blocks movreld");
-        let (mr_same, _) = super::lane_uniform(&mr_p, &mr_st, &mr_all, &[]);
+        let (mr_same, _) = super::lane_uniform(&mr_p, &mr_st, &mr_all, &[], &[]);
         let movreld = mr_p
             .blocks
             .iter()
@@ -22410,7 +22800,7 @@ mod w2_shader_opt_tests {
         let rfl_p = ir::build(&rfl_code, true, 4).expect("ir::build guarded rfl");
         let rfl_st = structure::structure(&rfl_p).expect("structure guarded rfl");
         let rfl_all = super::all_lane_blocks(&rfl_st).expect("all_lane_blocks guarded rfl");
-        let (_, rfl_non_uniform_s) = super::lane_uniform(&rfl_p, &rfl_st, &rfl_all, &[]);
+        let (_, rfl_non_uniform_s) = super::lane_uniform(&rfl_p, &rfl_st, &rfl_all, &[], &[]);
         let (rfl_blk, rfl_idx, rfl_w) = rfl_p
             .blocks
             .iter()
