@@ -6,6 +6,8 @@
 
 > **NaiLarp** 是基于 `larp-amd` 的性能优化分支。仓库内置轻量级 Windows 图形化启动器，双击 [`launcher/NaiLarpLauncher.cmd`](launcher/NaiLarpLauncher.cmd) 即可配置路径、主机模式、分辨率、超分/帧生成及常用参数并直接启动（零额外依赖）。
 
+由氖基米负责调优，防御龙负责质量控制。
+
 以下是基于实机基准测试整理的性能表现汇总。
 
 **测试平台与口径：** AMD Ryzen 9 7950X3D + NVIDIA RTX 5090 D (32 GB, Driver `32.0.16.1074`) + 64 GB RAM，Windows 11，Xbox Series X Profile，`2560×1440` 输出，**零画质/玩法妥协**（无删减渲染、无降精度 hack）。
