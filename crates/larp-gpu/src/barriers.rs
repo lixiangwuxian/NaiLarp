@@ -3721,8 +3721,9 @@ mod tests {
                 record(l7, &[], &[], &[to]);
                 record(l7, &[], &[], &[back]);
             });
+            let rt_unwidened = mk_rt_uav(LAYOUT_RENDER_TARGET);
             check_case("unwidened RT->LAYOUT_SHADER_RESOURCE->RT", &mut |_, l7| {
-                let rt = mk_rt_uav(LAYOUT_RENDER_TARGET);
+                let rt = &rt_unwidened;
                 let (l_before, a_before, s_before) =
                     side(LAYOUT_RENDER_TARGET, ACCESS_RENDER_TARGET, SYNC_RENDER_TARGET, false, false);
                 let (l_after, a_after, s_after) =
@@ -3747,8 +3748,9 @@ mod tests {
                 record(l7, &[], &[], &[enter]);
                 record(l7, &[], &[], &[leave]);
             });
+            let depth_containment = mk_depth(LAYOUT_COMMON);
             check_case("depth_written exit containment into title_groups", &mut |_, l7| {
-                let dtex = mk_depth(LAYOUT_COMMON);
+                let dtex = &depth_containment;
                 let write = Texture {
                     sync: [SYNC_ALL, SYNC_DEPTH_STENCIL],
                     access: [ACCESS_COMMON, ACCESS_DEPTH_STENCIL_WRITE],
@@ -3982,8 +3984,9 @@ mod tests {
                     );
                 }
             });
+            let rt_fold = mk_rt_uav(LAYOUT_RENDER_TARGET);
             check_case("CoalescedBarriers peephole fold RT->SRV->COPY_SOURCE", &mut |_, l7| {
-                let rt = mk_rt_uav(LAYOUT_RENDER_TARGET);
+                let rt = &rt_fold;
                 let mut cb = CoalescedBarriers::default();
                 let t1 = Texture {
                     sync: [SYNC_ALL, SYNC_PIXEL_SHADING],
@@ -4008,8 +4011,9 @@ mod tests {
                 assert_eq!(cb.batches[0].textures[0].layout, [LAYOUT_RENDER_TARGET, LAYOUT_COPY_SOURCE]);
                 cb.record_into(l7);
             });
+            let rt_split = mk_rt_uav(LAYOUT_RENDER_TARGET);
             check_case("CoalescedBarriers split when second.sync[0] uncovered", &mut |_, l7| {
-                let rt = mk_rt_uav(LAYOUT_RENDER_TARGET);
+                let rt = &rt_split;
                 let mut cb = CoalescedBarriers::default();
                 let t1 = Texture {
                     sync: [SYNC_RENDER_TARGET, SYNC_PIXEL_SHADING],
