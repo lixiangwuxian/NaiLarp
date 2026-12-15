@@ -1893,16 +1893,18 @@ fn root_descriptor_flags(
 
 /// Descriptor-range flags for one-view descriptor tables (`SLOT_TABLES` SRV
 /// and title root UAVs):
-/// - `SLOT_TABLES` (`t252`) reads a CPU-written scratch chunk whose bytes never
-///   mutate on the GPU while set at execute, matching `SLOT_STRIDES` / `SLOT_SHIFTS`.
-/// - Title root UAV tables remain `DATA_VOLATILE`.
+/// - `SLOT_TABLES` (`t252`) reads a CPU-written scratch chunk whose descriptor
+///   is finalized before `Set*RootDescriptorTable` and whose bytes never mutate
+///   on the GPU while set at execute, matching `SLOT_STRIDES` / `SLOT_SHIFTS`.
+/// - Title root UAV tables remain `DESCRIPTORS_VOLATILE | DATA_VOLATILE`.
 fn tabled_descriptor_range_flags(uav: bool, slot: u8) -> D3D12_DESCRIPTOR_RANGE_FLAGS {
-    let data = if !uav && slot == larp_shader::emit::SLOT_TABLES {
-        D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+    if !uav && slot == larp_shader::emit::SLOT_TABLES {
+        D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_STATIC_KEEPING_BUFFER_BOUNDS_CHECKS
+            | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
     } else {
-        D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
-    };
-    D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | data
+        D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+            | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+    }
 }
 
 fn static_sampler_desc(
@@ -1970,9 +1972,9 @@ fn constants_first(is_amd: bool) -> bool {
 }
 
 /// Set `D3D12_ROOT_SIGNATURE_FLAG_DENY_*_SHADER_ROOT_ACCESS` for graphics
-/// stages absent from the pipeline on both AMD and NVIDIA (keeping geometry
-/// access for `rect_list_gs`). Temporary A/B kill-switch `LARP_ROOT_DENY_UNUSED=0`
-/// disables this for comparison.
+/// stages absent from the pipeline on both AMD and NVIDIA (including geometry,
+/// since `rect_list_gs` accesses no root parameters). Temporary A/B kill-switch
+/// `LARP_ROOT_DENY_UNUSED=0` disables this for comparison.
 fn deny_unused_stages(_is_amd: bool) -> bool {
     static DISABLED: OnceLock<bool> = OnceLock::new();
     !*DISABLED.get_or_init(|| std::env::var_os("LARP_ROOT_DENY_UNUSED").is_some_and(|v| v == "0"))
@@ -2040,12 +2042,13 @@ fn note_root_cost(params: &[D3D12_ROOT_PARAMETER1]) {
 }
 
 /// The stages a graphics root signature denies root access to: those no
-/// translated pipeline runs (hull, domain, amplification), plus any of vertex,
-/// mesh, and pixel absent from `visible`. Geometry access is kept because
-/// `rect_list_gs` may be attached after the root signature is created.
+/// translated pipeline accesses root parameters from (hull, domain, geometry,
+/// amplification — `rect_list_gs` is pure geometry expansion with zero root
+/// bindings), plus any of vertex, mesh, and pixel absent from `visible`.
 pub(crate) fn denied_stages(visible: &[D3D12_SHADER_VISIBILITY]) -> D3D12_ROOT_SIGNATURE_FLAGS {
     let mut deny = D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS
         | D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS
+        | D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS
         | D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS;
     for (stage, flag) in [
         (D3D12_SHADER_VISIBILITY_VERTEX, D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS),
@@ -2847,5 +2850,44 @@ mod quad_mask_tests {
         assert_eq!(exposure_barriers_for_hash("214cae4f6e1ef745"), &[EXPOSURE_FLUSH, EXPOSURE_WAIT]);
         assert_eq!(exposure_barriers_for_hash("e622b718b6d9b057"), &[EXPOSURE_FLUSH]);
         assert!(exposure_barriers_for_hash("0000000000000000").is_empty());
+    }
+
+    #[test]
+    fn denied_stages_denies_geometry_and_slot_tables_uses_static_descriptors() {
+        let vs_ps = denied_stages(&[D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_PIXEL]);
+        assert_ne!(vs_ps.0 & D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS.0, 0);
+        assert_ne!(vs_ps.0 & D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS.0, 0);
+        assert_ne!(vs_ps.0 & D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS.0, 0);
+        assert_ne!(vs_ps.0 & D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS.0, 0);
+        assert_ne!(vs_ps.0 & D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS.0, 0);
+        assert_eq!(vs_ps.0 & D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS.0, 0);
+        assert_eq!(vs_ps.0 & D3D12_ROOT_SIGNATURE_FLAG_DENY_PIXEL_SHADER_ROOT_ACCESS.0, 0);
+
+        let slot_tables_flags = tabled_descriptor_range_flags(false, larp_shader::emit::SLOT_TABLES);
+        assert_eq!(
+            slot_tables_flags,
+            D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_STATIC_KEEPING_BUFFER_BOUNDS_CHECKS
+                | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
+        );
+        assert_eq!(slot_tables_flags.0 & D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE.0, 0);
+
+        // Title UAV tables remain volatile.
+        let uav_flags = tabled_descriptor_range_flags(true, 0);
+        assert_eq!(
+            uav_flags,
+            D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE
+        );
+
+        // Verify canonical root signatures serialize cleanly under D3D12 RS 1.1 with both changes.
+        for topology in [
+            CanonicalTopology::VsPs,
+            CanonicalTopology::VsOnly,
+            CanonicalTopology::MsPs,
+            CanonicalTopology::MsOnly,
+            CanonicalTopology::Cs,
+        ] {
+            let bytes = serialize_canonical_root(topology, true, &[]).expect("canonical RS 1.1 serialize");
+            assert!(!bytes.is_empty());
+        }
     }
 }

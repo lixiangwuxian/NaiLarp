@@ -381,13 +381,26 @@ pub(crate) struct Twin {
     /// the bits of a 24-bit depth plane, so the two are not copied: a pass
     /// draws the twin into the plane.
     pub(crate) plane: Option<std::sync::Arc<HostTexture>>,
-    /// Diagnostics: `colour` and `plane` were handed out for an unordered
-    /// access view or an unordered access barrier ([`twin_resource`],
-    /// [`twin_plane_resource`]) since they were made: what shaders write a
-    /// twin through. For the memory line ([`census`]): twins made with
-    /// their depth texture that nothing ever asked for.
-    #[cfg(feature = "diagnostics")]
+    /// Whether `colour` (`asked[0]`) and `plane` (`asked[1]`) have ever been
+    /// handed out for an unordered access view ([`twin_resource`],
+    /// [`twin_plane_resource`]) since they were made. Used in release builds
+    /// to skip `twin_in`/`twin_out`/`record_plane_pass` when a depth texture's
+    /// twin plane was never bound as a UAV, and in diagnostics [`census`].
     asked: [std::sync::atomic::AtomicBool; 2],
+}
+
+impl Twin {
+    /// Whether `colour` was ever handed out as a UAV via [`twin_resource`].
+    #[inline]
+    pub(crate) fn colour_asked(&self) -> bool {
+        self.asked[0].load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Whether `plane` was ever handed out as a UAV via [`twin_plane_resource`].
+    #[inline]
+    pub(crate) fn plane_asked(&self) -> bool {
+        self.asked[1].load(std::sync::atomic::Ordering::Acquire)
+    }
 }
 
 impl Drop for Twin {
@@ -416,9 +429,8 @@ pub(crate) fn twin_resource<'a>(
         return None;
     }
     let (_, twin) = hosted_ref(this, true)?;
-    #[cfg(feature = "diagnostics")]
     if let Some(t) = twin {
-        t.asked[0].store(true, std::sync::atomic::Ordering::Relaxed);
+        t.asked[0].store(true, std::sync::atomic::Ordering::Release);
     }
     twin.as_ref().map(|t| &t.colour.texture)
 }
@@ -433,9 +445,8 @@ pub(crate) fn twin_plane_resource<'a>(
     }
     let (_, twin) = hosted_ref(this, true)?;
     let twin = twin.as_ref()?;
-    #[cfg(feature = "diagnostics")]
     if twin.plane.is_some() {
-        twin.asked[1].store(true, std::sync::atomic::Ordering::Relaxed);
+        twin.asked[1].store(true, std::sync::atomic::Ordering::Release);
     }
     twin.plane.as_ref().map(|p| &p.texture)
 }
@@ -579,7 +590,6 @@ fn twin_texture(
         through,
         through_rows,
         plane,
-        #[cfg(feature = "diagnostics")]
         asked: Default::default(),
     }))
 }
@@ -4591,5 +4601,70 @@ mod layout_tests {
 
         degenerate.stated([u32::MAX, u32::MAX, u32::MAX], [0, 1, 0, 1, 0, 1], 4);
         assert_eq!(degenerate.ranges(), vec![(crate::barriers::WHOLE, 3)]);
+    }
+
+    #[test]
+    fn twin_asked_tracks_colour_and_plane_independently_in_release() {
+        use super::{HostTexture, Twin};
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8_TYPELESS, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+
+        let device: ID3D12Device = unsafe {
+            let mut dev: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev).is_ok()
+                && let Some(d) = dev
+            {
+                d
+            } else {
+                let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("CreateDXGIFactory1");
+                let warp: IDXGIAdapter = factory.EnumWarpAdapter().expect("EnumWarpAdapter");
+                let mut wdev: Option<ID3D12Device> = None;
+                D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_12_0, &mut wdev).expect("WARP D3D12CreateDevice");
+                wdev.expect("WARP device")
+            }
+        };
+        let make_tex = || -> ID3D12Resource {
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 4,
+                Height: 4,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8_TYPELESS,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut res: Option<ID3D12Resource> = None;
+            // SAFETY: plain texture creation on live device.
+            unsafe {
+                device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut res)
+                    .expect("CreateCommittedResource");
+            }
+            res.unwrap()
+        };
+        let twin = Twin {
+            colour: Arc::new(HostTexture::own(make_tex(), 0x8)),
+            through: None,
+            through_rows: Box::new([]),
+            plane: Some(Arc::new(HostTexture::own(make_tex(), 0x8))),
+            asked: Default::default(),
+        };
+        assert!(!twin.colour_asked());
+        assert!(!twin.plane_asked());
+
+        twin.asked[0].store(true, Ordering::Release);
+        assert!(twin.colour_asked());
+        assert!(!twin.plane_asked());
+
+        twin.asked[1].store(true, Ordering::Release);
+        assert!(twin.colour_asked());
+        assert!(twin.plane_asked());
     }
 }

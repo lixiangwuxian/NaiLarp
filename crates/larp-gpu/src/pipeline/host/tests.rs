@@ -147,11 +147,12 @@ fn amd_root_optimizations_stay_off_for_non_amd() {
 }
 
 #[test]
-fn denied_stages_deny_absent_graphics_stages_and_keep_geometry() {
+fn denied_stages_deny_absent_graphics_stages_and_geometry() {
     use windows::Win32::Graphics::Direct3D12::*;
 
     let always_denied = D3D12_ROOT_SIGNATURE_FLAG_DENY_HULL_SHADER_ROOT_ACCESS
         | D3D12_ROOT_SIGNATURE_FLAG_DENY_DOMAIN_SHADER_ROOT_ACCESS
+        | D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS
         | D3D12_ROOT_SIGNATURE_FLAG_DENY_AMPLIFICATION_SHADER_ROOT_ACCESS;
 
     let vs_ps = super::denied_stages(&[D3D12_SHADER_VISIBILITY_VERTEX, D3D12_SHADER_VISIBILITY_PIXEL]);
@@ -159,7 +160,7 @@ fn denied_stages_deny_absent_graphics_stages_and_keep_geometry() {
         vs_ps,
         always_denied | D3D12_ROOT_SIGNATURE_FLAG_DENY_MESH_SHADER_ROOT_ACCESS
     );
-    assert_eq!(vs_ps & D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS, D3D12_ROOT_SIGNATURE_FLAG_NONE);
+    assert_ne!(vs_ps & D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS, D3D12_ROOT_SIGNATURE_FLAG_NONE);
 
     let ms_ps = super::denied_stages(&[D3D12_SHADER_VISIBILITY_MESH, D3D12_SHADER_VISIBILITY_PIXEL]);
     assert_eq!(
@@ -333,7 +334,7 @@ fn root_descriptor_flags_marks_only_read_only_layer_srvs_static_and_serializes()
     // plus `SLOT_TABLES` (`t252`) static-while-set descriptor table and mesh-pipeline flags.
     assert_eq!(
         super::tabled_descriptor_range_flags(false, larp_shader::emit::SLOT_TABLES),
-        D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+        D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_STATIC_KEEPING_BUFFER_BOUNDS_CHECKS
             | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
     );
     assert_eq!(
@@ -353,7 +354,7 @@ fn root_descriptor_flags_marks_only_read_only_layer_srvs_static_and_serializes()
         vs_flags & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT,
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     );
-    assert_eq!(
+    assert_ne!(
         vs_flags & D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS,
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     );
@@ -370,7 +371,7 @@ fn root_descriptor_flags_marks_only_read_only_layer_srvs_static_and_serializes()
         mesh_flags & D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS,
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     );
-    assert_eq!(
+    assert_ne!(
         mesh_flags & D3D12_ROOT_SIGNATURE_FLAG_DENY_GEOMETRY_SHADER_ROOT_ACCESS,
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     );
@@ -544,7 +545,7 @@ fn canonical_palette_dword_budgets_flags_and_param_bindings() {
             assert_eq!(r.RegisterSpace, ROOT_CBV_SPACE);
             assert_eq!(
                 r.Flags,
-                D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_STATIC_KEEPING_BUFFER_BOUNDS_CHECKS
                     | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE
             );
 

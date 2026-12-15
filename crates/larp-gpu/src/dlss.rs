@@ -353,7 +353,11 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the preset requested by default.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_*`: per-tier defaults matching NVIDIA
+/// DLSS 4.5 recommendations when `LARP_DLSS_PRESET` is unset.
+const PRESET_F: u32 = 6;
+const PRESET_K: u32 = 11;
+const PRESET_L: u32 = 12;
 const PRESET_M: u32 = 13;
 
 /// `NVSDK_NGX_SUCCEED`.
@@ -732,7 +736,7 @@ pub(crate) struct Ngx {
     pub(crate) evaluate: EvaluateFeature,
     pub(crate) release: ReleaseFeature,
     pub(crate) layout: Layout,
-    preset: u32,
+    preset: Option<u32>,
     negate_jitter: bool,
 }
 
@@ -902,33 +906,65 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
-/// The preset asked (`LARP_DLSS_PRESET`: a letter or the number), else M.
-/// Read once, at NGX's start: a value it does not know is said once.
-fn preset() -> u32 {
+/// The explicit global preset override (`LARP_DLSS_PRESET`: a letter or the
+/// number), or `None` to apply per-tier DLSS 4.5 defaults. Read once, at NGX's
+/// start: an unrecognised value is warned once and falls back to per-tier auto.
+fn preset() -> Option<u32> {
     let value = std::env::var("LARP_DLSS_PRESET").ok();
     parse_preset(value.as_deref()).unwrap_or_else(|v| {
         tracing::warn!(
-            "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): preset M is asked"
+            "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): per-tier defaults are asked"
         );
-        PRESET_M
+        None
     })
 }
 
-/// `LARP_DLSS_PRESET`'s value as NGX's preset number: `A`..`O` are 1..15,
-/// and a number is taken as it is if NGX has it (0, its default, to 15).
-/// Unset or blank is M; anything else is the trimmed value, refused.
-fn parse_preset(value: Option<&str>) -> Result<u32, &str> {
+/// `LARP_DLSS_PRESET`'s value as an optional global override: `A`..`O` are
+/// 1..15, and a number is taken as it is if NGX has it (0, its default, to 15).
+/// Unset or blank returns `Ok(None)` (use per-tier defaults); anything else is
+/// the trimmed value, refused.
+fn parse_preset(value: Option<&str>) -> Result<Option<u32>, &str> {
     let v = value.unwrap_or("").trim();
     if v.is_empty() {
-        return Ok(PRESET_M);
+        return Ok(None);
     }
     match v.parse::<u32>() {
-        Ok(n @ 0..=15) => Ok(n),
+        Ok(n @ 0..=15) => Ok(Some(n)),
         Ok(_) => Err(v),
         Err(_) => match v.to_ascii_uppercase().as_bytes() {
-            [c @ b'A'..=b'O'] => Ok(u32::from(c - b'A') + 1),
+            [c @ b'A'..=b'O'] => Ok(Some(u32::from(c - b'A') + 1)),
             _ => Err(v),
         },
+    }
+}
+
+/// Per-tier `(NGX hint name, preset)` pairs. When `override_preset` is `Some(p)`,
+/// every tier uses `p`; otherwise each tier uses the NVIDIA DLSS 4.5 default:
+/// DLAA -> F (6), UltraQuality/Quality/Balanced -> K (11), Performance -> M (13),
+/// UltraPerformance -> L (12).
+fn tier_presets(override_preset: Option<u32>) -> [(&'static std::ffi::CStr, u32); 6] {
+    let pick = |default| override_preset.unwrap_or(default);
+    [
+        (c"DLSS.Hint.Render.Preset.DLAA", pick(PRESET_F)),
+        (c"DLSS.Hint.Render.Preset.UltraQuality", pick(PRESET_K)),
+        (c"DLSS.Hint.Render.Preset.Quality", pick(PRESET_K)),
+        (c"DLSS.Hint.Render.Preset.Balanced", pick(PRESET_K)),
+        (c"DLSS.Hint.Render.Preset.Performance", pick(PRESET_M)),
+        (c"DLSS.Hint.Render.Preset.UltraPerformance", pick(PRESET_L)),
+    ]
+}
+
+/// Effective preset number for a `PerfQualityValue` (`0..=5`) under `override_preset`.
+fn preset_for_quality(quality: i32, override_preset: Option<u32>) -> u32 {
+    if let Some(p) = override_preset {
+        return p;
+    }
+    match quality {
+        5 => PRESET_F,         // DLAA
+        4 | 2 | 1 => PRESET_K, // UltraQuality / Quality / Balanced
+        0 => PRESET_M,         // Performance
+        3 => PRESET_L,         // UltraPerformance
+        _ => PRESET_K,
     }
 }
 
@@ -1055,7 +1091,7 @@ pub fn prepare() -> Result<String, String> {
     Ok(format!(
         "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
-        preset_name(preset),
+        preset.map_or_else(|| "auto (DLAA=F, UQ/Q/B=K, P=M, UP=L)".to_owned(), preset_name),
         layout.name,
         if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" }
     ))
@@ -1479,15 +1515,8 @@ fn make_feature(
     map.set_i32(c"DLSS.Feature.Create.Flags", flags);
     map.set_i32(c"DLSS.Enable.Output.Subrects", 0);
     map.set_i32(c"FreeMemOnReleaseFeature", 1);
-    for hint in [
-        c"DLSS.Hint.Render.Preset.DLAA",
-        c"DLSS.Hint.Render.Preset.Quality",
-        c"DLSS.Hint.Render.Preset.Balanced",
-        c"DLSS.Hint.Render.Preset.Performance",
-        c"DLSS.Hint.Render.Preset.UltraPerformance",
-        c"DLSS.Hint.Render.Preset.UltraQuality",
-    ] {
-        map.set_u32(hint, ngx.preset);
+    for (hint, preset) in tier_presets(ngx.preset) {
+        map.set_u32(hint, preset);
     }
     let mut handle = std::ptr::null_mut();
     // (What the feature takes of the card is in no pool of the account:
@@ -1512,7 +1541,7 @@ fn make_feature(
         render = format_args!("{}x{}", render[0], render[1]),
         output = format_args!("{}x{}", output[0], output[1]),
         perf_quality = quality,
-        preset = preset_name(ngx.preset),
+        preset = preset_name(preset_for_quality(quality, ngx.preset)),
         flags = format_args!("{flags:#x}"),
         "DLSS: feature made"
     );
@@ -1874,16 +1903,16 @@ mod tests {
 
     #[test]
     fn the_dlss_preset_is_a_letter_or_a_number_ngx_knows_else_refused() {
-        // Unset or blank: M, nothing to say.
+        // Unset or blank: None (auto per-tier defaults).
         for value in [None, Some(""), Some("  "), Some("\t")] {
-            assert_eq!(parse_preset(value), Ok(13), "{value:?}");
+            assert_eq!(parse_preset(value), Ok(None), "{value:?}");
         }
-        assert_eq!(parse_preset(Some("L")), Ok(12));
-        assert_eq!(parse_preset(Some(" k ")), Ok(11));
-        assert_eq!(parse_preset(Some("13")), Ok(13));
-        assert_eq!(parse_preset(Some("0")), Ok(0));
-        assert_eq!(parse_preset(Some("15")), Ok(15));
-        // Refused, with the trimmed value for the warning: the caller asks M.
+        assert_eq!(parse_preset(Some("L")), Ok(Some(12)));
+        assert_eq!(parse_preset(Some(" k ")), Ok(Some(11)));
+        assert_eq!(parse_preset(Some("13")), Ok(Some(13)));
+        assert_eq!(parse_preset(Some("0")), Ok(Some(0)));
+        assert_eq!(parse_preset(Some("15")), Ok(Some(15)));
+        // Refused, with the trimmed value for the warning: caller falls back to per-tier auto.
         assert_eq!(parse_preset(Some("Z")), Err("Z"));
         assert_eq!(parse_preset(Some(" z ")), Err("z"));
         assert_eq!(parse_preset(Some("KL")), Err("KL"));
@@ -1891,6 +1920,35 @@ mod tests {
         assert_eq!(parse_preset(Some("99")), Err("99"));
         assert_eq!(parse_preset(Some("-1")), Err("-1"));
         assert_eq!(parse_preset(Some("1.5")), Err("1.5"));
+    }
+
+    #[test]
+    fn per_tier_dlss_presets_default_and_global_override() {
+        use super::{PRESET_F, PRESET_K, PRESET_L, PRESET_M, perf_quality, preset_for_quality, tier_presets};
+
+        // Auto per-tier defaults match NVIDIA DLSS 4.5 recommendations.
+        let auto = tier_presets(None);
+        assert_eq!(auto, [
+            (c"DLSS.Hint.Render.Preset.DLAA", PRESET_F),
+            (c"DLSS.Hint.Render.Preset.UltraQuality", PRESET_K),
+            (c"DLSS.Hint.Render.Preset.Quality", PRESET_K),
+            (c"DLSS.Hint.Render.Preset.Balanced", PRESET_K),
+            (c"DLSS.Hint.Render.Preset.Performance", PRESET_M),
+            (c"DLSS.Hint.Render.Preset.UltraPerformance", PRESET_L),
+        ]);
+        assert_eq!(preset_for_quality(perf_quality(1.0), None), PRESET_F);
+        assert_eq!(preset_for_quality(perf_quality(0.667), None), PRESET_K);
+        assert_eq!(preset_for_quality(perf_quality(0.58), None), PRESET_K);
+        assert_eq!(preset_for_quality(perf_quality(0.50), None), PRESET_M);
+        assert_eq!(preset_for_quality(perf_quality(0.333), None), PRESET_L);
+        assert_eq!(preset_for_quality(4, None), PRESET_K); // UltraQuality
+
+        // Explicit LARP_DLSS_PRESET overrides all tiers uniformly.
+        let forced = tier_presets(Some(PRESET_M));
+        assert!(forced.iter().all(|&(_, p)| p == PRESET_M));
+        for q in 0..=5 {
+            assert_eq!(preset_for_quality(q, Some(PRESET_K)), PRESET_K);
+        }
     }
 }
 

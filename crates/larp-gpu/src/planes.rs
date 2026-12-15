@@ -108,6 +108,83 @@ float4 texel(Corner c) : SV_Target {
 }
 "#;
 
+const FUSED_SOURCE: &str = r#"
+Texture2D<float4> scene : register(t0);
+Texture2D<float4> ui_plane : register(t1);
+SamplerState stretch : register(s0);
+cbuffer Params : register(b0) {
+    float exposure_mul;
+    float paper_white_nits;
+    uint flags;
+    float bar_u_scale;
+};
+struct Corner {
+    float4 at : SV_Position;
+    float2 uv : TEXCOORD0;
+};
+Corner corner(uint i : SV_VertexID) {
+    Corner c;
+    c.uv = float2(float(i & 1), float(i >> 1)) * 2.0;
+    c.at = float4(c.uv.x * 2.0 - 1.0, 1.0 - c.uv.y * 2.0, 0.0, 1.0);
+    return c;
+}
+float3 pq_to_linear(float3 pq) {
+    float3 p = pow(max(pq, 0.0), 1.0 / 78.84375);
+    float3 num = max(p - 0.8359375, 0.0);
+    float3 den = max(18.8515625 - 18.6875 * p, 1e-6);
+    return pow(num / den, 1.0 / 0.1593017578125) * 10000.0;
+}
+float3 linear_to_pq(float3 nits) {
+    float3 y = saturate(nits / 10000.0);
+    float3 p = pow(y, 0.1593017578125);
+    return pow((0.8359375 + 18.8515625 * p) / (1.0 + 18.6875 * p), 78.84375);
+}
+float4 composite(Corner c) : SV_Target {
+    // flags & 4: 1:1 scene plane matching back buffer dimensions (`whole`).
+    float4 base;
+    if ((flags & 4u) != 0u) {
+        base = scene.Load(int3(int2(c.at.xy), 0));
+    } else {
+        base = scene.SampleLevel(stretch, saturate(c.uv), 0);
+    }
+    if (exposure_mul != 1.0) {
+        if ((flags & 1u) != 0u) {
+            base.rgb = linear_to_pq(pq_to_linear(base.rgb) * exposure_mul);
+        } else {
+            float3 lin = pow(max(base.rgb, 0.0), 2.2) * exposure_mul;
+            base.rgb = pow(saturate(lin), 1.0 / 2.2);
+        }
+    }
+    float2 uv = c.uv;
+    if (bar_u_scale != 0.0) {
+        uv.x = (uv.x - 0.5) * bar_u_scale + 0.5;
+    }
+    float4 ui = ui_plane.SampleLevel(stretch, saturate(uv), 0);
+    if (uv.x < 0.0 || uv.x > 1.0) {
+        float4 l = ui_plane.SampleLevel(stretch, float2(0.0, uv.y), 0);
+        float4 r = ui_plane.SampleLevel(stretch, float2(1.0, uv.y), 0);
+        float a = min(l.a, r.a);
+        float m = max(max(l.r, max(l.g, l.b)), max(r.r, max(r.g, r.b)));
+        if (a < 0.90 || m > 0.03) {
+            return base;
+        }
+        ui = float4(0.0, 0.0, 0.0, a);
+    }
+    // flags & 2: SDR UI plane over HDR10 PQ back buffer.
+    if ((flags & 2u) != 0u) {
+        float3 lin709 = pow(saturate(ui.rgb), 2.2);
+        float3 lin2020 = float3(
+            0.6274039 * lin709.r + 0.3292830 * lin709.g + 0.0433131 * lin709.b,
+            0.0690973 * lin709.r + 0.9195404 * lin709.g + 0.0113623 * lin709.b,
+            0.0163914 * lin709.r + 0.0880133 * lin709.g + 0.8955953 * lin709.b
+        );
+        ui.rgb = linear_to_pq(lin2020 * paper_white_nits);
+    }
+    float inv_a = 1.0 - ui.a;
+    return float4(ui.rgb + base.rgb * inv_a, ui.a + base.a * inv_a);
+}
+"#;
+
 /// Live exposure offset in EV (`LARP_EXPOSURE`, -2.0 to +2.0, 0.0 = off), stored as f32 bits.
 static EXPOSURE_EV: AtomicU32 = AtomicU32::new(0);
 
@@ -140,12 +217,14 @@ pub fn exposure_status() -> String {
 }
 
 /// Views of planes, in a heap of ours used as a ring: a view lasts until
-/// its list has run, and a present records one for each plane it draws.
-const VIEWS: u32 = 64;
+/// its list has run, and a present records one (or two contiguous for fused
+/// scene+UI composite) for each plane it draws. Always allocated in aligned
+/// pairs so fused draws never wrap mid-pair.
+const VIEWS: u32 = 128;
 
 /// What the planes are drawn with: the heap of their views, the root
-/// signature, and a pipeline for each back buffer format, blending or not
-/// (`None`: the host refused).
+/// signatures (single-plane and fused 2-plane), and pipelines for each back
+/// buffer format (`None`: the host refused).
 struct Pass {
     views: ID3D12DescriptorHeap,
     cpu: usize,
@@ -153,7 +232,9 @@ struct Pass {
     step: u32,
     next: AtomicU32,
     root: ID3D12RootSignature,
+    fused_root: ID3D12RootSignature,
     made: Mutex<Vec<(i32, bool, Option<ID3D12PipelineState>)>>,
+    fused_made: Mutex<Vec<(i32, Option<ID3D12PipelineState>)>>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -174,11 +255,10 @@ fn pass(device: &ID3D12Device) -> Option<&'static Pass> {
 }
 
 impl Pass {
-    fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
-        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    fn make_root(device: &ID3D12Device, num_srvs: u32) -> windows::core::Result<ID3D12RootSignature> {
         let range = D3D12_DESCRIPTOR_RANGE {
             RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-            NumDescriptors: 1,
+            NumDescriptors: num_srvs,
             BaseShaderRegister: 0,
             RegisterSpace: 0,
             OffsetInDescriptorsFromTableStart: D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND,
@@ -223,14 +303,22 @@ impl Pass {
             Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
         };
         // SAFETY: the description points at the live parameter, range and
-        // sampler; the blob's bytes are used before it is dropped; plain
-        // heap creation and queries.
+        // sampler; the blob's bytes are used before it is dropped.
         unsafe {
             let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
             D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
             let blob = blob.ok_or_else(windows::core::Error::empty)?;
             let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+            device.CreateRootSignature(0, bytes)
+        }
+    }
+
+    fn new(device: &ID3D12Device) -> windows::core::Result<Pass> {
+        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        let root = Self::make_root(device, 1)?;
+        let fused_root = Self::make_root(device, 2)?;
+        // SAFETY: plain heap creation and handle queries on live device.
+        unsafe {
             let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: kind,
                 NumDescriptors: VIEWS,
@@ -244,8 +332,65 @@ impl Pass {
                 views,
                 next: AtomicU32::new(0),
                 root,
+                fused_root,
                 made: Mutex::default(),
+                fused_made: Mutex::default(),
             })
+        }
+    }
+
+    /// The non-blended fused scene+UI composite pipeline for `format`.
+    fn fused_pipeline(&self, device: &ID3D12Device, format: DXGI_FORMAT) -> Option<ID3D12PipelineState> {
+        let mut made = self.fused_made.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, pipeline)) = made.iter().find(|m| m.0 == format.0) {
+            return pipeline.clone();
+        }
+        let pipeline = match self.make_fused(device, format) {
+            Ok(pipeline) => Some(pipeline),
+            Err(e) => {
+                tracing::warn!(error = %e, format = format.0, "present planes: no fused composite pipeline, falling back to two passes");
+                None
+            }
+        };
+        made.push((format.0, pipeline.clone()));
+        pipeline
+    }
+
+    fn make_fused(&self, device: &ID3D12Device, format: DXGI_FORMAT) -> windows::core::Result<ID3D12PipelineState> {
+        use windows::core::s;
+        let vs = crate::host::compile(FUSED_SOURCE, s!("corner"), s!("vs_5_1"))?;
+        let ps = crate::host::compile(FUSED_SOURCE, s!("composite"), s!("ps_5_1"))?;
+        let code = |bytes: &[u8]| D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() };
+        let mut blending = D3D12_BLEND_DESC::default();
+        blending.RenderTarget[0] = D3D12_RENDER_TARGET_BLEND_DESC {
+            BlendEnable: false.into(),
+            LogicOp: D3D12_LOGIC_OP_NOOP,
+            RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+            ..Default::default()
+        };
+        let mut targets = [DXGI_FORMAT_UNKNOWN; 8];
+        targets[0] = format;
+        // SAFETY: the description points at live data through the call.
+        unsafe {
+            let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&self.fused_root),
+                VS: code(&vs[..]),
+                PS: code(&ps[..]),
+                BlendState: blending,
+                SampleMask: u32::MAX,
+                RasterizerState: D3D12_RASTERIZER_DESC {
+                    FillMode: D3D12_FILL_MODE_SOLID,
+                    CullMode: D3D12_CULL_MODE_NONE,
+                    DepthClipEnable: true.into(),
+                    ..Default::default()
+                },
+                PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                NumRenderTargets: 1,
+                RTVFormats: targets,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            device.CreateGraphicsPipelineState(&desc)
         }
     }
 
@@ -442,7 +587,7 @@ pub(crate) fn record(
 ) -> bool {
     let Some(pass) = pass(&host.device) else { return false };
     let Some(pipeline) = pass.pipeline(&host.device, format, blend) else { return false };
-    let slot = pass.next.fetch_add(1, Ordering::Relaxed) % VIEWS;
+    let slot = (pass.next.fetch_add(2, Ordering::Relaxed) & !1) % VIEWS;
     let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: viewed,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -490,6 +635,88 @@ pub(crate) fn record(
         let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags, bar_u_scale.to_bits()];
         list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
         if !blend && window_viewport.is_some() {
+            list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
+        }
+        list.OMSetRenderTargets(1, Some(&target), false, None);
+        list.RSSetViewports(&[vp]);
+        list.RSSetScissorRects(&[RECT { left: 0, top: 0, right: size[0] as i32, bottom: size[1] as i32 }]);
+        list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY(4));
+        list.DrawInstanced(3, 1, 0, 0);
+    }
+    true
+}
+
+/// Records into `list` a single non-blended pass that composites `scene` (`t0`)
+/// and `ui` (`t1`) directly into `back`, eliminating the fullscreen
+/// `CopyResource(scene -> back)` + `COPY_DEST -> RENDER_TARGET` barrier + ROP
+/// read-modify-write blend. When `whole` is true, `scene` is fetched 1:1 via
+/// `Load`; otherwise bilinear-sampled. Preserves exact SDR/HDR PQ, exposure,
+/// aspect-viewport letterboxing, and ultrawide cinematic bar math.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_fused(
+    host: &crate::host::Host,
+    list: &ID3D12GraphicsCommandList,
+    back: &ID3D12Resource,
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+    scene: &ID3D12Resource,
+    scene_viewed: DXGI_FORMAT,
+    ui: &ID3D12Resource,
+    ui_viewed: DXGI_FORMAT,
+    whole: bool,
+) -> bool {
+    let Some(pass) = pass(&host.device) else { return false };
+    let Some(pipeline) = pass.fused_pipeline(&host.device, format) else { return false };
+    let slot = (pass.next.fetch_add(2, Ordering::Relaxed) & !1) % VIEWS;
+    let make_view = |viewed: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: viewed,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+        },
+    };
+    let scene_view = make_view(scene_viewed);
+    let ui_view = make_view(ui_viewed);
+    let cpu0 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + (slot * pass.step) as usize };
+    let cpu1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + 1) * pass.step) as usize };
+    let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) };
+    let target = host.rtv(0, Some(back), None);
+    // SAFETY: an open list; two contiguous slots of our heap (`slot` is even,
+    // `VIEWS` is even); live resources and objects living for the process.
+    unsafe {
+        host.device.CreateShaderResourceView(scene, Some(&scene_view), cpu0);
+        crate::shows::wrote(cpu0, Some(scene), "as a fused pass's view of the scene plane");
+        host.device.CreateShaderResourceView(ui, Some(&ui_view), cpu1);
+        crate::shows::wrote(cpu1, Some(ui), "as a fused pass's view of the ui plane");
+        list.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        list.SetGraphicsRootSignature(&pass.fused_root);
+        list.SetPipelineState(&pipeline);
+        list.SetGraphicsRootDescriptorTable(0, gpu);
+        let hdr = crate::hdr::hdr_active();
+        let exposure_mul = exposure_ev().exp2();
+        let paper_white = crate::hdr::paper_white();
+        let mut flags: u32 = if hdr { 3 } else { 0 };
+        if whole {
+            flags |= 4;
+        }
+        let window_viewport = aspect_viewport(size);
+        let vp = window_viewport.unwrap_or(D3D12_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: size[0] as f32,
+            Height: size[1] as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        });
+        let mut bar_u_scale = 0.0f32;
+        if maps_interface(true, crate::hud_layout::active(), larp_core::NATIVE_OUTPUT.get().copied(), size) {
+            let source = ui.GetDesc();
+            bar_u_scale = interface_u_scale(size, [source.Width, u64::from(source.Height)]);
+        }
+        let constants = [exposure_mul.to_bits(), paper_white.to_bits(), flags, bar_u_scale.to_bits()];
+        list.SetGraphicsRoot32BitConstants(1, constants.len() as u32, constants.as_ptr().cast(), 0);
+        if window_viewport.is_some() {
             list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 1.0], None);
         }
         list.OMSetRenderTargets(1, Some(&target), false, None);
@@ -584,5 +811,16 @@ mod tests {
     #[test]
     fn aspect_viewport_fills_a_native_32_10_window() {
         assert!(aspect_viewport_for([3840, 1200], [3840, 1200]).is_none());
+    }
+
+    #[test]
+    fn fused_present_shaders_compile_cleanly() {
+        use windows::core::s;
+        let vs = crate::host::compile(FUSED_SOURCE, s!("corner"), s!("vs_5_1")).expect("fused VS compile");
+        let ps = crate::host::compile(FUSED_SOURCE, s!("composite"), s!("ps_5_1")).expect("fused PS compile");
+        assert!(!vs.is_empty());
+        assert!(!ps.is_empty());
+        assert!(FUSED_SOURCE.contains("scene.Load(int3(int2(c.at.xy), 0))"));
+        assert!(FUSED_SOURCE.contains("ui.rgb + base.rgb * inv_a"));
     }
 }

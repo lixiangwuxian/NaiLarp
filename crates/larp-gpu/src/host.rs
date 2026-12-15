@@ -5290,8 +5290,27 @@ pub(crate) fn card_compare_root_signature(
     )
 }
 
+/// [`CARD_COMPARE_FETCH`]'s root signature: 8 constants, `now` SRV (`t0`),
+/// and `hashes` (`u0`), `differs` (`u1`), `table` (`u2`), `fetched` (`u3`) UAVs.
+pub(crate) fn card_compare_fetch_root_signature(
+    device: &ID3D12Device,
+) -> windows::core::Result<ID3D12RootSignature> {
+    root_signature_from_params(
+        device,
+        &[
+            root_param_constants(0, 8),
+            root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+            root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+            root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
+            root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 2),
+            root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 3),
+        ],
+    )
+}
+
 /// [`CARD_FETCH`]'s root signature: 8 constants, the copy, the tickets'
-/// table, the slots and the compare's results.
+/// table, the slots and the compare's results (kept as 2-pass reference for tests).
+#[cfg(test)]
 pub(crate) fn card_fetch_root_signature(device: &ID3D12Device) -> windows::core::Result<ID3D12RootSignature> {
     root_signature_from_params(
         device,
@@ -5347,8 +5366,8 @@ cbuffer Span : register(b0) {
 StructuredBuffer<uint4> now : register(t0);
 RWStructuredBuffer<uint4> hashes : register(u0);
 RWStructuredBuffer<uint> differs : register(u1);
-groupshared uint4 part[64];
-[numthreads(64, 1, 1)]
+groupshared uint4 part[256];
+[numthreads(256, 1, 1)]
 void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
     uint piece = first + group.x;
     uint lo = piece * 65536u;
@@ -5358,7 +5377,7 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
     hi = (hi + 15u) & ~15u;
     uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) ^ ((t + 1u) * 0x9E3779B1u);
     [loop]
-    for (uint at = lo + t * 16u; at < hi; at += 1024u) {
+    for (uint at = lo + t * 16u; at < hi; at += 4096u) {
         uint4 v = now[at >> 4u];
         h = (h ^ v) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
         h = h.yzwx ^ (h >> 15);
@@ -5371,15 +5390,20 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
     h ^= h >> 16;
     part[t] = h;
     GroupMemoryBarrierWithGroupSync();
+    if (t < 128u) { part[t] += part[t + 128u]; }
+    GroupMemoryBarrierWithGroupSync();
+    if (t < 64u) { part[t] += part[t + 64u]; }
+    GroupMemoryBarrierWithGroupSync();
     if (t < 32u) { part[t] += part[t + 32u]; }
     GroupMemoryBarrierWithGroupSync();
-    if (t < 16u) { part[t] += part[t + 16u]; }
-    GroupMemoryBarrierWithGroupSync();
-    if (t < 8u) { part[t] += part[t + 8u]; }
-    GroupMemoryBarrierWithGroupSync();
-    if (t < 4u) { part[t] += part[t + 4u]; }
-    GroupMemoryBarrierWithGroupSync();
-    if (t < 2u) { part[t] += part[t + 2u]; }
+    if (t < 2u) {
+        uint4 s = part[t];
+        [unroll]
+        for (uint j = 2u; j < 32u; j += 2u) {
+            s += part[t + j];
+        }
+        part[t] = s;
+    }
     GroupMemoryBarrierWithGroupSync();
     if (t != 0u || group.x >= pieces) return;
     uint4 all = part[0] + part[1];
@@ -5391,6 +5415,99 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
         }
     } else {
         hashes[piece] = all;
+    }
+}
+"#;
+
+/// Single-pass fused compare + in-flight fetch shader (`[numthreads(256, 1, 1)]`).
+/// Computes the exact same 256-thread 128-bit hash as [`CARD_COMPARE_WIDE`]; when
+/// `t == 0` sees `any(all != old)`, it updates `hashes[piece]`, flags `differs`,
+/// claims a `table[0]` ticket, broadcasts it via `groupshared`, and copies the
+/// 64 KiB piece directly into `fetched` while still hot in L1/L2 cache.
+pub(crate) const CARD_COMPARE_FETCH: &str = r#"
+#define SLOT 65552u
+#define NONE 0xffffffffu
+cbuffer Span : register(b0) {
+    uint first;
+    uint skew;
+    uint size;
+    uint pieces;
+    uint out_at;
+    uint landed;
+    uint slots;
+    uint groups;
+};
+StructuredBuffer<uint4> now : register(t0);
+RWStructuredBuffer<uint4> hashes : register(u0);
+RWStructuredBuffer<uint> differs : register(u1);
+RWStructuredBuffer<uint> table : register(u2);
+RWStructuredBuffer<uint4> fetched : register(u3);
+groupshared uint4 part[256];
+groupshared uint ticket;
+[numthreads(256, 1, 1)]
+void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
+    [loop]
+    for (uint i = group.x; i < pieces; i += groups) {
+        uint piece = first + i;
+        uint lo = piece * 65536u;
+        lo = lo > skew ? lo - skew : 0u;
+        uint hi = min((piece + 1u) * 65536u - skew, size);
+        lo = lo & ~15u;
+        hi = (hi + 15u) & ~15u;
+        uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) ^ ((t + 1u) * 0x9E3779B1u);
+        [loop]
+        for (uint at = lo + t * 16u; at < hi; at += 4096u) {
+            uint4 v = now[at >> 4u];
+            h = (h ^ v) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            h = h.yzwx ^ (h >> 15);
+        }
+        h = (h ^ (h >> 16)) * 0x85EBCA6Bu;
+        h += h.yzwx;
+        h = (h ^ (h >> 13)) * 0xC2B2AE35u;
+        h += h.zwxy;
+        h ^= h >> 16;
+        part[t] = h;
+        GroupMemoryBarrierWithGroupSync();
+        if (t < 128u) { part[t] += part[t + 128u]; }
+        GroupMemoryBarrierWithGroupSync();
+        if (t < 64u) { part[t] += part[t + 64u]; }
+        GroupMemoryBarrierWithGroupSync();
+        if (t < 32u) { part[t] += part[t + 32u]; }
+        GroupMemoryBarrierWithGroupSync();
+        if (t < 2u) {
+            uint4 s = part[t];
+            [unroll]
+            for (uint j = 2u; j < 32u; j += 2u) {
+                s += part[t + j];
+            }
+            part[t] = s;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (t == 0u) {
+            uint4 all = part[0] + part[1];
+            uint4 old = hashes[piece];
+            uint entry = NONE;
+            if (any(all != old)) {
+                differs[(out_at / 4u) + i] = 1u;
+                hashes[piece] = all;
+                uint k;
+                InterlockedAdd(table[0], 1u, k);
+                entry = k;
+            } else {
+                differs[(out_at / 4u) + i] = 0u;
+            }
+            table[1u + (out_at / 4u) + i] = entry;
+            ticket = entry;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        uint k = ticket;
+        if (k != NONE && (k - landed) < slots) {
+            uint into = (k % slots) * (SLOT / 16u);
+            [loop]
+            for (uint at = lo + t * 16u; at < hi; at += 4096u) {
+                fetched[into + ((at - lo) >> 4u)] = now[at >> 4u];
+            }
+        }
     }
 }
 "#;
@@ -5488,6 +5605,7 @@ pub(crate) fn inflight_gets_slot(k: u32, floor: u32, slots: u32) -> bool {
 /// signature [`card_fetch_root_signature`]'s), not as the author's
 /// `ByteAddressBuffer` form with an embedded root signature, which Wine's
 /// own compiler does not take.
+#[cfg(test)]
 pub(crate) const CARD_FETCH: &str = r#"
 #define SLOT 65552u
 #define NONE 0xffffffffu
@@ -11520,9 +11638,9 @@ impl Host {
             // pointer is ours.
             unsafe {
                 D3DCompile(
-                    CARD_FETCH.as_ptr().cast(),
-                    CARD_FETCH.len(),
-                    windows::core::s!("card fetch in flight"),
+                    CARD_COMPARE_FETCH.as_ptr().cast(),
+                    CARD_COMPARE_FETCH.len(),
+                    windows::core::s!("card compare fetch fused"),
                     None,
                     None,
                     windows::core::s!("main"),
@@ -11545,7 +11663,7 @@ impl Host {
             // SAFETY: the mapping holds the counter; nothing of ours ran
             // on the card with it yet.
             unsafe { table_data.cast::<u32>().write_volatile(0) };
-            let root = card_fetch_root_signature(&self.device)?;
+            let root = card_compare_fetch_root_signature(&self.device)?;
             // SAFETY: the blob's own bytes.
             unsafe {
                 let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
@@ -11741,6 +11859,7 @@ impl Host {
                     if !barriers.is_empty() {
                         list.ResourceBarrier(&barriers);
                     }
+                    let mut compare_bound = false;
                     for (shadow, ranges) in &dirty {
                         let Some((_, before, size)) = shadow.card_sides() else {
                             continue;
@@ -11754,11 +11873,14 @@ impl Host {
                         // hashed again, all of them the first time; the
                         // compare after the lists hashes the declared
                         // pieces and flags those whose hash is another.
-                        list.SetComputeRootSignature(&work.root);
-                        list.SetPipelineState(&work.pso);
+                        if !compare_bound {
+                            list.SetComputeRootSignature(&work.root);
+                            list.SetPipelineState(&work.pso);
+                            list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                            compare_bound = true;
+                        }
                         list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
                         let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
                             vec![shadow.card_run(0, usize::MAX)]
                         } else {
@@ -11907,46 +12029,56 @@ impl Host {
                             .chain(pre_befores.iter()),
                     );
                     list.ResourceBarrier(&pre);
-                    list.SetComputeRootSignature(&work.root);
-                    list.SetPipelineState(&work.pso);
-                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                    for r in plan.ranges.iter().filter(|r| r.compared) {
-                        let Some((_, Some(before), size)) = r.shadow.card_sides() else {
-                            continue;
-                        };
-                        let store = flown;
-                        let constants = [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, if store { 2 } else { 1 }];
-                        list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-                        list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        list.Dispatch(r.span.pieces, 1, 1);
-                        CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
-                    }
-                    // The fetch inside the flight (`inflight_fetch`): behind
-                    // every compare of the list, the pieces they flagged go
-                    // to slots in the PC's memory.
                     if flown && let Some(inflight) = &work.inflight {
-                        list.ResourceBarrier(&[uav_barrier_for(&work.differs.0)]);
+                        // Single-pass fused compare + fetch: hashes each piece,
+                        // updates `hashes`/`differs`, claims a ticket, and copies
+                        // changed pieces to `fetched` while still hot in L1/L2.
                         list.SetComputeRootSignature(&inflight.root);
                         list.SetPipelineState(&inflight.pso);
-                        list.SetComputeRootUnorderedAccessView(2, work.differs.0.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(3, inflight.table.0.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(4, inflight.fetched.0.GetGPUVirtualAddress());
+                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                        list.SetComputeRootUnorderedAccessView(4, inflight.table.0.GetGPUVirtualAddress());
+                        list.SetComputeRootUnorderedAccessView(5, inflight.fetched.0.GetGPUVirtualAddress());
                         let mut every = true;
                         for r in plan.ranges.iter().filter(|r| r.compared) {
-                            let Some((_, Some(_), size)) = r.shadow.card_sides() else {
+                            let Some((_, Some(before), size)) = r.shadow.card_sides() else {
                                 every = false;
                                 continue;
                             };
                             let groups = r.span.pieces.clamp(1, 65535);
-                            let constants =
-                                [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, inflight.landed, inflight.fetched.2, groups];
+                            let constants = [
+                                r.span.first,
+                                r.span.skew,
+                                size as u32,
+                                r.span.pieces,
+                                r.at * 4,
+                                inflight.landed,
+                                inflight.fetched.2,
+                                groups,
+                            ];
                             list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
                             list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
                             list.Dispatch(groups, 1, 1);
+                            CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                         }
                         plan.inflight = every;
                         plan.inflight_landed = inflight.landed;
+                    } else {
+                        list.SetComputeRootSignature(&work.root);
+                        list.SetPipelineState(&work.pso);
+                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                        for r in plan.ranges.iter().filter(|r| r.compared) {
+                            let Some((_, Some(before), size)) = r.shadow.card_sides() else {
+                                continue;
+                            };
+                            let store = flown;
+                            let constants = [r.span.first, r.span.skew, size as u32, r.span.pieces, r.at * 4, if store { 2 } else { 1 }];
+                            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                            list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                            list.Dispatch(r.span.pieces, 1, 1);
+                            CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                     crate::cardzones::layer_close(list);
                     list.Close()?;
@@ -13804,16 +13936,14 @@ impl Host {
             self.order(crate::queues::GRAPHICS, submitted[crate::queues::COMPUTE], crate::queues::WHY_SETUP);
         }
 
-        if let Some(objects) = packet.objects.take() {
-            self.object_send_captured(packet.number, objects);
-        }
-
         if self.card_results_low() {
             self.settle(&mut submitted, WHY_MOST);
         }
 
-        self.texture_send_captured(packet.number, packet.textures);
-
+        // Kick DMA copy-queue work (`pieces`, `owned_up`, `heap`) and signal
+        // `copy_fence` before recording graphics-queue texture uploads so the
+        // DMA engine runs in parallel with `object_send_captured` and
+        // `texture_send_captured`.
         let heap = packet.heap.and_then(crate::heapfeed::DetachedSend::materialize);
         let pre_readback_backs = if crate::perf_flags::opt_copy_batch() {
             self.emit_copies_and_readbacks(
@@ -13846,6 +13976,12 @@ impl Host {
             )
         };
         self.signal_copies();
+
+        if let Some(objects) = packet.objects.take() {
+            self.object_send_captured(packet.number, objects);
+        }
+
+        self.texture_send_captured(packet.number, packet.textures);
 
         crate::sparse::send(self);
         let card = self.card_before_with_copies(&packet.back, packet.card_copies, true);
@@ -14039,7 +14175,7 @@ impl Host {
         let backs = prepared.record(&list.list);
         crate::cardzones::layer_close(&list.list);
         list.close();
-        let moved = backs.moved;
+        let moved = backs.moved.into_iter().map(|k| (k, true));
         self.execute_own_with_number(
             number,
             &list,
@@ -14069,7 +14205,7 @@ impl Host {
         if late() {
             let active = enter_submit_guard();
             let number = active.advance_started();
-            let moved = backs.moved;
+            let moved = backs.moved.into_iter().map(|k| (k, true));
             self.execute_own_with_number(
                 number,
                 &list,
@@ -14190,19 +14326,41 @@ impl Host {
             crate::cardzones::layer(list, false, "layer: the present's copy");
             let cb_backs = packet.copyback.take().map(|cb| cb.record(list));
             crate::barriers::record_textures(list, &packet.read_barriers.0);
-            let drawn = !packet.whole || !packet.over.is_empty();
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
-                list.ResourceBarrier(&[transition(&back, *state, next)]);
-                *state = next;
+                if *state != next {
+                    list.ResourceBarrier(&[transition(&back, *state, next)]);
+                    *state = next;
+                }
             };
-            if packet.whole {
-                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                list.CopyResource(&back, texture);
-            }
-            if drawn {
+            if let Some((first_over, rest_over)) = packet.over.split_first() {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                if !packet.whole {
+                let fused = crate::planes::record_fused(
+                    self,
+                    list,
+                    &back,
+                    [packet.width, packet.height],
+                    packet.format,
+                    texture,
+                    packet.format,
+                    &first_over.0.texture,
+                    first_over.1,
+                    packet.whole,
+                );
+                if fused {
+                    for plane in rest_over {
+                        crate::planes::record(
+                            self,
+                            list,
+                            &back,
+                            [packet.width, packet.height],
+                            packet.format,
+                            &plane.0.texture,
+                            plane.1,
+                            true,
+                        );
+                    }
+                } else {
                     crate::planes::record(
                         self,
                         list,
@@ -14213,35 +14371,44 @@ impl Host {
                         packet.format,
                         false,
                     );
+                    for plane in &packet.over {
+                        crate::planes::record(
+                            self,
+                            list,
+                            &back,
+                            [packet.width, packet.height],
+                            packet.format,
+                            &plane.0.texture,
+                            plane.1,
+                            true,
+                        );
+                    }
                 }
-                for plane in &packet.over {
-                    crate::planes::record(
-                        self,
-                        list,
-                        &back,
-                        [packet.width, packet.height],
-                        packet.format,
-                        &plane.0.texture,
-                        plane.1,
-                        true,
-                    );
-                }
+            } else if packet.whole {
+                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                list.CopyResource(&back, texture);
+            } else {
+                to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                crate::planes::record(
+                    self,
+                    list,
+                    &back,
+                    [packet.width, packet.height],
+                    packet.format,
+                    texture,
+                    packet.format,
+                    false,
+                );
             }
-            let overlay_shown = crate::overlay::shown();
-            let (to_overlay, to_present) = present_back_end_transitions(state, overlay_shown);
-            if let Some((before, after)) = to_overlay {
-                debug_assert_eq!(before, state);
-                list.ResourceBarrier(&[transition(&back, before, after)]);
-            }
-            let overlay = if overlay_shown {
-                crate::overlay::record(self, list, &back, packet.format, packet.width, packet.height)
+            let overlay = if crate::overlay::shown() {
+                crate::overlay::record_with_state(self, list, &back, &mut state, packet.format, packet.width, packet.height)
             } else {
                 None
             };
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, packet.frame);
             crate::barriers::record_textures(list, &packet.unread_barriers.0);
-            if let Some((before, after)) = to_present {
+            if let Some((before, after)) = present_back_to_present(state) {
                 list.ResourceBarrier(&[transition(&back, before, after)]);
             }
             crate::cardzones::layer_close(list);
@@ -14250,9 +14417,10 @@ impl Host {
                 Some(b) => (b.moved, b.texture_backs, b.readback_backs),
                 None => (Vec::new(), Vec::new(), Vec::new()),
             };
-            let textures = std::iter::once(std::sync::Arc::as_ptr(&packet.shown) as usize)
-                .chain(packet.over.iter().map(|plane| std::sync::Arc::as_ptr(&plane.0) as usize))
-                .chain(cb_moved);
+            let bracket_present = !packet.read_barriers.0.is_empty();
+            let textures = std::iter::once((std::sync::Arc::as_ptr(&packet.shown) as usize, bracket_present))
+                .chain(packet.over.iter().map(|plane| (std::sync::Arc::as_ptr(&plane.0) as usize, bracket_present)))
+                .chain(cb_moved.into_iter().map(|k| (k, true)));
             let flown = self.execute_own_with_number(
                 packet.number,
                 copy,
@@ -14309,14 +14477,25 @@ impl Host {
         with_graphics_lock_for(&self.graphics_queue_lock, queue, || f(&self.queues[queue]))
     }
 
-    /// Presents `swap_chain` while holding `graphics_queue_lock` so the
-    /// frame-generation pacer thread cannot race `IDXGISwapChain::Present`
-    /// against concurrent `ExecuteCommandLists`/`Signal` on `queues[GRAPHICS]`.
+    /// Presents `swap_chain`, holding `graphics_queue_lock` whenever the
+    /// frame-generation pacer is active so `dlssfg` cannot race
+    /// `IDXGISwapChain::Present` against concurrent `ExecuteCommandLists`/
+    /// `Signal` on `queues[GRAPHICS]` (`nvwgf2umx.dll` crash #4785 / #2568).
+    /// When `dlssfg` is inactive, releases `graphics_queue_lock` around
+    /// blocking `Present` so `larp-present` never stalls `larp-emit`.
     pub(crate) fn present_swap_chain(&self, swap_chain: &IDXGISwapChain3) -> windows::core::HRESULT {
-        with_graphics_lock_for(&self.graphics_queue_lock, crate::queues::GRAPHICS, || {
+        let pacer_active = crate::dlssfg::running().is_some()
+            || crate::dlssfg::asked_count() > 0
+            || crate::dlssfg::generated_each() > 0;
+        if pacer_active {
+            with_graphics_lock_for(&self.graphics_queue_lock, crate::queues::GRAPHICS, || {
+                // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
+                unsafe { swap_chain.Present(0, present_flags()) }
+            })
+        } else {
             // SAFETY: valid swap chain created on `self.queues[GRAPHICS]`.
             unsafe { swap_chain.Present(0, present_flags()) }
-        })
+        }
     }
 
     pub(crate) fn run_own(&self, list: &ID3D12GraphicsCommandList, fence: &ID3D12Fence, value: u64) -> windows::core::Result<()> {
@@ -14339,7 +14518,7 @@ impl Host {
     fn execute_own(
         &self,
         list: &HostList,
-        textures: impl IntoIterator<Item = usize>,
+        textures: impl IntoIterator<Item = (usize, bool)>,
         texture_backs: Vec<crate::copyback::Back>,
         readback_backs: Vec<crate::copyback::readbacks::Back>,
     ) -> u64 {
@@ -14356,7 +14535,7 @@ impl Host {
         &self,
         number: u64,
         list: &HostList,
-        textures: impl IntoIterator<Item = usize>,
+        textures: impl IntoIterator<Item = (usize, bool)>,
         objects: Option<CapturedObjects>,
         texture_backs: Vec<crate::copyback::Back>,
         readback_backs: Vec<crate::copyback::readbacks::Back>,
@@ -14376,8 +14555,12 @@ impl Host {
         let from = submitted[crate::queues::GRAPHICS];
         let mut touch = Touch { from, ..Touch::default() };
         if self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0 {
-            for key in textures {
-                touch.textures.insert(key, TexUse { write: false, bracket: true });
+            for (key, bracket) in textures {
+                touch
+                    .textures
+                    .entry(key)
+                    .and_modify(|u| u.bracket |= bracket)
+                    .or_insert(TexUse { write: false, bracket });
             }
             self.graphics_lists(&touch, 0);
         }
@@ -16337,6 +16520,9 @@ impl HostList {
         twin: &std::sync::Arc<crate::resource::Twin>,
         sub: [u32; 6],
     ) -> bool {
+        if !twin.colour_asked() {
+            return false;
+        }
         let copied = self.twin_copy(depth, twin, sub, true);
         if copied {
             #[cfg(feature = "diagnostics")]
@@ -16361,12 +16547,29 @@ impl HostList {
     ) {
         const UNORDERED_ACCESS: u32 = 0x8;
         const PIXEL_SHADER_RESOURCE: u32 = 0x80;
-        if !self.twin_copy(depth, twin, sub, false) {
+        let mut copied_colour = false;
+        if twin.colour_asked() {
+            if !self.twin_copy(depth, twin, sub, false) {
+                return;
+            }
+            copied_colour = true;
+            #[cfg(feature = "diagnostics")]
+            crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
+        }
+        let Some(plane) = &twin.plane else { return };
+        if !twin.plane_asked() {
             return;
         }
-        #[cfg(feature = "diagnostics")]
-        crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
-        let Some(plane) = &twin.plane else { return };
+        if twin.through.is_some() && sub != crate::barriers::WHOLE {
+            return;
+        }
+        if !copied_colour {
+            self.ensure_open();
+            self.holds_twin(twin);
+            let mut tex = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+            self.has_named.store(true, Ordering::Relaxed);
+            tex.named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
+        }
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);
@@ -17363,7 +17566,22 @@ impl HostList {
 
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
+    /// In non-diagnostics builds this lives purely in device-local VRAM
+    /// (`card_budget`), with zero PCIe readback buffer allocation or per-list
+    /// CPU stats closure; only `#[cfg(feature = "diagnostics")]` allocates and
+    /// copies back the 40-byte mapped readback buffer.
     pub(crate) fn budget(&self) -> Option<u64> {
+        let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
+        #[cfg(not(feature = "diagnostics"))]
+        if let Some((card_buf, card_gpu)) = card {
+            let mut deferred = self.deferred();
+            if !deferred.budget_zeroed {
+                deferred.budget_zeroed = true;
+                drop(deferred);
+                self.zero_card_budget(card_buf, *card_gpu);
+            }
+            return Some(*card_gpu);
+        }
         let (_, data, mapped_gpu) = self
             .budget
             .get_or_init(|| {
@@ -17373,7 +17591,6 @@ impl HostList {
                 Some((b, d as usize, gpu))
             })
             .as_ref()?;
-        let card = self.card_budget.get_or_init(|| self.make_card_budget()).as_ref();
         let mut deferred = self.deferred();
         if !deferred.budget_zeroed {
             deferred.budget_zeroed = true;
@@ -17412,8 +17629,8 @@ impl HostList {
                 }
             })));
             drop(deferred);
-            if let Some((card, card_gpu)) = card {
-                self.zero_card_budget(card, *card_gpu);
+            if let Some((card_buf, card_gpu)) = card {
+                self.zero_card_budget(card_buf, *card_gpu);
             }
         }
         Some(card.map_or(*mapped_gpu, |(_, gpu)| *gpu))
@@ -17433,12 +17650,15 @@ impl HostList {
 
     /// Records, before the list's first clamp, the zeroing of the card's
     /// copy of the budget: common, written as a copy, then left for
-    /// unordered access until the list closes ([`HostList::card_budget_out`]).
+    /// unordered access until the list closes ([`HostList::card_budget_out_now`]).
     fn zero_card_budget(&self, card: &ID3D12Resource, at: u64) {
+        #[cfg(feature = "diagnostics")]
         let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
             Dest: at + offset,
             Value: 0,
         });
+        #[cfg(not(feature = "diagnostics"))]
+        let zeros = [D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: at, Value: 0 }];
         // SAFETY: an open list (`list7` inherits `ID3D12GraphicsCommandList2`);
         // the buffer is the list's own and in the common state at the start of
         // every recording.
@@ -17458,27 +17678,39 @@ impl HostList {
     }
 
     /// Before the list closes, if this recording charged the card's copy
-    /// of the budget: its notes on mesh records go to the mapped words
-    /// (read at the next submission), and it goes back to common.
+    /// of the budget: under `diagnostics`, copies its 40-byte counters to the
+    /// mapped buffer; in non-diagnostics builds, transitions directly from
+    /// `UNORDERED_ACCESS` back to `COMMON` with zero PCIe traffic.
     fn card_budget_out_now(&self) {
-        let (Some(Some((card, _))), Some(Some((mapped, _, _)))) =
-            (self.card_budget.get(), self.budget.get())
-        else {
+        let Some(Some((card, _))) = self.card_budget.get() else {
             return;
         };
-        // SAFETY: an open list; both buffers are the list's own. The
-        // mapped one is promoted from common to the copy destination.
+        #[cfg(feature = "diagnostics")]
+        if let Some(Some((mapped, _, _))) = self.budget.get() {
+            // SAFETY: an open list; both buffers are the list's own. The
+            // mapped one is promoted from common to the copy destination.
+            unsafe {
+                self.list.ResourceBarrier(&[transition(
+                    card,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                // The budget spent too, for the frame line (`BUDGET_SPENT`).
+                self.list.CopyBufferRegion(mapped, 0, card, 0, 40);
+                self.list.ResourceBarrier(&[transition(
+                    card,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+            }
+            return;
+        }
+        // SAFETY: an open list; `card` is the list's own and left in
+        // `UNORDERED_ACCESS` by `zero_card_budget`.
         unsafe {
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
-            // The budget spent too, for the frame line (`BUDGET_SPENT`).
-            self.list.CopyBufferRegion(mapped, 0, card, 0, 40);
-            self.list.ResourceBarrier(&[transition(
-                card,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
                 D3D12_RESOURCE_STATE_COMMON,
             )]);
         }
@@ -21024,29 +21256,15 @@ mod meter_tests {
     }
 }
 
-/// Computes the swap-chain back buffer's end-of-present transitions around
-/// `overlay::record`: `(to_overlay, to_present)`, where `to_overlay` moves
-/// `back` into `COPY_DEST` only when `overlay_shown` is true, and
-/// `to_present` returns `back` to `PRESENT` from `COPY_DEST` (when the
-/// overlay ran) or directly from `state` (otherwise).
-fn present_back_end_transitions(
+/// Returns the final swap-chain back-buffer transition to `PRESENT` from
+/// `state`, or `None` if `back` is already in `PRESENT`. With state-tracked
+/// `overlay::record_with_state`, translucent panels draw directly in
+/// `RENDER_TARGET` and copied panels transition to `COPY_DEST` on demand,
+/// avoiding redundant pre/post-overlay bounces.
+fn present_back_to_present(
     state: D3D12_RESOURCE_STATES,
-    overlay_shown: bool,
-) -> (
-    Option<(D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>,
-    Option<(D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>,
-) {
-    if overlay_shown {
-        let to_overlay =
-            (state != D3D12_RESOURCE_STATE_COPY_DEST).then_some((state, D3D12_RESOURCE_STATE_COPY_DEST));
-        // `overlay::record` expects `back` in `COPY_DEST` and leaves it there.
-        let to_present = Some((D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT));
-        (to_overlay, to_present)
-    } else {
-        let to_present =
-            (state != D3D12_RESOURCE_STATE_PRESENT).then_some((state, D3D12_RESOURCE_STATE_PRESENT));
-        (None, to_present)
-    }
+) -> Option<(D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)> {
+    (state != D3D12_RESOURCE_STATE_PRESENT).then_some((state, D3D12_RESOURCE_STATE_PRESENT))
 }
 
 #[cfg(test)]
@@ -21055,11 +21273,10 @@ mod present_back_transitions_tests {
 
     fn post_frame_back_state(whole: bool, drawn: bool, capture: bool) -> D3D12_RESOURCE_STATES {
         let mut state = D3D12_RESOURCE_STATE_PRESENT;
-        if whole {
-            state = D3D12_RESOURCE_STATE_COPY_DEST;
-        }
         if drawn {
             state = D3D12_RESOURCE_STATE_RENDER_TARGET;
+        } else if whole {
+            state = D3D12_RESOURCE_STATE_COPY_DEST;
         }
         if capture && drawn {
             state = D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -21068,35 +21285,26 @@ mod present_back_transitions_tests {
     }
 
     #[test]
-    fn skips_copy_dest_bounce_when_overlay_is_hidden() {
+    fn ends_present_with_single_transition_from_final_back_state() {
         for whole in [false, true] {
             for drawn in [false, true] {
                 for capture in [false, true] {
                     let state = post_frame_back_state(whole, drawn, capture);
-
-                    let hidden = present_back_end_transitions(state, false);
-                    assert_eq!(hidden.0, None, "whole={whole} drawn={drawn} capture={capture}");
+                    let to_present = present_back_to_present(state);
                     match (whole, drawn, capture) {
                         (_, true, true) => {
-                            assert_eq!(hidden.1, Some((D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT)));
+                            assert_eq!(to_present, Some((D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT)));
                         }
                         (_, true, false) => {
-                            assert_eq!(hidden.1, Some((D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)));
+                            assert_eq!(to_present, Some((D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT)));
                         }
                         (true, false, _) => {
-                            assert_eq!(hidden.1, Some((D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)));
+                            assert_eq!(to_present, Some((D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)));
                         }
                         (false, false, _) => {
-                            assert_eq!(hidden.1, None);
+                            assert_eq!(to_present, None);
                         }
                     }
-
-                    let shown = present_back_end_transitions(state, true);
-                    match (whole, drawn, capture) {
-                        (true, false, _) => assert_eq!(shown.0, None),
-                        _ => assert_eq!(shown.0, Some((state, D3D12_RESOURCE_STATE_COPY_DEST))),
-                    }
-                    assert_eq!(shown.1, Some((D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT)));
                 }
             }
         }
@@ -22508,7 +22716,12 @@ impl Host {
                 })
             };
             if ready {
-                let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
+                let fuse = !over_meta.is_empty();
+                let reads = if whole && !fuse {
+                    crate::barriers::ACCESS_COPY_SOURCE
+                } else {
+                    crate::barriers::ACCESS_SHADER_RESOURCE
+                };
                 let (mut read, mut unread) = crate::barriers::bracket(&shown, reads);
                 for plane in &over_meta {
                     let (there, from) = crate::barriers::bracket(&plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
@@ -22722,7 +22935,12 @@ impl Host {
             // submission made of it below (`crate::cardzones::layer`).
             crate::cardzones::layer(list, false, "layer: the present's copy");
             let cb_backs = crate::copyback::prepare_pending().map(|cb| cb.record(list));
-            let reads = if whole { crate::barriers::ACCESS_COPY_SOURCE } else { crate::barriers::ACCESS_SHADER_RESOURCE };
+            let fuse = !over.is_empty();
+            let reads = if whole && !fuse {
+                crate::barriers::ACCESS_COPY_SOURCE
+            } else {
+                crate::barriers::ACCESS_SHADER_RESOURCE
+            };
             let (mut read, mut unread) = crate::barriers::bracket(shown, reads);
             for plane in &over {
                 let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_SHADER_RESOURCE);
@@ -22735,21 +22953,41 @@ impl Host {
             let drawn = !whole || !over.is_empty();
             let mut state = D3D12_RESOURCE_STATE_PRESENT;
             let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
-                list.ResourceBarrier(&[transition(&back, *state, next)]);
-                *state = next;
+                if *state != next {
+                    list.ResourceBarrier(&[transition(&back, *state, next)]);
+                    *state = next;
+                }
             };
-            if whole {
+            if let Some((first_over, rest_over)) = over.split_first() {
+                to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                let fused = crate::planes::record_fused(
+                    self,
+                    list,
+                    &back,
+                    [width, height],
+                    format,
+                    texture,
+                    format,
+                    &first_over.0.texture,
+                    first_over.1,
+                    whole,
+                );
+                if fused {
+                    for plane in rest_over {
+                        crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
+                    }
+                } else {
+                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
+                    for plane in &over {
+                        crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
+                    }
+                }
+            } else if whole {
                 to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
                 list.CopyResource(&back, texture);
-            }
-            if drawn {
+            } else {
                 to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                if !whole {
-                    crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
-                }
-                for plane in &over {
-                    crate::planes::record(self, list, &back, [width, height], format, &plane.0.texture, plane.1, true);
-                }
+                crate::planes::record(self, list, &back, [width, height], format, texture, format, false);
             }
             let capture = crate::capture::wanted(frame)
                 .then(|| {
@@ -22761,22 +22999,19 @@ impl Host {
                     }
                 })
                 .flatten();
-            let overlay_shown = crate::overlay::shown();
-            let (to_overlay, to_present) = present_back_end_transitions(state, overlay_shown);
-            if let Some((before, after)) = to_overlay {
-                debug_assert_eq!(before, state);
-                list.ResourceBarrier(&[transition(&back, before, after)]);
-            }
             // The layer's panel over the frame, if one shows.
-            let overlay =
-                if overlay_shown { crate::overlay::record(self, list, &back, format, width, height) } else { None };
+            let overlay = if crate::overlay::shown() {
+                crate::overlay::record_with_state(self, list, &back, &mut state, format, width, height)
+            } else {
+                None
+            };
             #[cfg(feature = "diagnostics")]
             let probe = if slot.is_some() { None } else { crate::capture::probe(&self.device, list, texture) };
             // Diagnostics: rows for the pass recorder's flash detector.
             #[cfg(feature = "diagnostics")]
             let rows = crate::passrec::rows(list, texture, frame);
             crate::barriers::record_textures(list, &unread);
-            if let Some((before, after)) = to_present {
+            if let Some((before, after)) = present_back_to_present(state) {
                 list.ResourceBarrier(&[transition(&back, before, after)]);
             }
             crate::cardzones::layer_close(list);
@@ -22787,9 +23022,10 @@ impl Host {
                         Some(b) => (b.moved, b.texture_backs, b.readback_backs),
                         None => (Vec::new(), Vec::new(), Vec::new()),
                     };
-                    let textures = std::iter::once(std::ptr::from_ref(shown) as usize)
-                        .chain(over.iter().map(|plane| std::ptr::from_ref(plane.0) as usize))
-                        .chain(cb_moved);
+                    let bracket_present = !read.is_empty();
+                    let textures = std::iter::once((std::ptr::from_ref(shown) as usize, bracket_present))
+                        .chain(over.iter().map(|plane| (std::ptr::from_ref(plane.0) as usize, bracket_present)))
+                        .chain(cb_moved.into_iter().map(|k| (k, true)));
                     let flown = self.execute_own(copy, textures, texture_backs, readback_backs);
                     p.ahead[i].1 = flown;
                     flown
@@ -26516,7 +26752,7 @@ mod recording_overhead_tests {
 
     #[test]
     fn card_compare_and_fetch_shaders_use_uint4_tree_reduction_and_compile_o3() {
-        use super::{CARD_COMPARE_WIDE, CARD_FETCH};
+        use super::{CARD_COMPARE_FETCH, CARD_COMPARE_WIDE, CARD_FETCH};
         use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
         use windows::Win32::Graphics::Direct3D::ID3DBlob;
 
@@ -26527,8 +26763,14 @@ mod recording_overhead_tests {
         assert!(CARD_FETCH.contains("StructuredBuffer<uint4> now"));
         assert!(CARD_FETCH.contains("RWStructuredBuffer<uint4> fetched"));
         assert!(CARD_FETCH.contains("(SLOT / 16u)"));
+        assert!(CARD_COMPARE_FETCH.contains("[numthreads(256, 1, 1)]"));
+        assert!(CARD_COMPARE_FETCH.contains("InterlockedAdd(table[0], 1u, k)"));
 
-        for (name, src) in [("card compare", CARD_COMPARE_WIDE), ("card fetch", CARD_FETCH)] {
+        for (name, src) in [
+            ("card compare", CARD_COMPARE_WIDE),
+            ("card fetch", CARD_FETCH),
+            ("card compare fetch fused", CARD_COMPARE_FETCH),
+        ] {
             let mut code: Option<ID3DBlob> = None;
             let mut errors: Option<ID3DBlob> = None;
             // SAFETY: live UTF-8 HLSL source and entry-point string literals.
@@ -26560,6 +26802,280 @@ mod recording_overhead_tests {
                 panic!("{name} failed to compile with -O3: {e:?}\n{err_msg}");
             }
             assert!(code.is_some());
+        }
+    }
+
+    #[test]
+    fn fused_card_compare_fetch_matches_two_pass_bit_exact() {
+        use super::{
+            CARD_COMPARE_FETCH, CARD_COMPARE_WIDE, CARD_FETCH, INFLIGHT_NONE, INFLIGHT_SLOT,
+            card_compare_fetch_root_signature, card_compare_root_signature, card_fetch_root_signature,
+            uav_barrier_for,
+        };
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, ID3DBlob};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+        use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+        use windows::core::Interface;
+
+        // Create a D3D12 device (default adapter, or WARP fallback on headless hosts).
+        let device: ID3D12Device = unsafe {
+            let mut dev: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev).is_ok()
+                && let Some(d) = dev
+            {
+                d
+            } else {
+                let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("CreateDXGIFactory1");
+                let warp: IDXGIAdapter = factory.EnumWarpAdapter().expect("EnumWarpAdapter");
+                let mut wdev: Option<ID3D12Device> = None;
+                D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_12_0, &mut wdev).expect("WARP D3D12CreateDevice");
+                wdev.expect("WARP device")
+            }
+        };
+
+        let compile_cs = |src: &str| -> Vec<u8> {
+            let mut blob: Option<ID3DBlob> = None;
+            // SAFETY: live UTF-8 HLSL source and literals.
+            unsafe {
+                D3DCompile(
+                    src.as_ptr().cast(),
+                    src.len(),
+                    windows::core::PCSTR::null(),
+                    None,
+                    None,
+                    windows::core::s!("main"),
+                    windows::core::s!("cs_5_1"),
+                    1 << 15,
+                    0,
+                    &mut blob,
+                    None,
+                )
+                .expect("D3DCompile");
+                let b = blob.expect("blob");
+                std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()).to_vec()
+            }
+        };
+
+        let make_pso = |root: &ID3D12RootSignature, code: &[u8]| -> ID3D12PipelineState {
+            // SAFETY: valid root signature and compiled CS bytecode.
+            unsafe {
+                device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(root),
+                        CS: D3D12_SHADER_BYTECODE {
+                            pShaderBytecode: code.as_ptr().cast(),
+                            BytecodeLength: code.len(),
+                        },
+                        ..Default::default()
+                    })
+                    .expect("CreateComputePipelineState")
+            }
+        };
+
+        let make_shared = |bytes: u64| -> (ID3D12Resource, *mut u8) {
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: bytes,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut buf: Option<ID3D12Resource> = None;
+            let mut ptr = std::ptr::null_mut();
+            // SAFETY: plain creation and mapping of a CPU-accessible UAV buffer.
+            unsafe {
+                device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buf)
+                    .expect("CreateCommittedResource");
+                let b = buf.unwrap();
+                b.Map(0, None, Some(&mut ptr)).expect("Map");
+                std::ptr::write_bytes(ptr.cast::<u8>(), 0, bytes as usize);
+                (b, ptr.cast::<u8>())
+            }
+        };
+
+        let cmp_root = card_compare_root_signature(&device).expect("cmp root");
+        let fetch_root = card_fetch_root_signature(&device).expect("fetch root");
+        let fused_root = card_compare_fetch_root_signature(&device).expect("fused root");
+        let cmp_pso = make_pso(&cmp_root, &compile_cs(CARD_COMPARE_WIDE));
+        let fetch_pso = make_pso(&fetch_root, &compile_cs(CARD_FETCH));
+        let fused_pso = make_pso(&fused_root, &compile_cs(CARD_COMPARE_FETCH));
+
+        const PIECES: u32 = 6;
+        const SKEW: u32 = 0x100;
+        const SIZE: u32 = PIECES * 65536;
+        const SLOTS: u32 = 2; // 3 changed pieces -> exercises both in-slot copy and overflow (> SLOTS)
+        const FUSED_GROUPS: u32 = 4; // < PIECES -> exercises multi-piece loop `i += groups`
+
+        let (now_buf, now_ptr) = make_shared(u64::from(SIZE));
+        let (hashes_a, hashes_a_ptr) = make_shared(u64::from(PIECES) * 16);
+        let (differs_a, differs_a_ptr) = make_shared(u64::from(PIECES) * 4);
+        let (table_a, table_a_ptr) = make_shared(4 + u64::from(PIECES) * 4);
+        let (fetched_a, fetched_a_ptr) = make_shared(u64::from(SLOTS) * INFLIGHT_SLOT);
+
+        let (hashes_b, hashes_b_ptr) = make_shared(u64::from(PIECES) * 16);
+        let (differs_b, differs_b_ptr) = make_shared(u64::from(PIECES) * 4);
+        let (table_b, table_b_ptr) = make_shared(4 + u64::from(PIECES) * 4);
+        let (fetched_b, fetched_b_ptr) = make_shared(u64::from(SLOTS) * INFLIGHT_SLOT);
+
+        // Fill initial deterministic pattern.
+        // SAFETY: `now_ptr` is mapped for `SIZE` bytes.
+        unsafe {
+            let words = std::slice::from_raw_parts_mut(now_ptr.cast::<u32>(), (SIZE / 4) as usize);
+            for (idx, w) in words.iter_mut().enumerate() {
+                *w = (idx as u32).wrapping_mul(0x9E37_79B1) ^ 0xA5A5_5A5A;
+            }
+        }
+
+        // SAFETY: plain D3D12 command queue / list / fence synchronization.
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .expect("CreateCommandQueue");
+            let alloc: ID3D12CommandAllocator = device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                .expect("CreateCommandAllocator");
+            let list: ID3D12GraphicsCommandList = device
+                .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+                .expect("CreateCommandList");
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
+            let event = CreateEventW(None, false, false, None).expect("CreateEventW");
+            let mut fence_val = 0u64;
+
+            let mut run = |l: &ID3D12GraphicsCommandList| {
+                l.Close().expect("Close");
+                queue.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
+                fence_val += 1;
+                queue.Signal(&fence, fence_val).expect("Signal");
+                fence.SetEventOnCompletion(fence_val, event).expect("SetEventOnCompletion");
+                WaitForSingleObject(event, INFINITE);
+                alloc.Reset().expect("Reset alloc");
+                l.Reset(&alloc, None).expect("Reset list");
+            };
+
+            // Step 1: seed initial hashes into both `hashes_a` and `hashes_b` using `CARD_COMPARE_WIDE` (`compare = 0`).
+            let seed_consts = [0u32, SKEW, SIZE, PIECES, 0, 0];
+            list.SetComputeRootSignature(&cmp_root);
+            list.SetPipelineState(&cmp_pso);
+            list.SetComputeRoot32BitConstants(0, 6, seed_consts.as_ptr().cast(), 0);
+            list.SetComputeRootShaderResourceView(1, now_buf.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(2, hashes_a.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(3, differs_a.GetGPUVirtualAddress());
+            list.Dispatch(PIECES, 1, 1);
+            list.SetComputeRootUnorderedAccessView(2, hashes_b.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(3, differs_b.GetGPUVirtualAddress());
+            list.Dispatch(PIECES, 1, 1);
+            run(&list);
+
+            // Step 2: mutate pieces 1, 3, and 4 (leaving 0, 2, 5 unchanged).
+            for &piece in &[1u32, 3u32, 4u32] {
+                let lo = (piece * 65536).saturating_sub(SKEW) & !15;
+                let off = (lo + 128) as usize;
+                let w = now_ptr.add(off).cast::<u32>();
+                *w = (*w).wrapping_add(1);
+            }
+
+            // Step 3: run 2-pass (`CARD_COMPARE_WIDE` compare=2 + UAV barrier + `CARD_FETCH`) on set A.
+            let cmp_consts = [0u32, SKEW, SIZE, PIECES, 0, 2];
+            list.SetComputeRootSignature(&cmp_root);
+            list.SetPipelineState(&cmp_pso);
+            list.SetComputeRoot32BitConstants(0, 6, cmp_consts.as_ptr().cast(), 0);
+            list.SetComputeRootShaderResourceView(1, now_buf.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(2, hashes_a.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(3, differs_a.GetGPUVirtualAddress());
+            list.Dispatch(PIECES, 1, 1);
+            list.ResourceBarrier(&[uav_barrier_for(&differs_a)]);
+            let fetch_consts = [0u32, SKEW, SIZE, PIECES, 0, 0, SLOTS, PIECES];
+            list.SetComputeRootSignature(&fetch_root);
+            list.SetPipelineState(&fetch_pso);
+            list.SetComputeRoot32BitConstants(0, 8, fetch_consts.as_ptr().cast(), 0);
+            list.SetComputeRootShaderResourceView(1, now_buf.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(2, differs_a.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(3, table_a.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(4, fetched_a.GetGPUVirtualAddress());
+            list.Dispatch(PIECES, 1, 1);
+
+            // Step 4: run 1-pass fused (`CARD_COMPARE_FETCH`) on set B with `FUSED_GROUPS < PIECES`.
+            let fused_consts = [0u32, SKEW, SIZE, PIECES, 0, 0, SLOTS, FUSED_GROUPS];
+            list.SetComputeRootSignature(&fused_root);
+            list.SetPipelineState(&fused_pso);
+            list.SetComputeRoot32BitConstants(0, 8, fused_consts.as_ptr().cast(), 0);
+            list.SetComputeRootShaderResourceView(1, now_buf.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(2, hashes_b.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(3, differs_b.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(4, table_b.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(5, fetched_b.GetGPUVirtualAddress());
+            list.Dispatch(FUSED_GROUPS, 1, 1);
+            run(&list);
+            let _ = CloseHandle(event);
+
+            let ha = std::slice::from_raw_parts(hashes_a_ptr, (PIECES * 16) as usize);
+            let hb = std::slice::from_raw_parts(hashes_b_ptr, (PIECES * 16) as usize);
+            assert_eq!(ha, hb, "updated hashes must be bit-exact between 2-pass and fused");
+
+            let da = std::slice::from_raw_parts(differs_a_ptr.cast::<u32>(), PIECES as usize);
+            let db = std::slice::from_raw_parts(differs_b_ptr.cast::<u32>(), PIECES as usize);
+            assert_eq!(da, &[0, 1, 0, 1, 1, 0]);
+            assert_eq!(da, db, "differs flags must be bit-exact between 2-pass and fused");
+
+            let ta = std::slice::from_raw_parts(table_a_ptr.cast::<u32>(), 1 + PIECES as usize);
+            let tb = std::slice::from_raw_parts(table_b_ptr.cast::<u32>(), 1 + PIECES as usize);
+            assert_eq!(ta[0], 3, "2-pass must claim 3 tickets");
+            assert_eq!(tb[0], 3, "fused must claim 3 tickets");
+
+            let mut seen_tickets = [false; 3];
+            let now_slice = std::slice::from_raw_parts(now_ptr, SIZE as usize);
+            let fb = std::slice::from_raw_parts(fetched_b_ptr, (u64::from(SLOTS) * INFLIGHT_SLOT) as usize);
+            let fa = std::slice::from_raw_parts(fetched_a_ptr, (u64::from(SLOTS) * INFLIGHT_SLOT) as usize);
+            for p in 0..PIECES as usize {
+                let entry_a = ta[1 + p];
+                let entry_b = tb[1 + p];
+                if da[p] == 0 {
+                    assert_eq!(entry_a, INFLIGHT_NONE);
+                    assert_eq!(entry_b, INFLIGHT_NONE);
+                } else {
+                    assert!(entry_b < 3, "unexpected ticket {entry_b} for piece {p}");
+                    assert!(!seen_tickets[entry_b as usize], "duplicate ticket {entry_b}");
+                    seen_tickets[entry_b as usize] = true;
+                    let lo = ((p as u32 * 65536).saturating_sub(SKEW) & !15) as usize;
+                    let hi = ((((p as u32 + 1) * 65536 - SKEW).min(SIZE) + 15) & !15) as usize;
+                    let len = hi - lo;
+                    if entry_b < SLOTS {
+                        let slot_off = (entry_b % SLOTS) as usize * INFLIGHT_SLOT as usize;
+                        assert_eq!(
+                            &fb[slot_off..slot_off + len],
+                            &now_slice[lo..hi],
+                            "fused fetched payload mismatch for piece {p}"
+                        );
+                    }
+                    if entry_a < SLOTS {
+                        let slot_off = (entry_a % SLOTS) as usize * INFLIGHT_SLOT as usize;
+                        assert_eq!(
+                            &fa[slot_off..slot_off + len],
+                            &now_slice[lo..hi],
+                            "2-pass fetched payload mismatch for piece {p}"
+                        );
+                    }
+                }
+            }
+            assert!(seen_tickets.iter().all(|&s| s));
         }
     }
 }

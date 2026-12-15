@@ -79,12 +79,15 @@ static const uint SPLIT = 4;
 groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint group_all_fit;
+#ifdef LARP_INDIRECT_DIAGNOSTICS
 groupshared uint largest_asked;
 groupshared uint all_asked;
 groupshared uint changed_count;
+#endif
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint eff_count = records;
+#ifdef LARP_INDIRECT_DIAGNOSTICS
     // Bit 3: the check of one dispatch record executed as made (one group,
     // diagnostics): budget word 7 counts a record that asks more than
     // 65,535 groups in a dimension, word 8 takes the largest x, word 9 the
@@ -103,6 +106,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         eff_count = 0;
     }
+#endif
     bool split = (has_count & 4u) != 0;
     if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf[count_offset / 4u]);
@@ -115,20 +119,26 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint dst_at = id.x * stride_words;
     uint rkind = kind;
     uint cost = 0;
-    uint asked = 0;
     uint2 draw_counts = uint2(0, 0);
     uint3 groups = uint3(0, 0, 0);
+#ifdef LARP_INDIRECT_DIAGNOSTICS
+    uint asked = 0;
     uint3 orig = uint3(0, 0, 0);
+#endif
     if (gi == 0) {
+#ifdef LARP_INDIRECT_DIAGNOSTICS
         largest_asked = 0;
         all_asked = 0;
         changed_count = 0;
+#endif
         group_all_fit = 0;
     }
     if (active && rkind <= 1) {
         // Draws: vertex or index count, then instances.
         uint2 want = uint2(src_args[src_at], src_args[src_at + 1u]);
+#ifdef LARP_INDIRECT_DIAGNOSTICS
         orig = uint3(want.x, want.y, 0u);
+#endif
         // A record of MOST_DRAW vertices or indices an instance, or more, is
         // no draw of the title's (a slot it has not filled): it runs empty
         // and charges nothing (a window checker found 90 records of 2^24
@@ -142,7 +152,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         draw_counts = uint2(count, instances);
     } else if (active && rkind == 2) {
         uint3 given = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
+#ifdef LARP_INDIRECT_DIAGNOSTICS
         orig = given;
+#endif
         uint3 g = min(given, uint3(65535u, 65535u, 65535u));
         // In parts: one dimension, and not the garbage of an argument
         // nothing wrote.
@@ -158,7 +170,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     } else if (active) {
         // Mesh dispatches: the console's are one-dimensional.
         uint3 g = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
+#ifdef LARP_INDIRECT_DIAGNOSTICS
         orig = g;
+#endif
         // A record over the most a dispatch runs is a slot the title has
         // not filled (all ones): empty, and not counted as asked either.
         // As 65,535 groups, its meshlets would read through the garbage
@@ -166,13 +180,16 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (g.x > 65535u) {
             g = uint3(0, 0, 0);
         }
+#ifdef LARP_INDIRECT_DIAGNOSTICS
         asked = g.x;
+#endif
         g = uint3(g.x, min(g.y, 1u), min(g.z, 1u));
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
     costs[gi] = cost;
     GroupMemoryBarrierWithGroupSync();
+#ifdef LARP_INDIRECT_DIAGNOSTICS
     if (active && rkind > 2 && asked != 0) {
         // Diagnostics, in the budget buffer's next words (below): the
         // largest group count a mesh record asked for, and the groups
@@ -181,6 +198,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         InterlockedMax(largest_asked, asked, was);
         InterlockedAdd(all_asked, min(asked, 1u << 24), was);
     }
+#endif
     // The group's own records: none for a group past a count buffer's
     // count (an execution may ask for thousands and count a few), which
     // touches the budget not at all, as its threads did not before.
@@ -246,6 +264,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     }
     GroupMemoryBarrierWithGroupSync();
     bool over = active && group_all_fit == 0u && fits[gi] == 0u;
+#ifdef LARP_INDIRECT_DIAGNOSTICS
     if (active) {
         // Diagnostics, budget words 5 and 6: aggregate changed records in
         // group-shared memory instead of issuing per-thread global atomics,
@@ -275,6 +294,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             InterlockedAdd(budget[5], changed_count, was);
         }
     }
+#endif
     if (!active) {
         return;
     }
@@ -354,13 +374,25 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
-    // SAFETY: the source and names live through the call; out pointers ours.
+    #[cfg(feature = "diagnostics")]
+    let macros = [
+        windows::Win32::Graphics::Direct3D::D3D_SHADER_MACRO {
+            Name: s!("LARP_INDIRECT_DIAGNOSTICS"),
+            Definition: s!("1"),
+        },
+        windows::Win32::Graphics::Direct3D::D3D_SHADER_MACRO::default(),
+    ];
+    #[cfg(feature = "diagnostics")]
+    let defines = Some(macros.as_ptr());
+    #[cfg(not(feature = "diagnostics"))]
+    let defines = None;
+    // SAFETY: the source, macro table and names live through the call; out pointers ours.
     let compiled = unsafe {
         D3DCompile(
             source.as_ptr().cast(),
             source.len(),
             s!("clamp"),
-            None,
+            defines,
             None,
             s!("main"),
             s!("cs_5_1"),
@@ -807,7 +839,7 @@ mod clamp_shader_tests {
         assert!(!SOURCE.contains("InterlockedAdd(budget[5], 1u"));
         assert!(SOURCE.contains("if (c > BUDGET - total_cost) {\n                total_cost = BUDGET + 1u;\n                break;\n            }"));
 
-        let mut code: Option<ID3DBlob> = None;
+        let mut code_release: Option<ID3DBlob> = None;
         let mut errors: Option<ID3DBlob> = None;
         // SAFETY: static source string and entry/target literals live for the call.
         let res = unsafe {
@@ -821,14 +853,46 @@ mod clamp_shader_tests {
                 s!("cs_5_1"),
                 0,
                 0,
-                &mut code,
+                &mut code_release,
                 Some(&mut errors),
             )
         };
-        assert!(res.is_ok(), "indirect clamp shader failed to compile: {res:?}");
-        let blob = code.expect("compiled DXBC blob");
+        assert!(res.is_ok(), "indirect clamp release shader failed to compile: {res:?}");
+        let release_blob = code_release.expect("compiled release DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
-        assert!(unsafe { blob.GetBufferSize() } > 0);
+        let release_size = unsafe { release_blob.GetBufferSize() };
+        assert!(release_size > 0);
+
+        let diag_macros = [
+            windows::Win32::Graphics::Direct3D::D3D_SHADER_MACRO {
+                Name: s!("LARP_INDIRECT_DIAGNOSTICS"),
+                Definition: s!("1"),
+            },
+            windows::Win32::Graphics::Direct3D::D3D_SHADER_MACRO::default(),
+        ];
+        let mut code_diag: Option<ID3DBlob> = None;
+        let mut diag_errors: Option<ID3DBlob> = None;
+        // SAFETY: static source string, macro table, and entry/target literals live for the call.
+        let diag_res = unsafe {
+            D3DCompile(
+                SOURCE.as_ptr().cast(),
+                SOURCE.len(),
+                PCSTR::null(),
+                Some(diag_macros.as_ptr()),
+                None,
+                s!("main"),
+                s!("cs_5_1"),
+                0,
+                0,
+                &mut code_diag,
+                Some(&mut diag_errors),
+            )
+        };
+        assert!(diag_res.is_ok(), "indirect clamp diagnostics shader failed to compile: {diag_res:?}");
+        let diag_blob = code_diag.expect("compiled diagnostics DXBC blob");
+        // SAFETY: valid COM blob returned by D3DCompile.
+        let diag_size = unsafe { diag_blob.GetBufferSize() };
+        assert!(diag_size > release_size, "release shader should omit diagnostic atomics and be smaller");
     }
 
     #[test]
@@ -1048,8 +1112,16 @@ mod clamp_shader_tests {
             assert_eq!(*budget_p.add(0), 69 * 300);
             assert_eq!(*budget_p.add(1), 0, "non-mesh dispatch must not touch largest_asked");
             assert_eq!(*budget_p.add(2), 0, "non-mesh dispatch must not touch all_asked");
-            assert_eq!(*budget_p.add(5), 1, "only sentinel draw changed");
-            assert_eq!(*budget_p.add(6), 70, "all 70 draw records counted");
+            #[cfg(feature = "diagnostics")]
+            {
+                assert_eq!(*budget_p.add(5), 1, "only sentinel draw changed");
+                assert_eq!(*budget_p.add(6), 70, "all 70 draw records counted");
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                assert_eq!(*budget_p.add(5), 0);
+                assert_eq!(*budget_p.add(6), 0);
+            }
 
             // Verify Case 1b (budget saturation slow path).
             assert_eq!((*ov_dst_p.add(0), *ov_dst_p.add(1)), (500, 2));
@@ -1057,25 +1129,34 @@ mod clamp_shader_tests {
             assert_eq!((*ov_dst_p.add(8), *ov_dst_p.add(9)), (0, 0));
             assert_eq!((*ov_dst_p.add(12), *ov_dst_p.add(13)), (0, 0));
             assert_eq!(*ov_budget_p.add(0), 1u32 << 27, "budget should saturate cleanly");
-            assert_eq!(*ov_budget_p.add(5), 1, "only record 2 overflowed");
-            assert_eq!(*ov_budget_p.add(6), 4, "all 4 records counted");
+            #[cfg(feature = "diagnostics")]
+            {
+                assert_eq!(*ov_budget_p.add(5), 1, "only record 2 overflowed");
+                assert_eq!(*ov_budget_p.add(6), 4, "all 4 records counted");
+            }
 
             // Verify Case 2 (compute split: 65535 + 49665 = 115200).
             assert_eq!((*split_dst_p.add(0), *split_dst_p.add(1), *split_dst_p.add(2)), (65_535, 1, 1));
             assert_eq!((*split_dst_p.add(3), *split_dst_p.add(4), *split_dst_p.add(5)), (49_665, 1, 1));
             assert_eq!(*split_budget_p.add(0), 115_200 * 64);
-            assert_eq!(*split_budget_p.add(5), 0);
-            assert_eq!(*split_budget_p.add(6), 1);
+            #[cfg(feature = "diagnostics")]
+            {
+                assert_eq!(*split_budget_p.add(5), 0);
+                assert_eq!(*split_budget_p.add(6), 1);
+            }
 
             // Verify Case 3 (mesh: 10 + 50 valid, u32::MAX clamped to 0).
             assert_eq!((*mesh_dst_p.add(0), *mesh_dst_p.add(1), *mesh_dst_p.add(2)), (10, 1, 1));
             assert_eq!((*mesh_dst_p.add(3), *mesh_dst_p.add(4), *mesh_dst_p.add(5)), (50, 1, 1));
             assert_eq!((*mesh_dst_p.add(6), *mesh_dst_p.add(7), *mesh_dst_p.add(8)), (0, 0, 0));
             assert_eq!(*mesh_budget_p.add(0), 60 * 128);
-            assert_eq!(*mesh_budget_p.add(1), 50, "largest_asked = 50");
-            assert_eq!(*mesh_budget_p.add(2), 60, "all_asked = 10 + 50");
-            assert_eq!(*mesh_budget_p.add(5), 1, "1 mesh sentinel record changed");
-            assert_eq!(*mesh_budget_p.add(6), 3, "all 3 mesh records counted");
+            #[cfg(feature = "diagnostics")]
+            {
+                assert_eq!(*mesh_budget_p.add(1), 50, "largest_asked = 50");
+                assert_eq!(*mesh_budget_p.add(2), 60, "all_asked = 10 + 50");
+                assert_eq!(*mesh_budget_p.add(5), 1, "1 mesh sentinel record changed");
+                assert_eq!(*mesh_budget_p.add(6), 3, "all 3 mesh records counted");
+            }
 
             // Verify Case 4 (64 * 2^26 upper-bound saturation stress test: only records 0 and 1 fit).
             for i in 0..64usize {
@@ -1087,8 +1168,11 @@ mod clamp_shader_tests {
                 );
             }
             assert_eq!(*wrap_budget_p.add(0), 1u32 << 27, "budget must saturate at BUDGET");
-            assert_eq!(*wrap_budget_p.add(5), 62, "records 2..64 (62 records) must be clamped");
-            assert_eq!(*wrap_budget_p.add(6), 64, "all 64 records counted");
+            #[cfg(feature = "diagnostics")]
+            {
+                assert_eq!(*wrap_budget_p.add(5), 62, "records 2..64 (62 records) must be clamped");
+                assert_eq!(*wrap_budget_p.add(6), 64, "all 64 records counted");
+            }
         }
     }
 }
