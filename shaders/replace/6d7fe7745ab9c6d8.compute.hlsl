@@ -1091,32 +1091,7 @@ void comp_main()
                                                     uint _14525 = (rqc_contrib);
                                                     uint _14527 = asuint(asfloat(_14525));
                                                     bool _14530 = _14478 ? (!_14489) : true;
-                                                    uint _14624;
-                                                    if (_14530)
-                                                    {
-                                                        _14624 = 0u;
-                                                    }
-                                                    else
-                                                    {
-                                                        uint _14531 = 60u | _14484;
-                                                        uint _14535 = min(((_14531 >> 16u) | _14493), 2097151u);
-                                                        uint _14538 = min((_14535 << 3u), 2147483584u) >> 2u;
-                                                        float2 _14545 = float2(0.0f, 0.0f);
-                                                        uint _14548 = asuint(_14545.x);
-                                                        uint _14558 = min((_213 + _14548), NULL_SLOT);
-                                                        uint _14565 = (0u);
-                                                        uint64_t _14569 = uint64_t(_13910 >> 3u) << 6ull;
-                                                        uint64_t _14574 = uint64_t(asuint(asfloat(_14565))) << 8ull;
-                                                        uint _14575 = uint(_14574);
-                                                        uint _14578 = _14575 + uint(_14569);
-                                                        uint _14585 = 48u | _14578;
-                                                        uint _14590 = min(((_14585 >> 16u) | ((((uint(_14574 >> 32ull) + uint(_14569 >> 32ull)) + uint(_14478 && (_14489 && (_14578 < _14575)))) & 255u) << 16u)), 2097151u);
-                                                        uint _14593 = min((_14590 << 3u), 2147483584u) >> 2u;
-                                                        float2 _14600 = float2(0.0f, 0.0f);
-                                                        uint _14603 = asuint(_14600.x);
-                                                        uint _14613 = min((_213 + _14603), NULL_SLOT);
-                                                        _14624 = asuint(asfloat(((rqc_geom << 8u)))) >> 8u;
-                                                    }
+                                                    uint _14624 = rqc_geom;
                                                     uint _14639 = asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, (min(((_14624 + (16777215u & _14527)) * 116u), 2147483584u) >> 2u) * 4 + 0))));
                                                     uint _14640 = 4096u & _14639;
                                                     uint _14704;
@@ -1235,67 +1210,17 @@ void comp_main()
                                                             uint _15479;
                                                             if (1u == (1u & (asuint(asfloat((rqc_id))) >> 23u)))
                                                             {
-                                                                uint _14849;
-                                                                if (_14530)
-                                                                {
-                                                                    _14849 = 0u;
-                                                                }
-                                                                else
-                                                                {
-                                                                    uint _14754 = 60u | _14484;
-                                                                    uint _14758 = min(((_14754 >> 16u) | _14493), 2097151u);
-                                                                    uint _14761 = min((_14758 << 3u), 2147483584u) >> 2u;
-                                                                    float2 _14768 = float2(0.0f, 0.0f);
-                                                                    uint _14771 = asuint(_14768.x);
-                                                                    uint _14781 = min((_213 + _14771), NULL_SLOT);
-                                                                    uint _14788 = (0u);
-                                                                    uint64_t _14792 = uint64_t(_13910 >> 3u) << 6ull;
-                                                                    uint64_t _14797 = uint64_t(asuint(asfloat(_14788))) << 8ull;
-                                                                    uint _14798 = uint(_14797);
-                                                                    uint _14801 = _14798 + uint(_14792);
-                                                                    uint _14810 = 48u | _14801;
-                                                                    uint _14815 = min(((_14810 >> 16u) | ((((uint(_14797 >> 32ull) + uint(_14792 >> 32ull)) + uint(_14478 && (_14489 && (_14707 && (_14708 && (_14801 < _14798)))))) & 255u) << 16u)), 2097151u);
-                                                                    uint _14818 = min((_14815 << 3u), 2147483584u) >> 2u;
-                                                                    float2 _14825 = float2(0.0f, 0.0f);
-                                                                    uint _14828 = asuint(_14825.x);
-                                                                    uint _14838 = min((_213 + _14828), NULL_SLOT);
-                                                                    _14849 = asuint(asfloat(((rqc_geom << 8u)))) >> 8u;
-                                                                }
+                                                                uint _14849 = rqc_geom;
                                                                 uint _14851 = (_14849 + (16383u & _14527)) * 116u;
                                                                 uint _14888 = (_14851 + 68u) >> 2u;
                                                                 float4 _14901 = asfloat(h_srv_raw_204_576.Load4(shifted_by(sh_204_576, _14888 * 4u)));
                                                                 float _14905 = _14901.w;
                                                                 uint _14906 = asuint(_14905);
-                                                                uint _15017;
-                                                                if (_14530)
-                                                                {
-                                                                    _15017 = 4294967295u;
-                                                                }
-                                                                else
-                                                                {
-                                                                    uint _14907 = 60u | _14484;
-                                                                    uint _14908 = 7u & _13910;
-                                                                    uint _14912 = min(((_14907 >> 16u) | _14493), 2097151u);
-                                                                    uint _14915 = min((_14912 << 3u), 2147483584u) >> 2u;
-                                                                    float2 _14922 = float2(0.0f, 0.0f);
-                                                                    uint _14925 = asuint(_14922.x);
-                                                                    uint _14935 = min((_213 + _14925), NULL_SLOT);
-                                                                    uint _14942 = (0u);
-                                                                    uint64_t _14949 = uint64_t(_13910 >> 3u) << 6ull;
-                                                                    uint _14957 = (_14478 && (_14489 && (_14707 && (_14708 && (2u > _14908))))) ? ((_14908 << 2u) + 52u) : 52u;
-                                                                    uint _14958 = _14957 + uint(_14949);
-                                                                    uint64_t _14967 = uint64_t(asuint(asfloat(_14942))) << 8ull;
-                                                                    uint _14971 = _14958 + uint(_14967);
-                                                                    uint _14984 = min(((_14971 >> 16u) | (((((uint(_14949 >> 32ull) + uint(_14478 && (_14489 && (_14707 && (_14708 && (_14958 < _14957)))))) + uint(_14967 >> 32ull)) + uint(_14478 && (_14489 && (_14707 && (_14708 && (_14971 < _14958)))))) & 255u) << 16u)), 2097151u);
-                                                                    uint _14987 = min((_14984 << 3u), 2147483584u) >> 2u;
-                                                                    float2 _14994 = float2(0.0f, 0.0f);
-                                                                    uint _14997 = asuint(_14994.x);
-                                                                    uint _15007 = min((_213 + _14997), NULL_SLOT);
-                                                                    _15017 = asuint(asfloat((rqc_prim)));
-                                                                }
+                                                                uint _15017 = rqc_prim;
                                                                 precise float _15018 = 1.0f - _14472;
                                                                 precise float _15020 = _15018 - _14464;
-                                                                uint _15022 = (min(((asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_14851 + 12u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT));
+                                                                uint2 _rec12_16_1 = h_srv_raw_204_576.Load2(shifted_by(sh_204_576, _14851 + 12u));
+                                                                uint _15022 = (min(((_rec12_16_1.x << 5u) >> 5u), TITLE_LIMIT));
                                                                 uint _ib_sh = view_shifts.Load<uint>(min(_15022, 2097151u) * 4u);
                                                                 ByteAddressBuffer _ib_buf = heap_srv_raw(NonUniformResourceIndex(_15022));
                                                                 float2 _15032 = asfloat(_ib_buf.Load2(shifted_by(_ib_sh, 0u)));
@@ -1311,7 +1236,7 @@ void comp_main()
                                                                 uint _15099 = _ib_buf.Load<uint>(shifted_by(_ib_sh, (min((2147483644u & _15088), 2147483584u) >> 2u) * 4 + 0));
                                                                 uint _15106 = _15072 + (254u & (_15047 >> 13u));
                                                                 uint _15117 = _ib_buf.Load<uint>(shifted_by(_ib_sh, (min((2147483644u & _15106), 2147483584u) >> 2u) * 4 + 0));
-                                                                uint _15123 = asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_14851 + 16u) >> 2u) * 4 + 0)))) << 5u;
+                                                                uint _15123 = _rec12_16_1.y << 5u;
                                                                 uint _15127 = (min((_15123 >> 5u), TITLE_LIMIT));
                                                                 uint _uv_sh = view_shifts.Load<uint>(min(_15127, 2097151u) * 4u);
                                                                 ByteAddressBuffer _uv_buf = heap_srv_raw(NonUniformResourceIndex(_15127));
@@ -1452,7 +1377,7 @@ void comp_main()
                                                                 precise float _15346 = _15345 + _15344;
                                                                 uint _15347 = asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_14851 + 52u) >> 2u) * 4 + 0)))) << 5u;
                                                                 Texture2D<float4> _alpha_tex = heap_tex2d(NonUniformResourceIndex((min((_15347 >> 5u), TITLE_LIMIT))));
-                                                                bool _15455 = _14707 && (_14708 && (3u == (7u & asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, (_14851 >> 2u) * 4 + 0)))))));
+                                                                bool _15455 = _14707 && (_14708 && (3u == (7u & _14639)));
                                                                 float _alpha_lod = asfloat(1077936128u);
                                                                 if (!_15455)
                                                                 {
@@ -2981,40 +2906,9 @@ void comp_main()
                                                         uint _18957 = (rqc_contrib);
                                                         uint _18959 = asuint(asfloat(_18957));
                                                         bool _18962 = _18910 ? (!_18921) : true;
-                                                        uint _19056;
-                                                        uint _19057;
-                                                        uint _19058;
-                                                        if (_18962)
-                                                        {
-                                                            _19056 = 0u;
-                                                            _19057 = _17183;
-                                                            _19058 = _17185;
-                                                        }
-                                                        else
-                                                        {
-                                                            uint _18963 = 60u | _18916;
-                                                            uint _18967 = min(((_18963 >> 16u) | _18925), 2097151u);
-                                                            uint _18970 = min((_18967 << 3u), 2147483584u) >> 2u;
-                                                            float2 _18977 = float2(0.0f, 0.0f);
-                                                            uint _18980 = asuint(_18977.x);
-                                                            uint _18990 = min((_213 + _18980), NULL_SLOT);
-                                                            uint _18997 = (0u);
-                                                            uint64_t _19001 = uint64_t(_18342 >> 3u) << 6ull;
-                                                            uint _19002 = uint(_19001);
-                                                            uint _19004 = uint(_19001 >> 32ull);
-                                                            uint64_t _19006 = uint64_t(asuint(asfloat(_18997))) << 8ull;
-                                                            uint _19007 = uint(_19006);
-                                                            uint _19010 = _19007 + _19002;
-                                                            uint _19017 = 48u | _19010;
-                                                            uint _19022 = min(((_19017 >> 16u) | ((((uint(_19006 >> 32ull) + _19004) + uint(_18910 && (_18921 && (_19010 < _19007)))) & 255u) << 16u)), 2097151u);
-                                                            uint _19025 = min((_19022 << 3u), 2147483584u) >> 2u;
-                                                            float2 _19032 = float2(0.0f, 0.0f);
-                                                            uint _19035 = asuint(_19032.x);
-                                                            uint _19045 = min((_213 + _19035), NULL_SLOT);
-                                                            _19056 = asuint(asfloat(((rqc_geom << 8u)))) >> 8u;
-                                                            _19057 = _19002;
-                                                            _19058 = _19004;
-                                                        }
+                                                        uint _19056 = rqc_geom;
+                                                        uint _19057 = 0u;
+                                                        uint _19058 = 0u;
                                                         uint _19059 = _19056 + (16777215u & _18959);
                                                         uint _19073 = asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, (min((_19059 * 116u), 2147483584u) >> 2u) * 4 + 0))));
                                                         bool _19075 = 0u == (4096u & _19073);
@@ -3105,33 +2999,7 @@ void comp_main()
                                                                         uint _32098;
                                                                         if (0u == _19132)
                                                                         {
-                                                                            uint _19242;
-                                                                            if (_18962)
-                                                                            {
-                                                                                _19242 = 4294967295u;
-                                                                            }
-                                                                            else
-                                                                            {
-                                                                                uint _19138 = 60u | _18916;
-                                                                                uint _19139 = 7u & _18342;
-                                                                                uint _19143 = min(((_19138 >> 16u) | _18925), 2097151u);
-                                                                                uint _19146 = min((_19143 << 3u), 2147483584u) >> 2u;
-                                                                                float2 _19153 = float2(0.0f, 0.0f);
-                                                                                uint _19156 = asuint(_19153.x);
-                                                                                uint _19166 = min((_213 + _19156), NULL_SLOT);
-                                                                                uint _19173 = (0u);
-                                                                                uint64_t _19180 = uint64_t(_18342 >> 3u) << 6ull;
-                                                                                uint _19186 = (_18910 && (_18921 && (2u > _19139))) ? ((_19139 << 2u) + 52u) : 52u;
-                                                                                uint _19187 = _19186 + uint(_19180);
-                                                                                uint64_t _19194 = uint64_t(asuint(asfloat(_19173))) << 8ull;
-                                                                                uint _19198 = _19187 + uint(_19194);
-                                                                                uint _19209 = min(((_19198 >> 16u) | (((((uint(_19180 >> 32ull) + uint(_18910 && (_18921 && (_19187 < _19186)))) + uint(_19194 >> 32ull)) + uint(_18910 && (_18921 && (_19198 < _19187)))) & 255u) << 16u)), 2097151u);
-                                                                                uint _19212 = min((_19209 << 3u), 2147483584u) >> 2u;
-                                                                                float2 _19219 = float2(0.0f, 0.0f);
-                                                                                uint _19222 = asuint(_19219.x);
-                                                                                uint _19232 = min((_213 + _19222), NULL_SLOT);
-                                                                                _19242 = asuint(asfloat((rqc_prim)));
-                                                                            }
+                                                                            uint _19242 = rqc_prim;
                                                                             _32097 = (((_19134 & 2147483648u) | _19128) | (2147450880u & (_19242 << 15u))) | 16384u;
                                                                             _32098 = _18884;
                                                                         }
@@ -3276,67 +3144,17 @@ void comp_main()
                                                                 uint _20101;
                                                                 if (1u == (1u & (asuint(asfloat((rqc_id))) >> 23u)))
                                                                 {
-                                                                    uint _19472;
-                                                                    if (_18962)
-                                                                    {
-                                                                        _19472 = 0u;
-                                                                    }
-                                                                    else
-                                                                    {
-                                                                        uint _19377 = 60u | _18916;
-                                                                        uint _19381 = min(((_19377 >> 16u) | _18925), 2097151u);
-                                                                        uint _19384 = min((_19381 << 3u), 2147483584u) >> 2u;
-                                                                        float2 _19391 = float2(0.0f, 0.0f);
-                                                                        uint _19394 = asuint(_19391.x);
-                                                                        uint _19404 = min((_213 + _19394), NULL_SLOT);
-                                                                        uint _19411 = (0u);
-                                                                        uint64_t _19415 = uint64_t(_18342 >> 3u) << 6ull;
-                                                                        uint64_t _19420 = uint64_t(asuint(asfloat(_19411))) << 8ull;
-                                                                        uint _19421 = uint(_19420);
-                                                                        uint _19424 = _19421 + uint(_19415);
-                                                                        uint _19433 = 48u | _19424;
-                                                                        uint _19438 = min(((_19433 >> 16u) | ((((uint(_19420 >> 32ull) + uint(_19415 >> 32ull)) + uint(_17096 && (_18910 && (_18921 && (_19331 && (_19424 < _19421)))))) & 255u) << 16u)), 2097151u);
-                                                                        uint _19441 = min((_19438 << 3u), 2147483584u) >> 2u;
-                                                                        float2 _19448 = float2(0.0f, 0.0f);
-                                                                        uint _19451 = asuint(_19448.x);
-                                                                        uint _19461 = min((_213 + _19451), NULL_SLOT);
-                                                                        _19472 = asuint(asfloat(((rqc_geom << 8u)))) >> 8u;
-                                                                    }
+                                                                    uint _19472 = rqc_geom;
                                                                     uint _19474 = (_19472 + (16383u & _18959)) * 116u;
                                                                     uint _19511 = (_19474 + 68u) >> 2u;
                                                                     float4 _19524 = asfloat(h_srv_raw_204_576.Load4(shifted_by(sh_204_576, _19511 * 4u)));
                                                                     float _19528 = _19524.w;
                                                                     uint _19529 = asuint(_19528);
-                                                                    uint _19640;
-                                                                    if (_18962)
-                                                                    {
-                                                                        _19640 = 4294967295u;
-                                                                    }
-                                                                    else
-                                                                    {
-                                                                        uint _19530 = 60u | _18916;
-                                                                        uint _19534 = min(((_19530 >> 16u) | _18925), 2097151u);
-                                                                        uint _19537 = min((_19534 << 3u), 2147483584u) >> 2u;
-                                                                        float2 _19544 = float2(0.0f, 0.0f);
-                                                                        uint _19547 = asuint(_19544.x);
-                                                                        uint _19557 = min((_213 + _19547), NULL_SLOT);
-                                                                        uint _19564 = (0u);
-                                                                        uint _19567 = 7u & _18342;
-                                                                        uint64_t _19569 = uint64_t(_18342 >> 3u) << 6ull;
-                                                                        uint _19580 = (_17096 && (_18910 && (_18921 && (_19331 && (2u > _19567))))) ? ((_19567 << 2u) + 52u) : 52u;
-                                                                        uint _19581 = _19580 + uint(_19569);
-                                                                        uint64_t _19590 = uint64_t(asuint(asfloat(_19564))) << 8ull;
-                                                                        uint _19594 = _19581 + uint(_19590);
-                                                                        uint _19607 = min(((_19594 >> 16u) | (((((uint(_19569 >> 32ull) + uint(_17096 && (_18910 && (_18921 && (_19331 && (_19581 < _19580)))))) + uint(_19590 >> 32ull)) + uint(_17096 && (_18910 && (_18921 && (_19331 && (_19594 < _19581)))))) & 255u) << 16u)), 2097151u);
-                                                                        uint _19610 = min((_19607 << 3u), 2147483584u) >> 2u;
-                                                                        float2 _19617 = float2(0.0f, 0.0f);
-                                                                        uint _19620 = asuint(_19617.x);
-                                                                        uint _19630 = min((_213 + _19620), NULL_SLOT);
-                                                                        _19640 = asuint(asfloat((rqc_prim)));
-                                                                    }
+                                                                    uint _19640 = rqc_prim;
                                                                     precise float _19641 = 1.0f - _18904;
                                                                     precise float _19643 = _19641 - _18896;
-                                                                    uint _19645 = (min(((asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_19474 + 12u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT));
+                                                                    uint2 _rec12_16_2 = h_srv_raw_204_576.Load2(shifted_by(sh_204_576, _19474 + 12u));
+                                                                    uint _19645 = (min(((_rec12_16_2.x << 5u) >> 5u), TITLE_LIMIT));
                                                                     uint _ib_sh = view_shifts.Load<uint>(min(_19645, 2097151u) * 4u);
                                                                     ByteAddressBuffer _ib_buf = heap_srv_raw(NonUniformResourceIndex(_19645));
                                                                     float2 _19655 = asfloat(_ib_buf.Load2(shifted_by(_ib_sh, 0u)));
@@ -3352,7 +3170,7 @@ void comp_main()
                                                                     uint _19722 = _ib_buf.Load<uint>(shifted_by(_ib_sh, (min((2147483644u & _19711), 2147483584u) >> 2u) * 4 + 0));
                                                                     uint _19729 = _19695 + (254u & (_19670 >> 13u));
                                                                     uint _19740 = _ib_buf.Load<uint>(shifted_by(_ib_sh, (min((2147483644u & _19729), 2147483584u) >> 2u) * 4 + 0));
-                                                                    uint _19746 = asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_19474 + 16u) >> 2u) * 4 + 0)))) << 5u;
+                                                                    uint _19746 = _rec12_16_2.y << 5u;
                                                                     uint _19750 = (min((_19746 >> 5u), TITLE_LIMIT));
                                                                     uint _uv_sh = view_shifts.Load<uint>(min(_19750, 2097151u) * 4u);
                                                                     ByteAddressBuffer _uv_buf = heap_srv_raw(NonUniformResourceIndex(_19750));
@@ -3493,7 +3311,7 @@ void comp_main()
                                                                     precise float _19969 = _19968 + _19967;
                                                                     uint _19970 = asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_19474 + 52u) >> 2u) * 4 + 0)))) << 5u;
                                                                     Texture2D<float4> _alpha_tex = heap_tex2d(NonUniformResourceIndex((min((_19970 >> 5u), TITLE_LIMIT))));
-                                                                    bool _20078 = _17096 && (_19331 && (3u == (7u & asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, (_19474 >> 2u) * 4 + 0)))))));
+                                                                    bool _20078 = _17096 && (_19331 && (3u == (7u & _19073)));
                                                                     uint _20061 = 0u;
                                                                     float _alpha_lod = asfloat(1077936128u);
                                                                     if (!_20078)
@@ -3837,32 +3655,7 @@ void comp_main()
                                                                     uint _22166 = (rqc_contrib);
                                                                     uint _22168 = asuint(asfloat(_22166));
                                                                     bool _22171 = _22119 ? (!_22130) : true;
-                                                                    uint _22265;
-                                                                    if (_22171)
-                                                                    {
-                                                                        _22265 = 0u;
-                                                                    }
-                                                                    else
-                                                                    {
-                                                                        uint _22172 = 60u | _22125;
-                                                                        uint _22176 = min(((_22172 >> 16u) | _22134), 2097151u);
-                                                                        uint _22179 = min((_22176 << 3u), 2147483584u) >> 2u;
-                                                                        float2 _22186 = float2(0.0f, 0.0f);
-                                                                        uint _22189 = asuint(_22186.x);
-                                                                        uint _22199 = min((_213 + _22189), NULL_SLOT);
-                                                                        uint _22206 = (0u);
-                                                                        uint64_t _22210 = uint64_t(_21551 >> 3u) << 6ull;
-                                                                        uint64_t _22215 = uint64_t(asuint(asfloat(_22206))) << 8ull;
-                                                                        uint _22216 = uint(_22215);
-                                                                        uint _22219 = _22216 + uint(_22210);
-                                                                        uint _22226 = 48u | _22219;
-                                                                        uint _22231 = min(((_22226 >> 16u) | ((((uint(_22215 >> 32ull) + uint(_22210 >> 32ull)) + uint(_22119 && (_22130 && (_22219 < _22216)))) & 255u) << 16u)), 2097151u);
-                                                                        uint _22234 = min((_22231 << 3u), 2147483584u) >> 2u;
-                                                                        float2 _22241 = float2(0.0f, 0.0f);
-                                                                        uint _22244 = asuint(_22241.x);
-                                                                        uint _22254 = min((_213 + _22244), NULL_SLOT);
-                                                                        _22265 = asuint(asfloat(((rqc_geom << 8u)))) >> 8u;
-                                                                    }
+                                                                    uint _22265 = rqc_geom;
                                                                     uint _22280 = asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, (min(((_22265 + (16777215u & _22168)) * 116u), 2147483584u) >> 2u) * 4 + 0))));
                                                                     bool _22282 = 0u == (4096u & _22280);
                                                                     uint _22340;
@@ -3960,67 +3753,17 @@ void comp_main()
                                                                             uint _23121;
                                                                             if (1u == (1u & (asuint(asfloat((rqc_id))) >> 23u)))
                                                                             {
-                                                                                uint _22495;
-                                                                                if (_22171)
-                                                                                {
-                                                                                    _22495 = 0u;
-                                                                                }
-                                                                                else
-                                                                                {
-                                                                                    uint _22400 = 60u | _22125;
-                                                                                    uint _22404 = min(((_22400 >> 16u) | _22134), 2097151u);
-                                                                                    uint _22407 = min((_22404 << 3u), 2147483584u) >> 2u;
-                                                                                    float2 _22414 = float2(0.0f, 0.0f);
-                                                                                    uint _22417 = asuint(_22414.x);
-                                                                                    uint _22427 = min((_213 + _22417), NULL_SLOT);
-                                                                                    uint _22434 = (0u);
-                                                                                    uint64_t _22438 = uint64_t(_21551 >> 3u) << 6ull;
-                                                                                    uint64_t _22443 = uint64_t(asuint(asfloat(_22434))) << 8ull;
-                                                                                    uint _22444 = uint(_22443);
-                                                                                    uint _22447 = _22444 + uint(_22438);
-                                                                                    uint _22456 = 48u | _22447;
-                                                                                    uint _22461 = min(((_22456 >> 16u) | ((((uint(_22443 >> 32ull) + uint(_22438 >> 32ull)) + uint(_17096 && (_22119 && (_22130 && (_22354 && (_22447 < _22444)))))) & 255u) << 16u)), 2097151u);
-                                                                                    uint _22464 = min((_22461 << 3u), 2147483584u) >> 2u;
-                                                                                    float2 _22471 = float2(0.0f, 0.0f);
-                                                                                    uint _22474 = asuint(_22471.x);
-                                                                                    uint _22484 = min((_213 + _22474), NULL_SLOT);
-                                                                                    _22495 = asuint(asfloat(((rqc_geom << 8u)))) >> 8u;
-                                                                                }
+                                                                                uint _22495 = rqc_geom;
                                                                                 uint _22497 = (_22495 + (16383u & _22168)) * 116u;
                                                                                 uint _22534 = (_22497 + 68u) >> 2u;
                                                                                 float4 _22547 = asfloat(h_srv_raw_204_576.Load4(shifted_by(sh_204_576, _22534 * 4u)));
                                                                                 float _22551 = _22547.w;
                                                                                 uint _22552 = asuint(_22551);
-                                                                                uint _22663;
-                                                                                if (_22171)
-                                                                                {
-                                                                                    _22663 = 4294967295u;
-                                                                                }
-                                                                                else
-                                                                                {
-                                                                                    uint _22553 = 60u | _22125;
-                                                                                    uint _22554 = 7u & _21551;
-                                                                                    uint _22558 = min(((_22553 >> 16u) | _22134), 2097151u);
-                                                                                    uint _22561 = min((_22558 << 3u), 2147483584u) >> 2u;
-                                                                                    float2 _22568 = float2(0.0f, 0.0f);
-                                                                                    uint _22571 = asuint(_22568.x);
-                                                                                    uint _22581 = min((_213 + _22571), NULL_SLOT);
-                                                                                    uint _22588 = (0u);
-                                                                                    uint64_t _22595 = uint64_t(_21551 >> 3u) << 6ull;
-                                                                                    uint _22603 = (_17096 && (_22119 && (_22130 && (_22354 && (2u > _22554))))) ? ((_22554 << 2u) + 52u) : 52u;
-                                                                                    uint _22604 = _22603 + uint(_22595);
-                                                                                    uint64_t _22613 = uint64_t(asuint(asfloat(_22588))) << 8ull;
-                                                                                    uint _22617 = _22604 + uint(_22613);
-                                                                                    uint _22630 = min(((_22617 >> 16u) | (((((uint(_22595 >> 32ull) + uint(_17096 && (_22119 && (_22130 && (_22354 && (_22604 < _22603)))))) + uint(_22613 >> 32ull)) + uint(_17096 && (_22119 && (_22130 && (_22354 && (_22617 < _22604)))))) & 255u) << 16u)), 2097151u);
-                                                                                    uint _22633 = min((_22630 << 3u), 2147483584u) >> 2u;
-                                                                                    float2 _22640 = float2(0.0f, 0.0f);
-                                                                                    uint _22643 = asuint(_22640.x);
-                                                                                    uint _22653 = min((_213 + _22643), NULL_SLOT);
-                                                                                    _22663 = asuint(asfloat((rqc_prim)));
-                                                                                }
+                                                                                uint _22663 = rqc_prim;
                                                                                 precise float _22664 = 1.0f - _22113;
                                                                                 precise float _22666 = _22664 - _22105;
-                                                                                uint _22668 = (min(((asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_22497 + 12u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT));
+                                                                                uint2 _rec12_16_3 = h_srv_raw_204_576.Load2(shifted_by(sh_204_576, _22497 + 12u));
+                                                                                uint _22668 = (min(((_rec12_16_3.x << 5u) >> 5u), TITLE_LIMIT));
                                                                                 uint _ib_sh = view_shifts.Load<uint>(min(_22668, 2097151u) * 4u);
                                                                                 ByteAddressBuffer _ib_buf = heap_srv_raw(NonUniformResourceIndex(_22668));
                                                                                 float2 _22678 = asfloat(_ib_buf.Load2(shifted_by(_ib_sh, 0u)));
@@ -4036,7 +3779,7 @@ void comp_main()
                                                                                 uint _22745 = _ib_buf.Load<uint>(shifted_by(_ib_sh, (min((2147483644u & _22734), 2147483584u) >> 2u) * 4 + 0));
                                                                                 uint _22752 = _22718 + (254u & (_22693 >> 13u));
                                                                                 uint _22763 = _ib_buf.Load<uint>(shifted_by(_ib_sh, (min((2147483644u & _22752), 2147483584u) >> 2u) * 4 + 0));
-                                                                                uint _22769 = asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_22497 + 16u) >> 2u) * 4 + 0)))) << 5u;
+                                                                                uint _22769 = _rec12_16_3.y << 5u;
                                                                                 uint _22773 = (min((_22769 >> 5u), TITLE_LIMIT));
                                                                                 uint _uv_sh = view_shifts.Load<uint>(min(_22773, 2097151u) * 4u);
                                                                                 ByteAddressBuffer _uv_buf = heap_srv_raw(NonUniformResourceIndex(_22773));
@@ -4177,7 +3920,7 @@ void comp_main()
                                                                                 precise float _22992 = _22991 + _22990;
                                                                                 uint _22993 = asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_22497 + 52u) >> 2u) * 4 + 0)))) << 5u;
                                                                                 Texture2D<float4> _alpha_tex = heap_tex2d(NonUniformResourceIndex((min((_22993 >> 5u), TITLE_LIMIT))));
-                                                                                bool _23101 = _17096 && (_22354 && (3u == (7u & asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, (_22497 >> 2u) * 4 + 0)))))));
+                                                                                bool _23101 = _17096 && (_22354 && (3u == (7u & _22280)));
                                                                                 float _alpha_lod = asfloat(1077936128u);
                                                                                 if (!_23101)
                                                                                 {
@@ -5771,32 +5514,7 @@ void comp_main()
                                                     uint _3056 = min((_213 + _3046), NULL_SLOT);
                                                     uint _3063 = (rqc_contrib);
                                                     bool _3069 = _3016 ? (!_3027) : true;
-                                                    uint _3163;
-                                                    if (_3069)
-                                                    {
-                                                        _3163 = 0u;
-                                                    }
-                                                    else
-                                                    {
-                                                        uint _3070 = 60u | _3022;
-                                                        uint _3074 = min(((_3070 >> 16u) | _3031), 2097151u);
-                                                        uint _3077 = min((_3074 << 3u), 2147483584u) >> 2u;
-                                                        float2 _3084 = float2(0.0f, 0.0f);
-                                                        uint _3087 = asuint(_3084.x);
-                                                        uint _3097 = min((_213 + _3087), NULL_SLOT);
-                                                        uint _3104 = (0u);
-                                                        uint64_t _3108 = uint64_t(_2434 >> 3u) << 6ull;
-                                                        uint64_t _3113 = uint64_t(asuint(asfloat(_3104))) << 8ull;
-                                                        uint _3114 = uint(_3113);
-                                                        uint _3117 = _3114 + uint(_3108);
-                                                        uint _3124 = 48u | _3117;
-                                                        uint _3129 = min(((_3124 >> 16u) | ((((uint(_3113 >> 32ull) + uint(_3108 >> 32ull)) + uint(_3016 && (_3027 && (_3117 < _3114)))) & 255u) << 16u)), 2097151u);
-                                                        uint _3132 = min((_3129 << 3u), 2147483584u) >> 2u;
-                                                        float2 _3139 = float2(0.0f, 0.0f);
-                                                        uint _3142 = asuint(_3139.x);
-                                                        uint _3152 = min((_213 + _3142), NULL_SLOT);
-                                                        _3163 = asuint(asfloat(((rqc_geom << 8u)))) >> 8u;
-                                                    }
+                                                    uint _3163 = rqc_geom;
                                                     uint _3165 = (_3163 + (16383u & asuint(asfloat(_3063)))) * 116u;
                                                     uint _3178 = asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, (_3165 >> 2u) * 4 + 0))));
                                                     uint _3179 = 512u & _3178;
@@ -5847,36 +5565,11 @@ void comp_main()
                                                                     float _3236 = _3233.z;
                                                                     uint _3237 = asuint(_3236);
                                                                     float _3244 = asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_3165 + 84u) >> 2u) * 4 + 0)));
-                                                                    uint _3355;
-                                                                    if (_3069)
-                                                                    {
-                                                                        _3355 = 4294967295u;
-                                                                    }
-                                                                    else
-                                                                    {
-                                                                        uint _3245 = 60u | _3022;
-                                                                        uint _3246 = 7u & _2434;
-                                                                        uint _3250 = min(((_3245 >> 16u) | _3031), 2097151u);
-                                                                        uint _3253 = min((_3250 << 3u), 2147483584u) >> 2u;
-                                                                        float2 _3260 = float2(0.0f, 0.0f);
-                                                                        uint _3263 = asuint(_3260.x);
-                                                                        uint _3273 = min((_213 + _3263), NULL_SLOT);
-                                                                        uint _3280 = (0u);
-                                                                        uint64_t _3287 = uint64_t(_2434 >> 3u) << 6ull;
-                                                                        uint _3295 = (_1166 && (_3016 && (_3027 && (_3187 ? false : (2u > _3246))))) ? ((_3246 << 2u) + 52u) : 52u;
-                                                                        uint _3296 = _3295 + uint(_3287);
-                                                                        uint64_t _3305 = uint64_t(asuint(asfloat(_3280))) << 8ull;
-                                                                        uint _3309 = _3296 + uint(_3305);
-                                                                        uint _3322 = min(((_3309 >> 16u) | (((((uint(_3287 >> 32ull) + uint(_1166 && (_3016 && (_3027 && (_3187 ? false : (_3296 < _3295)))))) + uint(_3305 >> 32ull)) + uint(_1166 && (_3016 && (_3027 && (_3187 ? false : (_3309 < _3296)))))) & 255u) << 16u)), 2097151u);
-                                                                        uint _3325 = min((_3322 << 3u), 2147483584u) >> 2u;
-                                                                        float2 _3332 = float2(0.0f, 0.0f);
-                                                                        uint _3335 = asuint(_3332.x);
-                                                                        uint _3345 = min((_213 + _3335), NULL_SLOT);
-                                                                        _3355 = asuint(asfloat((rqc_prim)));
-                                                                    }
+                                                                    uint _3355 = rqc_prim;
                                                                     precise float _3356 = 1.0f - _3009;
                                                                     precise float _3358 = _3356 - _3001;
-                                                                    uint _3360 = (min(((asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_3165 + 12u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT));
+                                                                    uint2 _rec12_16_4 = h_srv_raw_204_576.Load2(shifted_by(sh_204_576, _3165 + 12u));
+                                                                    uint _3360 = (min(((_rec12_16_4.x << 5u) >> 5u), TITLE_LIMIT));
                                                                     uint _ib_sh = view_shifts.Load<uint>(min(_3360, 2097151u) * 4u);
                                                                     ByteAddressBuffer _ib_buf = heap_srv_raw(NonUniformResourceIndex(_3360));
                                                                     float2 _3370 = asfloat(_ib_buf.Load2(shifted_by(_ib_sh, 0u)));
@@ -5892,7 +5585,7 @@ void comp_main()
                                                                     uint _3442 = _ib_buf.Load<uint>(shifted_by(_ib_sh, (min((2147483644u & _3431), 2147483584u) >> 2u) * 4 + 0));
                                                                     uint _3449 = _3414 + (254u & (_3386 >> 13u));
                                                                     uint _3460 = _ib_buf.Load<uint>(shifted_by(_ib_sh, (min((2147483644u & _3449), 2147483584u) >> 2u) * 4 + 0));
-                                                                    uint _3466 = asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_3165 + 16u) >> 2u) * 4 + 0)))) << 5u;
+                                                                    uint _3466 = _rec12_16_4.y << 5u;
                                                                     uint _3470 = (min((_3466 >> 5u), TITLE_LIMIT));
                                                                     uint _uv_sh = view_shifts.Load<uint>(min(_3470, 2097151u) * 4u);
                                                                     ByteAddressBuffer _uv_buf = heap_srv_raw(NonUniformResourceIndex(_3470));
@@ -7619,40 +7312,9 @@ void comp_main()
                                                         uint _7359 = min((_213 + _7349), NULL_SLOT);
                                                         uint _7366 = (rqc_contrib);
                                                         bool _7371 = _7319 ? (!_7330) : true;
-                                                        uint _7465;
-                                                        uint _7466;
-                                                        uint _7467;
-                                                        if (_7371)
-                                                        {
-                                                            _7465 = 0u;
-                                                            _7466 = _5592;
-                                                            _7467 = _5594;
-                                                        }
-                                                        else
-                                                        {
-                                                            uint _7372 = 60u | _7325;
-                                                            uint _7376 = min(((_7372 >> 16u) | _7334), 2097151u);
-                                                            uint _7379 = min((_7376 << 3u), 2147483584u) >> 2u;
-                                                            float2 _7386 = float2(0.0f, 0.0f);
-                                                            uint _7389 = asuint(_7386.x);
-                                                            uint _7399 = min((_213 + _7389), NULL_SLOT);
-                                                            uint _7406 = (0u);
-                                                            uint64_t _7410 = uint64_t(_6751 >> 3u) << 6ull;
-                                                            uint _7411 = uint(_7410);
-                                                            uint _7413 = uint(_7410 >> 32ull);
-                                                            uint64_t _7415 = uint64_t(asuint(asfloat(_7406))) << 8ull;
-                                                            uint _7416 = uint(_7415);
-                                                            uint _7419 = _7416 + _7411;
-                                                            uint _7426 = 48u | _7419;
-                                                            uint _7431 = min(((_7426 >> 16u) | ((((uint(_7415 >> 32ull) + _7413) + uint(_7319 && (_7330 && (_7419 < _7416)))) & 255u) << 16u)), 2097151u);
-                                                            uint _7434 = min((_7431 << 3u), 2147483584u) >> 2u;
-                                                            float2 _7441 = float2(0.0f, 0.0f);
-                                                            uint _7444 = asuint(_7441.x);
-                                                            uint _7454 = min((_213 + _7444), NULL_SLOT);
-                                                            _7465 = asuint(asfloat(((rqc_geom << 8u)))) >> 8u;
-                                                            _7466 = _7411;
-                                                            _7467 = _7413;
-                                                        }
+                                                        uint _7465 = rqc_geom;
+                                                        uint _7466 = 0u;
+                                                        uint _7467 = 0u;
                                                         uint _7468 = _7465 + (16383u & asuint(asfloat(_7366)));
                                                         uint _7469 = _7468 * 116u;
                                                         uint _7482 = asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, (_7469 >> 2u) * 4 + 0))));
@@ -7706,36 +7368,11 @@ void comp_main()
                                                                         float _7537 = _7534.z;
                                                                         uint _7538 = asuint(_7537);
                                                                         float _7545 = asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_7469 + 84u) >> 2u) * 4 + 0)));
-                                                                        uint _7656;
-                                                                        if (_7371)
-                                                                        {
-                                                                            _7656 = 4294967295u;
-                                                                        }
-                                                                        else
-                                                                        {
-                                                                            uint _7546 = 60u | _7325;
-                                                                            uint _7547 = 7u & _6751;
-                                                                            uint _7551 = min(((_7546 >> 16u) | _7334), 2097151u);
-                                                                            uint _7554 = min((_7551 << 3u), 2147483584u) >> 2u;
-                                                                            float2 _7561 = float2(0.0f, 0.0f);
-                                                                            uint _7564 = asuint(_7561.x);
-                                                                            uint _7574 = min((_213 + _7564), NULL_SLOT);
-                                                                            uint _7581 = (0u);
-                                                                            uint64_t _7588 = uint64_t(_6751 >> 3u) << 6ull;
-                                                                            uint _7596 = (_5507 && (_7319 && (_7330 && (_7489 ? false : (2u > _7547))))) ? ((_7547 << 2u) + 52u) : 52u;
-                                                                            uint _7597 = _7596 + uint(_7588);
-                                                                            uint64_t _7606 = uint64_t(asuint(asfloat(_7581))) << 8ull;
-                                                                            uint _7610 = _7597 + uint(_7606);
-                                                                            uint _7623 = min(((_7610 >> 16u) | (((((uint(_7588 >> 32ull) + uint(_5507 && (_7319 && (_7330 && (_7489 ? false : (_7597 < _7596)))))) + uint(_7606 >> 32ull)) + uint(_5507 && (_7319 && (_7330 && (_7489 ? false : (_7610 < _7597)))))) & 255u) << 16u)), 2097151u);
-                                                                            uint _7626 = min((_7623 << 3u), 2147483584u) >> 2u;
-                                                                            float2 _7633 = float2(0.0f, 0.0f);
-                                                                            uint _7636 = asuint(_7633.x);
-                                                                            uint _7646 = min((_213 + _7636), NULL_SLOT);
-                                                                            _7656 = asuint(asfloat((rqc_prim)));
-                                                                        }
+                                                                        uint _7656 = rqc_prim;
                                                                         precise float _7657 = 1.0f - _7313;
                                                                         precise float _7659 = _7657 - _7305;
-                                                                        uint _7661 = (min(((asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_7469 + 12u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT));
+                                                                        uint2 _rec12_16_5 = h_srv_raw_204_576.Load2(shifted_by(sh_204_576, _7469 + 12u));
+                                                                        uint _7661 = (min(((_rec12_16_5.x << 5u) >> 5u), TITLE_LIMIT));
                                                                         uint _ib_sh = view_shifts.Load<uint>(min(_7661, 2097151u) * 4u);
                                                                         ByteAddressBuffer _ib_buf = heap_srv_raw(NonUniformResourceIndex(_7661));
                                                                         float2 _7671 = asfloat(_ib_buf.Load2(shifted_by(_ib_sh, 0u)));
@@ -7752,7 +7389,7 @@ void comp_main()
                                                                         uint _7745 = _7711 + (254u & (_7686 >> 13u));
                                                                         uint _7756 = _ib_buf.Load<uint>(shifted_by(_ib_sh, (min((2147483644u & _7745), 2147483584u) >> 2u) * 4 + 0));
                                                                         uint _7760 = _7756 >> 16u;
-                                                                        uint _7762 = asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_7469 + 16u) >> 2u) * 4 + 0)))) << 5u;
+                                                                        uint _7762 = _rec12_16_5.y << 5u;
                                                                         uint _7766 = (min((_7762 >> 5u), TITLE_LIMIT));
                                                                         uint _uv_sh = view_shifts.Load<uint>(min(_7766, 2097151u) * 4u);
                                                                         ByteAddressBuffer _uv_buf = heap_srv_raw(NonUniformResourceIndex(_7766));
@@ -7956,33 +7593,7 @@ void comp_main()
                                                                         uint _32696;
                                                                         if (0u == _8119)
                                                                         {
-                                                                            uint _8230;
-                                                                            if (_7371)
-                                                                            {
-                                                                                _8230 = 4294967295u;
-                                                                            }
-                                                                            else
-                                                                            {
-                                                                                uint _8126 = 60u | _7325;
-                                                                                uint _8127 = 7u & _6751;
-                                                                                uint _8131 = min(((_8126 >> 16u) | _7334), 2097151u);
-                                                                                uint _8134 = min((_8131 << 3u), 2147483584u) >> 2u;
-                                                                                float2 _8141 = float2(0.0f, 0.0f);
-                                                                                uint _8144 = asuint(_8141.x);
-                                                                                uint _8154 = min((_213 + _8144), NULL_SLOT);
-                                                                                uint _8161 = (0u);
-                                                                                uint64_t _8168 = uint64_t(_6751 >> 3u) << 6ull;
-                                                                                uint _8174 = (_7319 && (_7330 && (2u > _8127))) ? ((_8127 << 2u) + 52u) : 52u;
-                                                                                uint _8175 = _8174 + uint(_8168);
-                                                                                uint64_t _8182 = uint64_t(asuint(asfloat(_8161))) << 8ull;
-                                                                                uint _8186 = _8175 + uint(_8182);
-                                                                                uint _8197 = min(((_8186 >> 16u) | (((((uint(_8168 >> 32ull) + uint(_7319 && (_7330 && (_8175 < _8174)))) + uint(_8182 >> 32ull)) + uint(_7319 && (_7330 && (_8186 < _8175)))) & 255u) << 16u)), 2097151u);
-                                                                                uint _8200 = min((_8197 << 3u), 2147483584u) >> 2u;
-                                                                                float2 _8207 = float2(0.0f, 0.0f);
-                                                                                uint _8210 = asuint(_8207.x);
-                                                                                uint _8220 = min((_213 + _8210), NULL_SLOT);
-                                                                                _8230 = asuint(asfloat((rqc_prim)));
-                                                                            }
+                                                                            uint _8230 = rqc_prim;
                                                                             _32695 = (((_8122 & 2147483648u) | _8115) | (2147450880u & (_8230 << 15u))) | 16384u;
                                                                             _32696 = _7293;
                                                                         }
@@ -8402,32 +8013,7 @@ void comp_main()
                                                                     uint _10394 = min((_213 + _10384), NULL_SLOT);
                                                                     uint _10401 = (rqc_contrib);
                                                                     bool _10406 = _10354 ? (!_10365) : true;
-                                                                    uint _10500;
-                                                                    if (_10406)
-                                                                    {
-                                                                        _10500 = 0u;
-                                                                    }
-                                                                    else
-                                                                    {
-                                                                        uint _10407 = 60u | _10360;
-                                                                        uint _10411 = min(((_10407 >> 16u) | _10369), 2097151u);
-                                                                        uint _10414 = min((_10411 << 3u), 2147483584u) >> 2u;
-                                                                        float2 _10421 = float2(0.0f, 0.0f);
-                                                                        uint _10424 = asuint(_10421.x);
-                                                                        uint _10434 = min((_213 + _10424), NULL_SLOT);
-                                                                        uint _10441 = (0u);
-                                                                        uint64_t _10445 = uint64_t(_9786 >> 3u) << 6ull;
-                                                                        uint64_t _10450 = uint64_t(asuint(asfloat(_10441))) << 8ull;
-                                                                        uint _10451 = uint(_10450);
-                                                                        uint _10454 = _10451 + uint(_10445);
-                                                                        uint _10461 = 48u | _10454;
-                                                                        uint _10466 = min(((_10461 >> 16u) | ((((uint(_10450 >> 32ull) + uint(_10445 >> 32ull)) + uint(_10354 && (_10365 && (_10454 < _10451)))) & 255u) << 16u)), 2097151u);
-                                                                        uint _10469 = min((_10466 << 3u), 2147483584u) >> 2u;
-                                                                        float2 _10476 = float2(0.0f, 0.0f);
-                                                                        uint _10479 = asuint(_10476.x);
-                                                                        uint _10489 = min((_213 + _10479), NULL_SLOT);
-                                                                        _10500 = asuint(asfloat(((rqc_geom << 8u)))) >> 8u;
-                                                                    }
+                                                                    uint _10500 = rqc_geom;
                                                                     uint _10502 = (_10500 + (16383u & asuint(asfloat(_10401)))) * 116u;
                                                                     uint _10515 = asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, (_10502 >> 2u) * 4 + 0))));
                                                                     uint _10516 = 512u & _10515;
@@ -8473,36 +8059,11 @@ void comp_main()
                                                                                     float _10570 = _10567.z;
                                                                                     uint _10571 = asuint(_10570);
                                                                                     float _10578 = asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_10502 + 84u) >> 2u) * 4 + 0)));
-                                                                                    uint _10689;
-                                                                                    if (_10406)
-                                                                                    {
-                                                                                        _10689 = 4294967295u;
-                                                                                    }
-                                                                                    else
-                                                                                    {
-                                                                                        uint _10579 = 60u | _10360;
-                                                                                        uint _10580 = 7u & _9786;
-                                                                                        uint _10584 = min(((_10579 >> 16u) | _10369), 2097151u);
-                                                                                        uint _10587 = min((_10584 << 3u), 2147483584u) >> 2u;
-                                                                                        float2 _10594 = float2(0.0f, 0.0f);
-                                                                                        uint _10597 = asuint(_10594.x);
-                                                                                        uint _10607 = min((_213 + _10597), NULL_SLOT);
-                                                                                        uint _10614 = (0u);
-                                                                                        uint64_t _10621 = uint64_t(_9786 >> 3u) << 6ull;
-                                                                                        uint _10629 = (_5507 && (_10354 && (_10365 && (_10522 ? false : (2u > _10580))))) ? ((_10580 << 2u) + 52u) : 52u;
-                                                                                        uint _10630 = _10629 + uint(_10621);
-                                                                                        uint64_t _10639 = uint64_t(asuint(asfloat(_10614))) << 8ull;
-                                                                                        uint _10643 = _10630 + uint(_10639);
-                                                                                        uint _10656 = min(((_10643 >> 16u) | (((((uint(_10621 >> 32ull) + uint(_5507 && (_10354 && (_10365 && (_10522 ? false : (_10630 < _10629)))))) + uint(_10639 >> 32ull)) + uint(_5507 && (_10354 && (_10365 && (_10522 ? false : (_10643 < _10630)))))) & 255u) << 16u)), 2097151u);
-                                                                                        uint _10659 = min((_10656 << 3u), 2147483584u) >> 2u;
-                                                                                        float2 _10666 = float2(0.0f, 0.0f);
-                                                                                        uint _10669 = asuint(_10666.x);
-                                                                                        uint _10679 = min((_213 + _10669), NULL_SLOT);
-                                                                                        _10689 = asuint(asfloat((rqc_prim)));
-                                                                                    }
+                                                                                    uint _10689 = rqc_prim;
                                                                                     precise float _10690 = 1.0f - _10348;
                                                                                     precise float _10692 = _10690 - _10340;
-                                                                                    uint _10694 = (min(((asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_10502 + 12u) >> 2u) * 4 + 0)))) << 5u) >> 5u), TITLE_LIMIT));
+                                                                                    uint2 _rec12_16_6 = h_srv_raw_204_576.Load2(shifted_by(sh_204_576, _10502 + 12u));
+                                                                                    uint _10694 = (min(((_rec12_16_6.x << 5u) >> 5u), TITLE_LIMIT));
                                                                                     uint _ib_sh = view_shifts.Load<uint>(min(_10694, 2097151u) * 4u);
                                                                                     ByteAddressBuffer _ib_buf = heap_srv_raw(NonUniformResourceIndex(_10694));
                                                                                     float2 _10704 = asfloat(_ib_buf.Load2(shifted_by(_ib_sh, 0u)));
@@ -8518,7 +8079,7 @@ void comp_main()
                                                                                     uint _10771 = _ib_buf.Load<uint>(shifted_by(_ib_sh, (min((2147483644u & _10760), 2147483584u) >> 2u) * 4 + 0));
                                                                                     uint _10778 = _10744 + (254u & (_10719 >> 13u));
                                                                                     uint _10789 = _ib_buf.Load<uint>(shifted_by(_ib_sh, (min((2147483644u & _10778), 2147483584u) >> 2u) * 4 + 0));
-                                                                                    uint _10795 = asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_10502 + 16u) >> 2u) * 4 + 0)))) << 5u;
+                                                                                    uint _10795 = _rec12_16_6.y << 5u;
                                                                                     uint _10799 = (min((_10795 >> 5u), TITLE_LIMIT));
                                                                                     uint _uv_sh = view_shifts.Load<uint>(min(_10799, 2097151u) * 4u);
                                                                                     ByteAddressBuffer _uv_buf = heap_srv_raw(NonUniformResourceIndex(_10799));
@@ -11412,7 +10973,8 @@ void comp_main()
                                     uint _28823;
                                     if (0u == (304u & _28362))
                                     {
-                                        uint _28379 = asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_28348 + 20u) >> 2u) * 4 + 0))));
+                                        uint4 _rec20_32 = h_srv_raw_204_576.Load4(shifted_by(sh_204_576, _28348 + 20u));
+                                        uint _28379 = _rec20_32.x;
                                         uint _28386 = asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_28348 + 88u) >> 2u) * 4 + 0))));
                                         bool _28388 = 0u != _28379;
                                         uint _28392 = _28386 >> 9u;
@@ -11445,11 +11007,9 @@ void comp_main()
                                         }
                                         else
                                         {
-                                            uint _28471 = asuint(asfloat(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, ((_28348 + 24u) >> 2u) * 4 + 0))));
-                                            uint _28474 = (_28348 + 28u) >> 2u;
-                                            float2 _28481 = asfloat(uint2(h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, _28474 * 4 + 0)), h_srv_raw_204_576.Load<uint>(shifted_by(sh_204_576, (_28474 + 1u) * 4 + 0))));
-                                            uint _28483 = asuint(_28481.x);
-                                            uint _28485 = asuint(_28481.y);
+                                            uint _28471 = _rec20_32.y;
+                                            uint _28483 = _rec20_32.z;
+                                            uint _28485 = _rec20_32.w;
                                             float _28486 = asfloat(_24482);
                                             precise float _28487 = 1.0f - _28486;
                                             float _28488 = asfloat(_24476);
@@ -11464,20 +11024,21 @@ void comp_main()
                                             if (_28491)
                                             {
                                                 uint _28493 = (min((_28490 >> 5u), TITLE_LIMIT));
-                                                uint _28496 = 0u >> 2u;
-                                                float2 _28503 = asfloat(uint2(heap_srv_raw(NonUniformResourceIndex(_28493)).Load<uint>(shifted(_28493, _28496 * 4 + 0)), heap_srv_raw(NonUniformResourceIndex(_28493)).Load<uint>(shifted(_28493, (_28496 + 1u) * 4 + 0))));
+                                                uint _sh_28493 = view_shifts.Load<uint>(min(_28493, 2097151u) * 4u);
+                                                ByteAddressBuffer _buf_28493 = heap_srv_raw(NonUniformResourceIndex(_28493));
+                                                float2 _28503 = asfloat(_buf_28493.Load2(shifted_by(_sh_28493, 0u)));
                                                 uint _28510 = ((asuint(_28503.x) << 4u) & 2097136u) | 12u;
-                                                uint _28518 = asuint(asfloat(heap_srv_raw(NonUniformResourceIndex(_28493)).Load<uint>(shifted(_28493, (min(((_24479 << 2u) + _28510), 2147483584u) >> 2u) * 4 + 0))));
+                                                uint _28518 = _buf_28493.Load<uint>(shifted_by(_sh_28493, (min(((_24479 << 2u) + _28510), 2147483584u) >> 2u) * 4u));
                                                 uint _28523 = (12u + (32752u & (_28518 >> 17u))) >> 2u;
-                                                float2 _28530 = asfloat(uint2(heap_srv_raw(NonUniformResourceIndex(_28493)).Load<uint>(shifted(_28493, _28523 * 4 + 0)), heap_srv_raw(NonUniformResourceIndex(_28493)).Load<uint>(shifted(_28493, (_28523 + 1u) * 4 + 0))));
+                                                float2 _28530 = asfloat(_buf_28493.Load2(shifted_by(_sh_28493, _28523 * 4u)));
                                                 uint _28544 = (_28510 + (asuint(_28503.y) << 2u)) + ((((asuint(_28530.x) << 2u) & 65536u) | (65535u & asuint(_28530.y))) << 1u);
                                                 uint _28545 = _28544 + (254u & (_28518 << 1u));
-                                                uint _28552 = asuint(asfloat(heap_srv_raw(NonUniformResourceIndex(_28493)).Load<uint>(shifted(_28493, (min((2147483644u & _28545), 2147483584u) >> 2u) * 4 + 0))));
+                                                uint _28552 = _buf_28493.Load<uint>(shifted_by(_sh_28493, (min((2147483644u & _28545), 2147483584u) >> 2u) * 4u));
                                                 uint _28558 = 1u & (_28545 >> 1u);
                                                 uint _28559 = _28544 + (254u & (_28518 >> 6u));
-                                                uint _28570 = asuint(asfloat(heap_srv_raw(NonUniformResourceIndex(_28493)).Load<uint>(shifted(_28493, (min((2147483644u & _28559), 2147483584u) >> 2u) * 4 + 0))));
+                                                uint _28570 = _buf_28493.Load<uint>(shifted_by(_sh_28493, (min((2147483644u & _28559), 2147483584u) >> 2u) * 4u));
                                                 uint _28577 = _28544 + (254u & (_28518 >> 13u));
-                                                uint _28588 = asuint(asfloat(heap_srv_raw(NonUniformResourceIndex(_28493)).Load<uint>(shifted(_28493, (min((2147483644u & _28577), 2147483584u) >> 2u) * 4 + 0))));
+                                                uint _28588 = _buf_28493.Load<uint>(shifted_by(_sh_28493, (min((2147483644u & _28577), 2147483584u) >> 2u) * 4u));
                                                 uint _28592 = 1u & (_28577 >> 1u);
                                                 _28597 = _28592;
                                                 _28598 = _28558;
@@ -11506,12 +11067,14 @@ void comp_main()
                                             {
                                                 uint _28605 = (2147483647u & _28598) + ((_24479 << 1u) + _24479);
                                                 uint _28607 = (min((_28597 >> 5u), TITLE_LIMIT));
-                                                _28624 = asuint(heap_buf(NonUniformResourceIndex(_28607)).Load(min((2u + _28605), 134217727u)).x);
-                                                _28625 = asuint(heap_buf(NonUniformResourceIndex(_28607)).Load(min((1u + _28605), 134217727u)).x);
-                                                _28626 = asuint(heap_buf(NonUniformResourceIndex(_28607)).Load(min(_28605, 134217727u)).x);
+                                                Buffer<float4> _buf_28607 = heap_buf(NonUniformResourceIndex(_28607));
+                                                _28624 = asuint(_buf_28607.Load(min((2u + _28605), 134217727u)).x);
+                                                _28625 = asuint(_buf_28607.Load(min((1u + _28605), 134217727u)).x);
+                                                _28626 = asuint(_buf_28607.Load(min(_28605, 134217727u)).x);
                                             }
                                             uint _28632 = (min(((_28379 << 5u) >> 5u), TITLE_LIMIT));
-                                            uint _28638 = asuint(heap_buf(NonUniformResourceIndex(_28632)).Load(min((1u + ((_28626 + _28483) * _28485)), 134217727u)).x);
+                                            Buffer<float4> _buf_28632 = heap_buf(NonUniformResourceIndex(_28632));
+                                            uint _28638 = asuint(_buf_28632.Load(min((1u + ((_28626 + _28483) * _28485)), 134217727u)).x);
                                             uint _28641 = _28638 >> 9u;
                                             uint _28642 = _28638 >> 18u;
                                             float _28652 = float(510u & _28638);
@@ -11533,7 +11096,7 @@ void comp_main()
                                             precise float _28694 = _28679 * _28693;
                                             float _28699 = asfloat((_28388 && (_28425 && (1u == (1u & _28642)))) ? 3212836864u : 1065353216u);
                                             precise float _28700 = _28686 * _28699;
-                                            uint _28708 = asuint(heap_buf(NonUniformResourceIndex(_28632)).Load(min((1u + ((_28625 + _28483) * _28485)), 134217727u)).x);
+                                            uint _28708 = asuint(_buf_28632.Load(min((1u + ((_28625 + _28483) * _28485)), 134217727u)).x);
                                             uint _28711 = _28708 >> 18u;
                                             uint _28712 = _28708 >> 9u;
                                             float _28726 = exp2(float(int((_28708 >> 27u) - 24u)));
@@ -11546,7 +11109,7 @@ void comp_main()
                                             bool _28745 = _28740 == 0.0f;
                                             precise float _28749 = _28740 * _28728;
                                             precise float _28753 = _28740 * _28730;
-                                            uint _28766 = asuint(heap_buf(NonUniformResourceIndex(_28632)).Load(min((1u + ((_28624 + _28483) * _28485)), 134217727u)).x);
+                                            uint _28766 = asuint(_buf_28632.Load(min((1u + ((_28624 + _28483) * _28485)), 134217727u)).x);
                                             uint _28769 = _28766 >> 9u;
                                             uint _28770 = _28766 >> 18u;
                                             float _28773 = float(510u & _28766);

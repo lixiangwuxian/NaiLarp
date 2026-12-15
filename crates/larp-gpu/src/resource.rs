@@ -390,16 +390,43 @@ pub(crate) struct Twin {
 }
 
 impl Twin {
-    /// Whether `colour` was ever handed out as a UAV via [`twin_resource`].
+    /// Whether `colour` was ever handed out as a UAV.
     #[inline]
     pub(crate) fn colour_asked(&self) -> bool {
         self.asked[0].load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Whether `plane` was ever handed out as a UAV via [`twin_plane_resource`].
+    /// Whether `plane` was ever handed out as a UAV.
     #[inline]
     pub(crate) fn plane_asked(&self) -> bool {
         self.asked[1].load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Marks `colour` as bound to a UAV (latching; monotonically false -> true).
+    #[inline]
+    pub(crate) fn mark_colour_asked(&self) {
+        self.asked[0].store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Marks `plane` as bound to a UAV (latching; monotonically false -> true).
+    #[inline]
+    pub(crate) fn mark_plane_asked(&self) {
+        self.asked[1].store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        colour: std::sync::Arc<HostTexture>,
+        through: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+        plane: Option<std::sync::Arc<HostTexture>>,
+    ) -> Self {
+        Self {
+            colour,
+            through,
+            through_rows: Box::new([]),
+            plane,
+            asked: Default::default(),
+        }
     }
 }
 
@@ -421,34 +448,62 @@ pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
 pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// The twin's texture, for the unordered access views of `this`.
-pub(crate) fn twin_resource<'a>(
-    this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+/// Pure lookup of `this`'s depth [`Twin`] without mutating [`Twin::asked`].
+pub(crate) fn twin_colour_lookup<'a>(this: This) -> Option<&'a std::sync::Arc<Twin>> {
     if this.is_null() {
         return None;
     }
     let (_, twin) = hosted_ref(this, true)?;
-    if let Some(t) = twin {
-        t.asked[0].store(true, std::sync::atomic::Ordering::Release);
-    }
-    twin.as_ref().map(|t| &t.colour.texture)
+    twin.as_ref()
 }
 
-/// The texture of the twin of the depth plane of `this`, a depth texture
-/// with a stencil plane, for the unordered access views of that plane.
-pub(crate) fn twin_plane_resource<'a>(
+/// Pure lookup of the depth-plane twin resource of `this` (for depth+stencil
+/// textures) without mutating [`Twin::asked`].
+#[allow(dead_code)]
+pub(crate) fn twin_plane_lookup<'a>(
     this: This,
-) -> Option<&'a windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
-    if this.is_null() {
-        return None;
+) -> Option<(&'a std::sync::Arc<Twin>, &'a windows::Win32::Graphics::Direct3D12::ID3D12Resource)> {
+    let twin = twin_colour_lookup(this)?;
+    let plane = twin.plane.as_ref()?;
+    Some((twin, &plane.texture))
+}
+
+/// Whether a UAV described by raw console `desc` words targets `twin.colour`
+/// (as opposed to `twin.plane` on depth+stencil textures).
+///
+/// Mirrors `descriptor::host::twin_uav`: single-plane depth twins (`through.is_none()`)
+/// always target `twin.colour`; depth+stencil twins (`through.is_some()`, where
+/// `twin.colour` is `R8_TYPELESS`) target `twin.colour` only when the UAV selects
+/// plane 1 or a stencil view format (`X32_TYPELESS_G8X24_UINT` = 22 or
+/// `X24_TYPELESS_G8_UINT` = 47).
+pub(crate) fn twin_uav_targets_colour(twin: &Twin, desc: Option<&[u32; 10]>) -> bool {
+    use windows::Win32::Graphics::Direct3D12::*;
+    if twin.through.is_none() {
+        return true;
     }
-    let (_, twin) = hosted_ref(this, true)?;
-    let twin = twin.as_ref()?;
-    if twin.plane.is_some() {
-        twin.asked[1].store(true, std::sync::atomic::Ordering::Release);
-    }
-    twin.plane.as_ref().map(|p| &p.texture)
+    let Some(words) = desc else {
+        return false;
+    };
+    let mut w = *words;
+    w[0] = pc_format(w[0]);
+    // SAFETY: 40 bytes in the host `D3D12_UNORDERED_ACCESS_VIEW_DESC` layout.
+    let d = unsafe {
+        std::ptr::from_ref(&w)
+            .cast::<D3D12_UNORDERED_ACCESS_VIEW_DESC>()
+            .read_unaligned()
+    };
+    let plane = match d.ViewDimension {
+        D3D12_UAV_DIMENSION_TEXTURE2D => {
+            // SAFETY: union member named by `ViewDimension`.
+            unsafe { d.Anonymous.Texture2D.PlaneSlice }
+        }
+        D3D12_UAV_DIMENSION_TEXTURE2DARRAY => {
+            // SAFETY: union member named by `ViewDimension`.
+            unsafe { d.Anonymous.Texture2DArray.PlaneSlice }
+        }
+        _ => 0,
+    };
+    plane == 1 || matches!(d.Format.0, 22 | 47)
 }
 
 /// The colour twin for a texture described by `desc` whose host copy is
@@ -2153,6 +2208,22 @@ impl HostTexture {
         let mut own = HostTexture::new(texture, crate::barriers::LAYOUT_COMMON);
         own.rest = Some(rest);
         own
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        layout: u32,
+    ) -> HostTexture {
+        HostTexture::new(texture, layout)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn own_for_test(
+        texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+        rest: u32,
+    ) -> HostTexture {
+        HostTexture::own(texture, rest)
     }
 
     /// The host copy of a resource object at a loaded handle
@@ -4666,5 +4737,102 @@ mod layout_tests {
         twin.asked[1].store(true, Ordering::Release);
         assert!(twin.colour_asked());
         assert!(twin.plane_asked());
+    }
+
+    #[test]
+    fn twin_uav_targets_colour_does_not_poison_colour_for_depth_plane_uav() {
+        use super::{HostTexture, Twin, twin_uav_targets_colour};
+        use std::sync::Arc;
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8_TYPELESS, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIFactory4};
+
+        let device: ID3D12Device = unsafe {
+            let mut dev: Option<ID3D12Device> = None;
+            if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut dev).is_ok()
+                && let Some(d) = dev
+            {
+                d
+            } else {
+                let factory: IDXGIFactory4 = CreateDXGIFactory1().expect("CreateDXGIFactory1");
+                let warp: IDXGIAdapter = factory.EnumWarpAdapter().expect("EnumWarpAdapter");
+                let mut wdev: Option<ID3D12Device> = None;
+                D3D12CreateDevice(&warp, D3D_FEATURE_LEVEL_12_0, &mut wdev).expect("WARP D3D12CreateDevice");
+                wdev.expect("WARP device")
+            }
+        };
+        let make_tex = || -> ID3D12Resource {
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 4,
+                Height: 4,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8_TYPELESS,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            };
+            let mut res: Option<ID3D12Resource> = None;
+            unsafe {
+                device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, None, &mut res)
+                    .expect("CreateCommittedResource");
+            }
+            res.unwrap()
+        };
+        let make_buf = || -> ID3D12Resource {
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 256,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_UNKNOWN,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut res: Option<ID3D12Resource> = None;
+            unsafe {
+                device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut res)
+                    .expect("CreateCommittedResource");
+            }
+            res.unwrap()
+        };
+
+        // Depth+stencil twin (`through.is_some()`): depth-plane UAV (plane 0, format R32_FLOAT = 41)
+        // must NOT target `twin.colour`, whereas stencil-plane UAVs (plane 1 or fmt 22/47) DO.
+        let ds_twin = Twin::new_for_test(
+            Arc::new(HostTexture::own(make_tex(), 0x8)),
+            Some(make_buf()),
+            Some(Arc::new(HostTexture::own(make_tex(), 0x8))),
+        );
+        let depth_plane_2d = [41u32, D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32, 0, 0, 0, 0, 0, 0, 0, 0];
+        let stencil_plane_2d = [62u32, D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32, 0, 1, 0, 0, 0, 0, 0, 0];
+        let stencil_plane_arr = [62u32, D3D12_UAV_DIMENSION_TEXTURE2DARRAY.0 as u32, 0, 0, 1, 1, 0, 0, 0, 0];
+        let stencil_fmt_22 = [22u32, D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32, 0, 0, 0, 0, 0, 0, 0, 0];
+        let stencil_fmt_47 = [47u32, D3D12_UAV_DIMENSION_TEXTURE2D.0 as u32, 0, 0, 0, 0, 0, 0, 0, 0];
+
+        assert!(!twin_uav_targets_colour(&ds_twin, None));
+        assert!(!twin_uav_targets_colour(&ds_twin, Some(&depth_plane_2d)));
+        assert!(twin_uav_targets_colour(&ds_twin, Some(&stencil_plane_2d)));
+        assert!(twin_uav_targets_colour(&ds_twin, Some(&stencil_plane_arr)));
+        assert!(twin_uav_targets_colour(&ds_twin, Some(&stencil_fmt_22)));
+        assert!(twin_uav_targets_colour(&ds_twin, Some(&stencil_fmt_47)));
+
+        // Marking `plane` asked must never poison `colour_asked()`.
+        ds_twin.mark_plane_asked();
+        assert!(ds_twin.plane_asked());
+        assert!(!ds_twin.colour_asked());
+
+        // Single-plane depth twin (`through.is_none()`): any UAV targets `twin.colour`.
+        let single_twin = Twin::new_for_test(Arc::new(HostTexture::own(make_tex(), 0x8)), None, None);
+        assert!(twin_uav_targets_colour(&single_twin, None));
+        assert!(twin_uav_targets_colour(&single_twin, Some(&depth_plane_2d)));
     }
 }

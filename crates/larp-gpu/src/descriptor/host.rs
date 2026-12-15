@@ -4579,23 +4579,34 @@ pub(super) fn make_with_shadow(
                     );
                 }
             }
+            enum TwinTarget {
+                Colour,
+                Plane,
+            }
             let mut desc = desc.as_ref().map(uav_desc);
             // A depth texture's unordered access is its colour twin's: the
-            // host gives a depth texture none.
-            let twin = crate::resource::twin_resource(resource)
-                .and_then(|twin| Some((twin, twin_uav(twin, desc.as_ref())?)))
-                // A view of the depth plane of a texture with a stencil
-                // plane: of that plane's own twin.
-                .or_else(|| {
-                    let twin = crate::resource::twin_plane_resource(resource)?;
-                    Some((twin, twin_uav(twin, desc.as_ref())?))
-                });
-            let texture = match twin {
-                Some((twin, view)) => {
-                    desc = Some(view);
-                    twin
+            // host gives a depth texture none. Pure lookup first; mark
+            // `asked` only after `twin_uav`, `fits`, and `in_texture` succeed
+            // so depth-plane UAVs never poison `twin.colour`.
+            let twin = crate::resource::twin_colour_lookup(resource).and_then(|twin_arc| {
+                if let Some(view) = twin_uav(&twin_arc.colour.texture, desc.as_ref()) {
+                    Some((twin_arc, &twin_arc.colour.texture, view, TwinTarget::Colour))
+                } else if let Some(plane) = twin_arc.plane.as_ref()
+                    && let Some(view) = twin_uav(&plane.texture, desc.as_ref())
+                {
+                    // A view of the depth plane of a texture with a stencil
+                    // plane: of that plane's own twin.
+                    Some((twin_arc, &plane.texture, view, TwinTarget::Plane))
+                } else {
+                    None
                 }
-                None => texture,
+            });
+            let (texture, chosen_twin) = match twin {
+                Some((twin_arc, twin_tex, view, target)) => {
+                    desc = Some(view);
+                    (twin_tex, Some((twin_arc, target)))
+                }
+                None => (texture, None),
             };
             if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true, &[]) {
                 return None;
@@ -4604,6 +4615,12 @@ pub(super) fn make_with_shadow(
                 && !in_texture(texture, &view_words(d), 2, true)
             {
                 return None;
+            }
+            if let Some((twin_arc, target)) = chosen_twin {
+                match target {
+                    TwinTarget::Colour => twin_arc.mark_colour_asked(),
+                    TwinTarget::Plane => twin_arc.mark_plane_asked(),
+                }
             }
             // SAFETY: a live texture and a slot of our heap.
             unsafe {
