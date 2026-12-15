@@ -97,13 +97,13 @@ static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_DEST: u32 = 0x400;
     const COPY_SOURCE: u32 = 0x800;
-    let (Some(to), Some(from)) = (
-        crate::resource::host_resource(placed),
+    let (Some((to_copy, _)), Some(from)) = (
+        crate::resource::host_side(placed),
         crate::resource::host_resource(source),
     ) else {
         return false;
     };
-    let (to, from) = (&to, &from);
+    let to = &to_copy.texture;
     let Some(host) = host() else { return false };
     // SAFETY: live textures.
     let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
@@ -291,6 +291,9 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         }
         list.list
             .ResourceBarrier(&[crate::host::transition(buffer, read, common)]);
+    }
+    if to_copy.rest().is_none() {
+        crate::barriers::record_textures(&list.list, &[crate::barriers::copy_dest_to_common(to)]);
     }
     list.keep(buffer);
     true

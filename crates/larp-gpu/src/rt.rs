@@ -3018,13 +3018,13 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
             return;
         };
         let (resource, gpu) = (block, dest);
-        // The copy's positions: for static non-updatable BLAS copies/compactions
-        // (`!top && !from.updatable`), share the source's position-pool range
-        // zero-copy via COW (`CowRange` increments `owners`, and static BLASes
-        // are never updated in-place, eliminating the `COPY` compute dispatch
-        // and `_pool` UAV barriers). For TLAS or updatable BLAS copies, keep a
-        // dedicated copy of the positions/instance array.
-        let (range, copy_positions) = if !top && !from.updatable {
+        // The copy's positions: for static non-updatable BLAS compactions
+        // (`!top && !from.updatable && compact.is_some()`), share the source's
+        // position-pool range zero-copy via COW (the uncompacted source is
+        // discarded rather than rebuilt in-place, eliminating the `COPY`
+        // compute dispatch and `_pool` UAV barriers). For TLAS, updatable BLAS,
+        // or non-compaction clones, keep a dedicated copy of the positions.
+        let (range, copy_positions) = if !top && !from.updatable && compact.is_some() {
             (from_range.clone(), false)
         } else {
             let fits = |s: &Structure| {

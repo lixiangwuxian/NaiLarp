@@ -793,6 +793,19 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
     Some(around(texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE))
 }
 
+/// Same-layout `COMMON -> COMMON` Enhanced barrier ordering a `COPY_DEST`
+/// write to `texture` ahead of subsequent reads (e.g., `texture::alias`).
+pub(crate) fn copy_dest_to_common(texture: &ID3D12Resource) -> Texture {
+    Texture {
+        sync: [SYNC_COPY, SYNC_ALL],
+        access: [ACCESS_COPY_DEST, ACCESS_COMMON],
+        layout: [LAYOUT_COMMON, LAYOUT_COMMON],
+        resource: texture.as_raw(),
+        sub: WHOLE,
+        flags: 0,
+    }
+}
+
 /// One `Barrier` call of the texture barriers `barriers` into `list`, a
 /// list of the layer's own (nothing for none).
 pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Texture]) {
