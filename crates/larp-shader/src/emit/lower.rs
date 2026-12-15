@@ -3730,6 +3730,7 @@ pub(super) fn lane_uniform(
 
     // Phase 2: single RPO pass computing wave-uniform VGPRs (`same`) using the
     // converged `non_uniform_s`.
+    let own_loops = own_loop_tests(st);
     let mut same: HashSet<Value> = HashSet::new();
     for &b in &rpo {
         let block = &p.blocks[b];
@@ -3780,7 +3781,10 @@ pub(super) fn lane_uniform(
                     _ => false,
                 }
             };
-            let in_all = all.get(b).copied().unwrap_or(false);
+            let in_once = all.get(b).copied().unwrap_or(false)
+                && own_loops
+                    .as_ref()
+                    .is_some_and(|t| !t.get(b).copied().unwrap_or(true));
             if st.guards[b][i].is_none() {
                 let uniform_op = match &inst.fields {
                     Fields::Valu(v) => {
@@ -3806,7 +3810,7 @@ pub(super) fn lane_uniform(
                         cache,
                         ..
                     } => {
-                        in_all
+                        in_once
                             && !lds
                             && !tfe
                             && !cache.glc
@@ -3825,7 +3829,7 @@ pub(super) fn lane_uniform(
                         cache,
                         ..
                     } => {
-                        in_all
+                        in_once
                             && !lds
                             && !cache.glc
                             && !waterfall_loads.contains(&(b, i))
@@ -19667,11 +19671,11 @@ impl<'a> Lower<'a> {
                 // AMD driver.)
                 let cond = if let Some(&exit_blk) = self.header_guards.get(&b) {
                     if exit_blk == not_taken {
-                        let ok = self.check_header_limit(b, pred::IULT);
+                        let ok = self.check_header_limit(b, pred::IULT, cond, false);
                         self.s.m.bin(self.cur, Bin::And, cond, ok)
                     } else {
                         debug_assert_eq!(exit_blk, taken);
-                        let stop = self.check_header_limit(b, pred::IUGE);
+                        let stop = self.check_header_limit(b, pred::IUGE, cond, true);
                         self.s.m.bin(self.cur, Bin::Or, cond, stop)
                     }
                 } else if let Some(&(tramp, header)) = self.tramp_guards.get(&b) {
@@ -19776,14 +19780,21 @@ impl<'a> Lower<'a> {
     /// `stage_loop_limit() - 1` for a header-guarded top-tested loop (without
     /// pushing a back-edge phi entry), ensuring header instructions execute at
     /// most `stage_loop_limit()` times.
-    fn check_header_limit(&mut self, to: usize, p: u8) -> V {
+    fn check_header_limit(&mut self, to: usize, p: u8, cond: V, exit_on_taken: bool) -> V {
         let c = self.cur;
         let (phi, _) = self.counters[&to];
         let limit = self.s.m.i32(self.stage_loop_limit().saturating_sub(1));
         let over = self.s.m.cmp(c, p, phi, limit);
         if super::loop_report() {
             let stop = if p == pred::IUGE { over } else { self.s.m.cmp(c, pred::IUGE, phi, limit) };
-            let at = self.begin_guarded(Some(stop));
+            let stay = if exit_on_taken {
+                let t = self.s.m.bool(true);
+                self.s.m.bin(c, Bin::Xor, cond, t)
+            } else {
+                cond
+            };
+            let hit = self.s.m.bin(c, Bin::And, stop, stay);
+            let at = self.begin_guarded(Some(hit));
             let offset = self.x.p.blocks[to].offset as u32;
             self.s.report_loop(self.cur, super::by_hash::current_hash(), offset);
             self.end_guarded(at, &[]);
