@@ -3780,6 +3780,7 @@ pub(super) fn lane_uniform(
                     _ => false,
                 }
             };
+            let in_all = all.get(b).copied().unwrap_or(false);
             if st.guards[b][i].is_none() {
                 let uniform_op = match &inst.fields {
                     Fields::Valu(v) => {
@@ -3805,7 +3806,8 @@ pub(super) fn lane_uniform(
                         cache,
                         ..
                     } => {
-                        !lds
+                        in_all
+                            && !lds
                             && !tfe
                             && !cache.glc
                             && !waterfall_loads.contains(&(b, i))
@@ -3823,7 +3825,8 @@ pub(super) fn lane_uniform(
                         cache,
                         ..
                     } => {
-                        !lds
+                        in_all
+                            && !lds
                             && !cache.glc
                             && !waterfall_loads.contains(&(b, i))
                             && !super::made::partial(name)
@@ -19769,12 +19772,14 @@ impl<'a> Lower<'a> {
         }
     }
 
-    /// Checks header `to`'s current iteration counter against [`Self::stage_loop_limit`]
-    /// for a header-guarded top-tested loop (without pushing a back-edge phi entry).
+    /// Checks header `to`'s current iteration counter against
+    /// `stage_loop_limit() - 1` for a header-guarded top-tested loop (without
+    /// pushing a back-edge phi entry), ensuring header instructions execute at
+    /// most `stage_loop_limit()` times.
     fn check_header_limit(&mut self, to: usize, p: u8) -> V {
         let c = self.cur;
         let (phi, _) = self.counters[&to];
-        let limit = self.s.m.i32(self.stage_loop_limit());
+        let limit = self.s.m.i32(self.stage_loop_limit().saturating_sub(1));
         let over = self.s.m.cmp(c, p, phi, limit);
         if super::loop_report() {
             let stop = if p == pred::IUGE { over } else { self.s.m.cmp(c, pred::IUGE, phi, limit) };

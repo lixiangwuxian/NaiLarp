@@ -395,15 +395,18 @@ impl<'a> Counted<'a> {
                 }
                 is_one_shl_ff1_of(bv, m)
             }
-            // `s_xor_b32 m, (1 << ff1(m))` (either operand order): clears the lowest
-            // set bit for every `m != 0` (`<= 32` passes), and for `m == 0` produces
-            // `0x8000_0000` which clears to `0` on the very next pass (`2` passes).
+            // `s_xor_b32 m, (1 << ff1(m))` (either operand order): directly on the
+            // loop PHI (no recursion, since two consecutive XORs can turn `0` back
+            // into `0x8000_0000` via `ff1(0) == -1`), clears the lowest set bit for
+            // every `m != 0` (`<= 32` passes) and exits immediately on `m == 0`.
             ("s_xor_b32", [Operand::Scalar { code: c0, dwords: 1 }, Operand::Scalar { code: c1, dwords: 1 }]) => {
                 let (Some(v0), Some(v1)) = (inst.read(Reg::S(*c0)), inst.read(Reg::S(*c1))) else {
                     return false;
                 };
-                (reaches_phi(v0) && is_one_shl_ff1_of(v1, self.bitmask_source(v0)))
-                    || (reaches_phi(v1) && is_one_shl_ff1_of(v0, self.bitmask_source(v1)))
+                let s0 = self.bitmask_source(v0);
+                let s1 = self.bitmask_source(v1);
+                (s0 == target_phi && is_one_shl_ff1_of(v1, s0))
+                    || (s1 == target_phi && is_one_shl_ff1_of(v0, s1))
             }
             _ => false,
         }
@@ -444,6 +447,15 @@ impl<'a> Counted<'a> {
                 let inst = &self.p.blocks[db].insts[di];
                 if inst.name() == "v_mov_b32"
                     && let Fields::Valu(valu) = &inst.fields
+                    && valu.neg == 0
+                    && valu.abs == 0
+                    && valu.neg_hi == 0
+                    && valu.opsel == 0
+                    && valu.opsel_hi == 0
+                    && !valu.clamp
+                    && valu.omod == 0
+                    && valu.sdwa.is_none()
+                    && valu.dpp.is_none()
                     && let [Operand::Scalar { code, dwords: 1 }] = valu.src.as_slice()
                     && let Some(sv) = inst.read(Reg::S(*code))
                 {

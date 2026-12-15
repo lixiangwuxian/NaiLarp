@@ -3306,14 +3306,12 @@ impl Module {
             .collect();
         let mut heap_fn = None;
         let mut bind_fn = None;
-        let mut annotate_fn = None;
         let mut discard_fn = None;
         let mut unary_f32_fn = None;
         for (idx, f) in self.funcs.iter().enumerate() {
             match f.name.as_str() {
                 "dx.op.createHandleFromHeap" => heap_fn = Some(idx as u32),
                 "dx.op.createHandleFromBinding" => bind_fn = Some(idx as u32),
-                "dx.op.annotateHandle" => annotate_fn = Some(idx as u32),
                 "dx.op.discard" => discard_fn = Some(idx as u32),
                 "dx.op.unary.f32" => unary_f32_fn = Some(idx as u32),
                 _ => {}
@@ -3561,19 +3559,7 @@ impl Module {
                     {
                         break;
                     }
-                    if !live[id as usize] {
-                        continue;
-                    }
-                    // In conditional loop blocks (`!guaranteed`), ONLY hoist pure
-                    // metadata `dx.op.annotateHandle` strictly to this loop's
-                    // dominating preheader (never speculative loads, never across
-                    // sibling if/else diamonds).
-                    if !guaranteed
-                        && !matches!(
-                            &self.insts[id as usize].op,
-                            Op::Call(f, _) if Some(*f) == annotate_fn
-                        )
-                    {
+                    if !live[id as usize] || !guaranteed {
                         continue;
                     }
                     let class = self.class(effects, id);
@@ -5000,27 +4986,27 @@ impl Module {
             Local(usize),
             Global,
         }
-        let meet_scope = |a: Scope, b: Scope| -> Scope {
-            match (a, b) {
-                (Scope::NonUnif, _) | (_, Scope::NonUnif) => Scope::NonUnif,
-                (Scope::Global, s) | (s, Scope::Global) => s,
-                (Scope::Local(b1), Scope::Local(b2)) => {
-                    if b1 == b2 || tree.dominates(b1, b2) {
-                        Scope::Local(b2)
-                    } else if tree.dominates(b2, b1) {
-                        Scope::Local(b1)
-                    } else {
-                        Scope::NonUnif
-                    }
-                }
-            }
-        };
         let scope_holds_at = |s: Scope, use_b: usize| -> bool {
             match s {
                 Scope::NonUnif => false,
                 Scope::Global => true,
                 Scope::Local(def_b) => {
                     tree.dominates(def_b, use_b) && loops_subset(def_b, use_b)
+                }
+            }
+        };
+        let meet_scope = |a: Scope, b: Scope| -> Scope {
+            match (a, b) {
+                (Scope::NonUnif, _) | (_, Scope::NonUnif) => Scope::NonUnif,
+                (Scope::Global, s) | (s, Scope::Global) => s,
+                (Scope::Local(b1), Scope::Local(b2)) => {
+                    if b1 == b2 || scope_holds_at(Scope::Local(b1), b2) {
+                        Scope::Local(b2)
+                    } else if scope_holds_at(Scope::Local(b2), b1) {
+                        Scope::Local(b1)
+                    } else {
+                        Scope::NonUnif
+                    }
                 }
             }
         };
@@ -5788,28 +5774,14 @@ impl Module {
                     }
                     if c0.shift.is_some() || c0.guard.is_some() {
                         let end_delta = u64::from(cj.delta) + 4 * u64::from(cj.width - 1);
-                        // For the Blackwell OOB guard (`0x7fff_ffc0`, 64 KiB - 64 B past
-                        // `CONSTANTS_REACH`), `[g, g + 12]` is guaranteed OOB (< 2 GiB).
-                        // Allow coalescing when `shift <= CONSTANTS_REACH` and `base + end_delta`
-                        // is strictly proven non-wrapping (bounded sum OR disjoint `OR`).
-                        let no_base_wrap = max_base + end_delta <= u64::from(u32::MAX)
-                            || c0.base.is_some_and(|b| {
-                                let tz = m.known_low_zeros(b, 12);
-                                tz >= 32 || end_delta < (1u64 << tz)
-                            });
-                        let blackwell_oob_guard = c0.guard == Some(0x7fff_ffc0)
-                            && max_shift <= u64::from(super::super::shader::CONSTANTS_REACH as u32)
-                            && no_base_wrap;
-                        if !blackwell_oob_guard {
-                            let max_end = max_base + end_delta + max_shift;
-                            if max_end > u64::from(u32::MAX) {
-                                continue;
-                            }
-                            if let Some(g) = c0.guard
-                                && max_end > u64::from(g)
-                            {
-                                continue;
-                            }
+                        let max_end = max_base + end_delta + max_shift;
+                        if max_end > u64::from(u32::MAX) {
+                            continue;
+                        }
+                        if let Some(g) = c0.guard
+                            && max_end > u64::from(g)
+                        {
+                            continue;
                         }
                     }
                     let next_lo = earliest_pos.min(cj.pos);
@@ -15742,8 +15714,8 @@ mod tests {
         };
         assert_eq!(
             run_coalesce(true),
-            vec![3, 3],
-            "disjoint OR (x << 9 | 64/68) under Blackwell 0x7fff_ffc0 guard must coalesce to mask=3"
+            vec![3, 1, 1],
+            "arbitrary SRV under 0x7fff_ffc0 guard MUST NOT bypass max_end <= guard (could saturate a 2 GiB SRV)"
         );
         assert_eq!(
             run_coalesce(false),
@@ -15840,7 +15812,10 @@ mod tests {
         let ann_still_in_cond = s.m.blocks[b_cond].body.iter().any(|&id| {
             matches!(&s.m.insts[id as usize].op, Op::Call(f, _) if s.m.funcs[*f as usize].name == "dx.op.annotateHandle")
         });
-        assert!(ann_in_pre && !ann_still_in_cond, "loop-invariant annotateHandle in conditional loop block must hoist to loop preheader");
+        assert!(
+            !ann_in_pre && ann_still_in_cond,
+            "conditional loop block annotateHandle MUST NOT hoist to preheader (preserves Blackwell sibling-diamond safety)"
+        );
         s.m.write();
     }
 }
