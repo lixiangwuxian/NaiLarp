@@ -513,6 +513,70 @@ impl Shader {
         )
     }
 
+    /// Calls `dx.op.rawBufferLoad.f32` (opcode 139) returning
+    /// `%dx.types.ResRet.f32`, omitting the `UMin(0x7fff_ffc0)` clamp when
+    /// `proven_in_bounds` is true.
+    pub fn raw_buffer_load_f32(
+        &mut self,
+        block: usize,
+        handle: V,
+        byte_offset: V,
+        mask: u8,
+        align: u32,
+        proven_in_bounds: bool,
+    ) -> V {
+        let iu = self.m.undef(self.t.i32);
+        let m = self.m.i8(mask);
+        let a = self.m.i32(align);
+        let ret = self.t.res_ret;
+        self.op_inner(
+            block,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            ret,
+            139,
+            &[handle, byte_offset, iu, m, a],
+            !proven_in_bounds,
+        )
+    }
+
+    /// Calls `dx.op.rawBufferStore.i32` (opcode 140), omitting the
+    /// `UMin(0x7fff_ffc0)` clamp when `proven_in_bounds` is true.
+    pub fn raw_buffer_store_i32(
+        &mut self,
+        block: usize,
+        handle: V,
+        byte_offset: V,
+        vals: &[V],
+        mask: u8,
+        align: u32,
+        proven_in_bounds: bool,
+    ) {
+        let iu = self.m.undef(self.t.i32);
+        let m = self.m.i8(mask);
+        let a = self.m.i32(align);
+        let args = [
+            handle,
+            byte_offset,
+            iu,
+            vals.first().copied().unwrap_or(iu),
+            vals.get(1).copied().unwrap_or(iu),
+            vals.get(2).copied().unwrap_or(iu),
+            vals.get(3).copied().unwrap_or(iu),
+            m,
+            a,
+        ];
+        self.op_inner(
+            block,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            self.t.void,
+            140,
+            &args,
+            !proven_in_bounds,
+        );
+    }
+
     fn op_inner(
         &mut self,
         block: usize,
@@ -1133,6 +1197,8 @@ impl Shader {
         }
         // Entry properties: shader flags (tag 0), geometry state (1),
         // thread-group size (4), wave size (11).
+        #[cfg(test)]
+        LAST_SHADER_FLAGS.set(self.flags);
         let mut props = Vec::new();
         if self.flags != 0 {
             props.push(i32c(&mut self, 0));
@@ -1422,6 +1488,12 @@ thread_local! {
     /// While set ([`recording`]): the `dx.op` calls a translation on this
     /// thread emits, by name, and its handles' properties, in order.
     static RECORDED: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+    static LAST_SHADER_FLAGS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn last_shader_flags() -> u64 {
+    LAST_SHADER_FLAGS.get()
 }
 
 #[cfg(test)]

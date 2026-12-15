@@ -460,6 +460,152 @@ impl Module {
         }
     }
 
+    /// Whether any instruction in the module calls `dx.op.discard` or any
+    /// UAV/buffer/texture write or atomic.
+    pub(crate) fn has_discard_or_write(&self) -> bool {
+        for blk in &self.blocks {
+            for &id in &blk.body {
+                if let Op::Call(f, _) = self.insts[id as usize].op {
+                    let name = self.funcs[f as usize].name.as_str();
+                    let short = name.strip_prefix("dx.op.").unwrap_or(name);
+                    if short == "discard"
+                        || short.starts_with("rawBufferStore")
+                        || short.starts_with("bufferStore")
+                        || short.starts_with("textureStore")
+                        || short.starts_with("atomic")
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// If `handle` is an annotated root SRV in `ROOT_CBV_SPACE`, returns its slot.
+    pub(crate) fn root_srv_slot(&self, handle: V) -> Option<u8> {
+        let V::Inst(ai) = handle else { return None };
+        let Op::Call(af, aargs) = &self.insts[ai as usize].op else {
+            return None;
+        };
+        if self.funcs[*af as usize].name != "dx.op.annotateHandle" || aargs.len() < 2 {
+            return None;
+        }
+        let V::Inst(bi) = aargs[1] else { return None };
+        let Op::Call(bf, bargs) = &self.insts[bi as usize].op else {
+            return None;
+        };
+        if self.funcs[*bf as usize].name != "dx.op.createHandleFromBinding" || bargs.len() < 2 {
+            return None;
+        }
+        let V::Const(bind) = bargs[1] else { return None };
+        let Const::Aggregate(fields) = &self.consts[bind as usize].1 else {
+            return None;
+        };
+        let field = |n: usize| match self.consts[*fields.get(n)? as usize].1 {
+            Const::Int(x) => Some(x as u64 & 0xffff_ffff),
+            _ => None,
+        };
+        if field(2)? != u64::from(super::shader::ROOT_CBV_SPACE) || field(3)? != 0 {
+            return None;
+        }
+        u8::try_from(field(0)?).ok()
+    }
+
+    /// Returns the root SRV slot if `v` is `Extract(rawBufferLoad.i32(t<slot>), lane)` with `lane < 4`.
+    fn raw_srv_load_slot(&self, v: V) -> Option<u8> {
+        let V::Inst(idx) = v else { return None };
+        let Op::Extract(V::Inst(li), lane) = self.insts[idx as usize].op else {
+            return None;
+        };
+        if lane >= 4 {
+            return None;
+        }
+        let Op::Call(f, args) = &self.insts[li as usize].op else {
+            return None;
+        };
+        if self.funcs[*f as usize].name == "dx.op.rawBufferLoad.i32"
+            && args.len() >= 2
+            && self.int_value(args[0]) == Some(139)
+        {
+            self.root_srv_slot(args[1])
+        } else {
+            None
+        }
+    }
+
+    /// Whether every leaf of `v` is a `t252` (`SLOT_TABLES`) word (whose `<< 4`
+    /// byte offset is always `<= CONSTANTS_REACH`).
+    fn is_slot_tables_word(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> bool {
+        if self.raw_srv_load_slot(v) == Some(super::shader::SLOT_TABLES) {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let V::Inst(idx) = v else { return false };
+        match &self.insts[idx as usize].op {
+            Op::Select(_, a, b) => {
+                self.is_slot_tables_word(*a, depth - 1, visiting)
+                    && self.is_slot_tables_word(*b, depth - 1, visiting)
+            }
+            Op::Phi(inc) => {
+                if inc.is_empty() || visiting.contains(&idx) {
+                    return false;
+                }
+                visiting.push(idx);
+                let ok = inc
+                    .iter()
+                    .all(|&(val, _)| self.is_slot_tables_word(val, depth - 1, visiting));
+                visiting.pop();
+                ok
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether every negative (bit-31 set) value of `v` can only come from a `t252`
+    /// (`SLOT_TABLES`) `BYTES_IN_HEAP` / `CONSTANTS_IN_HEAP` word (or a constant with
+    /// `(k << 4) <= CONSTANTS_REACH`).
+    fn is_t252_in_heap_source(&self, v: V, depth: u32, visiting: &mut Vec<u32>) -> bool {
+        if let Some((bits, k)) = self.int_k(v) {
+            if bits <= 32 {
+                let w = k as u32;
+                return (w & super::shader::BYTES_IN_HEAP) == 0
+                    || w.wrapping_shl(4) <= super::shader::CONSTANTS_REACH as u32;
+            }
+            return false;
+        }
+        if self.raw_srv_load_slot(v) == Some(super::shader::SLOT_TABLES) {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        let V::Inst(idx) = v else { return false };
+        if self.known_u32_max_inner(v, depth.min(4), visiting) < super::shader::BYTES_IN_HEAP {
+            return true;
+        }
+        match &self.insts[idx as usize].op {
+            Op::Select(_, a, b) => {
+                self.is_t252_in_heap_source(*a, depth - 1, visiting)
+                    && self.is_t252_in_heap_source(*b, depth - 1, visiting)
+            }
+            Op::Phi(inc) => {
+                if inc.is_empty() || visiting.contains(&idx) {
+                    return false;
+                }
+                visiting.push(idx);
+                let ok = inc
+                    .iter()
+                    .all(|&(val, _)| self.is_t252_in_heap_source(val, depth - 1, visiting));
+                visiting.pop();
+                ok
+            }
+            _ => false,
+        }
+    }
+
     /// Sound upper bound on the unsigned 32-bit value of `v` (never
     /// underestimates; returns `u32::MAX` when unknown or `depth == 0`).
     pub fn known_u32_max(&self, v: V, depth: u32) -> u32 {
@@ -506,6 +652,9 @@ impl Module {
                 None => self.known_u32_max_inner(*x, next, visiting),
             },
             Op::Bin(Bin::Shl, x, y) => match self.int_k(*y) {
+                Some((_, 4)) if bits == 32 && self.is_slot_tables_word(*x, next, visiting) => {
+                    super::shader::CONSTANTS_REACH as u32
+                }
                 Some((_, s)) if s < u64::from(bits) => {
                     let shifted = u64::from(self.known_u32_max_inner(*x, next, visiting)) << s;
                     if shifted <= u64::from(type_max) {
@@ -517,12 +666,47 @@ impl Module {
                 _ => type_max,
             },
             Op::Bin(Bin::Add, x, y) => {
-                let sum = u64::from(self.known_u32_max_inner(*x, next, visiting))
-                    + u64::from(self.known_u32_max_inner(*y, next, visiting));
-                if sum <= u64::from(type_max) {
-                    sum as u32
+                // `UMin(a, K - s) + s <= K` whenever `s <= K` (no underflow in `K - s`).
+                let clamped_shift_bound = |u_val: V, s_val: V, vis: &mut Vec<u32>| -> Option<u32> {
+                    if bits != 32 {
+                        return None;
+                    }
+                    let V::Inst(ui) = u_val else { return None };
+                    let Op::Call(uf, uargs) = &self.insts[ui as usize].op else {
+                        return None;
+                    };
+                    if self.funcs[*uf as usize].name != "dx.op.binary.i32"
+                        || uargs.len() != 3
+                        || self.int_value(uargs[0]) != Some(40)
+                    {
+                        return None;
+                    }
+                    let check_sub = |cv: V, vis: &mut Vec<u32>| -> Option<u32> {
+                        let V::Inst(ci) = cv else { return None };
+                        let Op::Bin(Bin::Sub, kv, s2) = self.insts[ci as usize].op else {
+                            return None;
+                        };
+                        if s2 != s_val {
+                            return None;
+                        }
+                        let (32, k) = self.int_k(kv)? else { return None };
+                        let k = k as u32;
+                        (self.known_u32_max_inner(s_val, next, vis) <= k).then_some(k)
+                    };
+                    check_sub(uargs[1], vis).or_else(|| check_sub(uargs[2], vis))
+                };
+                if let Some(k) = clamped_shift_bound(*x, *y, visiting)
+                    .or_else(|| clamped_shift_bound(*y, *x, visiting))
+                {
+                    k
                 } else {
-                    type_max
+                    let sum = u64::from(self.known_u32_max_inner(*x, next, visiting))
+                        + u64::from(self.known_u32_max_inner(*y, next, visiting));
+                    if sum <= u64::from(type_max) {
+                        sum as u32
+                    } else {
+                        type_max
+                    }
                 }
             }
             Op::Bin(Bin::Sub, x, y) => {
@@ -539,6 +723,11 @@ impl Module {
                     } else {
                         type_max
                     }
+                } else if let Some((_, k)) = self.int_k(*x)
+                    && k <= u64::from(type_max)
+                    && self.known_u32_max_inner(*y, next, visiting) <= k as u32
+                {
+                    k as u32
                 } else {
                     type_max
                 }
@@ -580,6 +769,22 @@ impl Module {
                     } else {
                         self.known_u32_max_inner(*y, next, visiting)
                     }
+                } else if bits == 32
+                    && let V::Inst(ci) = *cond
+                    && let Op::Cmp(p, ca, cb) = self.insts[ci as usize].op
+                    && let Some(idx_v) = match (p, self.int_k(ca), self.int_k(cb)) {
+                        (pred::SLT, _, Some((32, 0))) => Some(ca),
+                        (pred::SGT, Some((32, 0)), _) => Some(cb),
+                        _ => None,
+                    }
+                    && let V::Inst(xi) = *x
+                    && let Op::Bin(Bin::Shl, sbase, s4) = self.insts[xi as usize].op
+                    && sbase == idx_v
+                    && self.int_k(s4) == Some((32, 4))
+                    && self.is_t252_in_heap_source(idx_v, next, visiting)
+                {
+                    (super::shader::CONSTANTS_REACH as u32)
+                        .max(self.known_u32_max_inner(*y, next, visiting))
                 } else if let V::Inst(ci) = *cond
                     && let Op::Cmp(p, ca, cb) = self.insts[ci as usize].op
                     && let Some((cb_bits, k)) = self.int_k(cb)
@@ -597,6 +802,13 @@ impl Module {
                 } else {
                     self.known_u32_max_inner(*x, next, visiting)
                         .max(self.known_u32_max_inner(*y, next, visiting))
+                }
+            }
+            Op::Extract(_, _) => {
+                if self.raw_srv_load_slot(v) == Some(super::shader::SLOT_SHIFTS) {
+                    super::shader::SHIFT_STRUCTURE
+                } else {
+                    type_max
                 }
             }
             Op::Phi(inc) => {
@@ -714,6 +926,13 @@ impl Module {
             Op::Select(_, x, y) => self
                 .known_align_inner(*x, next, visiting)
                 .min(self.known_align_inner(*y, next, visiting)),
+            Op::Extract(_, _) => {
+                if self.raw_srv_load_slot(v) == Some(super::shader::SLOT_SHIFTS) {
+                    4
+                } else {
+                    1
+                }
+            }
             Op::Phi(inc) => {
                 if inc.is_empty() || visiting.contains(&idx) {
                     return 1;
@@ -732,7 +951,7 @@ impl Module {
             Op::Call(f, args)
                 if self.funcs[*f as usize].name == "dx.op.binary.i32"
                     && args.len() == 3
-                    && matches!(self.int_value(args[0]), Some(39 | 40)) =>
+                    && matches!(self.int_value(args[0]), Some(37 | 38 | 39 | 40)) =>
             {
                 self.known_align_inner(args[1], next, visiting)
                     .min(self.known_align_inner(args[2], next, visiting))

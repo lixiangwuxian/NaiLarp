@@ -110,6 +110,35 @@ fn normalized_quotients_are_nearest_for_every_code() {
     }
 }
 
+/// Exhaustive CPU verification of the NVIDIA 4-op Snorm lowering across every
+/// width `2..=16` (including all 65,536 16-bit signed codes):
+/// `FMax(fmad(SIToFP(s), hi, SIToFP(s) * lo), -1.0f32)` matches exact signed
+/// nearest-even conversion bit for bit, including `-2^(w-1)` clamping to `-1.0`.
+#[test]
+fn nvidia_4op_snorm_is_bit_exact_for_all_65536_codes() {
+    for w in 2..=16u32 {
+        let d = (1u32 << (w - 1)) - 1;
+        let top = d as i32;
+        let inv = 1.0f64 / f64::from(d);
+        let hi = inv as f32;
+        let lo = (inv - f64::from(hi)) as f32;
+        for raw in 0..(1u32 << w) {
+            let s = ((raw << (32 - w)) as i32) >> (32 - w);
+            let fs = s as f32;
+            let got = fs.mul_add(hi, fs * lo).max(-1.0f32).to_bits();
+
+            let clamped = s.max(-top);
+            let mag = clamped.unsigned_abs();
+            let q = if mag == d { 1.0f32.to_bits() } else { nearest(mag, d) };
+            let want = if clamped < 0 { q | 0x8000_0000 } else { q };
+            assert_eq!(
+                got, want,
+                "NVIDIA 4-op Snorm w={w} raw={raw:#x} (s={s}): got {got:#010x}, want {want:#010x}"
+            );
+        }
+    }
+}
+
 #[cfg(windows)]
 mod gpu {
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
@@ -5584,5 +5613,809 @@ mod gpu {
             ran += 1;
         }
         assert!(ran > 0, "at least one D3D12 adapter (hardware or WARP) must run");
+    }
+
+    #[test]
+    fn track9b2_nvidia_native_f16_ops_validate_and_match_wave32_and_wave64_on_gpu() {
+        let vop2 = |op: u32, vdst: u8, vsrc1: u8, src0: u16| -> u32 {
+            (op << 25) | (u32::from(vdst) << 17) | (u32::from(vsrc1) << 9) | (u32::from(src0) & 0x1FF)
+        };
+        let vop3 = |op: u32, vdst: u8, src0: u16, src1: u16, src2: u16| -> [u32; 2] {
+            [
+                0xD400_0000 | (op << 16) | u32::from(vdst),
+                (u32::from(src2) << 18) | (u32::from(src1) << 9) | u32::from(src0),
+            ]
+        };
+        let vop3p = |op: u32, vdst: u8, src0: u16, src1: u16, src2: u16| -> [u32; 2] {
+            [
+                0xCC00_0000 | (op << 16) | (1 << 14) | u32::from(vdst),
+                (3 << 27) | (u32::from(src2) << 18) | (u32::from(src1) << 9) | u32::from(src0),
+            ]
+        };
+        let sfi0_flags = |dxil: &[u8]| -> u64 {
+            let n = u32::from_le_bytes(dxil[28..32].try_into().unwrap()) as usize;
+            for i in 0..n {
+                let off = u32::from_le_bytes(dxil[32 + 4 * i..36 + 4 * i].try_into().unwrap()) as usize;
+                if &dxil[off..off + 4] == b"SFI0" {
+                    return u64::from_le_bytes(dxil[off + 8..off + 16].try_into().unwrap());
+                }
+            }
+            panic!("missing SFI0 chunk");
+        };
+
+        // Chain scalar f16 ops: v_add_f16, v_sub_f16, v_subrev_f16, v_mul_f16,
+        // v_fma_f16, v_fmac_f16, v_max_f16, v_min_f16.
+        let mut scalar_ops: Vec<(&str, Vec<u32>)> = vec![
+            ("v_add_f16", vec![vop2(0x32, 0, 2, vgpr(1))]),
+            ("v_sub_f16", vec![vop2(0x33, 0, 2, vgpr(1))]),
+            ("v_subrev_f16", vec![vop2(0x34, 0, 2, vgpr(1))]),
+            ("v_mul_f16", vec![vop2(0x35, 0, 2, vgpr(1))]),
+            ("v_fmac_f16", vec![vop1(0x001, 0, vgpr(3)), vop2(0x36, 0, 2, vgpr(1))]),
+            ("v_max_f16", vec![vop2(0x39, 0, 2, vgpr(1))]),
+            ("v_min_f16", vec![vop2(0x3a, 0, 2, vgpr(1))]),
+            ("v_fma_f16", vop3(0x34b, 0, vgpr(1), vgpr(2), vgpr(3)).to_vec()),
+            // Chained f16 ALU to exercise pack/unpack peepholes (eliminating intermediate half<->i32<->f32).
+            ("v_add_mul_f16_chain", vec![vop2(0x32, 5, 2, vgpr(1)), vop2(0x35, 0, 3, vgpr(5))]),
+        ];
+        // Packed f16 ops: v_pk_add_f16, v_pk_mul_f16, v_pk_fma_f16, v_pk_min_f16, v_pk_max_f16.
+        scalar_ops.extend([
+            ("v_pk_add_f16", vop3p(0x0f, 0, vgpr(1), vgpr(2), 128).to_vec()),
+            ("v_pk_mul_f16", vop3p(0x10, 0, vgpr(1), vgpr(2), 128).to_vec()),
+            ("v_pk_fma_f16", vop3p(0x0e, 0, vgpr(1), vgpr(2), vgpr(3)).to_vec()),
+            ("v_pk_min_f16", vop3p(0x11, 0, vgpr(1), vgpr(2), 128).to_vec()),
+            ("v_pk_max_f16", vop3p(0x12, 0, vgpr(1), vgpr(2), 128).to_vec()),
+        ]);
+
+        // Edge-case f16 bit patterns packed in both halves.
+        let h_vals: &[u16] = &[
+            0x0000, // +0.0
+            0x8000, // -0.0
+            0x0001, // smallest subnormal
+            0x0400, // smallest normal
+            0x3C00, // +1.0
+            0xBC00, // -1.0
+            0x3E00, // +1.5
+            0xC100, // -2.5
+            0x3555, // ~1/3
+            0x7BFF, // 65504.0
+            0xFBFF, // -65504.0
+        ];
+        let mut cases: Vec<[u32; 4]> = Vec::new();
+        for (i, &a) in h_vals.iter().enumerate() {
+            let b = h_vals[(i * 3 + 1) % h_vals.len()];
+            let c = h_vals[(i * 5 + 2) % h_vals.len()];
+            let a_hi = h_vals[(i + 4) % h_vals.len()];
+            let b_hi = h_vals[(i * 2 + 5) % h_vals.len()];
+            let c_hi = h_vals[(i * 3 + 6) % h_vals.len()];
+            cases.push([
+                u32::from(a) | (u32::from(a_hi) << 16),
+                u32::from(b) | (u32::from(b_hi) << 16),
+                u32::from(c) | (u32::from(c_hi) << 16),
+                0,
+            ]);
+        }
+
+        let _one = super::super::host::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let hw = device(false).ok();
+
+        for (name, body) in &scalar_ops {
+            let prev_nv = lower::TEST_HOST_NVIDIA.replace(Some(true));
+            let prev_16 = lower::TEST_HOST_NATIVE_16BIT.replace(Some(true));
+            let prev_fb = lower::set_test_host_float_bits(Some(1));
+            let (nv_shader, nv_ops) = super::super::shader::recording(|| {
+                build_cs_with(body, false, [1, 1, 1], false, false)
+            });
+            lower::TEST_HOST_NVIDIA.set(Some(false));
+            lower::TEST_HOST_NATIVE_16BIT.set(Some(false));
+            lower::set_test_host_float_bits(Some(0));
+            let (amd_shader, _) = super::super::shader::recording(|| {
+                build_cs_with(body, false, [1, 1, 1], true, false)
+            });
+            lower::TEST_HOST_NVIDIA.set(prev_nv);
+            lower::TEST_HOST_NATIVE_16BIT.set(prev_16);
+            lower::set_test_host_float_bits(prev_fb);
+
+            validate_dxil(&nv_shader.dxil, &format!("{name} NVIDIA native f16 Wave32"));
+            validate_dxil(&amd_shader.dxil, &format!("{name} AMD f32-emul Wave64"));
+            const SFI0_NATIVE_16BIT_OPS: u64 = 0x4_0000;
+            assert_ne!(
+                sfi0_flags(&nv_shader.dxil) & SFI0_NATIVE_16BIT_OPS,
+                0,
+                "{name}: NVIDIA native f16 must set SFI0 NATIVE_16BIT_OPS (0x4_0000)"
+            );
+            assert!(
+                !nv_ops.iter().any(|o| o == "legacyF16ToF32"),
+                "{name}: NVIDIA native f16 must not emit legacyF16ToF32: {nv_ops:?}"
+            );
+            assert_eq!(
+                sfi0_flags(&amd_shader.dxil) & SFI0_NATIVE_16BIT_OPS,
+                0,
+                "{name}: AMD Wave64 path must not set SFI0 NATIVE_16BIT_OPS"
+            );
+
+            if let Some(ref host) = hw {
+                let got_nv = run(host, &nv_shader, &cases, None).unwrap_or_else(|e| panic!("{name} nv: {e}"));
+                let got_amd = run(host, &amd_shader, &cases, None).unwrap_or_else(|e| panic!("{name} amd: {e}"));
+                let is_pk = name.starts_with("v_pk_");
+                for ((case, nv), amd) in cases.iter().zip(got_nv).zip(got_amd) {
+                    let mask = if is_pk { 0xFFFF_FFFF } else { 0x0000_FFFF };
+                    let (n_m, a_m) = (nv & mask, amd & mask);
+                    // Both IEEE-754 half ops and FP32-round-to-half match bit-for-bit on all non-FMA
+                    // ops (double-rounding cannot occur for f16 add/sub/mul/min/max in f32!) and
+                    // for FMA with non-NaN inputs within half precision except exact midpoint ties.
+                    if !name.contains("fma") && !name.contains("fmac") {
+                        assert_eq!(
+                            n_m, a_m,
+                            "{name} case {case:#x?}: NVIDIA native f16 {n_m:#010x} != AMD Wave64 {a_m:#010x}"
+                        );
+                    } else {
+                        // For FMA, verify within <= 1 ULP on each half lane (true f16 FMA avoids
+                        // intermediate f32 rounding and can differ by 1 ULP from f32 FMA+fptrunc on
+                        // subnormal/tie cases).
+                        let lanes = if is_pk { 2 } else { 1 };
+                        for lane in 0..lanes {
+                            let nh = ((n_m >> (lane * 16)) & 0xFFFF) as u16;
+                            let ah = ((a_m >> (lane * 16)) & 0xFFFF) as u16;
+                            let both_zero = (nh & 0x7FFF) == 0 && (ah & 0x7FFF) == 0;
+                            let diff = nh.abs_diff(ah);
+                            assert!(
+                                both_zero || diff <= 1,
+                                "{name} lane {lane} case {case:#x?}: NVIDIA {nh:#06x} vs AMD {ah:#06x} (diff {diff})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn track9b2_4vertex_strip_rect_list_gs_validates_and_renders_on_gpu() {
+        use crate::emit::bitcode::{Attr, Bin, Cast, Term};
+        use crate::emit::container::SigElement;
+        use crate::emit::shader::Shader;
+
+        // Build a minimal VS that reads 3 vertices from root constants (cb0: 3x (pos.xy, uv.xy, flat_id))
+        // and outputs SV_Position (f32x4), TEXCOORD0 (f32x2, linear), TEXCOORD1 (u32, flat interp=1).
+        let build_vs = || -> Vec<u8> {
+            let mut vs = Shader::new(false);
+            vs.inputs = vec![SigElement {
+                name: "SV_VertexID".into(),
+                index: 0,
+                kind: 1,
+                comp: 5,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 1,
+                usage: 1,
+                half: false,
+            }];
+            vs.outputs = vec![
+                SigElement {
+                    name: "SV_Position".into(),
+                    index: 0,
+                    kind: 3,
+                    comp: 9,
+                    interp: 4,
+                    row: Some(0),
+                    col: 0,
+                    cols: 4,
+                    usage: 0b1111,
+                    half: false,
+                },
+                SigElement {
+                    name: "TEXCOORD".into(),
+                    index: 0,
+                    kind: 0,
+                    comp: 9,
+                    interp: 2,
+                    row: Some(1),
+                    col: 0,
+                    cols: 2,
+                    usage: 0b0011,
+                    half: false,
+                },
+                SigElement {
+                    name: "TEXCOORD".into(),
+                    index: 1,
+                    kind: 0,
+                    comp: 5,
+                    interp: 1, // constant / flat
+                    row: Some(2),
+                    col: 0,
+                    cols: 1,
+                    usage: 0b0001,
+                    half: false,
+                },
+            ];
+            let b = vs.entry;
+            let (c0, c1, c2, c10) = (vs.m.i32(0), vs.m.i32(1), vs.m.i32(2), vs.m.i32(10));
+            let c0_8 = vs.m.i8(0);
+            let undef = vs.m.undef(vs.t.i32);
+            let vid = vs.op(b, "loadInput.i32", Attr::ReadNone, vs.t.i32, 4, &[c0, c0, c0_8, undef]);
+            let cb = vs.root_cbv_handle(0);
+            // Load row = vid: (pos.x, pos.y, uv.x, uv.y)
+            let row = vs.op(b, "cbufferLoadLegacy.i32", Attr::ReadOnly, vs.t.cbuf_ret, 59, &[cb, vid]);
+            let e0 = vs.m.extract(b, row, 0);
+            let e1 = vs.m.extract(b, row, 1);
+            let e2 = vs.m.extract(b, row, 2);
+            let e3 = vs.m.extract(b, row, 3);
+            let px = vs.m.cast(b, Cast::Bitcast, e0, vs.t.f32);
+            let py = vs.m.cast(b, Cast::Bitcast, e1, vs.t.f32);
+            let ux = vs.m.cast(b, Cast::Bitcast, e2, vs.t.f32);
+            let uy = vs.m.cast(b, Cast::Bitcast, e3, vs.t.f32);
+            let f0 = vs.m.f32(0.0f32.to_bits());
+            let f1 = vs.m.f32(1.0f32.to_bits());
+            for (col, val) in [(0u8, px), (1, py), (2, f0), (3, f1)] {
+                let cv = vs.m.i8(col);
+                vs.op(b, "storeOutput.f32", Attr::NoUnwind, vs.t.void, 5, &[c0, c0, cv, val]);
+            }
+            for (col, val) in [(0u8, ux), (1, uy)] {
+                let cv = vs.m.i8(col);
+                vs.op(b, "storeOutput.f32", Attr::NoUnwind, vs.t.void, 5, &[c1, c0, cv, val]);
+            }
+            // Flat attribute: vid + 10 (v0 -> 10, v1 -> 11, v2 -> 12).
+            let flat_id = vs.m.bin(b, Bin::Add, vid, c10);
+            vs.op(b, "storeOutput.i32", Attr::NoUnwind, vs.t.void, 5, &[c2, c0, c0_8, flat_id]);
+            vs.m.terminate(b, Term::Ret);
+            vs.finish()
+        };
+
+        // Build a minimal PS reading TEXCOORD0 (uv), TEXCOORD1 (flat), SV_PrimitiveID -> RGBA32F.
+        let build_ps = || -> Vec<u8> {
+            let mut ps = Shader::new(true);
+            ps.inputs = vec![
+                SigElement {
+                    name: "SV_Position".into(),
+                    index: 0,
+                    kind: 3,
+                    comp: 9,
+                    interp: 4,
+                    row: Some(0),
+                    col: 0,
+                    cols: 4,
+                    usage: 0,
+                    half: false,
+                },
+                SigElement {
+                    name: "TEXCOORD".into(),
+                    index: 0,
+                    kind: 0,
+                    comp: 9,
+                    interp: 2,
+                    row: Some(1),
+                    col: 0,
+                    cols: 2,
+                    usage: 0b0011,
+                    half: false,
+                },
+                SigElement {
+                    name: "TEXCOORD".into(),
+                    index: 1,
+                    kind: 0,
+                    comp: 5,
+                    interp: 1,
+                    row: Some(2),
+                    col: 0,
+                    cols: 1,
+                    usage: 0b0001,
+                    half: false,
+                },
+                SigElement {
+                    name: "SV_PrimitiveID".into(),
+                    index: 0,
+                    kind: 10,
+                    comp: 5,
+                    interp: 1,
+                    row: Some(3),
+                    col: 0,
+                    cols: 1,
+                    usage: 0b0001,
+                    half: false,
+                },
+            ];
+            ps.outputs = vec![SigElement {
+                name: "SV_Target".into(),
+                index: 0,
+                kind: 16,
+                comp: 9,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                usage: 0b1111,
+                half: false,
+            }];
+            let b = ps.entry;
+            let (c0, c1, c2, c3) = (ps.m.i32(0), ps.m.i32(1), ps.m.i32(2), ps.m.i32(3));
+            let (i8_0, i8_1) = (ps.m.i8(0), ps.m.i8(1));
+            let undef = ps.m.undef(ps.t.i32);
+            let ux = ps.op(b, "loadInput.f32", Attr::ReadNone, ps.t.f32, 4, &[c1, c0, i8_0, undef]);
+            let uy = ps.op(b, "loadInput.f32", Attr::ReadNone, ps.t.f32, 4, &[c1, c0, i8_1, undef]);
+            let flat = ps.op(b, "loadInput.i32", Attr::ReadNone, ps.t.i32, 4, &[c2, c0, i8_0, undef]);
+            let pid = ps.op(b, "loadInput.i32", Attr::ReadNone, ps.t.i32, 4, &[c3, c0, i8_0, undef]);
+            let flat_f = ps.m.cast(b, Cast::UiToFp, flat, ps.t.f32);
+            let pid_f = ps.m.cast(b, Cast::UiToFp, pid, ps.t.f32);
+            for (col, val) in [(0u8, ux), (1, uy), (2, flat_f), (3, pid_f)] {
+                let cv = ps.m.i8(col);
+                ps.op(b, "storeOutput.f32", Attr::NoUnwind, ps.t.void, 5, &[c0, c0, cv, val]);
+            }
+            ps.m.terminate(b, Term::Ret);
+            ps.finish()
+        };
+
+        let vs = build_vs();
+        let ps = build_ps();
+        validate_dxil(&vs, "rect_list_gs test VS");
+        validate_dxil(&ps, "rect_list_gs test PS");
+
+        let (gs_res, gs_ops) = super::super::shader::recording(|| {
+            super::super::rect::rect_list_gs(&vs, Some(&ps))
+        });
+        let gs = gs_res.expect("rect_list_gs");
+        validate_dxil(&gs, "4-vertex strip rect_list_gs");
+        let emits = gs_ops.iter().filter(|o| *o == "emitStream").count();
+        let cuts = gs_ops.iter().filter(|o| *o == "cutStream").count();
+        assert_eq!(emits, 4, "4-vertex triangle strip rect_list_gs must emit exactly 4 vertices: {gs_ops:?}");
+        assert_eq!(cuts, 0, "4-vertex triangle strip rect_list_gs must emit zero cutStream calls: {gs_ops:?}");
+
+        // Render all 4 corner configurations on real hardware + WARP with D3D12_CULL_MODE_BACK!
+        let _one = super::super::host::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        // Each case: 3 vertices (pos.x, pos.y, uv.x, uv.y) with CW front-facing winding in NDC
+        // (Y-up NDC, screen Y-down: (-1,1) top-left, (1,1) top-right, (1,-1) bottom-right, (-1,-1) bottom-left).
+        let rect_cases: &[(&str, [[f32; 4]; 3], bool)] = &[
+            // corner at v0 = (-1, 1) top-left; v1 = (1, 1) top-right; v2 = (-1, -1) bottom-left.
+            // Fourth corner = (1, -1) bottom-right with UV (1, 1).
+            ("corner_0", [[-1.0, 1.0, 0.0, 0.0], [1.0, 1.0, 1.0, 0.0], [-1.0, -1.0, 0.0, 1.0]], true),
+            // corner at v1 = (1, 1) top-right; v0 = (-1, 1) top-left; v2 = (1, -1) bottom-right.
+            // Fourth corner = (-1, -1) bottom-left with UV (0, 1).
+            ("corner_1", [[-1.0, 1.0, 0.0, 0.0], [1.0, 1.0, 1.0, 0.0], [1.0, -1.0, 1.0, 1.0]], true),
+            // corner at v2 = (-1, -1) bottom-left; v0 = (-1, 1) top-left; v1 = (1, -1) bottom-right (CW).
+            // Fourth corner = (1, 1) top-right with UV (1, 0).
+            ("corner_2", [[-1.0, 1.0, 0.0, 0.0], [1.0, -1.0, 1.0, 1.0], [-1.0, -1.0, 0.0, 1.0]], true),
+            // Non-axis-aligned triangle: degenerate 2nd triangle, so pixel (3, 3) bottom-right stays cleared!
+            ("non_rect", [[-1.0, 1.0, 0.0, 0.0], [1.0, 1.0, 1.0, 0.0], [-1.0, -1.0, 0.0, 1.0 - 0.01]], false),
+        ];
+
+        let render_rect = |host: &Host, verts: &[[f32; 4]; 3]| -> Result<[[[f32; 4]; 4]; 4], String> {
+            let device = &host.device;
+            unsafe {
+                let rp = [D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 {
+                        Constants: D3D12_ROOT_CONSTANTS {
+                            ShaderRegister: 0,
+                            RegisterSpace: super::super::shader::ROOT_CBV_SPACE,
+                            Num32BitValues: 16,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
+                }];
+                let rs_desc = D3D12_ROOT_SIGNATURE_DESC {
+                    NumParameters: 1,
+                    pParameters: rp.as_ptr(),
+                    NumStaticSamplers: 0,
+                    pStaticSamplers: std::ptr::null(),
+                    Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+                };
+                let mut blob = None;
+                let mut err = None;
+                D3D12SerializeRootSignature(&rs_desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, Some(&mut err))
+                    .map_err(|e| format!("SerializeRS: {e}"))?;
+                let blob = blob.unwrap();
+                let rs: ID3D12RootSignature = device
+                    .CreateRootSignature(
+                        0,
+                        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()),
+                    )
+                    .map_err(|e| format!("CreateRS: {e}"))?;
+
+                let mut pso_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::ManuallyDrop::new(Some(rs.clone())),
+                    VS: D3D12_SHADER_BYTECODE { pShaderBytecode: vs.as_ptr().cast(), BytecodeLength: vs.len() },
+                    GS: D3D12_SHADER_BYTECODE { pShaderBytecode: gs.as_ptr().cast(), BytecodeLength: gs.len() },
+                    PS: D3D12_SHADER_BYTECODE { pShaderBytecode: ps.as_ptr().cast(), BytecodeLength: ps.len() },
+                    BlendState: D3D12_BLEND_DESC {
+                        RenderTarget: [
+                            D3D12_RENDER_TARGET_BLEND_DESC {
+                                RenderTargetWriteMask: D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8,
+                                ..Default::default()
+                            },
+                            Default::default(), Default::default(), Default::default(),
+                            Default::default(), Default::default(), Default::default(), Default::default(),
+                        ],
+                        ..Default::default()
+                    },
+                    SampleMask: u32::MAX,
+                    RasterizerState: D3D12_RASTERIZER_DESC {
+                        FillMode: D3D12_FILL_MODE_SOLID,
+                        CullMode: D3D12_CULL_MODE_BACK,
+                        FrontCounterClockwise: false.into(),
+                        ..Default::default()
+                    },
+                    PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+                    NumRenderTargets: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    ..Default::default()
+                };
+                pso_desc.RTVFormats[0] = DXGI_FORMAT_R32G32B32A32_FLOAT;
+                let pso: ID3D12PipelineState = device
+                    .CreateGraphicsPipelineState(&pso_desc)
+                    .map_err(|e| format!("CreatePSO: {e}"))?;
+                std::mem::ManuallyDrop::into_inner(pso_desc.pRootSignature);
+
+                let rt_desc = D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                    Width: 4,
+                    Height: 4,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                    ..Default::default()
+                };
+                let mut rt: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &rt_desc,
+                        D3D12_RESOURCE_STATE_RENDER_TARGET,
+                        None,
+                        &mut rt,
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rt = rt.unwrap();
+
+                let mut back: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: 256 * 4,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: DXGI_FORMAT_UNKNOWN,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut back,
+                    )
+                    .map_err(|e| e.to_string())?;
+                let back = back.unwrap();
+
+                let rtv_heap: ID3D12DescriptorHeap = device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
+                        NumDescriptors: 1,
+                        ..Default::default()
+                    })
+                    .map_err(|e| e.to_string())?;
+                let rtv = rtv_heap.GetCPUDescriptorHandleForHeapStart();
+                device.CreateRenderTargetView(&rt, None, rtv);
+
+                let queue: ID3D12CommandQueue = device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        ..Default::default()
+                    })
+                    .map_err(|e| e.to_string())?;
+                let alloc: ID3D12CommandAllocator = device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                    .map_err(|e| e.to_string())?;
+                let list: ID3D12GraphicsCommandList = device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, Some(&pso))
+                    .map_err(|e| e.to_string())?;
+
+                list.ClearRenderTargetView(rtv, &[-9.0, -9.0, -9.0, -9.0], None);
+                list.OMSetRenderTargets(1, Some(&rtv), false, None);
+                list.RSSetViewports(&[D3D12_VIEWPORT {
+                    Width: 4.0,
+                    Height: 4.0,
+                    MaxDepth: 1.0,
+                    ..Default::default()
+                }]);
+                list.RSSetScissorRects(&[windows::Win32::Foundation::RECT {
+                    left: 0,
+                    top: 0,
+                    right: 4,
+                    bottom: 4,
+                }]);
+                list.SetGraphicsRootSignature(&rs);
+                let mut consts = [0u32; 16];
+                for (i, v) in verts.iter().enumerate() {
+                    for j in 0..4 {
+                        consts[i * 4 + j] = v[j].to_bits();
+                    }
+                }
+                list.SetGraphicsRoot32BitConstants(0, 16, consts.as_ptr().cast(), 0);
+                list.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                list.DrawInstanced(3, 1, 0, 0);
+
+                let barrier = D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(Some(rt.clone())),
+                            Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            StateBefore: D3D12_RESOURCE_STATE_RENDER_TARGET,
+                            StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        }),
+                    },
+                };
+                list.ResourceBarrier(&[barrier]);
+
+                let dst_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(back.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                Width: 4,
+                                Height: 4,
+                                Depth: 1,
+                                RowPitch: 256,
+                            },
+                        },
+                    },
+                };
+                let src_loc = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::ManuallyDrop::new(Some(rt.clone())),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                list.CopyTextureRegion(&dst_loc, 0, 0, 0, &src_loc, None);
+                std::mem::ManuallyDrop::into_inner(dst_loc.pResource);
+                std::mem::ManuallyDrop::into_inner(src_loc.pResource);
+                list.Close().map_err(|e| e.to_string())?;
+                let cmd: ID3D12CommandList = list.cast().map_err(|e| e.to_string())?;
+                queue.ExecuteCommandLists(&[Some(cmd)]);
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).map_err(|e| e.to_string())?;
+                queue.Signal(&fence, 1).map_err(|e| e.to_string())?;
+                while fence.GetCompletedValue() < 1 {
+                    if let Err(e) = device.GetDeviceRemovedReason() {
+                        return Err(format!("device removed: {e}"));
+                    }
+                    std::thread::yield_now();
+                }
+                let mut p = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut p)).map_err(|e| e.to_string())?;
+                let mut out = [[[0.0f32; 4]; 4]; 4];
+                for y in 0..4 {
+                    let row_ptr = (p as *const u8).add(y * 256).cast::<[f32; 4]>();
+                    for x in 0..4 {
+                        out[y][x] = *row_ptr.add(x);
+                    }
+                }
+                back.Unmap(0, None);
+                Ok(out)
+            }
+        };
+
+        let mut ran = 0;
+        for (adapter, warp) in [("hardware", false), ("warp", true)] {
+            let Ok(h) = device(warp) else { continue };
+            for (label, verts, is_rect) in rect_cases {
+                // Slightly perturb v2.x on non_rect so it is not an axis-aligned rectangle!
+                let mut v = *verts;
+                if !is_rect {
+                    v[2][0] = -0.8;
+                }
+                let img = render_rect(&h, &v).unwrap_or_else(|e| panic!("{adapter}/{label}: {e}"));
+                if *is_rect {
+                    for y in 0..4 {
+                        for x in 0..4 {
+                            let px = img[y][x];
+                            let want_u = (x as f32 + 0.5) / 4.0;
+                            let want_v = (y as f32 + 0.5) / 4.0;
+                            assert!(
+                                (px[0] - want_u).abs() < 1e-4 && (px[1] - want_v).abs() < 1e-4,
+                                "{adapter}/{label} pixel ({x},{y}) UV mismatch: got ({}, {}), want ({want_u}, {want_v})",
+                                px[0], px[1]
+                            );
+                            assert_eq!(
+                                px[2], 10.0,
+                                "{adapter}/{label} pixel ({x},{y}) flat attribute must be vertex 0 (10.0), got {}",
+                                px[2]
+                            );
+                            assert_eq!(
+                                px[3], 0.0,
+                                "{adapter}/{label} pixel ({x},{y}) SV_PrimitiveID must be 0.0, got {}",
+                                px[3]
+                            );
+                        }
+                    }
+                } else {
+                    // Bottom-right corner (3,3) is outside Tri 0 and Tri 1 is degenerate, so it stays cleared!
+                    assert_eq!(
+                        img[3][3], [-9.0, -9.0, -9.0, -9.0],
+                        "{adapter}/{label} non-rect outside pixel (3,3) must stay cleared: {:?}",
+                        img[3][3]
+                    );
+                    // Top-left pixel (0,0) is inside Tri 0 and must be shaded with flat=10.
+                    assert_eq!(img[0][0][2], 10.0, "{adapter}/{label} Tri 0 pixel (0,0) must render");
+                }
+            }
+            ran += 1;
+        }
+        assert!(ran > 0, "at least one D3D12 adapter (hardware or WARP) must run");
+    }
+
+    #[test]
+    fn track9b2_aligned_16bit_buffer_load_and_store_eliminates_second_op_and_matches_gpu() {
+        let vop2 = |op: u32, vdst: u8, vsrc1: u8, src0: u16| -> u32 {
+            (op << 25) | (u32::from(vdst) << 17) | (u32::from(vsrc1) << 9) | (u32::from(src0) & 0x1FF)
+        };
+        let mubuf_offen = |op: u8, vdata: u8, vaddr: u8, srsrc: u8, byte_off: u16| -> [u32; 2] {
+            [
+                0x38 << 26
+                    | (op as u32 >> 7 & 1) << 25
+                    | (op as u32 & 0x7F) << 18
+                    | (1 << 12)
+                    | (byte_off as u32 & 0xFFF),
+                0x80 << 24 | ((srsrc as u32 >> 2) & 0x1F) << 16 | (vdata as u32) << 8 | vaddr as u32,
+            ]
+        };
+
+        // 1. 2-byte aligned `buffer_load_ushort` (`vaddr = v1 << 1`, `known_align >= 2`):
+        //    must emit ONLY 1 `rawBufferLoad.i32` (vs 2 when unaligned `vaddr = v1`).
+        //    In `build_valu_cs`, s[8:11] is the RW buffer, v1..v4 hold root constants s0..s3.
+        //    Store two known dwords at bytes 8 and 12 (v2, v3), then load ushort at `8 + (v1 << 1)`.
+        let mut aligned_load_body = Vec::new();
+        aligned_load_body.extend_from_slice(&buffer_store_dword(2, 8, 8));
+        aligned_load_body.extend_from_slice(&buffer_store_dword(3, 8, 12));
+        aligned_load_body.push(vop2(0x1A, 5, 1, 129)); // v_lshlrev_b32 v5, 1, v1
+        aligned_load_body.extend_from_slice(&mubuf_offen(0x0A, 0, 5, 8, 8)); // buffer_load_ushort v0, v5, s[8:11], 0 offen offset:8
+
+        let mut unaligned_load_body = Vec::new();
+        unaligned_load_body.extend_from_slice(&buffer_store_dword(2, 8, 8));
+        unaligned_load_body.extend_from_slice(&buffer_store_dword(3, 8, 12));
+        unaligned_load_body.extend_from_slice(&mubuf_offen(0x0A, 0, 1, 8, 8)); // buffer_load_ushort v0, v1, s[8:11], 0 offen offset:8
+
+        let (aligned_ld, aligned_ld_ops) = super::super::shader::recording(|| build_valu_cs(&aligned_load_body));
+        let (unaligned_ld, unaligned_ld_ops) = super::super::shader::recording(|| build_valu_cs(&unaligned_load_body));
+        validate_dxil(&aligned_ld.dxil, "2-byte aligned buffer_load_ushort");
+        validate_dxil(&unaligned_ld.dxil, "unaligned buffer_load_ushort");
+        let body_loads = |ops: &[String]| -> usize {
+            let start = ops.iter().position(|o| o == "createHandleFromHeap").unwrap_or(0);
+            ops[start..].iter().filter(|o| *o == "rawBufferLoad.i32").count()
+        };
+        assert_eq!(
+            body_loads(&aligned_ld_ops),
+            1,
+            "2-byte aligned buffer_load_ushort must emit exactly 1 body rawBufferLoad.i32: {aligned_ld_ops:?}"
+        );
+        assert_eq!(
+            body_loads(&unaligned_ld_ops),
+            2,
+            "unaligned buffer_load_ushort must keep 2 body rawBufferLoad.i32 for byte-3 straddle: {unaligned_ld_ops:?}"
+        );
+
+        // 2. 2-byte aligned `buffer_store_short` vs unaligned `buffer_store_short`:
+        //    Store sentinel dwords at bytes 8 and 12 (v2, v3), overwrite 16-bit v4 at `8 + off`,
+        //    then read back the dword at byte 8 (or byte 12 if straddling) into v0!
+        let mut aligned_store_body = Vec::new();
+        aligned_store_body.extend_from_slice(&buffer_store_dword(2, 8, 8));
+        aligned_store_body.extend_from_slice(&buffer_store_dword(3, 8, 12));
+        aligned_store_body.push(vop2(0x1A, 5, 1, 129)); // v5 = v1 << 1
+        aligned_store_body.extend_from_slice(&mubuf_offen(0x1A, 4, 5, 8, 8)); // buffer_store_short v4, v5, s[8:11], 0 offen offset:8
+        aligned_store_body.extend_from_slice(&mubuf(0x0C, 0, 0, 8, false, 8)); // buffer_load_dword v0, off, s[8:11], 0 offset:8
+
+        let mut unaligned_store_body = Vec::new();
+        unaligned_store_body.extend_from_slice(&buffer_store_dword(2, 8, 8));
+        unaligned_store_body.extend_from_slice(&buffer_store_dword(3, 8, 12));
+        unaligned_store_body.extend_from_slice(&mubuf_offen(0x1A, 4, 1, 8, 8)); // buffer_store_short v4, v1, s[8:11], 0 offen offset:8
+        unaligned_store_body.extend_from_slice(&mubuf(0x0C, 6, 0, 8, false, 8)); // v6 = dword[8]
+        unaligned_store_body.extend_from_slice(&mubuf(0x0C, 7, 0, 8, false, 12)); // v7 = dword[12]
+        // Pack low 16 bits of v7 << 16 | top 16 bits of v6 into v0 so we check BOTH straddled dwords!
+        unaligned_store_body.push(vop2(0x16, 6, 6, 128 + 16)); // v_lshrrev_b32 v6, 16, v6
+        unaligned_store_body.push(vop2(0x1A, 7, 7, 128 + 16)); // v_lshlrev_b32 v7, 16, v7
+        unaligned_store_body.push(vop2(0x1C, 0, 7, vgpr(6))); // v_or_b32 v0, v6, v7
+
+        let (aligned_st, aligned_st_ops) = super::super::shader::recording(|| build_valu_cs(&aligned_store_body));
+        let (unaligned_st, unaligned_st_ops) = super::super::shader::recording(|| build_valu_cs(&unaligned_store_body));
+        validate_dxil(&aligned_st.dxil, "2-byte aligned buffer_store_short");
+        validate_dxil(&unaligned_st.dxil, "unaligned buffer_store_short");
+        assert_eq!(
+            aligned_st_ops.iter().filter(|o| *o == "atomicBinOp.i32").count(),
+            2,
+            "2-byte aligned buffer_store_short must emit only 2 atomicBinOp.i32 (1 AND + 1 OR): {aligned_st_ops:?}"
+        );
+        assert_eq!(
+            unaligned_st_ops.iter().filter(|o| *o == "atomicBinOp.i32").count(),
+            4,
+            "unaligned buffer_store_short must keep 4 atomicBinOp.i32 for straddle: {unaligned_st_ops:?}"
+        );
+
+        // 3. Execute on GPU + WARP and verify bit-exact results!
+        let ld_cases: &[[u32; 4]] = &[
+            [0, 0xBEEF_CAFE, 0x1234_5678, 0], // byte 0 -> 0xCAFE
+            [1, 0xBEEF_CAFE, 0x1234_5678, 0], // byte 2 -> 0xBEEF
+            [2, 0xBEEF_CAFE, 0x1234_5678, 0], // byte 4 -> 0x5678
+            [3, 0xBEEF_CAFE, 0x1234_5678, 0], // byte 6 -> 0x1234
+        ];
+        run_cases(&aligned_ld, ld_cases, |label, case, got| {
+            let want = match case[0] {
+                0 => 0xCAFE,
+                1 => 0xBEEF,
+                2 => 0x5678,
+                3 => 0x1234,
+                _ => unreachable!(),
+            };
+            assert_eq!(got, want, "{label}: aligned buffer_load_ushort idx={}: got {got:#x}, want {want:#x}", case[0]);
+        });
+
+        let st_aligned_cases: &[[u32; 4]] = &[
+            [0, 0x1122_3344, 0x5566_7788, 0xAABB], // byte 0 -> 0x1122_AABB
+            [1, 0x1122_3344, 0x5566_7788, 0xCCDD], // byte 2 -> 0xCCDD_3344
+        ];
+        run_cases(&aligned_st, st_aligned_cases, |label, case, got| {
+            let want = if case[0] == 0 { 0x1122_AABB } else { 0xCCDD_3344 };
+            assert_eq!(got, want, "{label}: aligned buffer_store_short idx={}: got {got:#x}, want {want:#x}", case[0]);
+        });
+
+        // Unaligned byte offset 3 straddles dword[8] byte 3 and dword[12] byte 0!
+        // Initial: dw0=0x1122_3344 (top16=0x1122), dw1=0x5566_7788 (lo16=0x7788).
+        // Writing 0xCAFE at byte 3 puts 0xFE at dw0[3] -> top16=0xFE22, and 0xCA at dw1[0] -> lo16=0x77CA.
+        let st_straddle_cases: &[[u32; 4]] = &[[3, 0x1122_3344, 0x5566_7788, 0xCAFE]];
+        run_cases(&unaligned_st, st_straddle_cases, |label, _, got| {
+            assert_eq!(
+                got, 0x77CA_FE22,
+                "{label}: unaligned byte-3 straddle buffer_store_short mismatch: got {got:#010x}"
+            );
+        });
+    }
+
+    #[test]
+    fn track9b2_nvidia_4op_snorm_wave32_vs_wave64_bit_exact_on_gpu() {
+        let _one = super::super::host::GPU_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Ok(host) = device(false) else {
+            return;
+        };
+
+        for (format, bits) in [(2u8, 8u32), (8u8, 16u32)] {
+            let prev_nv = lower::TEST_HOST_NVIDIA.replace(Some(true));
+            let nv_shader = tbuffer_load_of_v1(0, format);
+            lower::TEST_HOST_NVIDIA.set(Some(false));
+            let amd_shader = tbuffer_load_of_v1(0, format);
+            lower::TEST_HOST_NVIDIA.set(prev_nv);
+
+            validate_dxil(&nv_shader.dxil, &format!("NVIDIA 4-op Snorm {bits}-bit"));
+            validate_dxil(&amd_shader.dxil, &format!("AMD Snorm {bits}-bit"));
+            assert!(
+                nv_shader.dxil.len() < amd_shader.dxil.len(),
+                "NVIDIA 4-op Snorm {bits}-bit DXIL ({}) should be smaller than generic ({})",
+                nv_shader.dxil.len(),
+                amd_shader.dxil.len()
+            );
+
+            let cases: Vec<[u32; 4]> = normalized_codes(bits).iter().map(|&a| [a, 0, 0, 0]).collect();
+            let got_nv = run(&host, &nv_shader, &cases, None).expect("NVIDIA Snorm run");
+            let got_amd = run(&host, &amd_shader, &cases, None).expect("AMD Snorm run");
+            for (([a, ..], nv), amd) in cases.iter().zip(got_nv).zip(got_amd) {
+                assert_eq!(
+                    nv, amd,
+                    "NVIDIA 4-op vs AMD Snorm {bits}-bit code {a:#x}: nv {nv:#010x} != amd {amd:#010x}"
+                );
+            }
+        }
     }
 }

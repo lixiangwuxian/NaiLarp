@@ -33,8 +33,8 @@ use super::shader::{Geometry, Shader};
 use crate::ShaderError;
 use crate::dxbc::{Container, FourCC};
 
-/// Vertices emitted per rectangle: two triangles.
-const VERTICES: u32 = 6;
+/// Vertices emitted per rectangle: one four-vertex triangle strip (two triangles, no cut).
+const VERTICES: u32 = 4;
 
 /// The scalars a geometry shader may emit per invocation (vertices times
 /// output components).
@@ -172,45 +172,62 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
         corner.push(here);
     }
 
-    // What the six emitted vertices carry: [element][column][vertex].
-    let mut emitted: Vec<Vec<[V; 6]>> = Vec::new();
+    // What the four strip vertices carry: [element][column][vertex].
+    // A 4-vertex triangle strip `[a, b, c, d]` forms two triangles with
+    // identical winding: Tri 0 = `(a, b, c)` (provoking vertex `a`) and
+    // Tri 1 = `(b, d, c)` (provoking vertex `b`), sharing diagonal `(b, c)`.
+    // - `corner[0]` (v0 opposite v3): `[v0, v1, v2, v3]`
+    // - `corner[1]` (v1 opposite v3): `[v1, v2, v0, v3]`
+    // - `corner[2]` (v2 opposite v3): `[v2, v0, v1, v3]`
+    // - none (not a rectangle):       `[v0, v1, v2, v2]` (Tri 1 degenerate)
+    // Flat attributes (integers or PS `nointerpolation`) emit `[v0, v0, v0, v0]`
+    // so both provoking vertices (`a` and `b`) carry the first vertex's value.
+    let mut emitted: Vec<Vec<[V; 4]>> = Vec::new();
     for (id, columns) in corners.iter().enumerate() {
         let comp = s.inputs[id].comp;
         let is_f16 = comp == 8;
         let float = comp == 9 || is_f16;
+        let ps_flat = ps_inputs.iter().any(|pi| {
+            pi.row == s.inputs[id].row
+                && pi.col < s.inputs[id].col + s.inputs[id].cols
+                && s.inputs[id].col < pi.col + pi.cols
+                && pi.interp == 1
+        });
+        let is_flat = !float || ps_flat;
         let f16_ty = is_f16.then(|| s.m.half());
         let mut out = Vec::new();
         for &[p0, p1, p2] in columns {
-            // The fourth vertex: `a + b - corner`. Integers (flat), and
-            // three vertices without a corner, keep the first vertex's
-            // value; the second triangle of the latter is then empty.
-            let mut fourth = p0;
-            if float {
-                for (k, (a, c, at)) in [(p1, p2, p0), (p2, p0, p1), (p0, p1, p2)]
-                    .into_iter()
-                    .enumerate()
-                {
-                    let opposite = if let Some(ht) = f16_ty {
-                        let fa = s.m.cast(b, super::bitcode::Cast::FpExt, a, s.t.f32);
-                        let fc = s.m.cast(b, super::bitcode::Cast::FpExt, c, s.t.f32);
-                        let fat = s.m.cast(b, super::bitcode::Cast::FpExt, at, s.t.f32);
-                        let sum = s.m.bin(b, Bin::Add, fa, fc);
-                        let diff = s.m.bin(b, Bin::Sub, sum, fat);
-                        s.m.cast(b, super::bitcode::Cast::FpTrunc, diff, ht)
-                    } else {
-                        let sum = s.m.bin(b, Bin::Add, a, c);
-                        s.m.bin(b, Bin::Sub, sum, at)
-                    };
-                    fourth = s.m.select(b, corner[k], opposite, fourth);
-                }
+            if is_flat {
+                out.push([p0, p0, p0, p0]);
+                continue;
             }
-            // Corner first: (v0, v1, v3), (v0, v3, v2). Second: (v0, v1,
-            // v2), (v0, v2, v3). Third: (v0, v1, v2), (v0, v3, v1).
-            let third = s.m.select(b, corner[0], fourth, p2);
-            let fifth = s.m.select(b, corner[1], p2, fourth);
-            let sixth = s.m.select(b, corner[0], p2, p1);
-            let sixth = s.m.select(b, corner[1], fourth, sixth);
-            out.push([p0, p1, third, p0, fifth, sixth]);
+            // The fourth vertex: `a + b - corner`, or `p2` when no corner is
+            // found so the strip's second triangle `(p1, p2, p2)` is degenerate.
+            let mut fourth = p2;
+            for (k, (a, c, at)) in [(p1, p2, p0), (p2, p0, p1), (p0, p1, p2)]
+                .into_iter()
+                .enumerate()
+            {
+                let opposite = if let Some(ht) = f16_ty {
+                    let fa = s.m.cast(b, super::bitcode::Cast::FpExt, a, s.t.f32);
+                    let fc = s.m.cast(b, super::bitcode::Cast::FpExt, c, s.t.f32);
+                    let fat = s.m.cast(b, super::bitcode::Cast::FpExt, at, s.t.f32);
+                    let sum = s.m.bin(b, Bin::Add, fa, fc);
+                    let diff = s.m.bin(b, Bin::Sub, sum, fat);
+                    s.m.cast(b, super::bitcode::Cast::FpTrunc, diff, ht)
+                } else {
+                    let sum = s.m.bin(b, Bin::Add, a, c);
+                    s.m.bin(b, Bin::Sub, sum, at)
+                };
+                fourth = s.m.select(b, corner[k], opposite, fourth);
+            }
+            let v0 = s.m.select(b, corner[1], p1, p0);
+            let v0 = s.m.select(b, corner[2], p2, v0);
+            let v1 = s.m.select(b, corner[1], p2, p1);
+            let v1 = s.m.select(b, corner[2], p0, v1);
+            let v2 = s.m.select(b, corner[1], p0, p2);
+            let v2 = s.m.select(b, corner[2], p1, v2);
+            out.push([v0, v1, v2, fourth]);
         }
         emitted.push(out);
     }
@@ -244,10 +261,6 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
             s.op(b, "storeOutput.i32", Attr::NoUnwind, s.t.void, 5, &args);
         }
         s.op(b, "emitStream", Attr::NoUnwind, s.t.void, 97, &[stream]);
-        // The strip ends after the first triangle.
-        if vertex == 2 {
-            s.op(b, "cutStream", Attr::NoUnwind, s.t.void, 98, &[stream]);
-        }
     }
     s.m.terminate(b, Term::Ret);
     Ok(s.finish())

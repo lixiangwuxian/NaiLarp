@@ -71,9 +71,9 @@ fn immediate(op: Operand) -> Option<u32> {
     }
 }
 
-/// A 32-bit scalar compare of a register with a constant: the relation,
-/// whether it is signed, the constant, and the register's value.
-fn compare(inst: &Inst) -> Option<(Rel, bool, u32, Value)> {
+/// A 32-bit scalar compare: `(rel, signed, lhs_is_const, rhs)` where `rhs` is
+/// either an inline/literal constant (`Ok(k)`) or a second scalar register (`Err(v)`).
+fn compare_any(inst: &Inst) -> Option<(Rel, bool, Value, Result<u32, Value>)> {
     let name = inst.name();
     let (immediate_form, rest) = match name.strip_prefix("s_cmpk_") {
         Some(rest) => (true, rest),
@@ -95,21 +95,27 @@ fn compare(inst: &Inst) -> Option<(Rel, bool, u32, Value)> {
         _ => return None,
     };
     let Fields::Sop { src, imm, .. } = &inst.fields else { return None };
-    let (rel, k) = match (immediate_form, src.as_slice(), imm) {
-        (true, [Operand::Scalar { dwords: 1, .. }], Some(k)) => (
-            rel,
-            if signed {
-                *k as i16 as i32 as u32
-            } else {
-                u32::from(*k)
-            },
-        ),
-        (false, [Operand::Scalar { dwords: 1, .. }, k], _) => (rel, immediate(*k)?),
-        (false, [k, Operand::Scalar { dwords: 1, .. }], _) => (flip(rel), immediate(*k)?),
-        _ => return None,
-    };
-    let [(Reg::S(_), v)] = inst.reads.as_slice() else { return None };
-    Some((rel, signed, k, *v))
+    match (immediate_form, src.as_slice(), imm) {
+        (true, [Operand::Scalar { dwords: 1, .. }], Some(k)) => {
+            let [(Reg::S(_), v)] = inst.reads.as_slice() else { return None };
+            let c = if signed { *k as i16 as i32 as u32 } else { u32::from(*k) };
+            Some((rel, signed, *v, Ok(c)))
+        }
+        (false, [Operand::Scalar { dwords: 1, .. }, k], _) if immediate(*k).is_some() => {
+            let [(Reg::S(_), v)] = inst.reads.as_slice() else { return None };
+            Some((rel, signed, *v, Ok(immediate(*k)?)))
+        }
+        (false, [k, Operand::Scalar { dwords: 1, .. }], _) if immediate(*k).is_some() => {
+            let [(Reg::S(_), v)] = inst.reads.as_slice() else { return None };
+            Some((flip(rel), signed, *v, Ok(immediate(*k)?)))
+        }
+        (false, [Operand::Scalar { code: c0, dwords: 1 }, Operand::Scalar { code: c1, dwords: 1 }], _) => {
+            let v0 = inst.read(Reg::S(*c0))?;
+            let v1 = inst.read(Reg::S(*c1))?;
+            Some((rel, signed, v0, Err(v1)))
+        }
+        _ => None,
+    }
 }
 
 /// A register stepped by a constant: the value stepped and the step.
@@ -188,6 +194,159 @@ impl<'a> Counted<'a> {
         }
     }
 
+    /// Sound unsigned upper bound for `v` through literals, `s_min_u32`,
+    /// `s_and_b32`, and `s_lshr_b32` by a non-zero literal.
+    fn upper_bound(&self, v: Value, depth: u32) -> Option<u32> {
+        let v = self.source(v);
+        if let Some(k) = self.constant(v) {
+            return Some(k);
+        }
+        if depth == 0 {
+            return None;
+        }
+        let inst = self.inst(v)?;
+        let Fields::Sop { src, .. } = &inst.fields else { return None };
+        let op_bound = |op: Operand| -> Option<u32> {
+            if let Some(k) = immediate(op) {
+                return Some(k);
+            }
+            if let Operand::Scalar { code, dwords: 1 } = op {
+                let sv = inst.read(Reg::S(code))?;
+                return self.upper_bound(sv, depth - 1);
+            }
+            None
+        };
+        match (inst.name(), src.as_slice()) {
+            ("s_min_u32" | "s_and_b32", [a, b]) => match (op_bound(*a), op_bound(*b)) {
+                (Some(x), Some(y)) => Some(x.min(y)),
+                (Some(x), None) | (None, Some(x)) => Some(x),
+                (None, None) => None,
+            },
+            ("s_lshr_b32", [a, b]) => {
+                let sh = immediate(*b)? & 31;
+                if sh == 0 {
+                    op_bound(*a)
+                } else {
+                    Some(op_bound(*a).unwrap_or(u32::MAX) >> sh)
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether `cur` is produced by draining a 32-bit bitmask from `target_phi`
+    /// such that every non-zero value strictly loses at least one set bit (or
+    /// shifts right by `>= 1`), guaranteeing termination in `<= 32` passes:
+    /// - `s_bitset0_b32 m, s_ff1_i32_b32(m)` (or `s_flbit_i32_b32(m)`)
+    /// - `s_and_b32 m, (m - 1)` (Kernighan lowest-bit clear)
+    /// - `s_lshr_b32 m, k` (`1 <= (k & 31) <= 31`)
+    fn is_bitmask_drain(&self, cur: Value, target_phi: Value, depth: u32) -> bool {
+        if depth == 0 {
+            return false;
+        }
+        let v = self.source(cur);
+        let Some(inst) = self.inst(v) else {
+            return false;
+        };
+        let Fields::Sop { dst, src, .. } = &inst.fields else {
+            return false;
+        };
+        let reaches_phi = |base: Value| -> bool {
+            let b = self.source(base);
+            b == target_phi || self.is_bitmask_drain(b, target_phi, depth - 1)
+        };
+        match (inst.name(), src.as_slice()) {
+            // `s_bitset0_b32 sdst, bit_idx` where `bit_idx = s_ff1_i32_b32(old_sdst)`.
+            ("s_bitset0_b32", [Operand::Scalar { code: bcode, dwords: 1 }]) => {
+                let Some(Operand::Scalar { code: dcode, dwords: 1 }) = dst else {
+                    return false;
+                };
+                let (Some(old), Some(bit)) = (inst.read(Reg::S(*dcode)), inst.read(Reg::S(*bcode))) else {
+                    return false;
+                };
+                let old = self.source(old);
+                if !reaches_phi(old) {
+                    return false;
+                }
+                let Some(binst) = self.inst(self.source(bit)) else {
+                    return false;
+                };
+                if matches!(binst.name(), "s_ff1_i32_b32" | "s_flbit_i32_b32")
+                    && let [(Reg::S(_), ff_arg)] = binst.reads.as_slice()
+                {
+                    return self.source(*ff_arg) == old;
+                }
+                false
+            }
+            // `s_lshr_b32 m, k` with literal `1 <= (k & 31) <= 31`.
+            ("s_lshr_b32", [Operand::Scalar { code, dwords: 1 }, k]) => {
+                let Some(sh) = immediate(*k) else { return false };
+                if sh & 31 == 0 {
+                    return false;
+                }
+                let Some(base) = inst.read(Reg::S(*code)) else { return false };
+                reaches_phi(base)
+            }
+            // `s_and_b32 m, (m - 1)` (either operand order), or further masking of a drain.
+            ("s_and_b32", [a, b]) => {
+                let read_s = |op: Operand| match op {
+                    Operand::Scalar { code, dwords: 1 } => inst.read(Reg::S(code)),
+                    _ => None,
+                };
+                if let (Some(va), Some(vb)) = (read_s(*a), read_s(*b)) {
+                    let is_dec_of = |dec_v: Value, m_v: Value| -> bool {
+                        let m = self.source(m_v);
+                        if !reaches_phi(m) {
+                            return false;
+                        }
+                        let (from, by) = self.plus(dec_v);
+                        from == m && by == u32::MAX
+                    };
+                    if is_dec_of(vb, va) || is_dec_of(va, vb) {
+                        return true;
+                    }
+                    // Masking an already-drained value only clears more bits.
+                    if self.is_bitmask_drain(va, target_phi, depth - 1)
+                        || self.is_bitmask_drain(vb, target_phi, depth - 1)
+                    {
+                        return true;
+                    }
+                } else if let Some(va) = read_s(*a) {
+                    return self.is_bitmask_drain(va, target_phi, depth - 1);
+                } else if let Some(vb) = read_s(*b) {
+                    return self.is_bitmask_drain(vb, target_phi, depth - 1);
+                }
+                false
+            }
+            // `s_andn2_b32 m, (1 << ff1(m))` clears the first set bit.
+            ("s_andn2_b32", [Operand::Scalar { code: mc, dwords: 1 }, Operand::Scalar { code: bc, dwords: 1 }]) => {
+                let (Some(mv), Some(bv)) = (inst.read(Reg::S(*mc)), inst.read(Reg::S(*bc))) else {
+                    return false;
+                };
+                let m = self.source(mv);
+                if !reaches_phi(m) {
+                    return false;
+                }
+                let Some(sh_inst) = self.inst(self.source(bv)) else {
+                    return false;
+                };
+                if sh_inst.name() == "s_lshl_b32"
+                    && let Fields::Sop { src: ssrc, .. } = &sh_inst.fields
+                    && let [one_op, Operand::Scalar { code: fc, dwords: 1 }] = ssrc.as_slice()
+                    && immediate(*one_op) == Some(1)
+                    && let Some(fv) = sh_inst.read(Reg::S(*fc))
+                    && let Some(ff_inst) = self.inst(self.source(fv))
+                    && matches!(ff_inst.name(), "s_ff1_i32_b32" | "s_flbit_i32_b32")
+                    && let [(Reg::S(_), ff_arg)] = ff_inst.reads.as_slice()
+                {
+                    return self.source(*ff_arg) == m;
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
     /// Checks whether a scalar conditional branch in `branch_blk` (where
     /// taking the branch stays in the loop iff `stay_when_taken`) bounds the
     /// loop at `header` whose sole back-edge sits at `h.preds[at]`.
@@ -206,38 +365,138 @@ impl<'a> Counted<'a> {
             "s_cbranch_scc0" => false,
             _ => return None,
         };
-        // The loop stays while the compare gives this.
+        // The loop stays while the compare/SCC gives this.
         let stays = on == stay_when_taken;
         let scc = branch.reads.iter().find(|r| r.0 == Reg::Scc)?.1;
-        let (rel, signed, k, tested) = compare(self.inst(scc)?)?;
-        // The join the test reads, and what the back edge gives it.
-        let (join, ahead) = self.plus(tested);
-        let join = h.phis.iter().find(|f| f.value == join)?;
-        if join.args.len() != h.preds.len() {
-            return None;
-        }
-        let (mut start, mut step) = (None, 0);
-        for (i, &arg) in join.args.iter().enumerate() {
-            if i == at {
-                let (from, by) = self.plus(arg);
-                if from != join.value || by == 0 {
-                    return None;
+        let scc_inst = self.inst(scc)?;
+
+        // 1. Implicit SCC from a draining scalar op (`s_and_b32`, `s_lshr_b32`,
+        //    `s_andn2_b32`): SCC is `(result != 0)`, so `stays == true` loops
+        //    while the drained bitmask is non-zero (`<= 32` passes).
+        if stays
+            && matches!(scc_inst.name(), "s_and_b32" | "s_lshr_b32" | "s_andn2_b32")
+            && let Some(&(_, dst_v)) = scc_inst.writes.iter().find(|&&(r, _)| matches!(r, Reg::S(_)))
+        {
+            for phi in &h.phis {
+                if phi.args.len() == h.preds.len()
+                    && self.source(phi.args[at]) == self.source(dst_v)
+                    && self.is_bitmask_drain(dst_v, phi.value, 8)
+                {
+                    return Some(32);
                 }
-                step = by;
-            } else {
-                let c = self.constant(arg)?;
-                if start.is_some_and(|s| s != c) {
-                    return None;
-                }
-                start = Some(c);
             }
         }
-        let mut c = start?;
-        for n in 1..=FOLLOWED {
-            if holds(rel, signed, c.wrapping_add(ahead), k) != stays {
+
+        let (rel, signed, lhs, rhs) = compare_any(scc_inst)?;
+
+        // 2. Explicit compare against 0 on a draining bitmask (`m != 0` / `m >u 0`).
+        if rhs == Ok(0) {
+            let stays_while_nonzero = (matches!(rel, Rel::Ne) && stays)
+                || (matches!(rel, Rel::Eq) && !stays)
+                || (!signed && matches!(rel, Rel::Gt) && stays)
+                || (!signed && matches!(rel, Rel::Le) && !stays);
+            if stays_while_nonzero {
+                let tested = self.source(lhs);
+                for phi in &h.phis {
+                    if phi.args.len() != h.preds.len() {
+                        continue;
+                    }
+                    let back_v = phi.args[at];
+                    if (tested == phi.value || tested == self.source(back_v))
+                        && self.is_bitmask_drain(back_v, phi.value, 8)
+                    {
+                        return Some(if tested == phi.value { 33 } else { 32 });
+                    }
+                }
+            }
+        }
+
+        // Helper: check a counted induction variable `tested` against either an
+        // exact constant `Ok(k)` or an upper-bounded scalar `Err(bound_v)`
+        // (e.g. `s_min_u32` / `s_and_b32` with a literal).
+        let check_counted = |tested: Value, rel: Rel, rhs: Result<u32, Value>| -> Option<u32> {
+            let (join, ahead) = self.plus(tested);
+            let join = h.phis.iter().find(|f| f.value == join)?;
+            if join.args.len() != h.preds.len() {
+                return None;
+            }
+            let (mut start, mut step) = (None, 0);
+            for (i, &arg) in join.args.iter().enumerate() {
+                if i == at {
+                    let (from, by) = self.plus(arg);
+                    if from != join.value || by == 0 {
+                        return None;
+                    }
+                    step = by;
+                } else {
+                    let c = self.constant(arg)?;
+                    if start.is_some_and(|s| s != c) {
+                        return None;
+                    }
+                    start = Some(c);
+                }
+            }
+            let mut c = start?;
+            match rhs {
+                Ok(k) => {
+                    for n in 1..=FOLLOWED {
+                        if holds(rel, signed, c.wrapping_add(ahead), k) != stays {
+                            return Some(n);
+                        }
+                        c = c.wrapping_add(step);
+                    }
+                    None
+                }
+                Err(bound_v) => {
+                    let bound = self.upper_bound(bound_v, 8)?;
+                    if signed && bound > i32::MAX as u32 {
+                        return None;
+                    }
+                    // Monotonic upper-bounded exit: stays only while `val < bound`
+                    // or `val <= bound`, so once `val` passes `bound`, EVERY runtime
+                    // value in `0..=bound` exits the loop!
+                    let stays_lt = (matches!(rel, Rel::Lt) && stays)
+                        || (matches!(rel, Rel::Ge) && !stays);
+                    let stays_le = (matches!(rel, Rel::Le) && stays)
+                        || (matches!(rel, Rel::Gt) && !stays);
+                    if !stays_lt && !stays_le {
+                        return None;
+                    }
+                    let max_t = if signed { i32::MAX as u32 } else { u32::MAX };
+                    if stays_le && bound == max_t {
+                        return None;
+                    }
+                    for n in 1..=FOLLOWED {
+                        if holds(rel, signed, c.wrapping_add(ahead), bound) != stays {
+                            return Some(n);
+                        }
+                        c = c.wrapping_add(step);
+                    }
+                    None
+                }
+            }
+        };
+
+        // Try `(lhs, rel, rhs)`, and if `rhs` is also a scalar register try the
+        // flipped direction `(rhs_v, flip(rel), Err(lhs))`.
+        if let Some(n) = check_counted(lhs, rel, rhs) {
+            return Some(n);
+        }
+        if let Err(rhs_v) = rhs {
+            // Also check constant rhs via `constant(rhs_v)` (e.g. `s_mov_b32 s1, 16; s_cmp_lt_u32 s0, s1`).
+            if let Some(k) = self.constant(rhs_v)
+                && let Some(n) = check_counted(lhs, rel, Ok(k))
+            {
                 return Some(n);
             }
-            c = c.wrapping_add(step);
+            if let Some(k) = self.constant(lhs)
+                && let Some(n) = check_counted(rhs_v, flip(rel), Ok(k))
+            {
+                return Some(n);
+            }
+            if let Some(n) = check_counted(rhs_v, flip(rel), Err(lhs)) {
+                return Some(n);
+            }
         }
         None
     }
@@ -373,5 +632,94 @@ mod tests {
             S_ENDPGM,
         ];
         assert_eq!(header_passes(&words), None);
+    }
+
+    const fn sop2(op: u32, sdst: u8, src0: u8, src1: u8) -> u32 {
+        0x8000_0000 | op << 23 | (sdst as u32) << 16 | (src1 as u32) << 8 | src0 as u32
+    }
+    const fn sop1(op: u32, sdst: u8, src0: u8) -> u32 {
+        0xBE80_0000 | (sdst as u32) << 16 | op << 8 | src0 as u32
+    }
+
+    #[test]
+    fn bitmask_drain_loops_are_counted_within_32() {
+        // 1. `s_ff1_i32_b32` + `s_bitset0_b32` + `s_cmp_lg_u32 m, 0` (bottom-tested).
+        let ff1_bitset0 = [
+            s_mov_b32(0, 2),           // 0: s0 = s2 (entry prologue)
+            sop1(0x13, 1, 0),          // 1: s1 = s_ff1_i32_b32 s0
+            sop1(0x1b, 0, 1),          // 2: s0 = s_bitset0_b32 s0, s1
+            s_cmp_u32(0x07, 0, 128),   // 3: s_cmp_lg_u32 s0, 0
+            s_cbranch_scc1(-4),        // 4: if s0 != 0 -> 1
+            S_ENDPGM,
+        ];
+        assert_eq!(header_passes(&ff1_bitset0), Some(32));
+
+        // 2. Kernighan `m = m & (m - 1)` using implicit SCC from `s_and_b32`.
+        let kernighan = [
+            s_mov_b32(0, 2),           // 0: s0 = s2
+            sop2(0x01, 1, 0, 129),     // 1: s1 = s_sub_u32 s0, 1
+            sop2(0x0e, 0, 0, 1),       // 2: s0 = s_and_b32 s0, s1 (sets SCC = s0 != 0)
+            s_cbranch_scc1(-3),        // 3: if s0 != 0 -> 1
+            S_ENDPGM,
+        ];
+        assert_eq!(header_passes(&kernighan), Some(32));
+
+        // 3. `m >>= 1` using implicit SCC from `s_lshr_b32`.
+        let shift_drain = [
+            s_mov_b32(0, 2),           // 0: s0 = s2
+            sop2(0x20, 0, 0, 129),     // 1: s0 = s_lshr_b32 s0, 1 (sets SCC = s0 != 0)
+            s_cbranch_scc1(-2),        // 2: if s0 != 0 -> 1
+            S_ENDPGM,
+        ];
+        assert_eq!(header_passes(&shift_drain), Some(32));
+
+        // 4. Top-tested `s_cmp_eq_u32 m, 0` + `s_ff1_i32_b32` + `s_bitset0_b32`.
+        let top_drain = [
+            s_mov_b32(0, 2),           // 0: s0 = s2
+            s_cmp_u32(0x06, 0, 128),   // 1: s0 == 0?
+            s_cbranch_scc1(3),         // 2: if == 0 -> exit (6)
+            sop1(0x13, 1, 0),          // 3: s1 = s_ff1_i32_b32 s0
+            sop1(0x1b, 0, 1),          // 4: s0 = s_bitset0_b32 s0, s1
+            s_branch(-5),              // 5: -> 1
+            S_ENDPGM,                  // 6: exit
+        ];
+        assert_eq!(header_passes(&top_drain), Some(33));
+    }
+
+    #[test]
+    fn literal_clamped_and_masked_bounds_are_counted() {
+        // 1. `s1 = s_min_u32 s2, 16; for (s0 = 0; s0 < s1; s0++)` (top-tested).
+        let min_clamped = [
+            sop2(0x07, 1, 2, 128 + 16), // 0: s1 = s_min_u32 s2, 16
+            s_mov_b32(0, 128),          // 1: s0 = 0
+            s_cmp_u32(0x09, 0, 1),      // 2: s0 >= s1
+            s_cbranch_scc1(2),          // 3: if s0 >= s1 -> exit
+            s_add_u32(0, 0, 129),       // 4: s0 += 1
+            s_branch(-4),               // 5: -> 2
+            S_ENDPGM,
+        ];
+        assert_eq!(header_passes(&min_clamped), Some(17));
+
+        // 2. `s1 = s_and_b32 s2, 31; do { s0++; } while (s0 < s1)` (bottom-tested).
+        let and_masked = [
+            sop2(0x0e, 1, 2, 128 + 31), // 0: s1 = s_and_b32 s2, 31
+            s_mov_b32(0, 128),          // 1: s0 = 0
+            s_add_u32(0, 0, 129),       // 2: s0 += 1
+            s_cmp_u32(0x0a, 0, 1),      // 3: s0 < s1
+            s_cbranch_scc1(-3),         // 4: if s0 < s1 -> 2
+            S_ENDPGM,
+        ];
+        assert_eq!(header_passes(&and_masked), Some(31));
+
+        // 3. NEGATIVE: `!=` against an upper-bounded register can skip over the bound -> uncounted!
+        let ne_unsafe = [
+            sop2(0x07, 1, 2, 128 + 16), // 0: s1 = s_min_u32 s2, 16
+            s_mov_b32(0, 128),          // 1: s0 = 0
+            s_add_u32(0, 0, 128 + 2),   // 2: s0 += 2
+            s_cmp_u32(0x07, 0, 1),      // 3: s0 != s1
+            s_cbranch_scc1(-3),         // 4: if s0 != s1 -> 2
+            S_ENDPGM,
+        ];
+        assert_eq!(header_passes(&ne_unsafe), None);
     }
 }
