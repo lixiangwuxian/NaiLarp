@@ -1006,13 +1006,21 @@ impl Module {
         let Some(to_ty) = self.types.get(to.0 as usize) else {
             return false;
         };
+        let Some(from_ty) = self.types.get(from.0 as usize) else {
+            return false;
+        };
         let to_float = matches!(to_ty, TypeDef::Float);
         match self.consts.get(c as usize).map(|(_, k)| k) {
             Some(Const::Int(bits)) if to_float && self.int_bits(from) == Some(32) => {
                 let b32 = *bits as u32;
                 !((b32 & 0x7fc0_0000) == 0x7f80_0000 && (b32 & 0x003f_ffff) != 0)
             }
-            Some(Const::Float(_)) if self.int_bits(to) == Some(32) => true,
+            Some(Const::Float(_))
+                if (*from_ty == TypeDef::Float && self.int_bits(to) == Some(32))
+                    || (*from_ty == TypeDef::Half && self.int_bits(to) == Some(16)) =>
+            {
+                true
+            }
             Some(Const::Undef) => true,
             _ => false,
         }
@@ -1729,8 +1737,10 @@ impl Module {
                 // Two float constants compare one way (`v_mul_legacy` asks
                 // whether its constant factor is zero).
                 if let (V::Const(x), V::Const(y)) = (a, b)
-                    && let (Const::Float(x), Const::Float(y)) =
-                        (&self.consts[x as usize].1, &self.consts[y as usize].1)
+                    && let ((tx, Const::Float(x)), (ty, Const::Float(y))) =
+                        (&self.consts[x as usize], &self.consts[y as usize])
+                    && self.types[tx.0 as usize] == TypeDef::Float
+                    && self.types[ty.0 as usize] == TypeDef::Float
                 {
                     let (x, y) = (f32::from_bits(*x), f32::from_bits(*y));
                     let unordered = x.is_nan() || y.is_nan();
@@ -4924,6 +4934,75 @@ impl Module {
             }
             loop_id += 1;
         }
+        // Mark blocks belonging to any irreducible cycle (multi-block SCC with
+        // no single dominator header) so `Scope::Local(def_b)` never propagates
+        // out of an irreducible loop where lanes may exit on different passes.
+        let mut in_irreducible = vec![false; n_blocks];
+        {
+            let mut idx_cur = 0u32;
+            let mut disc = vec![u32::MAX; n_blocks];
+            let mut low = vec![0u32; n_blocks];
+            let mut on_stack = vec![false; n_blocks];
+            let mut scc_stack: Vec<usize> = Vec::new();
+            let mut dfs: Vec<(usize, usize)> = Vec::new();
+            let mut scc_nodes: Vec<usize> = Vec::new();
+            for &start in &tree.order {
+                if disc[start] != u32::MAX {
+                    continue;
+                }
+                disc[start] = idx_cur;
+                low[start] = idx_cur;
+                idx_cur += 1;
+                on_stack[start] = true;
+                scc_stack.push(start);
+                dfs.push((start, 0));
+                while let Some((u, si)) = dfs.last_mut() {
+                    let u_val = *u;
+                    let succs = successors(self.blocks[u_val].term);
+                    if *si < succs.len() {
+                        let w = succs[*si];
+                        *si += 1;
+                        if disc[w] == u32::MAX {
+                            disc[w] = idx_cur;
+                            low[w] = idx_cur;
+                            idx_cur += 1;
+                            on_stack[w] = true;
+                            scc_stack.push(w);
+                            dfs.push((w, 0));
+                        } else if on_stack[w] && disc[w] < low[u_val] {
+                            low[u_val] = disc[w];
+                        }
+                    } else {
+                        dfs.pop();
+                        if let Some(&(parent, _)) = dfs.last()
+                            && low[u_val] < low[parent]
+                        {
+                            low[parent] = low[u_val];
+                        }
+                        if low[u_val] == disc[u_val] {
+                            scc_nodes.clear();
+                            while let Some(w) = scc_stack.pop() {
+                                on_stack[w] = false;
+                                scc_nodes.push(w);
+                                if w == u_val {
+                                    break;
+                                }
+                            }
+                            if scc_nodes.len() > 1 {
+                                let has_dom_header = scc_nodes
+                                    .iter()
+                                    .any(|&cand| scc_nodes.iter().all(|&m| tree.dominates(cand, m)));
+                                if !has_dom_header {
+                                    for &m in &scc_nodes {
+                                        in_irreducible[m] = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let loops_subset = |def_b: usize, use_b: usize| -> bool {
             let dl = &block_loops[def_b];
             if dl.is_empty() {
@@ -4974,7 +5053,10 @@ impl Module {
                 return true;
             }
             if hb == use_b {
-                first_discard_pos[use_b] >= use_pos || first_discard_pos[use_b] < hpos
+                hpos < use_pos
+                    && !self.blocks[use_b].body[hpos + 1..use_pos].iter().any(|&did| {
+                        matches!(self.insts[did as usize].op, Op::Call(f, _) if Some(f) == discard_fn)
+                    })
             } else {
                 !discard_reaches[use_b] && first_discard_pos[use_b] >= use_pos
             }
@@ -4991,7 +5073,9 @@ impl Module {
                 Scope::NonUnif => false,
                 Scope::Global => true,
                 Scope::Local(def_b) => {
-                    tree.dominates(def_b, use_b) && loops_subset(def_b, use_b)
+                    tree.dominates(def_b, use_b)
+                        && loops_subset(def_b, use_b)
+                        && (!in_irreducible[def_b] || def_b == use_b)
                 }
             }
         };
@@ -5139,24 +5223,34 @@ impl Module {
                                     || short == "waveAllTrue"
                                     || short == "waveAnyTrue"
                                 {
-                                    if !divergent_blk[b] {
+                                    // In pixel shaders (`helper_fn.is_some()`), wave ops
+                                    // exclude helper lanes and return implementation-defined
+                                    // values on helper lanes: never mark them `all_unif`
+                                    // (`!allow_helper_select`), only `active_unif`.
+                                    if helper_fn.is_some() && !allow_helper_select {
+                                        Scope::NonUnif
+                                    } else if !divergent_blk[b] {
                                         Scope::Global
                                     } else {
                                         Scope::Local(b)
                                     }
                                 } else if short.starts_with("waveReadLaneAt.") {
-                                    match args.get(2) {
-                                        Some(&lane) => {
-                                            let ls = val_scope(tbl, lane);
-                                            if ls == Scope::NonUnif {
-                                                Scope::NonUnif
-                                            } else if !divergent_blk[b] && ls == Scope::Global {
-                                                Scope::Global
-                                            } else {
-                                                meet_scope(ls, Scope::Local(b))
+                                    if helper_fn.is_some() && !allow_helper_select {
+                                        Scope::NonUnif
+                                    } else {
+                                        match args.get(2) {
+                                            Some(&lane) => {
+                                                let ls = val_scope(tbl, lane);
+                                                if ls == Scope::NonUnif {
+                                                    Scope::NonUnif
+                                                } else if !divergent_blk[b] && ls == Scope::Global {
+                                                    Scope::Global
+                                                } else {
+                                                    meet_scope(ls, Scope::Local(b))
+                                                }
                                             }
+                                            None => Scope::NonUnif,
                                         }
-                                        None => Scope::NonUnif,
                                     }
                                 } else if short == "createHandleFromHeap"
                                     || short == "createHandleFromBinding"
@@ -8024,6 +8118,11 @@ impl Module {
                     || n.starts_with("dx.op.calculateLOD")
                     || n.starts_with("dx.op.quadOp.")
                     || n.starts_with("dx.op.quadReadLaneAt.")
+                    || n.starts_with("dx.op.waveReadLaneFirst.")
+                    || n.starts_with("dx.op.waveReadLaneAt.")
+                    || n.starts_with("dx.op.waveActive")
+                    || n == "dx.op.waveAllTrue"
+                    || n == "dx.op.waveAnyTrue"
                 {
                     1
                 } else if n.starts_with("dx.op.unary.f") {
@@ -8033,44 +8132,39 @@ impl Module {
                 }
             })
             .collect();
-        // Backward worklist taint from all quad-sensitive ops (`sample*`,
-        // `calculateLOD*`, `quadOp.*`, `quadReadLaneAt.*`, `Deriv*`): only
-        // `loadInput.*` values that directly or transitively feed a quad op are
-        // pinned to block 0; untainted inputs sink to their use LCA (never into
-        // loops or past a block-0 `discard`).
-        let mut quad_tainted = vec![false; n_insts];
-        let mut qwork: Vec<u32> = Vec::new();
-        for &b in &tree.order {
-            for &id in &self.blocks[b].body {
-                let is_quad = match &self.insts[id as usize].op {
-                    Op::Call(f, args) => match quad_fn[*f as usize] {
-                        1 => true,
-                        2 => matches!(args.first().and_then(|&v| self.int_k(v)), Some((_, 83..=86))),
-                        _ => false,
-                    },
-                    _ => false,
-                };
-                if is_quad && !quad_tainted[id as usize] {
-                    quad_tainted[id as usize] = true;
-                    qwork.push(id);
-                }
-            }
-        }
-        while let Some(u) = qwork.pop() {
-            for_each_operand(&self.insts[u as usize].op, |v| {
-                if let V::Inst(src) = v
-                    && !quad_tainted[src as usize]
-                {
-                    quad_tainted[src as usize] = true;
-                    qwork.push(src);
-                }
-            });
-        }
         let discard_fn = self
             .funcs
             .iter()
             .position(|f| f.name == "dx.op.discard")
             .map(|i| i as u32);
+        // Whole-shader pin (restoring `0cf32ef2` Blotch #1 invariant): if the
+        // shader contains ANY quad/derivative/cross-lane-wave op or ANY
+        // `dx.op.discard` in a non-entry block, pin ALL `loadInput.*` in block 0
+        // so interpolated attributes never sink into divergent PS branches
+        // (including through `alloca` or past non-0 `discard`).
+        let mut has_quad_or_non0_discard = false;
+        'scan_quad: for &b in &tree.order {
+            for &id in &self.blocks[b].body {
+                match &self.insts[id as usize].op {
+                    Op::Call(f, args) => {
+                        if Some(*f) == discard_fn && b != 0 {
+                            has_quad_or_non0_discard = true;
+                            break 'scan_quad;
+                        }
+                        let is_quad = match quad_fn[*f as usize] {
+                            1 => true,
+                            2 => matches!(args.first().and_then(|&v| self.int_k(v)), Some((_, 83..=86))),
+                            _ => false,
+                        };
+                        if is_quad {
+                            has_quad_or_non0_discard = true;
+                            break 'scan_quad;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         let first_discard_b0 = discard_fn.and_then(|df| {
             self.blocks[0]
                 .body
@@ -8221,7 +8315,7 @@ impl Module {
             }
             let before_discard_b0 =
                 first_discard_b0.is_some_and(|(dpos, _)| body_pos[root as usize] < dpos);
-            let target = if quad_tainted[root as usize] || before_discard_b0 {
+            let target = if has_quad_or_non0_discard || before_discard_b0 {
                 0
             } else {
                 let mut t = sites[0].0;
@@ -15097,16 +15191,16 @@ mod tests {
             None
         };
 
-        let (m, b0, b_then) = build(false);
+        let (m, b0, _b_then) = build(false);
         assert_eq!(
             find_load_input_block(&m, 0),
             Some(b0),
-            "quad-tainted loadInput feeding sample.f32 must stay pinned in block 0"
+            "loadInput feeding sample.f32 must stay pinned in block 0"
         );
         assert_eq!(
             find_load_input_block(&m, 1),
-            Some(b_then),
-            "untainted loadInput must sink into its use LCA block"
+            Some(b0),
+            "all loadInput calls in a quad-sensitive PS must stay pinned in block 0 (Blotch #1 invariant)"
         );
 
         let (m_disc, b0_d, _) = build(true);

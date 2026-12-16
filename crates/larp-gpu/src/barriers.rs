@@ -1636,13 +1636,15 @@ impl Read {
     fn keep_buffer(&mut self, raw: *mut core::ffi::c_void, mut g: Global) {
         self.orders_indirect |= g.orders_indirect();
         let before = g;
-        if g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
+        if (g.sync[1] & (SYNC_EXECUTE_INDIRECT | SYNC_RAYTRACING) != 0)
+            || (g.access[1] & (ACCESS_INDIRECT_ARGUMENT | ACCESS_INDEX_BUFFER) != 0)
+        {
             g.sync[1] |= SYNC_COMPUTE_SHADING;
         }
-        if g.access[1] & ACCESS_INDIRECT_ARGUMENT != 0 {
-            g.access[1] |= ACCESS_SHADER_RESOURCE;
-        }
-        if g.access[1] & (ACCESS_VERTEX_BUFFER | ACCESS_CONSTANT_BUFFER) != 0 {
+        if g.access[1]
+            & (ACCESS_INDIRECT_ARGUMENT | ACCESS_VERTEX_BUFFER | ACCESS_INDEX_BUFFER | ACCESS_CONSTANT_BUFFER)
+            != 0
+        {
             g.access[1] |= ACCESS_SHADER_RESOURCE;
         }
         for i in 0..2 {
@@ -3398,7 +3400,9 @@ mod tests {
         let buf_b = 0x2000usize as *mut core::ffi::c_void;
         let buf_c = 0x3000usize as *mut core::ffi::c_void;
 
-        // 1. Narrow title sync and explicit non-zero access are preserved verbatim.
+        // 1. Narrow title sync and explicit non-zero access are preserved verbatim
+        //    for plain shader-resource reads; index-buffer barriers widen with
+        //    `SYNC_COMPUTE_SHADING` + `ACCESS_SHADER_RESOURCE` for RT/compute reads.
         let mut r = Read::default();
         r.keep_buffer(
             buf_a,
@@ -3409,8 +3413,8 @@ mod tests {
         );
         assert_eq!(r.buffers.len(), 1);
         assert_eq!(r.buffers[0].resource, buf_a);
-        assert_eq!(r.buffers[0].sync, [SYNC_COMPUTE_SHADING, SYNC_INDEX_INPUT]);
-        assert_eq!(r.buffers[0].access, [ACCESS_UNORDERED_ACCESS, ACCESS_INDEX_BUFFER]);
+        assert_eq!(r.buffers[0].sync, [SYNC_COMPUTE_SHADING, SYNC_INDEX_INPUT | SYNC_COMPUTE_SHADING]);
+        assert_eq!(r.buffers[0].access, [ACCESS_UNORDERED_ACCESS, ACCESS_INDEX_BUFFER | ACCESS_SHADER_RESOURCE]);
         assert!(!r.orders_indirect);
 
         // 2. Indirect-argument barrier widens SyncAfter with SYNC_COMPUTE_SHADING and
@@ -4181,8 +4185,8 @@ mod tests {
                         access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDEX_BUFFER],
                     },
                 );
-                assert_eq!(r_in.buffers[0].sync, [SYNC_COMPUTE_SHADING, SYNC_INDEX_INPUT]);
-                assert_eq!(r_in.buffers[0].access, [ACCESS_UNORDERED_ACCESS, ACCESS_INDEX_BUFFER]);
+                assert_eq!(r_in.buffers[0].sync, [SYNC_COMPUTE_SHADING, SYNC_INDEX_INPUT | SYNC_COMPUTE_SHADING]);
+                assert_eq!(r_in.buffers[0].access, [ACCESS_UNORDERED_ACCESS, ACCESS_INDEX_BUFFER | ACCESS_SHADER_RESOURCE]);
 
                 let mut r_next = Read::default();
                 r_next.keep_buffer(

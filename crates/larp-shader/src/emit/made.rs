@@ -127,7 +127,7 @@ pub(super) fn partial(name: &str) -> bool {
     if name.starts_with("v_pk_") || name.starts_with("v_cvt_pk") {
         return false;
     }
-    if name.contains("mixlo") || name.contains("mixhi") {
+    if name.contains("mixlo") || name.contains("mixhi") || name.ends_with("_d16") || name.ends_with("_d16_hi") {
         return true;
     }
     // the first type in the name is the result's (`v_cvt_f32_f16`: 32 bits)

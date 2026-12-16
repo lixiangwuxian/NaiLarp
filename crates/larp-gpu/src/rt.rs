@@ -3929,6 +3929,46 @@ fn record_jobs(
             indices.chain(j.positions.iter().map(|p| (u64::from(p.2) * 12).next_multiple_of(256)))
         })
         .sum();
+    // Synchronize Enhanced-Barrier title shadows (`copies`) BEFORE `DECODE` /
+    // `POSITIONS` / `INSTANCES` compute passes read GPU-written dynamic VBs,
+    // IBs, or TLAS instance descriptors. Because `SyncAfter` covers both
+    // `SYNC_COMPUTE_SHADING` and `SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE`,
+    // `ReadOnly` entries barriered here do not need a duplicate pre-build
+    // barrier before `BuildRTAS`.
+    let needs_compute_inputs = decoded > 0 || jobs.iter().any(|j| j.instances.is_some());
+    let mut pre_compute_enh_done = false;
+    let mut pre_compute_enh_global = false;
+    if needs_compute_inputs {
+        let pre_targets = classify_enhanced_targets(
+            copies
+                .iter()
+                .filter(|(c, _, _)| crate::barriers::is_enhanced_shadow(c))
+                .map(|(c, _, _)| (&c.buffer, c.buffer.as_raw() as usize)),
+            std::iter::empty(),
+        );
+        match pre_targets {
+            Some(targets) if !targets.is_empty() => {
+                let ((sync, access), _) = rt_enhanced_barrier_scopes(RtEnhancedKind::ReadOnly);
+                let enh: Vec<crate::barriers::Buffer> = targets
+                    .iter()
+                    .map(|&(buf, _)| crate::barriers::Buffer::whole(buf, sync, access))
+                    .collect();
+                crate::barriers::record_buffers_7(&l.list7, &enh);
+                pre_compute_enh_done = true;
+            }
+            Some(_) => {}
+            None => {
+                let (enh_before_sync, _) = rt_enhanced_sync_scopes();
+                crate::barriers::record_global_7(
+                    &l.list7,
+                    enh_before_sync,
+                    [crate::barriers::ACCESS_COMMON, crate::barriers::ACCESS_COMMON],
+                );
+                pre_compute_enh_done = true;
+                pre_compute_enh_global = true;
+            }
+        }
+    }
     let mut passes = false;
     let mut written: Vec<ID3D12Resource> = Vec::new();
     let mut pooled_uavs: Vec<PooledUav> = Vec::new();
@@ -4522,14 +4562,24 @@ fn record_jobs(
         match enh_targets.as_ref() {
             Some(targets) if !targets.is_empty() => {
                 rs.enh.clear();
-                rs.enh.extend(targets.iter().map(|&(buf, kind)| {
-                    let ((sync, access), _) = rt_enhanced_barrier_scopes(kind);
-                    crate::barriers::Buffer::whole(buf, sync, access)
-                }));
-                crate::barriers::record_buffers_7(&l.list7, &rs.enh);
+                rs.enh.extend(
+                    targets
+                        .iter()
+                        .filter(|&&(_, kind)| !(pre_compute_enh_done && kind == RtEnhancedKind::ReadOnly))
+                        .map(|&(buf, kind)| {
+                            let ((sync, access), _) = rt_enhanced_barrier_scopes(kind);
+                            crate::barriers::Buffer::whole(buf, sync, access)
+                        }),
+                );
+                if !rs.enh.is_empty() {
+                    crate::barriers::record_buffers_7(&l.list7, &rs.enh);
+                }
             }
             Some(_) => {}
-            None => crate::barriers::record_global_7(&l.list7, enh_before_sync, global_access),
+            None if !pre_compute_enh_global => {
+                crate::barriers::record_global_7(&l.list7, enh_before_sync, global_access);
+            }
+            None => {}
         }
         #[cfg(feature = "diagnostics")]
         let counts_target = (!tables.is_empty()).then_some(&ready.counts);

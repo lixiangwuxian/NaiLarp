@@ -5644,7 +5644,12 @@ mod gpu {
         };
 
         // Chain scalar f16 ops: v_add_f16, v_sub_f16, v_subrev_f16, v_mul_f16,
-        // v_fma_f16, v_fmac_f16, v_max_f16, v_min_f16.
+        // v_fma_f16, v_fmac_f16, v_max_f16, v_min_f16, plus clamp/abs/neg/mad_f16.
+        let vop3_clamp = |op: u32, dst: u8, s0: u16, s1: u16, s2: u16| -> [u32; 2] {
+            let mut w = vop3(op, dst, s0, s1, s2);
+            w[0] |= 1 << 15; // clamp bit in VOP3
+            w
+        };
         let mut scalar_ops: Vec<(&str, Vec<u32>)> = vec![
             ("v_add_f16", vec![vop2(0x32, 0, 2, vgpr(1))]),
             ("v_sub_f16", vec![vop2(0x33, 0, 2, vgpr(1))]),
@@ -5654,6 +5659,9 @@ mod gpu {
             ("v_max_f16", vec![vop2(0x39, 0, 2, vgpr(1))]),
             ("v_min_f16", vec![vop2(0x3a, 0, 2, vgpr(1))]),
             ("v_fma_f16", vop3(0x34b, 0, vgpr(1), vgpr(2), vgpr(3)).to_vec()),
+            ("v_add_f16_clamp", vop3_clamp(0x132, 0, vgpr(1), vgpr(2), 0).to_vec()),
+            ("v_mul_f16_clamp", vop3_clamp(0x135, 0, vgpr(1), vgpr(2), 0).to_vec()),
+            ("v_fma_f16_clamp", vop3_clamp(0x34b, 0, vgpr(1), vgpr(2), vgpr(3)).to_vec()),
             // Chained f16 ALU to exercise pack/unpack peepholes (eliminating intermediate half<->i32<->f32).
             ("v_add_mul_f16_chain", vec![vop2(0x32, 5, 2, vgpr(1)), vop2(0x35, 0, 3, vgpr(5))]),
         ];
@@ -5664,9 +5672,10 @@ mod gpu {
             ("v_pk_fma_f16", vop3p(0x0e, 0, vgpr(1), vgpr(2), vgpr(3)).to_vec()),
             ("v_pk_min_f16", vop3p(0x11, 0, vgpr(1), vgpr(2), 128).to_vec()),
             ("v_pk_max_f16", vop3p(0x12, 0, vgpr(1), vgpr(2), 128).to_vec()),
+            ("v_pk_add_f16_clamp", { let mut w = vop3p(0x0f, 0, vgpr(1), vgpr(2), 128); w[0] |= 1 << 15; w.to_vec() }),
         ]);
 
-        // Edge-case f16 bit patterns packed in both halves.
+        // Edge-case f16 bit patterns packed in both halves (including Inf & NaN!).
         let h_vals: &[u16] = &[
             0x0000, // +0.0
             0x8000, // -0.0
@@ -5679,6 +5688,11 @@ mod gpu {
             0x3555, // ~1/3
             0x7BFF, // 65504.0
             0xFBFF, // -65504.0
+            0x7C00, // +Inf
+            0xFC00, // -Inf
+            0x7E00, // +qNaN
+            0xFE00, // -qNaN
+            0x7C01, // +sNaN
         ];
         let mut cases: Vec<[u32; 4]> = Vec::new();
         for (i, &a) in h_vals.iter().enumerate() {

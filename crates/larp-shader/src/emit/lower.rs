@@ -3731,6 +3731,56 @@ pub(super) fn lane_uniform(
     // Phase 2: single RPO pass computing wave-uniform VGPRs (`same`) using the
     // converged `non_uniform_s`.
     let own_loops = own_loop_tests(st);
+    // Conservative check: track whether the program performs any buffer/global
+    // store or atomic, and whether any store/atomic has been seen so far in RPO.
+    let is_buf_mem_write = |inst: &crate::ir::Inst| -> bool {
+        let name = inst.name();
+        matches!(&inst.fields, Fields::Buffer { .. } | Fields::Flat { .. })
+            && (name.contains("_store") || name.contains("_atomic"))
+    };
+    let has_buf_mem_write = p
+        .blocks
+        .iter()
+        .any(|blk| blk.insts.iter().any(is_buf_mem_write));
+    // Blocks belonging to any cycle (back-edge in RPO) cannot safely assume a
+    // load before a later store in the same loop won't see loop-carried writes.
+    let mut in_any_cycle = vec![false; p.blocks.len()];
+    if has_buf_mem_write {
+        let mut rpo_pos = vec![usize::MAX; p.blocks.len()];
+        for (pos, &b) in rpo.iter().enumerate() {
+            rpo_pos[b] = pos;
+        }
+        let mut stack = Vec::new();
+        for &b in &rpo {
+            for &succ in match st.exits[b] {
+                LaneExit::Jump(t) => vec![t],
+                LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
+                LaneExit::End | LaneExit::Indirect => Vec::new(),
+            }
+            .iter()
+            {
+                if rpo_pos[succ] <= rpo_pos[b] {
+                    in_any_cycle[succ] = true;
+                    if !in_any_cycle[b] {
+                        in_any_cycle[b] = true;
+                        stack.push(b);
+                    }
+                    while let Some(cur) = stack.pop() {
+                        if cur == succ {
+                            continue;
+                        }
+                        for &pr in &p.blocks[cur].preds {
+                            if rpo_pos[pr] >= rpo_pos[succ] && !in_any_cycle[pr] {
+                                in_any_cycle[pr] = true;
+                                stack.push(pr);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut seen_buf_mem_write = false;
     let mut same: HashSet<Value> = HashSet::new();
     for &b in &rpo {
         let block = &p.blocks[b];
@@ -3785,6 +3835,10 @@ pub(super) fn lane_uniform(
                 && own_loops
                     .as_ref()
                     .is_some_and(|t| !t.get(b).copied().unwrap_or(true));
+            let load_mem_safe = in_once && !seen_buf_mem_write && (!has_buf_mem_write || !in_any_cycle[b]);
+            if is_buf_mem_write(inst) {
+                seen_buf_mem_write = true;
+            }
             if st.guards[b][i].is_none() {
                 let uniform_op = match &inst.fields {
                     Fields::Valu(v) => {
@@ -3810,7 +3864,7 @@ pub(super) fn lane_uniform(
                         cache,
                         ..
                     } => {
-                        in_once
+                        load_mem_safe
                             && !lds
                             && !tfe
                             && !cache.glc
@@ -3829,7 +3883,7 @@ pub(super) fn lane_uniform(
                         cache,
                         ..
                     } => {
-                        in_once
+                        load_mem_safe
                             && !lds
                             && !cache.glc
                             && !waterfall_loads.contains(&(b, i))
@@ -16161,11 +16215,11 @@ impl<'a> Lower<'a> {
             return float_result(self, r);
         }
         if float3.contains(&name) {
-            if native_f16
-                && matches!(name, "v_fma_f16" | "v_fmac_f16" | "v_mad_f16" | "v_mac_f16")
-            {
+            // Keep `v_mad_f16`/`v_mac_f16` on the f32 path so intermediate
+            // products `a * b > 65504` cannot prematurely overflow to `Inf`.
+            if native_f16 && matches!(name, "v_fma_f16" | "v_fmac_f16") {
                 let (a, b) = (self.half_hsrc(inst, 0)?, self.half_hsrc(inst, 1)?);
-                let acc = if matches!(name, "v_fmac_f16" | "v_mac_f16") {
+                let acc = if name == "v_fmac_f16" {
                     let Some(Operand::Vector { reg, .. }) = v.dst else {
                         return Err("an accumulator");
                     };
@@ -16181,14 +16235,9 @@ impl<'a> Lower<'a> {
                     self.half_hsrc(inst, 2)?
                 };
                 let half_t = self.s.m.half();
-                let r = if matches!(name, "v_fma_f16" | "v_fmac_f16") {
-                    self.s
-                        .op(c, "tertiary.f16", Attr::ReadNone, half_t, 46, &[a, b, acc])
-                } else {
-                    // Keep `v_mad_f16`/`v_mac_f16` unfused (`fmul half + fadd half`).
-                    let prod = self.s.m.bin(c, Bin::Mul, a, b);
-                    self.s.m.bin(c, Bin::Add, prod, acc)
-                };
+                let r = self
+                    .s
+                    .op(c, "tertiary.f16", Attr::ReadNone, half_t, 46, &[a, b, acc]);
                 return half_result(self, r);
             }
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
