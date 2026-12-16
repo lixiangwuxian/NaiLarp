@@ -353,9 +353,11 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_*`: per-tier defaults matching NVIDIA
-/// DLSS 4.5 recommendations when `LARP_DLSS_PRESET` is unset.
-const PRESET_F: u32 = 6;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_*`: per-tier Transformer defaults
+/// when `LARP_DLSS_PRESET` is unset (DLAA/UQ/Q/B -> K, Performance -> M,
+/// UltraPerformance -> L). Never default DLAA to legacy CNN Preset F, which
+/// produces flickering black ringing speckles on grazing-angle car headlight
+/// road reflections.
 const PRESET_K: u32 = 11;
 const PRESET_L: u32 = 12;
 const PRESET_M: u32 = 13;
@@ -939,13 +941,13 @@ fn parse_preset(value: Option<&str>) -> Result<Option<u32>, &str> {
 }
 
 /// Per-tier `(NGX hint name, preset)` pairs. When `override_preset` is `Some(p)`,
-/// every tier uses `p`; otherwise each tier uses the NVIDIA DLSS 4.5 default:
-/// DLAA -> F (6), UltraQuality/Quality/Balanced -> K (11), Performance -> M (13),
+/// every tier uses `p`; otherwise each tier uses Transformer defaults:
+/// DLAA/UltraQuality/Quality/Balanced -> K (11), Performance -> M (13),
 /// UltraPerformance -> L (12).
 fn tier_presets(override_preset: Option<u32>) -> [(&'static std::ffi::CStr, u32); 6] {
     let pick = |default| override_preset.unwrap_or(default);
     [
-        (c"DLSS.Hint.Render.Preset.DLAA", pick(PRESET_F)),
+        (c"DLSS.Hint.Render.Preset.DLAA", pick(PRESET_K)),
         (c"DLSS.Hint.Render.Preset.UltraQuality", pick(PRESET_K)),
         (c"DLSS.Hint.Render.Preset.Quality", pick(PRESET_K)),
         (c"DLSS.Hint.Render.Preset.Balanced", pick(PRESET_K)),
@@ -960,10 +962,9 @@ fn preset_for_quality(quality: i32, override_preset: Option<u32>) -> u32 {
         return p;
     }
     match quality {
-        5 => PRESET_F,         // DLAA
-        4 | 2 | 1 => PRESET_K, // UltraQuality / Quality / Balanced
-        0 => PRESET_M,         // Performance
-        3 => PRESET_L,         // UltraPerformance
+        5 | 4 | 2 | 1 => PRESET_K, // DLAA / UltraQuality / Quality / Balanced
+        0 => PRESET_M,             // Performance
+        3 => PRESET_L,             // UltraPerformance
         _ => PRESET_K,
     }
 }
@@ -1091,7 +1092,7 @@ pub fn prepare() -> Result<String, String> {
     Ok(format!(
         "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
-        preset.map_or_else(|| "auto (DLAA=F, UQ/Q/B=K, P=M, UP=L)".to_owned(), preset_name),
+        preset.map_or_else(|| "auto (DLAA/UQ/Q/B=K, P=M, UP=L)".to_owned(), preset_name),
         layout.name,
         if negate_jitter { ", jitter negated (LARP_DLSS_JITTER=negate)" } else { "" }
     ))
@@ -1924,19 +1925,19 @@ mod tests {
 
     #[test]
     fn per_tier_dlss_presets_default_and_global_override() {
-        use super::{PRESET_F, PRESET_K, PRESET_L, PRESET_M, perf_quality, preset_for_quality, tier_presets};
+        use super::{PRESET_K, PRESET_L, PRESET_M, perf_quality, preset_for_quality, tier_presets};
 
-        // Auto per-tier defaults match NVIDIA DLSS 4.5 recommendations.
+        // Auto per-tier Transformer defaults (DLAA uses K, never CNN F).
         let auto = tier_presets(None);
         assert_eq!(auto, [
-            (c"DLSS.Hint.Render.Preset.DLAA", PRESET_F),
+            (c"DLSS.Hint.Render.Preset.DLAA", PRESET_K),
             (c"DLSS.Hint.Render.Preset.UltraQuality", PRESET_K),
             (c"DLSS.Hint.Render.Preset.Quality", PRESET_K),
             (c"DLSS.Hint.Render.Preset.Balanced", PRESET_K),
             (c"DLSS.Hint.Render.Preset.Performance", PRESET_M),
             (c"DLSS.Hint.Render.Preset.UltraPerformance", PRESET_L),
         ]);
-        assert_eq!(preset_for_quality(perf_quality(1.0), None), PRESET_F);
+        assert_eq!(preset_for_quality(perf_quality(1.0), None), PRESET_K);
         assert_eq!(preset_for_quality(perf_quality(0.667), None), PRESET_K);
         assert_eq!(preset_for_quality(perf_quality(0.58), None), PRESET_K);
         assert_eq!(preset_for_quality(perf_quality(0.50), None), PRESET_M);
