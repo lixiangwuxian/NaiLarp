@@ -8121,6 +8121,9 @@ impl Module {
                     || n.starts_with("dx.op.waveReadLaneFirst.")
                     || n.starts_with("dx.op.waveReadLaneAt.")
                     || n.starts_with("dx.op.waveActive")
+                    || n.starts_with("dx.op.wavePrefix")
+                    || n.starts_with("dx.op.waveMultiPrefix")
+                    || n.starts_with("dx.op.waveMatch")
                     || n == "dx.op.waveAllTrue"
                     || n == "dx.op.waveAnyTrue"
                 {

@@ -3669,7 +3669,7 @@ pub(super) fn lane_uniform(
     st: &Structured,
     all: &[bool],
     waterfall_reads: &[Value],
-    waterfall_loads: &[(usize, usize)],
+    _waterfall_loads: &[(usize, usize)],
 ) -> (HashSet<Value>, HashSet<Value>) {
     let rpo = crate::ir::reverse_postorder(&p.blocks);
     let mut non_uniform_s: HashSet<Value> = st
@@ -3730,57 +3730,6 @@ pub(super) fn lane_uniform(
 
     // Phase 2: single RPO pass computing wave-uniform VGPRs (`same`) using the
     // converged `non_uniform_s`.
-    let own_loops = own_loop_tests(st);
-    // Conservative check: track whether the program performs any buffer/global
-    // store or atomic, and whether any store/atomic has been seen so far in RPO.
-    let is_buf_mem_write = |inst: &crate::ir::Inst| -> bool {
-        let name = inst.name();
-        matches!(&inst.fields, Fields::Buffer { .. } | Fields::Flat { .. })
-            && (name.contains("_store") || name.contains("_atomic"))
-    };
-    let has_buf_mem_write = p
-        .blocks
-        .iter()
-        .any(|blk| blk.insts.iter().any(is_buf_mem_write));
-    // Blocks belonging to any cycle (back-edge in RPO) cannot safely assume a
-    // load before a later store in the same loop won't see loop-carried writes.
-    let mut in_any_cycle = vec![false; p.blocks.len()];
-    if has_buf_mem_write {
-        let mut rpo_pos = vec![usize::MAX; p.blocks.len()];
-        for (pos, &b) in rpo.iter().enumerate() {
-            rpo_pos[b] = pos;
-        }
-        let mut stack = Vec::new();
-        for &b in &rpo {
-            for &succ in match st.exits[b] {
-                LaneExit::Jump(t) => vec![t],
-                LaneExit::Branch { taken, not_taken, .. } => vec![taken, not_taken],
-                LaneExit::End | LaneExit::Indirect => Vec::new(),
-            }
-            .iter()
-            {
-                if rpo_pos[succ] <= rpo_pos[b] {
-                    in_any_cycle[succ] = true;
-                    if !in_any_cycle[b] {
-                        in_any_cycle[b] = true;
-                        stack.push(b);
-                    }
-                    while let Some(cur) = stack.pop() {
-                        if cur == succ {
-                            continue;
-                        }
-                        for &pr in &p.blocks[cur].preds {
-                            if rpo_pos[pr] >= rpo_pos[succ] && !in_any_cycle[pr] {
-                                in_any_cycle[pr] = true;
-                                stack.push(pr);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let mut seen_buf_mem_write = false;
     let mut same: HashSet<Value> = HashSet::new();
     for &b in &rpo {
         let block = &p.blocks[b];
@@ -3802,43 +3751,6 @@ pub(super) fn lane_uniform(
                     Reg::S(_) | Reg::Scc => !non_uniform_s.contains(&rv) || same.contains(&rv),
                 })
             };
-            let op_uniform = |inst: &crate::ir::Inst, op: &Operand| -> bool {
-                match *op {
-                    Operand::Const(251 | 252) => false, // VCCZ / EXECZ
-                    Operand::Const(253) => inst
-                        .read(Reg::Scc)
-                        .is_some_and(|rv| !non_uniform_s.contains(&rv) || same.contains(&rv)),
-                    Operand::Const(_) | Operand::Literal(_) => true,
-                    Operand::Scalar { code: NULL, .. } => true,
-                    Operand::Scalar { code, dwords } => {
-                        if code == EXEC
-                            || code == EXEC + 1
-                            || code == crate::ir::VCC
-                            || code == crate::ir::VCC + 1
-                        {
-                            return false;
-                        }
-                        (0..dwords).all(|k| {
-                            inst.read(Reg::S(code + k)).is_some_and(|rv| {
-                                !non_uniform_s.contains(&rv) || same.contains(&rv)
-                            })
-                        })
-                    }
-                    Operand::Vector { reg, dwords } => (0..dwords).all(|k| {
-                        inst.read(Reg::V(reg + k))
-                            .is_some_and(|rv| same.contains(&rv))
-                    }),
-                    _ => false,
-                }
-            };
-            let in_once = all.get(b).copied().unwrap_or(false)
-                && own_loops
-                    .as_ref()
-                    .is_some_and(|t| !t.get(b).copied().unwrap_or(true));
-            let load_mem_safe = in_once && !seen_buf_mem_write && (!has_buf_mem_write || !in_any_cycle[b]);
-            if is_buf_mem_write(inst) {
-                seen_buf_mem_write = true;
-            }
             if st.guards[b][i].is_none() {
                 let uniform_op = match &inst.fields {
                     Fields::Valu(v) => {
@@ -3852,45 +3764,6 @@ pub(super) fn lane_uniform(
                             && !name.starts_with("v_swaprel")
                             && !name.contains("lane")
                             && reads_uniform(inst)
-                    }
-                    Fields::Buffer {
-                        addr,
-                        rsrc,
-                        soffset,
-                        offen,
-                        idxen,
-                        lds,
-                        tfe,
-                        cache,
-                        ..
-                    } => {
-                        load_mem_safe
-                            && !lds
-                            && !tfe
-                            && !cache.glc
-                            && !waterfall_loads.contains(&(b, i))
-                            && !super::made::partial(name)
-                            && (name.starts_with("buffer_load_")
-                                || name.starts_with("tbuffer_load_"))
-                            && op_uniform(inst, rsrc)
-                            && op_uniform(inst, soffset)
-                            && (!(*offen || *idxen) || op_uniform(inst, addr))
-                    }
-                    Fields::Flat {
-                        addr,
-                        saddr,
-                        lds,
-                        cache,
-                        ..
-                    } => {
-                        load_mem_safe
-                            && !lds
-                            && !cache.glc
-                            && !waterfall_loads.contains(&(b, i))
-                            && !super::made::partial(name)
-                            && name.starts_with("global_load_")
-                            && addr.as_ref().is_none_or(|op| op_uniform(inst, op))
-                            && saddr.as_ref().is_none_or(|op| op_uniform(inst, op))
                     }
                     _ => false,
                 };
@@ -22489,38 +22362,20 @@ mod w2_shader_opt_tests {
     }
 
     #[test]
-    fn lane_uniform_buffer_load_and_s_bcnt1_nonzero_scc() {
-        // 1. Unguarded non-glc `buffer_load_dword` with uniform `rsrc` and `soffset`
-        //    must be marked wave-uniform even when old dst `v4` holds a per-lane value
-        //    (`v0`), while `glc=1` or waterfall loads MUST stay non-uniform.
+    fn lane_uniform_keeps_buffer_loads_conservative() {
         let buf_load_plain: [u32; 2] = [0xE030_0000, (0u32 << 24) | ((4u32 / 4) << 16) | (4u32 << 8)];
-        let buf_load_glc: [u32; 2] = [0xE030_4000, (0u32 << 24) | ((4u32 / 4) << 16) | (5u32 << 8)];
-        let mut words = vec![
-            vop1(0x001, 4, 256 + 0), // v4 = v0 (per-lane old dst!)
-            vop1(0x001, 5, 256 + 0), // v5 = v0
-        ];
-        words.extend_from_slice(&buf_load_plain); // v4 = buffer_load_dword(rsrc=s[4..7], off=0)
-        words.extend_from_slice(&buf_load_glc);   // v5 = buffer_load_dword glc
+        let mut words = vec![vop1(0x001, 4, 256 + 0)];
+        words.extend_from_slice(&buf_load_plain);
         words.push(S_ENDPGM);
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let p = crate::ir::build(&code, true, 8).expect("ir::build");
         let st = crate::structure::structure(&p).expect("structure");
         let all = vec![true; p.blocks.len()];
         let (same, _) = super::lane_uniform(&p, &st, &all, &[], &[]);
-        let v4_val = p.blocks[0].insts[2].writes[0].1;
-        let v5_val = p.blocks[0].insts[3].writes[0].1;
+        let v4_val = p.blocks[0].insts[1].writes[0].1;
         assert!(
-            same.contains(&v4_val),
-            "unguarded non-glc uniform buffer_load_dword must be wave-uniform despite per-lane old dst"
-        );
-        assert!(
-            !same.contains(&v5_val),
-            "glc=1 buffer_load_dword must NOT be marked wave-uniform"
-        );
-        let (same_wf, _) = super::lane_uniform(&p, &st, &all, &[], &[(0, 2)]);
-        assert!(
-            !same_wf.contains(&v4_val),
-            "waterfall buffer_load_dword must NOT be marked wave-uniform"
+            !same.contains(&v4_val),
+            "buffer loads stay conservatively out of lane_uniform `same`"
         );
     }
 
