@@ -94,10 +94,11 @@ pub const FIRST: u32 = 32;
 /// Uniform heap handles, and the pure instructions their index is made
 /// from, made once in a block above the loops and branches that use them.
 pub const HOIST: u32 = 128;
-/// Backward demand propagation of dominating branch/select/conjunction facts (opt-in).
+/// Backward demand propagation of dominating branch/select/conjunction facts.
 pub const GUARDED: u32 = 512;
 /// Native SM 6.2 16-bit float (`half`) lowering, where the host device's rounding was
-/// found to be the console's (opt-in; no pass over the module, so not in [`MODULE`]).
+/// found to be the console's (no pass over the module, so not in [`MODULE`]; gated at
+/// runtime on `host_native16()`).
 pub const NATIVE_F16: u32 = 1024;
 /// Replace trivial two-arm scalar diamonds with selects.
 pub const DIAMONDS: u32 = 2048;
@@ -106,10 +107,11 @@ pub const SINK: u32 = 4096;
 /// All passes over the module. [`FIRST`] and [`NATIVE_F16`] run during lowering.
 pub const MODULE: u32 =
     DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | HOIST | LICM | GUARDED | DIAMONDS | SINK;
-/// Keep handle motion, LICM, guarded demand, native FP16, diamonds and sinking opt-in.
-pub const DEFAULT: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | FIRST;
 /// Every recognized bit, including both lowering and module passes.
 pub const ALL: u32 = MODULE | FIRST | NATIVE_F16;
+/// Default pass mask: every bit-exact module pass and lowering (`8191`).
+/// [`NATIVE_F16`] remains gated on the runtime `host_native16()` probe.
+pub const DEFAULT: u32 = ALL;
 
 /// Static IEEE-754 properties of an `f32` SSA value for bit-exact
 /// `v_mul_legacy_f32` select folding.
@@ -1481,7 +1483,7 @@ impl Module {
         let inst = &self.insts[id as usize];
         if !matches!(
             self.types[inst.ty.0 as usize],
-            TypeDef::Int(_) | TypeDef::Float | TypeDef::Double
+            TypeDef::Int(_) | TypeDef::Half | TypeDef::Float | TypeDef::Double
         ) {
             return false;
         }
@@ -1539,7 +1541,7 @@ impl Module {
                     let inst = &self.insts[p as usize];
                     if !matches!(
                         self.types[inst.ty.0 as usize],
-                        TypeDef::Int(_) | TypeDef::Float | TypeDef::Double
+                        TypeDef::Int(_) | TypeDef::Half | TypeDef::Float | TypeDef::Double
                     ) {
                         return None;
                     }
@@ -19089,14 +19091,16 @@ mod tests {
 
     #[test]
     fn hoist_is_bit_128_and_127_runs_every_other_pass() {
+        let base_127 = DEAD | FOLD | REUSE | FACTS | LOADS | FIRST | FIXED;
         assert_eq!(HOIST, 128);
-        assert_eq!((DEAD | FOLD | REUSE | FACTS | LOADS | FIRST | FIXED) & HOIST, 0);
+        assert_eq!(base_127, 127);
+        assert_eq!(base_127 & HOIST, 0);
         assert_eq!(MODULE & HOIST, HOIST);
-        assert_eq!(DEFAULT, 127);
+        assert_eq!(DEFAULT, ALL);
         assert_eq!(ALL, 8191);
         assert_eq!(crate::emit::parse_shader_opt(None), DEFAULT);
         assert_eq!(crate::emit::parse_shader_opt(Some("invalid")), DEFAULT);
-        assert_eq!(crate::emit::parse_shader_opt(Some("127")), DEFAULT);
+        assert_eq!(crate::emit::parse_shader_opt(Some("127")), base_127);
         assert_eq!(crate::emit::parse_shader_opt(Some("0x80")), HOIST);
 
         // The module `Shader::finish` optimises, by `LARP_SHADER_OPT`.
@@ -20844,16 +20848,17 @@ mod tests {
     }
 
     #[test]
-    fn guarded_demand_opt_in_default_mask_is_127() {
+    fn guarded_demand_bit_mask_and_default_is_all() {
+        let base_127 = DEAD | FOLD | REUSE | FACTS | LOADS | FIRST | FIXED;
         assert_eq!(GUARDED, 512);
-        assert_eq!(DEFAULT, 127);
+        assert_eq!(DEFAULT, ALL);
         assert_eq!(MODULE, 7135);
         assert_eq!(ALL, 8191);
         assert_eq!(crate::emit::parse_shader_opt(None), DEFAULT);
         assert_eq!(crate::emit::parse_shader_opt(Some("invalid")), DEFAULT);
         assert_eq!(crate::emit::parse_shader_opt(Some("127")) & GUARDED, 0);
         assert_eq!(crate::emit::parse_shader_opt(Some("512")), GUARDED);
-        assert_eq!(crate::emit::parse_shader_opt(Some("639")), DEFAULT | GUARDED);
+        assert_eq!(crate::emit::parse_shader_opt(Some("639")), base_127 | GUARDED);
         assert_eq!(crate::emit::parse_shader_opt(Some("2047")), ALL & !(DIAMONDS | SINK));
     }
 
@@ -21165,6 +21170,171 @@ mod tests {
             assert_eq!(s.m.blocks.len(), n);
             let expected = if guarded || alias || paired { head } else { e };
             assert!(in_block(&s.m, expected, h) && in_block(&s.m, expected, srv));
+        }
+    }
+
+    #[test]
+    fn micro_half_movable_scalar_diamond_and_sink() {
+        // Pure `TypeDef::Half` scalar ops must be accepted by `movable_scalar`,
+        // folded by `fold_simple_diamonds`, and sunk by `sink_to_lca`, while
+        // unsafe ops (`fdiv`/SDiv, `fptosi`/`fptoui`, calls/discards) stay blocked.
+        for hazard in [None, Some("fdiv"), Some("fptosi"), Some("fptoui"), Some("unary_f16")] {
+            let Diamond {
+                k: Kit { mut m, b, writes, .. },
+                x,
+                y,
+                then,
+                other,
+            } = diamond();
+            let Some(Term::Br(join)) = m.blocks[then].term else {
+                unreachable!()
+            };
+            let Some(Term::CondBr(cond, ..)) = m.blocks[b].term else {
+                unreachable!()
+            };
+            let i16t = m.int(16);
+            let f16t = m.half();
+            let i32t = m.int(32);
+            let tx = m.cast(b, Cast::Trunc, x, i16t);
+            let ty_val = m.cast(b, Cast::Trunc, y, i16t);
+            let hx = m.cast(b, Cast::Bitcast, tx, f16t);
+            let hy = m.cast(b, Cast::Bitcast, ty_val, f16t);
+            assert!(m.movable_scalar(inst_id(hx)));
+            assert!(m.movable_scalar(inst_id(hy)));
+
+            let t = m.bin(then, Bin::Add, hx, hy);
+            let f = m.bin(other, Bin::Sub, hx, hy);
+            assert!(m.movable_scalar(inst_id(t)));
+            assert!(m.movable_scalar(inst_id(f)));
+
+            match hazard {
+                None => {}
+                Some("fdiv") => {
+                    let bad = m.bin(then, Bin::SDiv, hx, hy);
+                    assert!(!m.movable_scalar(inst_id(bad)));
+                }
+                Some("fptosi") => {
+                    let bad = m.cast(then, Cast::FpToSi, hx, i32t);
+                    assert!(!m.movable_scalar(inst_id(bad)));
+                }
+                Some("fptoui") => {
+                    let bad = m.cast(other, Cast::FpToUi, hy, i32t);
+                    assert!(!m.movable_scalar(inst_id(bad)));
+                }
+                Some("unary_f16") => {
+                    let ft = m.func_ty(f16t, vec![i32t, f16t]);
+                    let fun = m.function("dx.op.unary.f16", ft, Some(Attr::ReadNone), false);
+                    let op = m.i32(6);
+                    let bad = m.call(other, fun, vec![op, hx]);
+                    assert!(!m.movable_scalar(inst_id(bad)));
+                }
+                _ => unreachable!(),
+            }
+
+            let p = m.phi(join, f16t);
+            m.set_phi(p, vec![(f, other), (t, then)]);
+            let p_i16 = m.cast(join, Cast::Bitcast, p, i16t);
+            let bits = m.cast(join, Cast::ZExt, p_i16, i32t);
+            m.call(join, writes, vec![bits, x]);
+            m.optimise(DIAMONDS);
+            if let Some(name) = hazard {
+                assert!(matches!(m.blocks[b].term, Some(Term::CondBr(..))), "{name}");
+                assert_eq!(m.blocks[join].phis, [inst_id(p)], "{name}");
+            } else {
+                assert_eq!(select_operands(&m, p), Some((cond, t, f)));
+                assert_eq!(m.reached().iter().filter(|&&live| live).count(), 2);
+                assert!(m.blocks[join].phis.is_empty());
+                assert!(in_block(&m, b, t) && in_block(&m, b, f) && in_block(&m, b, p));
+            }
+            m.write();
+        }
+
+        // Verify `sink_to_lca` sinks cheap `TypeDef::Half` ALU to the branch arm where it is used.
+        let Diamond {
+            k: Kit { mut m, b, writes, .. },
+            x,
+            y,
+            then,
+            other,
+        } = diamond();
+        let Some(Term::Br(join)) = m.blocks[then].term else {
+            unreachable!()
+        };
+        let i16t = m.int(16);
+        let f16t = m.half();
+        let i32t = m.int(32);
+        let tx = m.cast(b, Cast::Trunc, x, i16t);
+        let ty_val = m.cast(b, Cast::Trunc, y, i16t);
+        let hx = m.cast(b, Cast::Bitcast, tx, f16t);
+        let hy = m.cast(b, Cast::Bitcast, ty_val, f16t);
+        let only_then = m.bin(b, Bin::Add, hx, hy);
+        let fork = m.new_block();
+        m.blocks[fork].term = m.blocks[b].term;
+        m.blocks[b].term = Some(Term::Br(fork));
+        let only_then_i16 = m.cast(then, Cast::Bitcast, only_then, i16t);
+        let out_then = m.cast(then, Cast::ZExt, only_then_i16, i32t);
+        m.call(then, writes, vec![out_then, x]);
+        m.call(other, writes, vec![y, x]);
+        m.call(join, writes, vec![x, y]);
+        m.optimise(SINK);
+        assert_eq!(home(&m, only_then), Some(then));
+        m.write();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn micro_validate_half_diamond_and_sink_wave32_and_wave64() {
+        use crate::emit::{shader::Shader, validator::Validator};
+        let Some(path) = Validator::default_path() else {
+            eprintln!("no DXIL validator installed");
+            return;
+        };
+        let mut validator = Validator::load(Some(&path)).expect("load the selected DXIL validator");
+        for size in [32, 64] {
+            let mut s = Shader::new(false);
+            s.threads = Some([size, 1, 1]);
+            s.wave_size = Some(size);
+            let e = s.entry;
+            let (zero, one, four) = (s.m.i32(0), s.m.i32(1), s.m.i32(4));
+            let srv = s.heap_handle(e, zero, false, false, (11, 0));
+            let out = s.heap_handle(e, one, false, false, (0x100b, 0));
+            let read = s.raw_buffer_load_i32(e, srv, zero, 3, 4, true);
+            let x = s.m.extract(e, read, 0);
+            let y = s.m.extract(e, read, 1);
+            let i16t = s.m.int(16);
+            let f16t = s.m.half();
+            let tx = s.m.cast(e, Cast::Trunc, x, i16t);
+            let ty_val = s.m.cast(e, Cast::Trunc, y, i16t);
+            let hx = s.m.cast(e, Cast::Bitcast, tx, f16t);
+            let hy = s.m.cast(e, Cast::Bitcast, ty_val, f16t);
+            let cond = s.m.cmp(e, pred::NE, x, zero);
+            let (t, f, join) = (s.m.new_block(), s.m.new_block(), s.m.new_block());
+            s.m.terminate(e, Term::CondBr(cond, t, f));
+            let a = s.m.bin(t, Bin::Add, hx, hy);
+            let b = s.m.bin(f, Bin::Sub, hx, hy);
+            s.m.terminate(t, Term::Br(join));
+            s.m.terminate(f, Term::Br(join));
+            let picked = s.m.phi(join, f16t);
+            s.m.set_phi(picked, vec![(a, t), (b, f)]);
+            let p_i16 = s.m.cast(join, Cast::Bitcast, picked, i16t);
+            let bits = s.m.cast(join, Cast::ZExt, p_i16, s.t.i32);
+            let u = s.m.undef(s.t.i32);
+            let mask = s.m.i8(1);
+            s.op(
+                join,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                s.t.void,
+                140,
+                &[out, zero, u, bits, u, u, u, mask, four],
+            );
+            s.m.terminate(join, Term::Ret);
+            s.m.optimise(DIAMONDS | SINK);
+            assert_eq!(select_operands(&s.m, picked), Some((cond, a, b)));
+            assert_eq!(home(&s.m, picked), Some(join));
+            validator
+                .validate(&mut s.finish())
+                .unwrap_or_else(|err| panic!("half wave{size}: {err}"));
         }
     }
 
@@ -21621,14 +21791,15 @@ mod tests {
 
     #[test]
     fn licm_bit_off_leaves_loops_as_main_does() {
+        let base_127 = DEAD | FOLD | REUSE | FACTS | LOADS | FIRST | FIXED;
         assert_eq!(LICM, 256);
         assert_eq!(MODULE, 7135);
-        assert_eq!(DEFAULT, 127);
+        assert_eq!(DEFAULT, ALL);
         assert_eq!(ALL, 8191);
-        assert_eq!(ALL & !(HOIST | LICM | GUARDED | NATIVE_F16 | DIAMONDS | SINK), DEFAULT);
+        assert_eq!(ALL & !(HOIST | LICM | GUARDED | NATIVE_F16 | DIAMONDS | SINK), base_127);
         assert_eq!(crate::emit::parse_shader_opt(Some("127")) & LICM, 0);
         assert_eq!(crate::emit::parse_shader_opt(Some("256")), LICM);
-        assert_eq!(crate::emit::parse_shader_opt(Some("383")), DEFAULT | LICM);
+        assert_eq!(crate::emit::parse_shader_opt(Some("383")), base_127 | LICM);
         assert_eq!(
             crate::emit::parse_shader_opt(Some("1023")),
             ALL & !(NATIVE_F16 | DIAMONDS | SINK)

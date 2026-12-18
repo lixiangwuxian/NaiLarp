@@ -296,16 +296,17 @@ fn fixtures() -> Vec<(&'static str, u32, NativeProgram, Vec<u8>)> {
 fn wave32_and_wave64_dxil_parity() {
     // The compute fixtures take their raw views through a table (a
     // RootType::Table UAV), so the t253 shift (#6328), BYTES_PLACE heap-offset
-    // decode (0e1f8649), and Wave 1-9 optimizer passes update their DXIL; the
+    // decode (0e1f8649), Wave 1-9 optimizer passes, and Wave 10 default
+    // promotion (`DEFAULT = ALL` + `D2` default on) update their DXIL; the
     // pixel fixtures have no tabled raw view and are unchanged.
     const EXPECTED: &[(&str, usize, &str)] = &[
-        ("cs_w32_loop", 2592, "cb07c98e3d7d72c2fc6db1df1af9324cfdd2db85a77e28e390d28f7a77ea51b7"),
+        ("cs_w32_loop", 2588, "3a46013dfb7b054bd96fdfa510da3f56d967cf80ef967a5efe9d4521a349ff30"),
         ("cs_w32_skip_join", 2844, "001a6e92109f87e575eb0c7205e1fe0da04bca57dae75093e5e5af7d51501247"),
         ("cs_w64_skip_join_h32", 2904, "85c8ef122121c96d3a8788e979d1ec2f4bb9d573ba882fb5e16add432199d3e5"),
         ("cs_w64_skip_join_h64", 2832, "452ffee27ae6c21816672dbc694d8adc4f97e4765933b615267301b164e58e66"),
         ("cs_w64_early_out_h32", 2908, "965dd4bb63d9c93b6b729264c0bcc78286e0d37b009dae0bc58fdb1a69dccdb7"),
-        ("cs_w32_large", 4296, "da7e27a6269b2ebeb17029f9773a67e388a9cd950c867ade996cc3b2bfcb435d"),
-        ("cs_w64_large_h32", 3312, "33f8ca7e01ef44601bceb8ba7e7ce6f5b21264ad2baed82f30b13874f955ed27"),
+        ("cs_w32_large", 4296, "1abcc48a047e2d32ad2ca16547e3456f1de7f50e14989b2333c89c4cbc846037"),
+        ("cs_w64_large_h32", 3312, "30b577a7e103243708aec6c2be6cdefe41f891dcebc819f629b319624c2a30e1"),
         ("ps_w32_lane", 1490, "cf05ef3807229852d1c12e720467ebf4c373add6c2691b7430f4629733faf84d"),
         ("ps_w64_lane", 1498, "b150d01cc63218a0db163038fd252741129f49c991ec751ff7f482e2f9f6064b"),
     ];
