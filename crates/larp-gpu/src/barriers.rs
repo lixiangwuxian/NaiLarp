@@ -2250,12 +2250,44 @@ struct RtBatch {
     top: bool,
 }
 
+/// PCI vendor ID for NVIDIA adapters (`DXGI_ADAPTER_DESC1::VendorId`).
+const VENDOR_NVIDIA: u32 = 0x10de;
+
+/// Resolves whether deferred RT barriers are enabled given the parsed
+/// `LARP_D3D12_DEFERRED_RT_BARRIERS` switch, PCI vendor ID, and Wine flag:
+/// default ON on native Windows NVIDIA (`vendor == VENDOR_NVIDIA && !on_wine`),
+/// opt-in on AMD, Intel, unknown adapters, and Wine/Proton.
+fn deferred_rt_barriers_enabled(asked: Option<bool>, vendor: u32, on_wine: bool) -> bool {
+    asked.unwrap_or(vendor == VENDOR_NVIDIA && !on_wine)
+}
+
+#[cfg(test)]
+fn deferred_rt_barriers_for(
+    value: Option<&std::ffi::OsStr>,
+    vendor: u32,
+    on_wine: bool,
+) -> bool {
+    deferred_rt_barriers_enabled(
+        larp_core::switch::asked_in("LARP_D3D12_DEFERRED_RT_BARRIERS", value),
+        vendor,
+        on_wine,
+    )
+}
+
 impl Pending {
-    /// Use the process-wide opt-in once, then keep the answer on each host list.
-    /// The default path must not read an atomic in draw/dispatch/copy/wait hot paths.
+    /// Resolve `LARP_D3D12_DEFERRED_RT_BARRIERS` once (default ON on native
+    /// Windows NVIDIA; opt-in on AMD/Intel/Wine; `=0` disables everywhere),
+    /// then store the answer on each host list so disabled lists never read an
+    /// atomic in draw/dispatch/copy/wait hot paths.
     pub(crate) fn from_switch() -> Self {
-        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        Self::with_deferred(*ENABLED.get_or_init(|| larp_core::switch::on("LARP_D3D12_DEFERRED_RT_BARRIERS")))
+        static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        let asked = *ASKED.get_or_init(|| larp_core::switch::asked("LARP_D3D12_DEFERRED_RT_BARRIERS"));
+        let enabled = deferred_rt_barriers_enabled(
+            asked,
+            crate::host::host_vendor(),
+            crate::host::on_wine(),
+        );
+        Self::with_deferred(enabled)
     }
 
     pub(crate) fn with_deferred(enabled: bool) -> Self {
@@ -4770,6 +4802,44 @@ mod tests {
         let ops = log.ops.lock().unwrap();
         assert_eq!(ops.as_slice(), &[Close]);
         assert!(!list.pending_barriers.active.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    fn deferred_rt_barriers_default_on_native_nvidia_and_respect_overrides() {
+        use std::ffi::OsStr;
+
+        const AMD: u32 = 0x1002;
+        const INTEL: u32 = 0x8086;
+        const UNKNOWN: u32 = 0;
+
+        // Default (unset): ON only on native Windows NVIDIA (`!on_wine`).
+        assert!(deferred_rt_barriers_for(None, VENDOR_NVIDIA, false));
+        assert!(!deferred_rt_barriers_for(None, VENDOR_NVIDIA, true));
+        assert!(!deferred_rt_barriers_for(None, AMD, false));
+        assert!(!deferred_rt_barriers_for(None, AMD, true));
+        assert!(!deferred_rt_barriers_for(None, INTEL, false));
+        assert!(!deferred_rt_barriers_for(None, UNKNOWN, false));
+
+        // Explicit `=0` / `off` disables even on native Windows NVIDIA.
+        for off in ["0", "off", "false", "no", " 0 "] {
+            assert!(
+                !deferred_rt_barriers_for(Some(OsStr::new(off)), VENDOR_NVIDIA, false),
+                "{off:?} must disable deferred RT barriers on native NVIDIA"
+            );
+        }
+
+        // Explicit `=1` / `on` enables on AMD, Intel, unknown, and Wine.
+        for on in ["1", "on", "true", "yes", " 1 "] {
+            assert!(deferred_rt_barriers_for(Some(OsStr::new(on)), AMD, false));
+            assert!(deferred_rt_barriers_for(Some(OsStr::new(on)), VENDOR_NVIDIA, true));
+            assert!(deferred_rt_barriers_for(Some(OsStr::new(on)), UNKNOWN, false));
+        }
+
+        // Empty or unknown values preserve the platform default.
+        assert!(deferred_rt_barriers_for(Some(OsStr::new("")), VENDOR_NVIDIA, false));
+        assert!(!deferred_rt_barriers_for(Some(OsStr::new("")), AMD, false));
+        assert!(deferred_rt_barriers_for(Some(OsStr::new("bogus")), VENDOR_NVIDIA, false));
+        assert!(!deferred_rt_barriers_for(Some(OsStr::new("bogus")), AMD, false));
     }
 
     #[test]

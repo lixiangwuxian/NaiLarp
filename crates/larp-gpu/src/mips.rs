@@ -872,7 +872,12 @@ fn ahead_thread() -> Option<&'static AheadQueue> {
             workers,
             Some(AHEAD_PLACES),
             AHEAD_BACKLOG,
-            crate::host::frame_thread,
+            || {
+                // Keep ahead-make bulk workers off the primary CCD (`MainRender` +
+                // `Subrender`); on dual-CCD hosts this pins them to the secondary
+                // CCD at `THREAD_PRIORITY_BELOW_NORMAL`.
+                let _ = larp_core::topology::bind_background_thread();
+            },
             |hosted: Weak<Hosted>| {
                 if let Err(skip) = make_ahead_of(
                     hosted,

@@ -1,7 +1,8 @@
 //! Environment-variable feature flags for GPU CPU-overhead optimizations.
 //! Most flags default ON (`<FLAG>=0` or `<FLAG>=off` disables them for A/B
-//! testing without rebuilding); `LARP_OPT_DRAW_BIND` and
-//! `LARP_OPT_RECORD_PRIORITY` are opt-in and default OFF.
+//! testing without rebuilding); `LARP_OPT_DRAW_BIND` defaults ON on native
+//! Windows (opt-in under Wine), and `LARP_OPT_RECORD_PRIORITY` is opt-in and
+//! defaults OFF.
 
 use std::sync::OnceLock;
 
@@ -74,23 +75,28 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
-/// Enables draw/descriptor bind fast paths (`LARP_OPT_DRAW_BIND`, default off).
+/// Enables draw/descriptor bind fast paths (`LARP_OPT_DRAW_BIND`, default on on
+/// native Windows; opt-in under Wine; `LARP_OPT_DRAW_BIND=0` disables it).
 /// Adapted from `Androtim--MiniVI` (`c021cd18`, GPL-3.0-or-later).
 #[inline]
 pub(crate) fn opt_draw_bind() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = opt_draw_bind_value(std::env::var_os("LARP_OPT_DRAW_BIND").as_deref());
+        let on = opt_draw_bind_value(
+            std::env::var_os("LARP_OPT_DRAW_BIND").as_deref(),
+            !crate::host::on_wine(),
+        );
         tracing::info!(on, "perf: draw/descriptor bind fast paths (LARP_OPT_DRAW_BIND)");
         on
     })
 }
 
 /// Parses `LARP_OPT_DRAW_BIND` through the shared switch parser:
-/// `1`/`on`/`true`/`yes` enables; `0`/`off`/`false`/`no`, unset, empty,
-/// or an unrecognized value (with a warning) keeps it off.
-fn opt_draw_bind_value(value: Option<&std::ffi::OsStr>) -> bool {
-    larp_core::switch::asked_in("LARP_OPT_DRAW_BIND", value).unwrap_or(false)
+/// `1`/`on`/`true`/`yes` enables; `0`/`off`/`false`/`no` disables;
+/// unset, empty, or an unrecognized value (with a warning) keeps `default_on`
+/// (`true` on native Windows, `false` under Wine).
+fn opt_draw_bind_value(value: Option<&std::ffi::OsStr>, default_on: bool) -> bool {
+    larp_core::switch::asked_in("LARP_OPT_DRAW_BIND", value).unwrap_or(default_on)
 }
 
 /// `LARP_OPT_RECORD_PRIORITY` (opt-in, unlike the flags above): 1 (`1` or
@@ -229,21 +235,40 @@ mod tests {
     }
 
     #[test]
-    fn opt_draw_bind_flag_defaults_off_and_parses_opt_in() {
+    fn opt_draw_bind_flag_defaults_on_native_windows_and_respects_overrides() {
         use super::opt_draw_bind_value;
 
-        assert!(!opt_draw_bind_value(None));
-        for off in ["", " ", "\"\"", "0", " 0 ", "off", "OFF", "false", "no", "\"0\"", "\t0\r\n"] {
-            assert!(!opt_draw_bind_value(Some(OsStr::new(off))), "{off:?} should stay off");
-        }
-        for unknown in ["2", "garbage", "ab"] {
+        // Native Windows (`default_on = true`): unset, empty, and unknown stay ON; explicit off disables.
+        assert!(opt_draw_bind_value(None, true));
+        for keep_default in ["", " ", "\"\"", "2", "garbage", "ab"] {
             assert!(
-                !opt_draw_bind_value(Some(OsStr::new(unknown))),
-                "{unknown:?} should keep default off"
+                opt_draw_bind_value(Some(OsStr::new(keep_default)), true),
+                "{keep_default:?} should keep native-Windows default on"
+            );
+        }
+        for off in ["0", " 0 ", "off", "OFF", "false", "no", "\"0\"", "\t0\r\n"] {
+            assert!(
+                !opt_draw_bind_value(Some(OsStr::new(off)), true),
+                "{off:?} should override default on to off"
             );
         }
         for on in ["1", " 1 ", "on", "ON", "true", "TRUE", "yes", "YES", "\"1\"", "1\r\n"] {
-            assert!(opt_draw_bind_value(Some(OsStr::new(on))), "{on:?} should opt in");
+            assert!(opt_draw_bind_value(Some(OsStr::new(on)), true), "{on:?} should stay on");
+        }
+
+        // Wine (`default_on = false`): unset, empty, and unknown stay OFF; explicit on opts in.
+        assert!(!opt_draw_bind_value(None, false));
+        for keep_default in ["", " ", "\"\"", "2", "garbage", "ab"] {
+            assert!(
+                !opt_draw_bind_value(Some(OsStr::new(keep_default)), false),
+                "{keep_default:?} should keep Wine default off"
+            );
+        }
+        for off in ["0", " 0 ", "off", "OFF", "false", "no", "\"0\"", "\t0\r\n"] {
+            assert!(!opt_draw_bind_value(Some(OsStr::new(off)), false), "{off:?} should stay off");
+        }
+        for on in ["1", " 1 ", "on", "ON", "true", "TRUE", "yes", "YES", "\"1\"", "1\r\n"] {
+            assert!(opt_draw_bind_value(Some(OsStr::new(on)), false), "{on:?} should opt in");
         }
         assert!(flag_on(None));
     }

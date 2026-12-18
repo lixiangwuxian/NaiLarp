@@ -483,6 +483,10 @@ pub(crate) struct Hosted {
     /// (`crate::texlevels::NEVER_READ`, `NONE_THERE`), for `crate::texlevels`.
     #[cfg(feature = "diagnostics")]
     present: std::sync::atomic::AtomicU32,
+    /// GPU-free unit-test stub (`test_register_entry`): skip background D3D12
+    /// detiling worker dispatch in `ours()`.
+    #[cfg(test)]
+    test_stub: bool,
 }
 // SAFETY: D3D12 resources and D3D12MA allocation references are free-threaded.
 // The block vector lock serializes changes to a placement's pending state.
@@ -650,6 +654,8 @@ impl Hosted {
             first_view: OnceLock::new(),
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+            #[cfg(test)]
+            test_stub: false,
         }
     }
 
@@ -1258,9 +1264,144 @@ struct Registry {
     /// Where the check goes on.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     cursor: u64,
+    /// Number of placed (non-mip-handle) entries currently in `entries`.
+    placed_count: usize,
+    /// Conservative upper bound (`max(addr + span)`) over placed entries.
+    max_end: u64,
+    /// Set when the entry holding `max_end` was removed or shrunk.
+    max_end_dirty: bool,
+    /// Set whenever placed-entry membership changed since last `REGISTRY_BOUNDS.sync`.
+    bounds_dirty: bool,
 }
 
+fn shape_span(shape: &Shape) -> u64 {
+    let mut span = shape.len.max(1);
+    if shape.runs.len() > 1 {
+        for &(at, len) in &shape.runs {
+            span = span.max(at.saturating_add(len));
+        }
+    }
+    span
+}
+
+fn entry_end(addr: u64, shape: &Shape) -> u64 {
+    addr.saturating_add(shape_span(shape))
+}
+
+/// Lock-free seqlock summary of placed (non-mip-handle) texture entry bounds
+/// in [`REGISTRY`], so `ours()` avoids acquiring `REGISTRY` for non-texture
+/// `dstorage` chunks. Mip handles (`>= crate::mips::HANDLE`) are excluded so
+/// they never stretch `max_end` across the virtual address space.
+struct RegistryBounds {
+    seq: std::sync::atomic::AtomicUsize,
+    count: std::sync::atomic::AtomicUsize,
+    min_addr: AtomicU64,
+    max_end: AtomicU64,
+}
+
+impl RegistryBounds {
+    const fn new() -> Self {
+        Self {
+            seq: std::sync::atomic::AtomicUsize::new(0),
+            count: std::sync::atomic::AtomicUsize::new(0),
+            min_addr: AtomicU64::new(u64::MAX),
+            max_end: AtomicU64::new(0),
+        }
+    }
+
+    fn sync(&self, count: usize, min_addr: u64, max_end: u64) {
+        use std::sync::atomic::Ordering::Release;
+        let cur_count = self.count.load(Relaxed);
+        let cur_min = self.min_addr.load(Relaxed);
+        let cur_max = self.max_end.load(Relaxed);
+        if (count, min_addr, max_end) == (cur_count, cur_min, cur_max) {
+            return;
+        }
+        let s = self.seq.load(Relaxed);
+        self.seq.store(s.wrapping_add(1), Release);
+        std::sync::atomic::fence(Release);
+        self.min_addr.store(min_addr, Relaxed);
+        self.max_end.store(max_end, Relaxed);
+        self.count.store(count, Relaxed);
+        self.seq.store(s.wrapping_add(2), Release);
+    }
+
+    #[inline]
+    fn may_overlap(&self, start: u64, end: u64) -> bool {
+        use std::sync::atomic::Ordering::Acquire;
+        if start >= end {
+            return false;
+        }
+        if end > crate::mips::HANDLE {
+            return true;
+        }
+        let s1 = self.seq.load(Acquire);
+        if s1 & 1 != 0 {
+            return true;
+        }
+        let count = self.count.load(Relaxed);
+        let min = self.min_addr.load(Relaxed);
+        let max = self.max_end.load(Relaxed);
+        std::sync::atomic::fence(Acquire);
+        let s2 = self.seq.load(Relaxed);
+        if s1 != s2 {
+            return true;
+        }
+        count != 0 && start < max && end > min
+    }
+}
+
+static REGISTRY_BOUNDS: RegistryBounds = RegistryBounds::new();
+
 impl Registry {
+    fn insert_entry(&mut self, address: u64, entry: Entry) -> Option<Entry> {
+        let is_placed = !crate::mips::is_handle(address);
+        let new_end = if is_placed { entry_end(address, &entry.shape) } else { 0 };
+        let old = self.entries.insert(address, entry);
+        if is_placed {
+            if let Some(prev) = &old {
+                let old_end = entry_end(address, &prev.shape);
+                if old_end >= self.max_end && new_end < self.max_end {
+                    self.max_end_dirty = true;
+                }
+            } else {
+                self.placed_count += 1;
+            }
+            if new_end > self.max_end {
+                self.max_end = new_end;
+            }
+            self.bounds_dirty = true;
+        }
+        old
+    }
+
+    fn sync_bounds(&mut self) {
+        if !self.bounds_dirty {
+            return;
+        }
+        self.bounds_dirty = false;
+        if self.placed_count == 0 {
+            self.max_end = 0;
+            self.max_end_dirty = false;
+            REGISTRY_BOUNDS.sync(0, u64::MAX, 0);
+            return;
+        }
+        if self.max_end_dirty {
+            self.max_end = self
+                .entries
+                .range(..crate::mips::HANDLE)
+                .map(|(&a, e)| entry_end(a, &e.shape))
+                .max()
+                .unwrap_or(0);
+            self.max_end_dirty = false;
+        }
+        let min_addr = self
+            .entries
+            .range(..crate::mips::HANDLE)
+            .next()
+            .map_or(u64::MAX, |(&a, _)| a);
+        REGISTRY_BOUNDS.sync(self.placed_count, min_addr, self.max_end);
+    }
     /// The title slot at `handle` is made from `view` of the texture
     /// `found` has, or (none) shows no texture of the registry.
     fn show(&mut self, handle: u64, view: &View, found: &Found) {
@@ -1297,6 +1438,16 @@ impl Registry {
     fn remove_entry(&mut self, address: u64) {
         if let Some(e) = self.entries.remove(&address) {
             e.hosted.leave();
+            if !crate::mips::is_handle(address) {
+                self.placed_count = self.placed_count.saturating_sub(1);
+                if self.placed_count == 0 {
+                    self.max_end = 0;
+                    self.max_end_dirty = false;
+                } else if entry_end(address, &e.shape) >= self.max_end {
+                    self.max_end_dirty = true;
+                }
+                self.bounds_dirty = true;
+            }
         }
         if !self.waiting.is_empty()
             && let Some(waiting) = self.waiting.remove(&address)
@@ -1317,8 +1468,16 @@ impl Registry {
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
 
 fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
+    struct SyncOnDrop<'a>(&'a mut Registry);
+    impl Drop for SyncOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.sync_bounds();
+        }
+    }
     let mut g = TextureLock::new(REGISTRY.lock().unwrap_or_else(|e| e.into_inner()));
-    f(g.get_or_insert_with(Registry::default))
+    let r = g.get_or_insert_with(Registry::default);
+    let guard = SyncOnDrop(r);
+    f(guard.0)
 }
 
 /// An upload waiting for a drain.
@@ -1645,15 +1804,19 @@ fn read_late_inner(late: &Late, by_drain: bool, wait_if_reading: bool) -> bool {
     false
 }
 
-/// Maximum workers in the [`send_late`] texture detiling pool (capped to keep
-/// per-worker TLS read buffers bounded).
-const LATE_MAX_WORKERS: usize = 3;
+/// Maximum workers in the [`send_late`] texture detiling pool on `>= 16`-logical-core
+/// hosts (offloaded to the secondary CCD at `BELOW_NORMAL` on dual-CCD hosts).
+const LATE_MAX_WORKERS: usize = 6;
 /// Uploads each of the pool's workers awake is left with before another is
 /// woken: none, an upload is long enough to be worth a worker of its own.
 const LATE_BACKLOG: usize = 0;
 
 fn late_pool_workers(logical_cpus: usize) -> usize {
-    crate::work_queue::pool_workers(logical_cpus, LATE_MAX_WORKERS)
+    if logical_cpus >= 16 {
+        (logical_cpus / 4).clamp(1, LATE_MAX_WORKERS)
+    } else {
+        crate::work_queue::pool_workers(logical_cpus, LATE_MAX_WORKERS)
+    }
 }
 
 /// Ensures the `larp-textures` detiling pool is initialized outside locks.
@@ -2553,7 +2716,7 @@ pub(crate) fn placed(view: &View) {
     let late = with_registry(|r| {
         if !refilled {
             hosted.enter();
-            let replaced = r.entries.insert(
+            let replaced = r.insert_entry(
                 address,
                 Entry {
                     key,
@@ -3878,7 +4041,7 @@ pub(crate) fn handle_shows(handle: u64, key: [u32; 14], first: u32, shape: Arc<S
             add(HANDLE_WAITED, 1);
             return false;
         }
-        if let Some(old) = r.entries.insert(handle, entry) {
+        if let Some(old) = r.insert_entry(handle, entry) {
             old.hosted.leave();
         }
         if let Some(passed) = r.waiting.remove(&handle) {
@@ -4118,9 +4281,20 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
 }
 
 /// A write of the layer's own into title memory `[at, at + len)`
-/// (`crate::watch::writing`): an entry whose range it meets is counted and
-/// uploaded again at the next drain. `at` may be the pager's CPU window.
+/// (`crate::watch::writing`): an entry whose range it meets is counted,
+/// queued for the next drain, and handed to `larp-textures` for background
+/// detiling. `at` may be the pager's CPU window.
 pub(crate) fn ours(at: usize, len: usize) {
+    ours_with(at, len, |late| {
+        #[cfg(test)]
+        if late.hosted.test_stub {
+            return;
+        }
+        send_late(late);
+    });
+}
+
+fn ours_with(at: usize, len: usize, mut dispatch: impl FnMut(&Arc<Late>)) {
     if len == 0 {
         return;
     }
@@ -4129,6 +4303,12 @@ pub(crate) fn ours(at: usize, len: usize) {
         let start = from as u64;
         (start, start.saturating_add(len as u64))
     });
+    if !REGISTRY_BOUNDS.may_overlap(start, end)
+        && !alias.is_some_and(|(s, e)| REGISTRY_BOUNDS.may_overlap(s, e))
+    {
+        return;
+    }
+    let mut queued: Vec<Arc<Late>> = Vec::new();
     with_registry(|r| {
         // Keep both virtual views under one registry/queue lock pair.
         let hit = r.meeting(start, end);
@@ -4151,21 +4331,26 @@ pub(crate) fn ours(at: usize, len: usize) {
                         format!("write {_start:#x}+{:#x}", _end - _start),
                     );
                     e.hosted.queued.fetch_add(1, Relaxed);
-                    // (Read at the drain, after the write.)
+                    let late = Late::new(
+                        e.hosted.clone(),
+                        e.shape.clone(),
+                        a,
+                        #[cfg(feature = "diagnostics")]
+                        e.serial,
+                    );
+                    // (Read ahead on `larp-textures` or at the drain, after the write.)
                     q.pending.push(Pending {
-                        late: Late::new(
-                            e.hosted.clone(),
-                            e.shape.clone(),
-                            a,
-                            #[cfg(feature = "diagnostics")]
-                            e.serial,
-                        ),
+                        late: late.clone(),
                         frame: crate::frame::current(),
                     });
+                    queued.push(late);
                 }
             }
         });
     });
+    for late in &queued {
+        dispatch(late);
+    }
 }
 
 /// Why the video write-back did nothing (`tex_bink_writeback_frame_planes`,
@@ -6647,11 +6832,13 @@ pub(crate) fn test_register_entry(address: u64, len: u64) -> TestEntryGuard {
         first_view: OnceLock::new(),
         #[cfg(feature = "diagnostics")]
         present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+        #[cfg(test)]
+        test_stub: true,
     });
     let serial = SERIAL.fetch_add(1, Relaxed);
     with_registry(|r| {
         hosted.enter();
-        r.entries.insert(
+        r.insert_entry(
             address,
             Entry {
                 key: [0; 14],
@@ -6780,7 +6967,7 @@ mod tests {
                 #[cfg(feature = "diagnostics")]
                 chain: Default::default(),
             };
-            let before = with_registry(|r| r.entries.insert(address, entry));
+            let before = with_registry(|r| r.insert_entry(address, entry));
             assert!(before.is_none());
 
             let again = settle_miss(reading);
@@ -7524,10 +7711,57 @@ mod make_ahead_tests {
     }
 
     #[test]
-    fn late_detile_pool_workers_caps_at_two_on_sixteen_or_fewer_cpus() {
-        for (cpus, want) in [(4, 1), (8, 2), (12, 2), (16, 2), (24, 3), (32, 3)] {
+    fn late_detile_pool_workers_scales_up_to_six_on_sixteen_or_more_cpus() {
+        for (cpus, want) in [(4, 1), (8, 2), (12, 2), (16, 4), (20, 5), (24, 6), (32, 6)] {
             assert_eq!(super::late_pool_workers(cpus), want, "cpus={cpus}");
         }
+    }
+
+    #[test]
+    fn ours_fast_path_skips_registry_outside_bounds_and_dispatches_on_hit() {
+        let base = 0x0000_2000_0000u64;
+        let len = 0x1000u64;
+        let _guard = super::test_register_entry(base, len);
+
+        // Bounds include the placed entry and reject disjoint writes outside [min, max).
+        assert!(super::REGISTRY_BOUNDS.may_overlap(base, base + 0x100));
+        assert!(super::REGISTRY_BOUNDS.may_overlap(base - 0x100, base + 1));
+        assert!(!super::REGISTRY_BOUNDS.may_overlap(0x1000, 0x2000));
+        assert!(!super::REGISTRY_BOUNDS.may_overlap(0x0000_7000_0000, 0x0000_7000_1000));
+
+        // Disjoint write must return without acquiring `REGISTRY` even while it is held.
+        let (held_tx, held_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            super::with_registry(|_| {
+                held_tx.send(()).unwrap();
+                release_rx.recv_timeout(BOUND).unwrap();
+            });
+        });
+        held_rx.recv_timeout(BOUND).unwrap();
+
+        let (done_tx, done_rx) = mpsc::channel();
+        let caller = std::thread::spawn(move || {
+            let mut dispatched = 0usize;
+            super::ours_with(0x0000_7000_0000usize, 0x1000, |_| dispatched += 1);
+            done_tx.send(dispatched).unwrap();
+        });
+        assert_eq!(
+            done_rx.recv_timeout(std::time::Duration::from_secs(2)),
+            Ok(0),
+            "ours() outside registry bounds must not block on REGISTRY"
+        );
+        caller.join().unwrap();
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+
+        // Overlapping write queues pending upload and dispatches to background worker hook.
+        let mut dispatched_addrs = Vec::new();
+        super::ours_with(base as usize + 0x200, 0x100, |late| {
+            dispatched_addrs.push(late.address);
+        });
+        assert_eq!(dispatched_addrs, vec![base]);
+        assert_eq!(super::test_drain_pending(base), 1);
     }
 }
 
