@@ -758,8 +758,147 @@ fn known_view(g: &Guards, block: usize) -> bool {
     g.views.contains(&block) || g.protected.contains(&block) || g.absent.contains(&block)
 }
 
-fn guards() -> std::sync::MutexGuard<'static, Guards> {
-    locked(&GUARDS, 0)
+/// Lock-free seqlock summary of the active guarded block range (`Guards::protected`
+/// and `Guards::alias`) so `write_begins` avoids acquiring `GUARDS` on writes to
+/// non-guarded title memory (e.g. `dstorage` streaming chunks).
+///
+/// Writers widen bounds BEFORE calling `VirtualProtect(..., PAGE_READONLY)` so
+/// no concurrent `write_begins` can miss a newly protected block; `GuardsGuard::drop`
+/// reconciles exact `(count, min_block, max_block)` before releasing `GUARDS`.
+struct GuardBounds {
+    seq: std::sync::atomic::AtomicUsize,
+    count: std::sync::atomic::AtomicUsize,
+    min_block: std::sync::atomic::AtomicUsize,
+    max_block: std::sync::atomic::AtomicUsize,
+}
+
+impl GuardBounds {
+    const fn new() -> Self {
+        Self {
+            seq: std::sync::atomic::AtomicUsize::new(0),
+            count: std::sync::atomic::AtomicUsize::new(0),
+            min_block: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            max_block: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Conservatively widens the atomic summary for `[first, last)` while
+    /// `GUARDS` is held, before making blocks read-only.
+    fn widen(&self, first: usize, last: usize) {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        if first >= last {
+            return;
+        }
+        let cur_count = self.count.load(Relaxed);
+        let cur_min = self.min_block.load(Relaxed);
+        let cur_max = self.max_block.load(Relaxed);
+        let next_count = cur_count.max(1);
+        let next_min = cur_min.min(first);
+        let next_max = cur_max.max(last);
+        if (next_count, next_min, next_max) == (cur_count, cur_min, cur_max) {
+            return;
+        }
+        let s = self.seq.load(Relaxed);
+        self.seq.store(s.wrapping_add(1), Release);
+        std::sync::atomic::fence(Release);
+        self.min_block.store(next_min, Relaxed);
+        self.max_block.store(next_max, Relaxed);
+        self.count.store(next_count, Relaxed);
+        self.seq.store(s.wrapping_add(2), Release);
+    }
+
+    /// Reconciles exact `(count, min_block, max_block)` from `g` while `GUARDS`
+    /// is still held. Skips all atomic writes when unchanged so read-only lock
+    /// acquisitions do not dirty the cache line.
+    fn sync(&self, g: &Guards) {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        let next_count = g.protected.len() + g.alias.len();
+        let (next_min, next_max) = if next_count == 0 {
+            (usize::MAX, 0)
+        } else {
+            let mut min_b = usize::MAX;
+            let mut max_b = 0usize;
+            if let Some(&b) = g.protected.first() {
+                min_b = min_b.min(b);
+            }
+            if let Some(&b) = g.protected.last() {
+                max_b = max_b.max(b.saturating_add(1));
+            }
+            if let Some((&b, _)) = g.alias.first_key_value() {
+                min_b = min_b.min(b);
+            }
+            if let Some((&b, _)) = g.alias.last_key_value() {
+                max_b = max_b.max(b.saturating_add(1));
+            }
+            (min_b, max_b)
+        };
+        let cur_count = self.count.load(Relaxed);
+        let cur_min = self.min_block.load(Relaxed);
+        let cur_max = self.max_block.load(Relaxed);
+        if (next_count, next_min, next_max) == (cur_count, cur_min, cur_max) {
+            return;
+        }
+        let s = self.seq.load(Relaxed);
+        self.seq.store(s.wrapping_add(1), Release);
+        std::sync::atomic::fence(Release);
+        self.min_block.store(next_min, Relaxed);
+        self.max_block.store(next_max, Relaxed);
+        self.count.store(next_count, Relaxed);
+        self.seq.store(s.wrapping_add(2), Release);
+    }
+
+    /// Lock-free check: returns `false` only when `[first, last)` is guaranteed
+    /// disjoint from every active guarded/alias block; returns `true` on overlap
+    /// or concurrent update so the caller falls back to `GUARDS`.
+    #[inline]
+    fn may_overlap(&self, first: usize, last: usize) -> bool {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        if first >= last {
+            return false;
+        }
+        let s1 = self.seq.load(Acquire);
+        if s1 & 1 != 0 {
+            return true;
+        }
+        let count = self.count.load(Relaxed);
+        let min = self.min_block.load(Relaxed);
+        let max = self.max_block.load(Relaxed);
+        std::sync::atomic::fence(Acquire);
+        let s2 = self.seq.load(Relaxed);
+        if s1 != s2 {
+            return true;
+        }
+        count != 0 && first < max && last > min
+    }
+}
+
+static GUARD_BOUNDS: GuardBounds = GuardBounds::new();
+
+struct GuardsGuard(std::sync::MutexGuard<'static, Guards>);
+
+impl std::ops::Deref for GuardsGuard {
+    type Target = Guards;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for GuardsGuard {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for GuardsGuard {
+    fn drop(&mut self) {
+        GUARD_BOUNDS.sync(&self.0);
+    }
+}
+
+fn guards() -> GuardsGuard {
+    GuardsGuard(locked(&GUARDS, 0))
 }
 
 /// The write-watch journal, shared read lock taken.
@@ -1183,6 +1322,9 @@ fn protect_run(g: &mut Guards, from: usize, to: usize) {
         ) != 0
     };
     let now = hot().map(|_| std::time::Instant::now());
+    // Publish widened bounds before any block becomes read-only so concurrent
+    // `write_begins` never bypasses `GUARDS` on a newly protected page.
+    GUARD_BOUNDS.widen(from, to);
     let note = |g: &mut Guards, from: usize, to: usize| {
         g.protected.extend(from..to);
         g.clean.extend(from..to);
@@ -1304,8 +1446,11 @@ fn protect_aliases(g: &mut Guards, from: usize, to: usize) {
             let a = alias / BLOCK;
             // Read-only already: guarded itself, or an alias of another.
             let read_only = g.protected.contains(&a) || g.alias.contains_key(&a);
-            if !read_only && !set_block(a, PAGE_READONLY) {
-                continue;
+            if !read_only {
+                GUARD_BOUNDS.widen(a, a.saturating_add(1));
+                if !set_block(a, PAGE_READONLY) {
+                    continue;
+                }
             }
             g.alias.entry(a).or_default().insert(block);
             g.alias_of.entry(block).or_default().insert(a);
@@ -1524,8 +1669,10 @@ fn write_begins(at: usize, len: usize) {
     crate::finals::written(at, len, false);
     // The length is the title's (`fread`'s size times count, saturated).
     let end = at.saturating_add(len);
-    let mut g = guards();
-    open(&mut g, at, end);
+    if at < end && GUARD_BOUNDS.may_overlap(at / BLOCK, end.div_ceil(BLOCK)) {
+        let mut g = guards();
+        open(&mut g, at, end);
+    }
     #[cfg(feature = "diagnostics")]
     unobserve(at, end);
 }
@@ -3510,5 +3657,75 @@ mod tests {
             Some(expected),
             "fed-heap upload must carry complete written bytes"
         );
+    }
+
+    #[test]
+    fn write_begins_fast_path_skips_guards_mutex_outside_guarded_bounds() {
+        let _serial = OUR_WRITE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut g = guards();
+        let saved_protected = std::mem::take(&mut g.protected);
+        let saved_alias = std::mem::take(&mut g.alias);
+        drop(g);
+
+        // With no guarded blocks, `write_begins` must complete even while `GUARDS` is held.
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _g = guards();
+            held_tx.send(()).unwrap();
+            release_rx.recv_timeout(TEST_WAIT_BOUND).unwrap();
+        });
+        held_rx.recv_timeout(TEST_WAIT_BOUND).unwrap();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let caller = std::thread::spawn(move || {
+            write_begins(0x1000_0000, BLOCK);
+            done_tx.send(()).unwrap();
+        });
+        assert!(
+            done_rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok(),
+            "write_begins must not contend on GUARDS when no blocks are guarded"
+        );
+        caller.join().unwrap();
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+
+        // Now place a synthetic guarded block at block 0x2000 and verify disjoint
+        // writes below/above it still skip `GUARDS` while overlapping checks return true.
+        {
+            let mut g = guards();
+            g.protected.insert(0x2000);
+        }
+        assert!(!GUARD_BOUNDS.may_overlap(0x1000, 0x2000));
+        assert!(!GUARD_BOUNDS.may_overlap(0x2001, 0x2100));
+        assert!(GUARD_BOUNDS.may_overlap(0x1FFF, 0x2001));
+        assert!(GUARD_BOUNDS.may_overlap(0x2000, 0x2001));
+
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _g = guards();
+            held_tx.send(()).unwrap();
+            release_rx.recv_timeout(TEST_WAIT_BOUND).unwrap();
+        });
+        held_rx.recv_timeout(TEST_WAIT_BOUND).unwrap();
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let caller = std::thread::spawn(move || {
+            write_begins(0x3000 * BLOCK, BLOCK);
+            done_tx.send(()).unwrap();
+        });
+        assert!(
+            done_rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok(),
+            "write_begins outside guarded [min, max) must skip GUARDS"
+        );
+        caller.join().unwrap();
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+
+        // Restore previous state cleanly.
+        let mut g = guards();
+        g.protected = saved_protected;
+        g.alias = saved_alias;
     }
 }

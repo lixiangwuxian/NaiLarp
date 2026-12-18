@@ -448,6 +448,10 @@ fn bind_mask_with(
     }
 }
 
+/// Win32 `THREAD_PRIORITY_BELOW_NORMAL` (-1, keeps bulk streaming/detiling
+/// workers below `NORMAL` RAGE Pool 0 Sim / Pool 1 DrawPacket workers on the
+/// secondary CCD so bulk background work never starves simulation threads).
+const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
 /// Win32 `THREAD_PRIORITY_NORMAL` (0).
 const THREAD_PRIORITY_NORMAL: i32 = 0;
 /// Win32 `THREAD_PRIORITY_ABOVE_NORMAL` (+1, preempts `NORMAL` RAGE workers on
@@ -492,6 +496,12 @@ pub fn split_secondary_cores(_cores: &[(u8, u64)], background: u64) -> Secondary
 /// 7950X3D/9950X3D/7900X3D/7950X).
 pub fn is_dual_ccd() -> bool {
     masks().background.is_some()
+}
+
+/// Number of logical processors in the secondary L3 / CCD domain (`masks().background`),
+/// or `None` on single-CCD / single-L3 hosts or when `LARP_CORES` disables placement.
+pub fn background_logical_count() -> Option<usize> {
+    masks().background.map(|m| m.count_ones() as usize)
 }
 
 /// Cached secondary-CCD masks (both equal to `masks().background` on dual-CCD
@@ -600,6 +610,27 @@ fn fixed_background_role_ideal(role: BackgroundRole, primary_smt: &[u32]) -> Opt
     }
 }
 
+/// Returns the Win32 relative thread priority to apply for `role` on dual-CCD
+/// hosts, or `None` to leave the thread's existing priority untouched.
+///
+/// - `RuntimeEmit` / `RuntimePresent`: `THREAD_PRIORITY_ABOVE_NORMAL` (+1)
+/// - `BulkWorker` (`dstorage`, `larp-textures`, `larp-mips-ahead`, pipeline
+///   compile): `THREAD_PRIORITY_BELOW_NORMAL` (-1) so bulk workers sharing
+///   CCD1 never starve the `NORMAL` (0) RAGE Pool 0 Sim workers.
+fn background_role_priority(role: BackgroundRole) -> Option<i32> {
+    match role {
+        BackgroundRole::RuntimeEmit | BackgroundRole::RuntimePresent => {
+            Some(THREAD_PRIORITY_ABOVE_NORMAL)
+        }
+        BackgroundRole::BulkWorker => Some(THREAD_PRIORITY_BELOW_NORMAL),
+        BackgroundRole::RuntimeLand
+        | BackgroundRole::RuntimeRelay
+        | BackgroundRole::RuntimeLateWait
+        | BackgroundRole::RuntimeXma
+        | BackgroundRole::AudioOrUnnamed => None,
+    }
+}
+
 /// Binds the calling background, audio, or GPU-runtime thread on multi-CCD
 /// hosts:
 /// - GPU runtime (`larp-emit`/`larp-present` at `ABOVE_NORMAL` +1, `larp-land`,
@@ -607,8 +638,9 @@ fn fixed_background_role_ideal(role: BackgroundRole, primary_smt: &[u32]) -> Opt
 ///   Audio (`apu.rs`) -> primary CCD (`masks().primary`, 96 MB V-Cache) on
 ///   dedicated odd SMT slots `[3, 5, 7, 9, 11, 13]`, leaving CCD1 exclusively
 ///   to RAGE Pool 0 (Sim) + Pool 1 (DrawPacket) with zero `+1` preemption.
-/// - Bulk workers (`dstorage`, detiling, pipeline compile) -> secondary CCD
-///   (`masks().background`), round-robin odd SMT ideal CPUs `[17..=31]`.
+/// - Bulk workers (`dstorage`, detiling, `larp-mips-ahead`, pipeline compile) ->
+///   secondary CCD (`masks().background`) at `THREAD_PRIORITY_BELOW_NORMAL` (-1)
+///   with round-robin odd SMT ideal CPUs `[17..=31]`.
 ///
 /// Returns `true` only when a multi-CCD placement mask was actually applied to
 /// the calling thread, and `false` otherwise (single-CCD hosts, `LARP_CORES`
@@ -629,8 +661,8 @@ pub fn bind_background_thread() -> bool {
         let ideal = next_secondary_smt_ideal_processor().or_else(next_background_ideal_processor);
         (secondary_mask, ideal)
     };
-    if matches!(role, BackgroundRole::RuntimeEmit | BackgroundRole::RuntimePresent) {
-        let _ = os::set_current_thread_priority(THREAD_PRIORITY_ABOVE_NORMAL);
+    if let Some(priority) = background_role_priority(role) {
+        let _ = os::set_current_thread_priority(priority);
     }
     let bound = bind_mask_with(
         mask,
@@ -1597,10 +1629,27 @@ mod tests {
         assert!(role_prefers_primary_on_dual_ccd(BackgroundRole::AudioOrUnnamed));
         assert_eq!(fixed_background_role_ideal(BackgroundRole::AudioOrUnnamed, &ccd0_smt), Some(13));
 
-        // Bulk workers (`dstorage`, detiling) stay on CCD1 odd SMT siblings.
+        // Bulk workers (`dstorage`, detiling, `larp-mips-ahead`) stay on CCD1
+        // odd SMT siblings at BELOW_NORMAL (-1) so they never starve CCD1 Sim.
         assert_eq!(classify_background_thread(Some("dstorage 0")), BackgroundRole::BulkWorker);
+        assert_eq!(classify_background_thread(Some("larp-textures")), BackgroundRole::BulkWorker);
+        assert_eq!(classify_background_thread(Some("larp-mips-ahead")), BackgroundRole::BulkWorker);
         assert!(!role_prefers_primary_on_dual_ccd(BackgroundRole::BulkWorker));
         assert_eq!(fixed_background_role_ideal(BackgroundRole::BulkWorker, &ccd0_smt), None);
+        assert_eq!(
+            super::background_role_priority(BackgroundRole::BulkWorker),
+            Some(super::THREAD_PRIORITY_BELOW_NORMAL)
+        );
+        assert_eq!(
+            super::background_role_priority(BackgroundRole::RuntimeEmit),
+            Some(super::THREAD_PRIORITY_ABOVE_NORMAL)
+        );
+        assert_eq!(
+            super::background_role_priority(BackgroundRole::RuntimePresent),
+            Some(super::THREAD_PRIORITY_ABOVE_NORMAL)
+        );
+        assert_eq!(super::background_role_priority(BackgroundRole::RuntimeLand), None);
+        assert_eq!(super::background_role_priority(BackgroundRole::AudioOrUnnamed), None);
     }
 
     #[test]

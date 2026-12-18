@@ -10772,8 +10772,12 @@ impl State {
             self.input_vertex = None;
         }
         if ran {
-            if crate::hudless::wanted() {
-                self.before_shown_target(list, vertices == 3 && instances == 1);
+            if vertices == 3 && instances == 1 && crate::hudless::wanted() {
+                self.before_shown_target(list, true);
+            }
+            #[cfg(feature = "diagnostics")]
+            if !(vertices == 3 && instances == 1) && crate::hudless::wanted() {
+                self.before_shown_target(list, false);
             }
             // Rectangles were expanded into their own vertex buffers.
             let (count, from) = if rects {
@@ -11065,6 +11069,7 @@ impl State {
         }
         let ran = prepared == Prepare::Ready;
         if ran {
+            #[cfg(feature = "diagnostics")]
             if crate::hudless::wanted() {
                 self.before_shown_target(list, false);
             }

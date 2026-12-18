@@ -639,6 +639,49 @@ fn find_run_in_word(cur: u64, n: u32) -> Option<(u32, u64)> {
     None
 }
 
+/// Aligns hot concurrent atomics onto distinct 64-byte cache lines so
+/// `DynamicSlots` updates (`cursor`, `free`, `release_epoch`) do not
+/// false-share across the 8 parallel Subrender recording threads.
+#[repr(align(64))]
+struct CachePadded<T>(T);
+
+impl<T> std::ops::Deref for CachePadded<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+/// Stable per-thread stripe index so parallel Subrender threads probe disjoint
+/// cache lines in `DynamicSlots::taken` instead of CAS-colliding on `cursor`.
+#[inline]
+fn dynamic_slots_thread_stripe() -> usize {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    thread_local! {
+        static STRIPE: usize = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    STRIPE.with(|&s| s)
+}
+
+/// Computes `(start_word, stripe_offset)` for `stripe` in a bitmap of `nwords`
+/// words starting from `base`. On large heaps (`nwords >= 128`), 16 stripes are
+/// spaced 8 words apart (64 bytes = 1 full cache line per thread, staying
+/// within 128 words of `base` so large contiguous runs remain intact).
+#[inline]
+fn striped_start_word(base: usize, nwords: usize, stripe: usize) -> (usize, usize) {
+    if nwords <= 1 {
+        return (0, 0);
+    }
+    let offset = if nwords >= 16 {
+        let stride = (nwords / 16).min(8);
+        ((stripe & 15) * stride) % nwords
+    } else {
+        stripe % nwords
+    };
+    ((base + offset) % nwords, offset)
+}
+
 /// Lock-free bitmap allocator for dynamic descriptor slots (`HostHeap::dynamic`
 /// and `HostHeap::release`). Bit = 1 means taken (or fixed/padding), bit = 0
 /// means free. Single-word runs (`1..=64`, covering all hot `n = 1` and
@@ -647,11 +690,11 @@ fn find_run_in_word(cur: u64, n: u32) -> Option<(u32, u64)> {
 struct DynamicSlots {
     dynamic: u32,
     taken: Box<[std::sync::atomic::AtomicU64]>,
-    cursor: std::sync::atomic::AtomicU32,
+    cursor: CachePadded<std::sync::atomic::AtomicU32>,
     /// Approximate free count (signed so brief release/take reorderings never underflow).
-    free: std::sync::atomic::AtomicI32,
+    free: CachePadded<std::sync::atomic::AtomicI32>,
     /// Incremented after every `give_back` that frees at least one slot.
-    release_epoch: std::sync::atomic::AtomicU64,
+    release_epoch: CachePadded<std::sync::atomic::AtomicU64>,
     /// Packed `(epoch_lo: u32) << 32 | min_refused_len`: shortest run that found
     /// no free slots in `release_epoch`, avoiding repeated full-ring scans.
     too_long: std::sync::atomic::AtomicU64,
@@ -682,9 +725,9 @@ impl DynamicSlots {
         Self {
             dynamic,
             taken: init.into_iter().map(std::sync::atomic::AtomicU64::new).collect(),
-            cursor: std::sync::atomic::AtomicU32::new(cursor),
-            free: std::sync::atomic::AtomicI32::new((dynamic - fixed) as i32),
-            release_epoch: std::sync::atomic::AtomicU64::new(0),
+            cursor: CachePadded(std::sync::atomic::AtomicU32::new(cursor)),
+            free: CachePadded(std::sync::atomic::AtomicI32::new((dynamic - fixed) as i32)),
+            release_epoch: CachePadded(std::sync::atomic::AtomicU64::new(0)),
             too_long: std::sync::atomic::AtomicU64::new(u64::from(u32::MAX)),
             multi_lock: Mutex::new(()),
         }
@@ -757,7 +800,8 @@ impl DynamicSlots {
         if nwords == 0 {
             return None;
         }
-        let start_w = (self.cursor.load(Relaxed) as usize) % nwords;
+        let base = (self.cursor.load(Relaxed) as usize) % nwords;
+        let (start_w, offset) = striped_start_word(base, nwords, dynamic_slots_thread_stripe());
         for step in 0..nwords {
             let w = (start_w + step) % nwords;
             let mut cur = self.taken[w].load(Relaxed);
@@ -770,7 +814,8 @@ impl DynamicSlots {
                     Ok(_) => {
                         self.free.fetch_sub(n as i32, Relaxed);
                         if next == u64::MAX || step > 0 {
-                            let hint = if next == u64::MAX { (w + 1) % nwords } else { w };
+                            let adv = if next == u64::MAX { (w + 1) % nwords } else { w };
+                            let hint = (adv + nwords - offset) % nwords;
                             self.cursor.store(hint as u32, Relaxed);
                         }
                         return Some((w as u32) * 64 + b);
@@ -8598,6 +8643,46 @@ mod tests {
         // Release block 0..8 -> now 0..16 is contiguous; epoch bumps and `take(16)` succeeds.
         assert_eq!(slots.give_back(&empty_kept, 0, held[0], 8).0, 8);
         assert_eq!(slots.take(16), Some(0));
+    }
+
+    #[test]
+    fn dynamic_slots_cache_padding_and_thread_striping_spread_threads_across_words() {
+        // Verify hot atomics are 64-byte aligned on separate cache lines.
+        let slots = DynamicSlots::new(64 * 128, 0);
+        let p_cursor = std::ptr::from_ref(&slots.cursor) as usize;
+        let p_free = std::ptr::from_ref(&slots.free) as usize;
+        let p_epoch = std::ptr::from_ref(&slots.release_epoch) as usize;
+        assert_eq!(p_cursor % 64, 0, "cursor must be 64-byte cache-line aligned");
+        assert_eq!(p_free % 64, 0, "free must be 64-byte cache-line aligned");
+        assert_eq!(p_epoch % 64, 0, "release_epoch must be 64-byte cache-line aligned");
+        assert_ne!(p_cursor / 64, p_free / 64);
+        assert_ne!(p_free / 64, p_epoch / 64);
+        assert_ne!(p_cursor / 64, p_epoch / 64);
+
+        // First 8 stripes on a 128-word heap map to 8 distinct cache-line-spaced words.
+        let starts: std::collections::HashSet<usize> = (0..8)
+            .map(|stripe| striped_start_word(0, 128, stripe).0)
+            .collect();
+        assert_eq!(starts.len(), 8);
+
+        // 8 concurrent threads taking single slots land on distinct bitmap words.
+        let slots = std::sync::Arc::new(slots);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let words: Vec<u32> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let slots = slots.clone();
+                    let barrier = barrier.clone();
+                    scope.spawn(move || {
+                        barrier.wait();
+                        slots.take(1).expect("slot available") / 64
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        let distinct_words: std::collections::HashSet<u32> = words.into_iter().collect();
+        assert_eq!(distinct_words.len(), 8, "8 threads should stripe onto 8 distinct bitmap words");
     }
 
     #[test]

@@ -257,9 +257,28 @@ fn staging_override() -> Option<u64> {
     })
 }
 
+/// Default staging budget for a host reporting `ram_gib` GiB via
+/// `GlobalMemoryStatusEx::ullTotalPhys >> 30` (which rounds down after
+/// firmware/hardware reservations, so 32 / 64 GiB hosts typically report
+/// 31 / 63 GiB):
+/// - `< 32 GiB` (or unknown): 32 MiB (`STAGING`)
+/// - `>= 32 GiB` (`>= 30` reported): 64 MiB
+/// - `>= 64 GiB` (`>= 60` reported): 128 MiB
+fn default_staging_bytes(ram_gib: Option<u64>) -> u64 {
+    match ram_gib {
+        Some(gb) if gb >= 60 => 128 << 20,
+        Some(gb) if gb >= 30 => 64 << 20,
+        _ => STAGING,
+    }
+}
+
+fn effective_staging_bytes(requested: u32, override_bytes: Option<u64>, ram_gib: Option<u64>) -> u64 {
+    override_bytes.unwrap_or_else(|| u64::from(requested).max(default_staging_bytes(ram_gib)))
+}
+
 /// The title asks for 32 MiB and stops if this fails.
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    let effective = staging_override().unwrap_or_else(|| u64::from(size));
+    let effective = effective_staging_bytes(size, staging_override(), total_ram_gib());
     tracing::debug!(requested = size, effective, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = effective;
@@ -532,6 +551,8 @@ struct Lanes {
     staging: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
+    /// Number of callers currently blocked on `Scheduler::finished` (`close_lane` or full `queue`).
+    finished_waiters: usize,
     /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
     blocked: Option<BlockedWinner>,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
@@ -624,6 +645,28 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     parallelism.max(1).min(memory_cap(ram_gib))
 }
 
+/// Default worker count combining RAM cap, UMA cap, and dual-CCD background
+/// domain cap (`background_logical / 2` clamped `6..=8` so `dstorage` stays
+/// within the secondary CCD's physical core count and avoids oversubscribing
+/// CCD1 alongside RAGE Pool 0 Sim workers). Explicit `LARP_DSTORAGE_WORKERS`
+/// overrides this unconditionally.
+fn default_dstorage_workers(
+    ram_gib: Option<u64>,
+    parallelism: usize,
+    uma: bool,
+    background_logical: Option<usize>,
+) -> usize {
+    let mut workers = dstorage_workers_for(ram_gib, parallelism);
+    if uma {
+        workers = workers.min(4);
+    }
+    if let Some(bg_logical) = background_logical {
+        let ccd_cap = (bg_logical / 2).clamp(6, 8);
+        workers = workers.min(ccd_cap);
+    }
+    workers
+}
+
 /// The scheduler, with its workers started on first use; `None` if not
 /// even one worker could start.
 fn scheduler() -> Option<&'static Scheduler> {
@@ -638,8 +681,9 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_id: 0,
                     next_seq: 0,
                     staged: 0,
-                    staging: staging_override().unwrap_or(STAGING),
+                    staging: staging_override().unwrap_or_else(|| default_staging_bytes(total_ram_gib())),
                     starved: false,
+                    finished_waiters: 0,
                     blocked: None,
                     clock: [0; PRIORITY_CLASSES],
                     now: 0,
@@ -653,12 +697,12 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let ram_capped = dstorage_workers_for(total_ram_gib(), parallelism);
-        let default_workers = if larp_gpu::host_is_uma() {
-            ram_capped.min(4)
-        } else {
-            ram_capped
-        };
+        let default_workers = default_dstorage_workers(
+            total_ram_gib(),
+            parallelism,
+            larp_gpu::host_is_uma(),
+            larp_core::topology::background_logical_count(),
+        );
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
@@ -690,6 +734,13 @@ fn available(scheduler: &'static Scheduler) -> Option<&'static Scheduler> {
 impl Scheduler {
     fn lock(&self) -> MutexGuard<'_, Lanes> {
         self.lanes.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wait_finished<'a>(&'a self, mut lanes: MutexGuard<'a, Lanes>) -> MutexGuard<'a, Lanes> {
+        lanes.finished_waiters += 1;
+        lanes = self.finished.wait(lanes).unwrap_or_else(|e| e.into_inner());
+        lanes.finished_waiters -= 1;
+        lanes
     }
 
     fn wait_for_work<'a>(
@@ -807,16 +858,15 @@ fn run_job<'a>(
     // Release the file handle before taking the scheduler lock and before
     // `Lanes::finish` publishes status completion.
     job.request.release_file();
-    let wake_work = {
-        let mut lanes = scheduler.lock();
-        lanes.finish(&job, result.map(drop));
-        std::mem::take(&mut lanes.starved)
-    };
-    if wake_work {
+    let mut lanes = scheduler.lock();
+    lanes.finish(&job, result.map(drop));
+    if std::mem::take(&mut lanes.starved) {
         scheduler.work.notify_all();
     }
-    scheduler.finished.notify_all();
-    scheduler.lock()
+    if lanes.finished_waiters > 0 {
+        scheduler.finished.notify_all();
+    }
+    lanes
 }
 
 /// `execute` with its panic caught: the request fails
@@ -1126,13 +1176,12 @@ fn close_lane(id: u64) {
     }
     lane.statuses.clear(); // releases their arrays
     while lanes.lanes.get(&id).is_some_and(|l| !l.running.is_empty()) {
-        lanes = scheduler
-            .finished
-            .wait(lanes)
-            .unwrap_or_else(|e| e.into_inner());
+        lanes = scheduler.wait_finished(lanes);
     }
     lanes.lanes.remove(&id);
-    scheduler.finished.notify_all();
+    if lanes.finished_waiters > 0 {
+        scheduler.finished.notify_all();
+    }
     drop(lanes);
     drop(dropped_requests);
     for into in dropped {
@@ -1358,10 +1407,7 @@ fn queue(this: QueueRef, command: Command) {
             lanes = scheduler.lock();
             continue;
         }
-        lanes = scheduler
-            .finished
-            .wait(lanes)
-            .unwrap_or_else(|e| e.into_inner());
+        lanes = scheduler.wait_finished(lanes);
     }
     let Lanes { lanes: queues, destinations, .. } = &mut *lanes;
     let Some(lane) = queues.get_mut(&id) else {
@@ -2684,6 +2730,41 @@ mod queue_tests {
     }
 
     #[test]
+    fn dual_ccd_dstorage_workers_cap_to_half_background_logical_clamped_six_to_eight() {
+        // 7950X3D (64 GiB, 32T, 16T CCD1): capped to 8 (not 16) so CCD1 Sim isn't starved.
+        assert_eq!(default_dstorage_workers(Some(63), 32, false, Some(16)), 8);
+        // 7900X3D (64 GiB, 24T, 12T CCD1): 12/2 = 6.
+        assert_eq!(default_dstorage_workers(Some(63), 24, false, Some(12)), 6);
+        // Larger secondary domain (e.g. 24T): clamped to 8.
+        assert_eq!(default_dstorage_workers(Some(128), 48, false, Some(24)), 8);
+        // Small secondary domain (e.g. 8T): clamp(6, 8) yields 6, still bounded by RAM cap.
+        assert_eq!(default_dstorage_workers(Some(63), 16, false, Some(8)), 6);
+        assert_eq!(default_dstorage_workers(Some(15), 32, false, Some(16)), 4);
+        // UMA cap still wins over dual-CCD cap.
+        assert_eq!(default_dstorage_workers(Some(63), 32, true, Some(16)), 4);
+        // Single-CCD host (`None`): unchanged RAM/parallelism behavior.
+        assert_eq!(default_dstorage_workers(Some(63), 32, false, None), 16);
+    }
+
+    #[test]
+    fn default_staging_budget_scales_with_ram_and_respects_override() {
+        assert_eq!(default_staging_bytes(None), 32 << 20);
+        assert_eq!(default_staging_bytes(Some(15)), 32 << 20);
+        assert_eq!(default_staging_bytes(Some(24)), 32 << 20);
+        assert_eq!(default_staging_bytes(Some(31)), 64 << 20);
+        assert_eq!(default_staging_bytes(Some(32)), 64 << 20);
+        assert_eq!(default_staging_bytes(Some(63)), 128 << 20);
+        assert_eq!(default_staging_bytes(Some(64)), 128 << 20);
+        // Title's 32 MiB request upgrades to 64/128 MiB on >=32/>=64 GiB hosts unless overridden.
+        assert_eq!(effective_staging_bytes(32 << 20, None, Some(16)), 32 << 20);
+        assert_eq!(effective_staging_bytes(32 << 20, None, Some(31)), 64 << 20);
+        assert_eq!(effective_staging_bytes(32 << 20, None, Some(63)), 128 << 20);
+        // Explicit LARP_DSTORAGE_STAGING_MB override wins unconditionally.
+        assert_eq!(effective_staging_bytes(32 << 20, Some(24 << 20), Some(63)), 24 << 20);
+        assert_eq!(effective_staging_bytes(32 << 20, Some(256 << 20), Some(16)), 256 << 20);
+    }
+
+    #[test]
     fn scheduler_is_none_when_no_worker_started() {
         // Pure construction: the started count is a field, so no spawn
         // failure needs staging; `available` is the decision `scheduler` makes.
@@ -2713,6 +2794,7 @@ mod queue_tests {
             staged: 0,
             staging,
             starved: false,
+            finished_waiters: 0,
             blocked: None,
             clock: [0; PRIORITY_CLASSES],
             now: 0,
@@ -4081,6 +4163,7 @@ mod failure_tests {
             staged: 0,
             staging: 32 << 20,
             starved: false,
+            finished_waiters: 0,
             blocked: None,
             clock: [0; PRIORITY_CLASSES],
             now: 0,
