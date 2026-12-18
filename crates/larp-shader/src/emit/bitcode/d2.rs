@@ -577,8 +577,10 @@ mod tests {
             assert!(validator.is_ok(), "explicit validator did not load");
         }
         let enabled = crate::emit::shader_d2();
-        if std::env::var_os("LARP_SHADER_D2").is_none() {
-            assert!(!enabled, "D2 must remain opt-in by default");
+        if std::env::var_os("LARP_SHADER_D2").is_none()
+            && crate::emit::shader_opt() & crate::emit::bitcode::opt::LOADS != 0
+        {
+            assert!(enabled, "D2 must be enabled by default when LOADS is on");
         }
         for wave in [32, 64] {
             TEST_HOST_WAVE32.set(Some(wave == 32));

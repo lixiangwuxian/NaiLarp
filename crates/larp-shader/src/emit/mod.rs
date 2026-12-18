@@ -265,7 +265,8 @@ pub fn join_edges() -> bool {
 /// is exact, so the switch is for telling a translator fault from a
 /// clean-up fault, and for measuring what the clean-up is worth.
 /// `LARP_SHADER_OPT`:
-/// - unset: the established passes (`127`); handle hoisting is opt-in.
+/// - unset: every bit-exact pass and lowering (`8191`, [`bitcode::opt::ALL`]);
+///   native FP16 (`1024`) still requires the runtime [`host_native16`] probe.
 /// - `0`: none (the module as the lowering made it).
 /// - a number (decimal or `0x` hex): those passes; 1 dead code, 2 constants
 ///   and identities, 4 one instruction for one value, 8 what a branch taken
@@ -275,20 +276,14 @@ pub fn join_edges() -> bool {
 ///   64 one read for one place of a buffer the program cannot change,
 ///   over the blocks above it.
 ///   128 a heap handle of a uniform index, and what its index is made
-///   from, made once in a block above the loops and branches that use it
-///   (opt-in; `255` enables it with every established pass).
-///   256 loop-invariant instructions computed once, before their loop
-///   (opt-in; default `127` keeps it off, `383` enables it with the
-///   established passes).
-///   512 backward guarded-demand simplification (opt-in; default `127`
-///   keeps it off, `639` enables it with the established passes, `1023`
-///   enables all passes above).
+///   from, made once in a block above the loops and branches that use it.
+///   256 loop-invariant instructions computed once, before their loop.
+///   512 backward guarded-demand simplification.
 ///   1024 16-bit float code in SM 6.2 `half` where the host device passed
-///   the check at start ([`host_native16`]; opt-in: `1151` enables it with
-///   the established passes).
+///   the check at start ([`host_native16`]).
 ///   2048 fold small pure diamonds to selects, 4096 sink cheap scalar
-///   operations to their uses (both opt-in). `8191` requests all passes,
-///   `7167` all except native FP16.
+///   operations to their uses. `8191` requests all passes (default),
+///   `7167` all except native FP16, `127` the legacy baseline subset.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
@@ -301,13 +296,25 @@ pub fn shader_opt() -> u32 {
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
 }
 
+/// Whether `LARP_SHADER_D2` asks for D2 (defaulting to on when unset or empty).
+fn shader_d2_asked(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_SHADER_D2", value).unwrap_or(true)
+}
+
+/// Effective [`shader_d2`] value for a given `LARP_SHADER_OPT` mask and raw
+/// `LARP_SHADER_D2` environment value.
+#[cfg(test)]
+fn shader_d2_value(opt: u32, value: Option<&std::ffi::OsStr>) -> bool {
+    opt & bitcode::opt::LOADS != 0 && shader_d2_asked(value)
+}
+
 /// Whether same-block SRV widening and mesh fence pruning run. Both
-/// require LOADS and default to off unless `LARP_SHADER_D2` enables them.
+/// require LOADS and default to on unless `LARP_SHADER_D2` disables them.
 /// The shader cache and warm manifest use this effective value.
 pub fn shader_d2() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     shader_opt() & bitcode::opt::LOADS != 0
-        && *ENABLED.get_or_init(|| larp_core::switch::asked("LARP_SHADER_D2").unwrap_or(false))
+        && *ENABLED.get_or_init(|| shader_d2_asked(std::env::var_os("LARP_SHADER_D2").as_deref()))
 }
 
 /// Whether [`shader_opt`] has the native 16-bit float pass (bit 1024).
@@ -396,12 +403,12 @@ fn parse_shader_number(value: Option<&str>) -> Option<u128> {
     Some(acc)
 }
 
-/// `LARP_SHADER_OPT`'s value; the established passes when it is unset or
-/// unreadable. Handle hoisting remains opt-in pending isolated runtime A/B.
+/// `LARP_SHADER_OPT`'s value; [`bitcode::opt::DEFAULT`] (`ALL`) when it is unset
+/// or unreadable.
 /// The bitmask is folded in `u32` (wrapping), so a bitmask past `u32::MAX`
 /// keeps its low pass bits -- the documented contract in
 /// `docs/environment-variables.md` -- instead of falling back to the
-/// established passes, at any width (a past-`u128::MAX` value truncates
+/// default passes, at any width (a past-`u128::MAX` value truncates
 /// the same way, rather than saturating to all-ones).
 fn parse_shader_opt(value: Option<&str>) -> u32 {
     let Some((digits, radix)) = shader_number_digits(value) else {
@@ -433,8 +440,63 @@ fn parse_loop_limit(value: Option<&str>) -> u32 {
 
 #[cfg(test)]
 mod shader_env_tests {
-    use super::bitcode::opt::{ALL, DEFAULT};
-    use super::{DEFAULT_LOOP_LIMIT, parse_loop_limit, parse_shader_opt};
+    use std::ffi::OsStr;
+
+    use super::bitcode::opt::{ALL, DEFAULT, LOADS, NATIVE_F16};
+    use super::{
+        DEFAULT_LOOP_LIMIT, lower::with_host_native16, native_f16, native_f16_asked,
+        parse_loop_limit, parse_shader_opt, shader_d2_value, with_shader_opt,
+    };
+
+    #[test]
+    fn shader_opt_default_is_all_and_overrides_and_native16_gate_work() {
+        assert_eq!(DEFAULT, ALL);
+        assert_eq!(DEFAULT, 8191);
+        assert_eq!(parse_shader_opt(None), ALL);
+        assert_eq!(parse_shader_opt(Some("0")), 0);
+        assert_eq!(parse_shader_opt(Some("127")), 127);
+        assert_eq!(parse_shader_opt(Some("7167")), ALL & !NATIVE_F16);
+
+        // DEFAULT requests NATIVE_F16, but runtime native_f16() stays gated on host_native16().
+        with_shader_opt(DEFAULT, || {
+            assert!(native_f16_asked());
+            with_host_native16(false, || {
+                assert!(native_f16_asked());
+                assert!(!native_f16());
+            });
+            with_host_native16(true, || {
+                assert!(native_f16_asked());
+                assert!(native_f16());
+            });
+        });
+
+        // Explicit LARP_SHADER_OPT=127 / 0 disables native_f16 even on a capable host.
+        with_host_native16(true, || {
+            for mask in [0u32, 127, ALL & !NATIVE_F16] {
+                with_shader_opt(mask, || {
+                    assert!(!native_f16_asked(), "mask={mask}");
+                    assert!(!native_f16(), "mask={mask}");
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn shader_d2_defaults_on_and_respects_overrides_and_loads_bit() {
+        assert!(shader_d2_value(DEFAULT, None));
+        assert!(shader_d2_value(DEFAULT, Some(OsStr::new(""))));
+        assert!(shader_d2_value(DEFAULT, Some(OsStr::new("invalid"))));
+        for on in ["1", "on", "true", "yes"] {
+            assert!(shader_d2_value(DEFAULT, Some(OsStr::new(on))), "{on}");
+        }
+        for off in ["0", "off", "false", "no"] {
+            assert!(!shader_d2_value(DEFAULT, Some(OsStr::new(off))), "{off}");
+        }
+        // D2 requires LOADS even when default/explicitly requested.
+        assert!(!shader_d2_value(0, None));
+        assert!(!shader_d2_value(ALL & !LOADS, None));
+        assert!(!shader_d2_value(ALL & !LOADS, Some(OsStr::new("1"))));
+    }
 
     #[test]
     fn shader_opt_accepts_uppercase_hex_and_a_leading_plus() {
