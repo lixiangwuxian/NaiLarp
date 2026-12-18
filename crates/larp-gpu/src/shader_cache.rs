@@ -253,13 +253,13 @@ fn build_digest(inputs: &BuildKeyInputs<'_>) -> [u8; 32] {
 }
 
 fn with_current_settings<R>(f: impl FnOnce(&SettingsKeyInputs<'_>) -> R) -> R {
+    // Probe the host GPU first so `host()` is initialized before querying
+    // `native_16bit_ops()` as well as the view heap's null slot / title-slot
+    // clamp (`descriptor/host.rs`): a translation cached with another host
+    // capability or clamp must not be served.
+    crate::descriptor::host::probe_view_limit();
     sync_host_native_16bit();
     let loop_limit = larp_shader::emit::loop_limit();
-    // So are the view heap's null slot (it differs by host GPU) and the
-    // null slot that ends the title's slots there (it follows from the
-    // host's own regions, `descriptor/host.rs`): a translation cached
-    // with another clamp must not be served.
-    crate::descriptor::host::probe_view_limit();
     let extra_switches =
         collect_extra_switches(larp_shader::SWITCHES, |name| std::env::var_os(name));
     let quads = larp_shader::emit::no_live_quads_key();

@@ -6944,18 +6944,16 @@ mod tests {
         assert!(meets_window(base as u64 + 2 * PAGE as u64, 4096));
     }
 
-    static TEST_ARENA_LOCK: Mutex<()> = Mutex::new(());
-
     /// Publishes a test `LivenessTable` to the global lock-free table for the
-    /// duration of one test (serialized under `TEST_ARENA_LOCK`) and clears
-    /// `ARENA_END` on drop.
+    /// duration of one test (serialized under `TEST_SERIAL` alongside `open` /
+    /// `clear_arena` tests) and clears `ARENA_END` on drop.
     struct TestArenaScope<'a> {
         _lock: std::sync::MutexGuard<'a, ()>,
     }
 
     impl<'a> TestArenaScope<'a> {
         fn enter(table: &LivenessTable) -> Self {
-            let lock = TEST_ARENA_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let lock = TEST_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
             table.publish_global();
             Self { _lock: lock }
         }

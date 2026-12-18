@@ -525,6 +525,8 @@ struct TitleThreadPolicy {
     secondary_offload: SecondaryOffload,
 }
 
+use super::kernel::{THREAD_MODE_BACKGROUND_BEGIN, THREAD_MODE_BACKGROUND_END};
+
 /// Classifies a title `SetThreadPriority(thread, asked_priority)` call.
 fn classify_title_priority(
     is_title_created: bool,
@@ -532,7 +534,13 @@ fn classify_title_priority(
     is_dual_ccd: bool,
     highest_worker_idx: u64,
 ) -> TitleThreadPolicy {
-    if !is_title_created || asked_priority < THREAD_PRIORITY_HIGHEST {
+    if !is_title_created
+        || asked_priority < THREAD_PRIORITY_HIGHEST
+        || matches!(
+            asked_priority,
+            THREAD_MODE_BACKGROUND_BEGIN | THREAD_MODE_BACKGROUND_END
+        )
+    {
         return TitleThreadPolicy {
             priority: asked_priority,
             secondary_offload: SecondaryOffload::None,
@@ -946,6 +954,12 @@ pub extern "system" fn CreateThread(
 /// is placed on CCD1 with ideal CPU `31` (promoted to `+1` by `apu.rs`).
 /// Single-CCD hosts keep the `NORMAL` priority cap without offloading.
 pub(crate) fn apply_title_thread_priority(thread: *mut c_void, priority: i32) -> i32 {
+    if matches!(
+        priority,
+        THREAD_MODE_BACKGROUND_BEGIN | THREAD_MODE_BACKGROUND_END
+    ) {
+        return priority;
+    }
     let tid = thread_id_of(thread);
     let is_protected = (thread as isize == CURRENT_THREAD_PSEUDO
         && larp_core::topology::is_render_or_main_thread())
@@ -1647,8 +1661,16 @@ mod tests {
         assert_eq!(select_title_main_ideal_processor(&ccd0_smt, true), Some(15));
         assert_eq!(select_title_main_ideal_processor(&ccd0_smt, false), None);
 
-        // 2. Main Render (+1), Subrender Workers (0), and low-prio title threads (-1/-2) stay on CCD0.
-        for asked in [-2, -1, 0, 1] {
+        // 2. Main Render (+1), Subrender Workers (0), low-prio title threads (-1/-2),
+        //    and Win32 background-mode flags stay untouched on CCD0.
+        for asked in [
+            -2,
+            -1,
+            0,
+            1,
+            super::THREAD_MODE_BACKGROUND_BEGIN,
+            super::THREAD_MODE_BACKGROUND_END,
+        ] {
             assert_eq!(
                 classify_title_priority(true, asked, true, 0),
                 TitleThreadPolicy {

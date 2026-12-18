@@ -448,6 +448,7 @@ mod preparing_tests {
             let mut submission = LockedSubmission {
                 submitted: super::super::lock_submitted(&lock),
                 prep: SubmissionPrep::new(called).acquired(at(2), at(5)),
+                sync_graphics_lists: 0,
             };
             // lock_submission already began the first interval. Only the
             // host send and the diagnostic clock are simulated here.

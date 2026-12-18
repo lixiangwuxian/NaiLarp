@@ -570,8 +570,8 @@ pub extern "C" fn _register_thread_local_exe_atexit_callback(_callback: usize) {
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
 const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
-const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
-const THREAD_MODE_BACKGROUND_END: i32 = 0x0002_0000;
+pub(super) const THREAD_MODE_BACKGROUND_BEGIN: i32 = 0x0001_0000;
+pub(super) const THREAD_MODE_BACKGROUND_END: i32 = 0x0002_0000;
 
 /// Parses `LARP_TITLE_PRIORITY_MAX`: opt-in integer cap clamped to `-1..=2`.
 /// Unset, empty, `"off"` / `"none"`, or invalid/non-UTF-8 values keep `None`
@@ -623,17 +623,26 @@ fn boost_disable_arg(asked_disable: i32, keep_boost: bool) -> i32 {
 /// watchdog threads on Windows. Default `off` leaves title priorities unchanged.
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     let placed = super::placement::apply_title_thread_priority(thread, priority);
-    let given = clamped_title_priority(placed, title_priority_max());
+    let max = title_priority_max();
+    let given = clamped_title_priority(placed, max);
     static SEEN: std::sync::Mutex<Vec<(i32, i32)>> = std::sync::Mutex::new(Vec::new());
     {
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
         if !seen.contains(&(priority, given)) {
             seen.push((priority, given));
+            let reason = if given != placed {
+                " (LARP_TITLE_PRIORITY_MAX)"
+            } else if placed != priority {
+                " (placement)"
+            } else {
+                ""
+            };
             tracing::info!(
                 asked = priority,
+                placed,
                 given,
-                max = ?title_priority_max(),
-                "SetThreadPriority: {priority} -> {given} (LARP_TITLE_PRIORITY_MAX)"
+                max = ?max,
+                "SetThreadPriority: {priority} -> {given}{reason}"
             );
         }
     }

@@ -4955,7 +4955,7 @@ struct Compile {
 
 impl Compile {
     fn begin(slot: usize, p: &Arc<Pending>) -> Compile {
-        if slot < MAX_SLOTS && guard_on() {
+        if slot < MAX_SLOTS && guard_on() && AMDXC_END.load(Ordering::Acquire) != 0 {
             let mut jobs = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner());
             if jobs.len() < MAX_SLOTS {
                 jobs.resize(MAX_SLOTS, None);

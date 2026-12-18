@@ -4034,6 +4034,10 @@ fn lock_submitted(submitted: &Mutex<[u64; 2]>) -> TextureLock<'_, [u64; 2]> {
 struct LockedSubmission<'a> {
     submitted: TextureLock<'a, [u64; 2]>,
     prep: SubmissionPrep,
+    /// Graphics lists submitted synchronously inside the split-async path
+    /// (duplicate-run fallback) so `dlssfg::graphics_submitted` runs only after
+    /// `self.capture` is released.
+    sync_graphics_lists: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -20085,13 +20089,18 @@ impl Host {
             let mut submitted = LockedSubmission {
                 submitted: lock_submitted(&dummy),
                 prep,
+                sync_graphics_lists: 0,
             };
             let n_lists = send(&mut submitted, evicted);
             if n_lists == 0 {
                 submitted.prep.end_empty();
             }
+            let sync_graphics_lists = submitted.sync_graphics_lists;
             drop(submitted);
             drop(_capture);
+            if sync_graphics_lists != 0 {
+                crate::dlssfg::graphics_submitted(self, sync_graphics_lists);
+            }
         }
     }
 
@@ -20132,7 +20141,7 @@ impl Host {
                 drop(real_sub);
                 crate::list::recycle_into(lists, &order, evicted);
                 if queue == crate::queues::GRAPHICS && n_lists != 0 {
-                    crate::dlssfg::graphics_submitted(self, n_lists);
+                    submitted.sync_graphics_lists += n_lists;
                 }
                 return n_lists;
             }
@@ -21072,9 +21081,32 @@ impl Host {
     fn emit_present(&self, mut packet: EmitPresent) {
         let _zone = larp_tracy::zone!("larp-emit: present copy");
         wait_present_worker_idle();
-        let finish_without_flight = |number: u64, copyback: Option<crate::copyback::Prepared>| {
+        let finish_without_flight = |number: u64,
+                                     copyback: Option<crate::copyback::Prepared>,
+                                     objects: Option<CapturedObjects>| {
             if let Some(cb) = copyback {
                 cb.not_recorded();
+            }
+            if let Some(objects) = objects {
+                // Flush pre-captured `texevents` uploads onto the graphics queue
+                // and track them as a real GPU flight so `larp-relay` waits for
+                // the upload fence before retiring their upload buffers.
+                let mut submitted = lock_submitted(&self.submitted);
+                let mut pre = PreSend::default();
+                self.object_send_captured(number, objects, &mut pre);
+                self.pre_send(number, &mut pre);
+                self.flush_ahead();
+                let layers = crate::cardzones::layers_sent(0, crate::queues::GRAPHICS);
+                match self.signal(&mut submitted, crate::queues::GRAPHICS) {
+                    Ok(fence) => {
+                        self.track_graphics(number, fence, None, layers, Vec::new(), Vec::new());
+                        drop(submitted);
+                        return;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "emit_present: could not signal fence behind flushed texture uploads");
+                    }
+                }
             }
             let mut line = line();
             line.line.push(Late::Finish(number));
@@ -21100,27 +21132,31 @@ impl Host {
                 crate::slfg::resizing,
                 crate::dlssfg::for_streamline,
             ) {
-                finish_without_flight(packet.number, packet.copyback.take());
+                finish_without_flight(packet.number, packet.copyback.take(), packet.objects.take());
                 return;
             }
-            if let Some(proxy) = p.fsr_proxy.as_mut() {
-                proxy.disable(p.swap_chain.as_raw());
-            }
-            SHOWN_IN.store(0, Ordering::Release);
+            retire_for_recreate(p);
+            let old_fallback = p.fallback.then_some(p.hwnd);
             *presenter = None;
+            if let Some(old) = old_fallback {
+                // SAFETY: asks the retiring fallback window thread to close cleanly.
+                unsafe {
+                    let _ = PostMessageW(Some(old), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
         }
         if presenter.is_none() {
             *presenter = match self.presenter(packet.width, packet.height, packet.format, None) {
                 Ok(p) => Some(p),
                 Err(e) => {
                     tracing::warn!(error = %e, "swap chain: not made");
-                    finish_without_flight(packet.number, packet.copyback.take());
+                    finish_without_flight(packet.number, packet.copyback.take(), packet.objects.take());
                     return;
                 }
             };
         }
         let Some(p) = presenter.as_mut() else {
-            finish_without_flight(packet.number, packet.copyback.take());
+            finish_without_flight(packet.number, packet.copyback.take(), packet.objects.take());
             return;
         };
         if (p.width, p.height, p.format) != (packet.width, packet.height, packet.format) {
@@ -21131,7 +21167,7 @@ impl Host {
                 crate::slfg::resizing,
                 crate::dlssfg::for_streamline,
             ) {
-                finish_without_flight(packet.number, packet.copyback.take());
+                finish_without_flight(packet.number, packet.copyback.take(), packet.objects.take());
                 return;
             }
             if let Some(proxy) = p.fsr_proxy.as_mut() {
@@ -21161,7 +21197,7 @@ impl Host {
                 }
                 Err(e) => {
                     tracing::warn!(error = %e, width = packet.width, height = packet.height, "swap chain: not resized");
-                    finish_without_flight(packet.number, packet.copyback.take());
+                    finish_without_flight(packet.number, packet.copyback.take(), packet.objects.take());
                     return;
                 }
             }
@@ -21171,7 +21207,7 @@ impl Host {
         let (flown, air) = unsafe {
             let index = p.swap_chain.GetCurrentBackBufferIndex();
             let Ok(back) = p.swap_chain.GetBuffer::<ID3D12Resource>(index) else {
-                finish_without_flight(packet.number, packet.copyback.take());
+                finish_without_flight(packet.number, packet.copyback.take(), packet.objects.take());
                 return;
             };
             let finished = FINISHED.load(Ordering::Acquire);
@@ -21183,7 +21219,7 @@ impl Host {
                 Some(p.ahead.len() - 1)
             });
             let Some(i) = slot else {
-                finish_without_flight(packet.number, packet.copyback.take());
+                finish_without_flight(packet.number, packet.copyback.take(), packet.objects.take());
                 return;
             };
             let copy = &p.ahead[i].0;
@@ -21748,7 +21784,7 @@ impl Host {
         let submitted = lock_submitted(&self.submitted);
         #[cfg(feature = "diagnostics")]
         let prep = prep.acquired(waiting, std::time::Instant::now());
-        LockedSubmission { submitted, prep }
+        LockedSubmission { submitted, prep, sync_graphics_lists: 0 }
     }
 
     /// [`Host::execute`], or with `late` the first half of
@@ -32972,6 +33008,8 @@ impl Host {
                         && adoptable_title_window(p.fallback, p.hwnd).is_none()
                         && !p.fsr_proxy.as_ref().is_some_and(|proxy| proxy.is_armed())
                         && (p.width, p.height, p.format) == (width, height, format)
+                        && !MONITOR_CHANGED.load(Ordering::Relaxed)
+                        && !frame.is_multiple_of(64)
                 })
             };
             if ready {
