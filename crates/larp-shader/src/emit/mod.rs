@@ -217,27 +217,17 @@ pub fn loop_report() -> bool {
 }
 
 /// Whether the translator switches made for AMD's Windows driver alone are on by default
-/// on native Windows: `LARP_LOOP_EXIT` and `LARP_JOIN_EDGES` (every vendor),
-/// `LARP_HEAP_FIRST_LANE` and `LARP_NO_LIVE_QUADS` (AMD cards). Off: they change the
-/// translation for every card they reach, and AMD's Windows defaults belong
-/// with that driver's own measurements. Each switch still turns on when asked for (`1`,
-/// `all`). Under Wine they are off by default either way. `larp-gpu`'s compiler guard
-/// (`LARP_COMPILER_GUARD`) and its AMD worker cap follow it too, and so do these
-/// switches' rows in `docs/environment-variables.md`.
-pub const WINDOWS_AMD_DEFAULTS: bool = false;
+/// on native Windows AMD hosts: `LARP_LOOP_EXIT`, `LARP_JOIN_EDGES`, `LARP_HEAP_FIRST_LANE`,
+/// and `LARP_NO_LIVE_QUADS` (all gated on `host_is_amd() && !on_wine()` so NVIDIA and Intel
+/// Windows hosts and Wine/Proton stay completely unaffected unless explicitly opted in).
+/// `larp-gpu`'s compiler guard (`LARP_COMPILER_GUARD`, which only activates when `amdxc64.dll`
+/// is loaded) and its AMD worker cap follow it too.
+pub const WINDOWS_AMD_DEFAULTS: bool = true;
 
-/// A translator switch that is on by default on Windows where [`WINDOWS_AMD_DEFAULTS`] says
-/// so, and off under Wine (vkd3d-proton): an on word (`1`) turns it on, an off word (`0`)
-/// off, and anything else (or unset) leaves the default, as [`larp_core::switch::asked`]
-/// reads them.
-fn windows_switch(name: &str) -> bool {
-    windows_switch_for(name, std::env::var_os(name).as_deref(), on_wine())
-}
-
-/// [`windows_switch`] of a value already read, under Wine or not; `name` is
-/// only for the warning.
-fn windows_switch_for(name: &str, value: Option<&std::ffi::OsStr>, on_wine: bool) -> bool {
-    larp_core::switch::asked_in(name, value).unwrap_or(WINDOWS_AMD_DEFAULTS && !on_wine)
+/// [`windows_switch_for`] of a value already read, on an AMD card or not, under Wine or not;
+/// `name` is only for the warning.
+fn windows_switch_for(name: &str, value: Option<&std::ffi::OsStr>, is_amd: bool, on_wine: bool) -> bool {
+    larp_core::switch::asked_in(name, value).unwrap_or(WINDOWS_AMD_DEFAULTS && is_amd && !on_wine)
 }
 
 /// `LARP_LOOP_EXIT`: a loop whose back edge is a block of its own (a latch reached from one
@@ -246,26 +236,27 @@ fn windows_switch_for(name: &str, value: Option<&std::ffi::OsStr>, on_wine: bool
 /// already does, instead of returning from the program at the latch. That return inside each
 /// loop made AMD's compiler keep the values of the whole program live through its loops
 /// (CS_Gather_Classified_19: 256 VGPRs and spills, 144 without). A lane stopped by the limit
-/// then goes on after the loop (a pixel lane is no longer discarded there). Off unless an on word (`1`)
-/// ([`WINDOWS_AMD_DEFAULTS`]: it was made for AMD's Windows driver). Part of the
-/// translation: the shader cache keys on it
-/// ([`crate::SWITCHES`], and its value as this host takes it). Ported from cool_fox 6becc5fc2.
+/// then goes on after the loop (a pixel lane is no longer discarded there). On by default on
+/// native Windows AMD hosts ([`WINDOWS_AMD_DEFAULTS`]); off elsewhere unless an on word (`1`).
+/// Part of the translation: the shader cache keys on it ([`crate::SWITCHES`], and its value as
+/// this host takes it). Ported from cool_fox 6becc5fc2.
 pub fn loop_exit() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| windows_switch("LARP_LOOP_EXIT"))
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| larp_core::switch::asked("LARP_LOOP_EXIT"));
+    asked.unwrap_or(WINDOWS_AMD_DEFAULTS && lower::host_is_amd() && !on_wine())
 }
 
 /// `LARP_JOIN_EDGES`: empty edge blocks are left out of the module
 /// ([`bitcode::Module::skip_empty_edges`]), so that a loop whose exits all lead to one join
 /// has one exit block, as DXC's code has, not one empty block per exit, which the AMD
 /// compiler joined behind per-lane flags (CS 8cb27ccf 144 -> 72 VGPRs, 57724872 96 -> 45).
-/// Exact: no instruction moves. Off unless an on word (`1`) ([`WINDOWS_AMD_DEFAULTS`]: it was made for
-/// AMD's Windows driver). Part of the
-/// translation: the shader cache keys on it ([`crate::SWITCHES`], and its value as this host
-/// takes it). Ported from cool_fox 1e316adbe.
+/// Exact: no instruction moves. On by default on native Windows AMD hosts ([`WINDOWS_AMD_DEFAULTS`]);
+/// off elsewhere unless an on word (`1`). Part of the translation: the shader cache keys on it
+/// ([`crate::SWITCHES`], and its value as this host takes it). Ported from cool_fox 1e316adbe.
 pub fn join_edges() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| windows_switch("LARP_JOIN_EDGES"))
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| larp_core::switch::asked("LARP_JOIN_EDGES"));
+    asked.unwrap_or(WINDOWS_AMD_DEFAULTS && lower::host_is_amd() && !on_wine())
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -2280,44 +2271,53 @@ fn signature(part: &[u8], native_f16: bool) -> Result<Vec<container::SigElement>
 #[cfg(test)]
 mod windows_amd_default_tests {
     /// [`super::windows_switch_for`] of a value given as text.
-    fn windows_switch_for(value: Option<&str>, on_wine: bool) -> bool {
-        super::windows_switch_for("A_SWITCH", value.map(std::ffi::OsStr::new), on_wine)
+    fn windows_switch_for(value: Option<&str>, is_amd: bool, on_wine: bool) -> bool {
+        super::windows_switch_for("A_SWITCH", value.map(std::ffi::OsStr::new), is_amd, on_wine)
     }
 
     /// The translator switches take `larp_core::switch`'s words: an on word
-    /// turns one on; an off word, an empty or another value leaves it off
-    /// (this build's default).
+    /// turns one on; an off word turns it off; an empty or unknown value leaves
+    /// the host's default (on for native Windows AMD, off for non-AMD and Wine).
     #[test]
     fn translator_switches_read_the_switch_words() {
+        let amd = super::WINDOWS_AMD_DEFAULTS;
         for on in ["1", "on", "true", "yes", " ON ", "Yes", "1\r\n"] {
-            assert!(windows_switch_for(Some(on), false), "{on:?}");
+            assert!(windows_switch_for(Some(on), false, false), "{on:?}");
+            assert!(windows_switch_for(Some(on), true, false), "{on:?}");
         }
-        for value in ["0", "off", "False", " no ", "", "  ", "2", "maybe"] {
-            assert!(!windows_switch_for(Some(value), false), "{value:?}");
+        for off in ["0", "off", "False", " no "] {
+            assert!(!windows_switch_for(Some(off), false, false), "{off:?}");
+            assert!(!windows_switch_for(Some(off), true, false), "{off:?}");
+        }
+        for other in ["", "  ", "2", "maybe"] {
+            assert!(!windows_switch_for(Some(other), false, false), "{other:?}");
+            assert_eq!(windows_switch_for(Some(other), true, false), amd, "{other:?}");
         }
     }
 
-    /// AMD's native-Windows translator defaults are off: an unset switch
-    /// stays off off Wine, no host takes `LARP_NO_LIVE_QUADS` by default, and
-    /// `LARP_HEAP_FIRST_LANE` is off on an AMD card under Windows.
+    /// AMD's native-Windows translator defaults follow [`super::WINDOWS_AMD_DEFAULTS`] on
+    /// native Windows AMD hosts, and stay off on NVIDIA/non-AMD hosts and under Wine.
     #[test]
-    fn amd_windows_defaults_are_off() {
-        // Native Windows (not Wine), an AMD card, nothing set: off.
-        assert!(!windows_switch_for(None, false));
-        assert!(!windows_switch_for(Some(" "), false));
-        assert!(!super::live_quads_host_for(true, false, false));
-        assert!(!super::lower::heap_first_lane_default(true, false, None));
-        // Asked for, each still turns on; `0` stays off.
-        assert!(windows_switch_for(Some("1"), false));
-        assert!(windows_switch_for(Some(" 1 "), true));
-        assert!(!windows_switch_for(Some("0"), false));
-        assert!(super::lower::heap_first_lane_default(
-            true,
-            false,
-            Some(true)
-        ));
-        // Under Wine, off by default as before.
-        assert!(!windows_switch_for(None, true));
+    fn amd_windows_defaults_are_gated_to_windows_amd_only() {
+        let amd = super::WINDOWS_AMD_DEFAULTS;
+        // Native Windows + AMD: follows WINDOWS_AMD_DEFAULTS (true in NaiLarp).
+        assert_eq!(windows_switch_for(None, true, false), amd);
+        assert_eq!(windows_switch_for(Some(" "), true, false), amd);
+        assert_eq!(super::live_quads_host_for(true, false, false), amd);
+        assert_eq!(super::lower::heap_first_lane_default(true, false, None), amd);
+        // Native Windows + non-AMD (NVIDIA): ALWAYS off by default.
+        assert!(!windows_switch_for(None, false, false));
+        assert!(!windows_switch_for(Some(" "), false, false));
+        assert!(!super::live_quads_host_for(false, false, false));
+        assert!(!super::lower::heap_first_lane_default(false, false, None));
+        // Asked for explicitly: always overrides.
+        assert!(windows_switch_for(Some("1"), false, false));
+        assert!(windows_switch_for(Some(" 1 "), true, true));
+        assert!(!windows_switch_for(Some("0"), true, false));
+        assert!(super::lower::heap_first_lane_default(false, false, Some(true)));
+        assert!(!super::lower::heap_first_lane_default(true, false, Some(false)));
+        // Under Wine: off by default on every vendor.
+        assert!(!windows_switch_for(None, true, true));
         assert!(!super::live_quads_host_for(true, false, true));
         assert!(!super::lower::heap_first_lane_default(true, true, None));
     }

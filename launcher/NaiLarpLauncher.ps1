@@ -549,7 +549,7 @@ function Build-LaunchPlan {
     if ($Cfg['gpu_debug'])  { $envMap['LARP_D3D12_DRED'] = '1' }
 
     # Safe documented runtime defaults (leave system responsive during first shader compile)
-    $envMap['LARP_PIPELINE_HOLD_PRIORITY'] = 'below'
+    $envMap['LARP_PIPELINE_HOLD_PRIORITY'] = 'below_normal'
     $envMap['LARP_WAIT_SPIN_US']           = '0'
     $envMap['LARP_DSTORAGE_STAGING_MB']    = '128'
     $envMap['LARP_XMA_PRIORITY']           = '0'
