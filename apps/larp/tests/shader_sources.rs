@@ -335,3 +335,199 @@ fn shadow_replacements_keep_wave32_on_both_host_profiles() {
         }
     }
 }
+
+#[test]
+fn collect_shader_inputs_tracks_subdirectories_files_and_includes() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-shader-inputs-{}-{nonce}", std::process::id()));
+    let replace = root.join("replace");
+    std::fs::create_dir_all(&replace).unwrap();
+    let header = root.join("common.hlsli");
+    let header_h = root.join("defs.h");
+    let hlsl = replace.join("0123456789abcdef.compute.hlsl");
+    let views = replace.join("0123456789abcdef.compute.views");
+    let iface = replace.join("0123456789abcdef.compute.interface");
+    let decoy = replace.join("notes.txt");
+    for p in [&header, &header_h, &hlsl, &views, &iface, &decoy] {
+        std::fs::write(p, b"test").unwrap();
+    }
+
+    let got = shader_sources::collect_shader_inputs(&root).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert_eq!(got.dirs, vec![root, replace]);
+    assert!(got.files.contains(&header));
+    assert!(got.files.contains(&header_h));
+    assert!(got.files.contains(&hlsl));
+    assert!(got.files.contains(&views));
+    assert!(got.files.contains(&iface));
+    assert!(!got.files.contains(&decoy));
+    assert_eq!(got.includes, vec![header, header_h]);
+}
+
+#[test]
+fn sync_sidecar_updates_changed_bytes_even_when_destination_is_newer() {
+    use std::time::{Duration, SystemTime};
+
+    let nonce = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-sync-sidecar-{}-{nonce}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let src = root.join("e4a9f58e3acfcf7b.compute.interface");
+    let dst = root.join("out.interface");
+    std::fs::write(&src, b"new-interface-bytes").unwrap();
+
+    // Copies missing destination and leaves no leftover temp dir or files.
+    assert!(shader_sources::sync_sidecar(&src, &dst).unwrap());
+    assert_eq!(std::fs::read(&dst).unwrap(), b"new-interface-bytes");
+    assert!(!root.join(".sync-tmp").exists());
+
+    // Matching bytes keep the destination untouched (including its mtime).
+    let older = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+    std::fs::OpenOptions::new().write(true).open(&dst).unwrap().set_modified(older).unwrap();
+    assert!(!shader_sources::sync_sidecar(&src, &dst).unwrap());
+    assert_eq!(std::fs::metadata(&dst).unwrap().modified().unwrap(), older);
+
+    // Blind spot: stale destination with a NEWER mtime than source must still update when bytes differ.
+    let newer = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_005_000);
+    std::fs::write(&dst, b"stale-interface-bytes").unwrap();
+    std::fs::OpenOptions::new().write(true).open(&src).unwrap().set_modified(older).unwrap();
+    std::fs::OpenOptions::new().write(true).open(&dst).unwrap().set_modified(newer).unwrap();
+    assert!(shader_sources::sync_sidecar(&src, &dst).unwrap());
+    assert_eq!(std::fs::read(&dst).unwrap(), b"new-interface-bytes");
+    assert!(!root.join(".sync-tmp").exists());
+
+    // Missing source returns an error instead of touching destination or leaving temp files.
+    let missing = root.join("missing.views");
+    assert!(shader_sources::sync_sidecar(&missing, &dst).is_err());
+    assert!(!root.join(".sync-tmp").exists());
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn sync_sidecar_handles_concurrent_writers() {
+    use std::time::{Duration, SystemTime};
+
+    let nonce = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-sync-concurrent-{}-{nonce}", std::process::id()));
+    let out_dir = root.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let src = root.join("e4a9f58e3acfcf7b.compute.interface");
+    let dst = out_dir.join("e4a9f58e3acfcf7b.compute.interface");
+    let expected = b"concurrent-interface-payload-v1";
+    std::fs::write(&src, expected).unwrap();
+
+    const WORKERS: usize = 8;
+    for case in ["missing_dst", "stale_newer_dst"] {
+        if case == "stale_newer_dst" {
+            std::fs::write(&dst, b"stale").unwrap();
+            let future = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+            std::fs::OpenOptions::new().write(true).open(&dst).unwrap().set_modified(future).unwrap();
+        }
+        let barrier = std::sync::Barrier::new(WORKERS);
+        let outcomes: Vec<Result<bool, String>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..WORKERS)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        shader_sources::sync_sidecar(&src, &dst)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for outcome in outcomes {
+            outcome.unwrap_or_else(|e| panic!("{case}: concurrent sync_sidecar failed: {e}"));
+        }
+        assert_eq!(std::fs::read(&dst).unwrap(), expected, "{case}");
+        let entries: Vec<_> = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("e4a9f58e3acfcf7b.compute.interface")], "{case}: stray files left");
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn sync_sidecar_handles_concurrent_multi_file_batches() {
+    use std::time::{Duration, SystemTime};
+
+    let nonce = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("larp-sync-batch-{}-{nonce}", std::process::id()));
+    let src_dir = root.join("src");
+    let out_dir = root.join("out");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::create_dir_all(&out_dir).unwrap();
+
+    const FILES: usize = 64;
+    const WORKERS: usize = 4;
+    let sources: Vec<(std::path::PathBuf, std::path::PathBuf, Vec<u8>)> = (0..FILES)
+        .map(|i| {
+            let name = format!("{i:016x}.compute.views");
+            let src = src_dir.join(&name);
+            let dst = out_dir.join(&name);
+            let payload = format!("sidecar-batch-{i}").into_bytes();
+            std::fs::write(&src, &payload).unwrap();
+            (src, dst, payload)
+        })
+        .collect();
+
+    for pass in ["initial_create", "overwrite_stale"] {
+        if pass == "overwrite_stale" {
+            let future = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+            for (_, dst, _) in &sources {
+                std::fs::write(dst, b"stale").unwrap();
+                std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(dst)
+                    .unwrap()
+                    .set_modified(future)
+                    .unwrap();
+            }
+        }
+        let barrier = std::sync::Barrier::new(WORKERS);
+        let outcomes: Vec<Result<(), String>> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..WORKERS)
+                .map(|_| {
+                    s.spawn(|| {
+                        barrier.wait();
+                        for (src, dst, _) in &sources {
+                            shader_sources::sync_sidecar(src, dst)?;
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for outcome in outcomes {
+            outcome.unwrap_or_else(|e| panic!("{pass}: concurrent batch failed: {e}"));
+        }
+        for (_, dst, expected) in &sources {
+            assert_eq!(std::fs::read(dst).unwrap(), *expected, "{pass}");
+        }
+        let mut names: Vec<_> = std::fs::read_dir(&out_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        let expected_names: Vec<_> = (0..FILES).map(|i| format!("{i:016x}.compute.views")).collect();
+        assert_eq!(names, expected_names, "{pass}: stray entries left in out_dir");
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}

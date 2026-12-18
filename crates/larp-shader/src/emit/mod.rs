@@ -137,6 +137,8 @@ mod container;
 mod bary_gs;
 mod counted;
 #[cfg(any(feature = "host", all(test, windows)))]
+pub mod fp16_probe;
+#[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;
 mod made;
@@ -160,14 +162,15 @@ pub use bary_gs::{barycentric_gs, reads_emulated_barycentrics};
 pub use lower::{
     EMULATED_BARYCENTRICS, EMULATED_CORNER, INTEL_COMMITTED_GUARD, INTEL_LDS_WAVE_FENCE,
     INTEL_TABLE_ATOMICS, barycentrics_emulated, bvh_fences_enabled, coherent_views_enabled,
-    heap_first_lane_enabled, host_float_bits, host_is_intel, host_native_16bit, host_nvidia,
-    host_uses_wave32, intel_forms, lds_wave_fence_on, ps_keep_waterfall_enabled,
+    heap_first_lane_enabled, host_float_bits, host_is_intel, host_native_16bit, host_native16,
+    host_nvidia, host_uses_wave32, intel_forms, lds_wave_fence_on, ps_keep_waterfall_enabled,
     set_emulate_barycentrics, set_host_amd, set_host_intel, set_host_max_wave,
-    set_host_native_16bit, set_host_nvidia, set_ps_keep_waterfall_default, table_atomics,
+    set_host_native_16bit, set_host_native16, set_host_nvidia, set_ps_keep_waterfall_default,
+    table_atomics,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
+    BYTES_IN_HEAP, BYTES_PLACE, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_single_return, set_view_heap_limit, set_view_title_limit, single_return, view_heap_limit, view_title_limit,
 };
@@ -287,13 +290,61 @@ pub fn join_edges() -> bool {
 ///   established passes).
 ///   512 backward guarded-demand simplification (opt-in; default `127`
 ///   keeps it off, `639` enables it with the established passes, `1023`
-///   enables all passes).
+///   enables all passes above).
+///   1024 16-bit float code in SM 6.2 `half` where the host device passed
+///   the check at start ([`host_native16`]; opt-in: `1151` enables it with
+///   the established passes).
+///   2048 fold small pure diamonds to selects, 4096 sink cheap scalar
+///   operations to their uses (both opt-in). `8191` requests all passes,
+///   `7167` all except native FP16.
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(mask) = TEST_SHADER_OPT.with(std::cell::Cell::get) {
+        return mask;
+    }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("LARP_SHADER_OPT").ok().as_deref()))
+}
+
+/// Whether same-block SRV widening and mesh fence pruning run. Both
+/// require LOADS and default to off unless `LARP_SHADER_D2` enables them.
+/// The shader cache and warm manifest use this effective value.
+pub fn shader_d2() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    shader_opt() & bitcode::opt::LOADS != 0
+        && *ENABLED.get_or_init(|| larp_core::switch::asked("LARP_SHADER_D2").unwrap_or(false))
+}
+
+/// Whether [`shader_opt`] has the native 16-bit float pass (bit 1024).
+pub fn native_f16_asked() -> bool {
+    shader_opt() & bitcode::opt::NATIVE_F16 != 0
+}
+
+/// Whether translations use native `half` code: asked for, and the host
+/// device gives the console's results with it.
+pub fn native_f16() -> bool {
+    native_f16_asked() && host_native16()
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_opt<R>(mask: u32, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SHADER_OPT.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_SHADER_OPT.with(|c| c.replace(Some(mask)));
+    let _guard = Reset(prev);
+    f()
 }
 
 /// Whether mesh primitive exports strip edge flags from their vertex indices.
@@ -1044,20 +1095,64 @@ fn emit_forms(
     // and its lowering details by its own hash ([`by_hash::Lowering`])
     let _lowering = by_hash::enter_lowering(by_hash::lowering_of(hash));
     let mark = LOOP_BARRIER_FORMS.with_borrow(Vec::len);
+    let atomic_mark = SPLIT_LDS_ATOMIC_FORMS.with_borrow(Vec::len);
     let chosen = forms(c, hash, native, p, st, io, res);
     // A group of one console wave runs as the console runs it, with two console lanes to a host
     // thread ([`lane_pairs`]), when the form chosen kept group barriers in a loop each lane
-    // leaves on its own ([`LOOP_BARRIER_FORMS`]). The group is then one host wave, and no
-    // barrier waits for another wave; on a host of 32-lane waves, a program whose lane pairs
-    // are refused is refused ([`paired_or_refused`]). A form that was tried and dropped does
-    // not count.
+    // leaves on its own ([`LOOP_BARRIER_FORMS`]), or multiple returning LDS counter atomics across
+    // split host waves ([`SPLIT_LDS_ATOMIC_FORMS`]). A form that was tried and dropped does not
+    // count.
     // CS_Tiling_Generate_Opaque (2cc4c197ee29e291) has such a form, and the form it keeps has
     // no such loop.
-    let kept = matches!(&chosen, Ok(shader)
+    let kept_loop = matches!(&chosen, Ok(shader)
         if LOOP_BARRIER_FORMS.with_borrow(|forms| forms[mark..].contains(&shader.dxil)));
-    let paired = (kept && one_console_wave(native)).then(|| lane_pairs(c, hash, native, p));
+    let kept_atomics = matches!(&chosen, Ok(shader)
+        if SPLIT_LDS_ATOMIC_FORMS.with_borrow(|forms| forms[atomic_mark..].contains(&shader.dxil)));
+    let one_wave = one_console_wave(native);
+    let paired = ((kept_loop || kept_atomics) && one_wave)
+        .then(|| lane_pairs(c, hash, native, p));
     LOOP_BARRIER_FORMS.with_borrow_mut(|forms| forms.truncate(mark));
-    paired_or_refused(chosen, paired, hash, lower::host_max_wave_is_32())
+    SPLIT_LDS_ATOMIC_FORMS.with_borrow_mut(|forms| forms.truncate(atomic_mark));
+    if !one_wave {
+        return chosen;
+    }
+    if kept_loop {
+        paired_or_refused(chosen, paired, hash, lower::host_max_wave_is_32())
+    } else if kept_atomics {
+        paired_or_fallback(chosen, paired, hash, lower::host_max_wave_is_32())
+    } else {
+        chosen
+    }
+}
+
+/// What [`emit_forms`] returns for `chosen` when `split_lds_atomics` triggered `lane_pairs`.
+/// A split-LDS form with multiple returning counters is unsafe on a 32-lane host if pairing is
+/// refused, so refuse that shader instead of silently emitting the known-racy form. Preserve
+/// [`lower::ONLY_DATA`] so [`emit_hashed`] can retry once with measured descriptors.
+fn paired_or_fallback(
+    chosen: Result<HostShader, ShaderError>,
+    paired: Option<Result<(HostShader, Option<u32>), ShaderError>>,
+    hash: u64,
+    host_wave32: bool,
+) -> Result<HostShader, ShaderError> {
+    let data_refusal = paired.as_ref().and_then(lane_pair_data_refusal);
+    let why = match paired {
+        None if !host_wave32 => return chosen,
+        None => "lane-pair translation was not attempted".to_owned(),
+        Some(Ok((shader, wave))) if wave != Some(64) => return Ok(shader),
+        Some(_) if !host_wave32 => return chosen,
+        Some(Ok(_)) => "the paired form asks for 64-lane waves".to_owned(),
+        Some(Err(error)) => error.to_string(),
+    };
+    settled(
+        Err(ShaderError::Unsupported {
+            offset: 0,
+            what: kept_text(format!(
+                "program {hash:016x}: a group of one console wave with multiple returning LDS counter atomics across split host waves; lane pairs refused: {why}"
+            )),
+        }),
+        data_refusal,
+    )
 }
 
 /// What [`emit_forms`] returns for the form it chose (`chosen`), given `paired`: the program as lane
@@ -1133,6 +1228,10 @@ thread_local! {
     /// kept in a loop each lane leaves on its own ([`lower::take_loop_barriers`]). [`emit_forms`]
     /// looks for the form it chose here.
     static LOOP_BARRIER_FORMS: std::cell::RefCell<Vec<Vec<u8>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// The DXIL of each form that [`emit_program`] lowered on this thread with multiple
+    /// returning LDS counter atomics across split host waves.
+    static SPLIT_LDS_ATOMIC_FORMS: std::cell::RefCell<Vec<Vec<u8>>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -1994,8 +2093,12 @@ fn emit_program(
     // Taken before the `?`, so a lowering that fails does not leave it set for the next one.
     let loop_barriers = lower::take_loop_barriers();
     let l = lowered?;
+    // Track each hazard only for the form ultimately selected by emit_forms.
     if loop_barriers {
         LOOP_BARRIER_FORMS.with_borrow_mut(|forms| forms.push(l.dxil.clone()));
+    }
+    if l.split_lds_atomics {
+        SPLIT_LDS_ATOMIC_FORMS.with_borrow_mut(|forms| forms.push(l.dxil.clone()));
     }
     let wave_size = l.wave_size;
     let shader = HostShader {
@@ -2678,9 +2781,100 @@ mod tests {
                 offset: 0x4,
                 reason: "bad isa",
             }),
-            "a refusal that is not `Unsupported` stands",
         );
     }
+
+    #[test]
+    fn paired_or_fallback_refuses_unsafe_split_lds_on_wave32() {
+        let mut paired_shader = host_shader();
+        paired_shader.dxil = vec![1, 2, 3];
+        let mut chosen_shader = host_shader();
+        chosen_shader.dxil = vec![4, 5, 6];
+        let hash = 0x1234;
+
+        assert_eq!(
+            paired_or_fallback(
+                Ok(chosen_shader.clone()),
+                Some(Ok((paired_shader.clone(), Some(32)))),
+                hash,
+                true,
+            ),
+            Ok(paired_shader),
+        );
+        assert_eq!(
+            paired_or_fallback(
+                Ok(chosen_shader.clone()),
+                Some(Err(ShaderError::Unsupported {
+                    offset: 0x2F,
+                    what: lower::ONLY_DATA,
+                })),
+                hash,
+                true,
+            ),
+            Err(ShaderError::Unsupported {
+                offset: 0x2F,
+                what: lower::ONLY_DATA,
+            }),
+        );
+        let refused = paired_or_fallback(
+            Ok(chosen_shader.clone()),
+            Some(Err(ShaderError::Unsupported {
+                offset: 0x10,
+                what: "quad op",
+            })),
+            hash,
+            true,
+        );
+        assert!(matches!(
+            refused,
+            Err(ShaderError::Unsupported { offset: 0, what })
+                if what.contains("multiple returning LDS counter atomics")
+                    && what.contains("quad op is not supported")
+        ), "unexpected refusal: {refused:?}");
+        let wrong_wave = paired_or_fallback(
+            Ok(chosen_shader.clone()),
+            Some(Ok((host_shader(), Some(64)))),
+            hash,
+            true,
+        );
+        assert!(matches!(
+            wrong_wave,
+            Err(ShaderError::Unsupported { offset: 0, what })
+                if what.contains("paired form asks for 64-lane waves")
+        ));
+        let not_attempted = paired_or_fallback(Ok(chosen_shader.clone()), None, hash, true);
+        assert!(matches!(
+            not_attempted,
+            Err(ShaderError::Unsupported { offset: 0, what })
+                if what.contains("lane-pair translation was not attempted")
+        ));
+        assert_eq!(
+            paired_or_fallback(Ok(chosen_shader.clone()), None, hash, false),
+            Ok(chosen_shader.clone()),
+        );
+        assert_eq!(
+            paired_or_fallback(
+                Ok(chosen_shader.clone()),
+                Some(Err(ShaderError::Unsupported {
+                    offset: 0x10,
+                    what: "quad op",
+                })),
+                hash,
+                false,
+            ),
+            Ok(chosen_shader.clone()),
+        );
+        assert_eq!(
+            paired_or_fallback(
+                Ok(chosen_shader.clone()),
+                Some(Ok((host_shader(), Some(64)))),
+                hash,
+                false,
+            ),
+            Ok(chosen_shader),
+        );
+    }
+
     #[test]
     fn emit_forms_preserves_only_data_refusal_for_measured_retry() {
         let paired = Some(Err(ShaderError::Unsupported {

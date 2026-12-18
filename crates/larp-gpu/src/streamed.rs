@@ -164,7 +164,31 @@ impl WindowSlot {
 /// window A are found in the registry through them.
 static WINDOWS: WindowSlot = WindowSlot::new();
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_WINDOWS: std::cell::Cell<Option<Windows>> =
+        const { std::cell::Cell::new(None) };
+}
+
 fn note_windows(w: Windows) {
+    #[cfg(test)]
+    if let Some(changed) = TEST_WINDOWS.with(|slot| {
+        let Some(prev) = slot.get() else {
+            return None;
+        };
+        let changed = prev != w;
+        if changed {
+            slot.set(Some(w));
+        }
+        Some(changed)
+    }) {
+        if !changed {
+            return;
+        }
+    } else if !WINDOWS.note(w) {
+        return;
+    }
+    #[cfg(not(test))]
     if !WINDOWS.note(w) {
         return;
     }
@@ -179,6 +203,11 @@ fn note_windows(w: Windows) {
 /// The window-B address of title address `at` if it lies in window A (a
 /// write of ours there meets a chunk's final range at that address).
 pub(crate) fn alias(at: usize) -> Option<usize> {
+    #[cfg(test)]
+    if let Some(windows) = TEST_WINDOWS.with(|slot| slot.get()) {
+        let bound = windows.bound(at);
+        return (bound != at).then_some(bound);
+    }
     WINDOWS.alias(at)
 }
 
@@ -223,28 +252,27 @@ pub fn placed(windows: Windows, chunks: &[(usize, usize)]) {
     give_up(&given);
 }
 
-/// The content of `pages` (title memory, committed; sorted, apart) goes back
-/// to the system, the range left committed: `DiscardVirtualMemory`, which
-/// on Windows takes the pages out of the process's working set at once;
-/// where it refuses, `VirtualAlloc` with `MEM_RESET` (under Wine both come
-/// to `madvise(MADV_DONTNEED)` on the range: the memory goes back at once
-/// and a later read finds zeros). What each did is counted
-/// (`crate::mips::given_up`).
-/// Whether loaded textures' backing pages should be discarded back to the OS
+/// Whether loaded textures' backing pages should be given up back to the OS
 /// after upload. Skipped when the host has abundant free physical RAM
 /// (`>= 16 GiB`) so reusing those arena pages avoids demand-zero soft faults.
 fn should_give_up_pages(abundant_ram: bool) -> bool {
     !abundant_ram
 }
 
+/// The content of `pages` (title memory, committed; sorted, apart) goes back
+/// to the system: eligible 4 KiB pages inside the streaming arena are
+/// decommitted (`crate::pager::decommit_placed_pages`) to release pagefile
+/// commit, and any remaining fallback ranges use `DiscardVirtualMemory` /
+/// `MEM_RESET`. What each fallback did is counted (`crate::mips::given_up`).
 fn give_up(pages: &[(usize, usize)]) {
     use windows_sys::Win32::System::Memory::{DiscardVirtualMemory, MEM_RESET, PAGE_NOACCESS, VirtualAlloc};
     if pages.is_empty() || !should_give_up_pages(crate::wcdemand::abundant_physical_ram()) {
         return;
     }
     let _zone = larp_tracy::zone!("streamed: loaded textures' pages given up");
+    let (_decommitted, fallback) = crate::pager::decommit_placed_pages(pages);
     let (mut discarded, mut reset, mut refused) = (0u64, 0u64, 0u64);
-    for &(a, b) in pages {
+    for &(a, b) in &fallback {
         let len = b - a;
         // SAFETY: committed pages of a chunk the title just placed that
         // hold only loaded textures' bytes, which are on the card now and
@@ -377,6 +405,30 @@ pub(crate) fn report(frames: f64) {
             ever(Class::Streamed, EVER_CHANGED),
             ever(Class::Streamed, EVER_UNREADABLE),
         );
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct TestWindowsGuard {
+    prev: Option<Windows>,
+    _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(test)]
+impl Drop for TestWindowsGuard {
+    fn drop(&mut self) {
+        TEST_WINDOWS.with(|slot| slot.set(self.prev));
+    }
+}
+
+/// Temporarily installs the current thread pager windows for unit tests and
+/// restores the previous thread-local override on drop.
+#[cfg(test)]
+pub(crate) fn test_set_windows(w: Windows) -> TestWindowsGuard {
+    let prev = TEST_WINDOWS.with(|slot| slot.replace(Some(w)));
+    TestWindowsGuard {
+        prev,
+        _not_send: std::marker::PhantomData,
     }
 }
 

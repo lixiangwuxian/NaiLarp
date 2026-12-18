@@ -16,7 +16,8 @@
 //! the list is opened again (its submission has finished by then), given
 //! back once its flight has landed, or dropped. When the frame has moved on
 //! and every lease is back, the allocator is reset and returned to the
-//! thread that created it (or dropped if that thread has ended). Keeping
+//! thread that created it (or dropped if that thread has ended, or if that
+//! thread already keeps [`HOME_MOST`] reset allocators of its kind). Keeping
 //! reset allocators affine to their thread prevents a thread that records
 //! dozens of lists a frame from rotating its allocators into lighter
 //! threads' pools and inflating every pool's command-buffer high-water
@@ -88,6 +89,22 @@ pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
 const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
 
+/// The most reset allocators of one kind a thread's [`Home`] keeps for its
+/// later lists; one given back past that is dropped ([`home_keeps`]). Above
+/// what a thread opens at once in a frame times the frames whose lists are
+/// still on the card, so steady recording takes them all back from its pool
+/// (the report line counts the drops); a burst (a title making hundreds of
+/// lists, open, at its start) is not kept for the run. A dropped allocator
+/// is made again at the next need, with its command memory.
+const HOME_MOST: usize = 16;
+
+/// Whether a [`Home`] already keeping `kept` reset allocators of a kind keeps
+/// one more: below [`HOME_MOST`], or always where command memory is never
+/// released (`keep_all`, `crate::list::keep_command_memory`).
+fn home_keeps(kept: usize, keep_all: bool) -> bool {
+    keep_all || kept < HOME_MOST
+}
+
 /// One thread's reset-and-free allocators, by kind (LIFO for hot reuse).
 struct Home<T> {
     by_kind: Mutex<[Vec<T>; 2]>,
@@ -98,9 +115,16 @@ impl<T> Home<T> {
         Self { by_kind: Mutex::new([Vec::new(), Vec::new()]) }
     }
 
-    fn push(&self, kind: usize, item: T, free_count: &AtomicUsize) {
-        self.by_kind.lock().unwrap_or_else(|e| e.into_inner())[kind].push(item);
+    /// Keeps `item` for a later [`Home::pop`] if [`home_keeps`] lets it, else
+    /// gives it back: the caller drops it once the pool is unlocked.
+    fn keep(&self, kind: usize, item: T, keep_all: bool, free_count: &AtomicUsize) -> Option<T> {
+        let mut by_kind = self.by_kind.lock().unwrap_or_else(|e| e.into_inner());
+        if !home_keeps(by_kind[kind].len(), keep_all) {
+            return Some(item);
+        }
+        by_kind[kind].push(item);
         free_count.fetch_add(1, Relaxed);
+        None
     }
 
     fn pop(&self, kind: usize, free_count: &AtomicUsize) -> Option<T> {
@@ -187,8 +211,10 @@ impl Drop for Lease {
 }
 
 /// Resets an allocator no lease and no thread holds and returns it to its
-/// owning thread's [`Home`] pool, or drops it if that thread has ended.
-/// (Nothing else can reach it: no thread takes it, no list is on it.)
+/// owning thread's [`Home`] pool, or drops it if that thread has ended or
+/// its pool keeps [`HOME_MOST`] of its kind already. (Nothing else can reach
+/// it: no thread takes it, no list is on it; so the card runs nothing
+/// recorded from it, which is what both its reset and its release need.)
 fn free(pooled: Arc<Pooled>) {
     let Some(home) = pooled.home.upgrade() else {
         return;
@@ -200,7 +226,12 @@ fn free(pooled: Arc<Pooled>) {
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
-    home.push(kind, pooled, &FREE_COUNT);
+    if let Some(over) = home.keep(kind, pooled, crate::list::keep_command_memory(), &FREE_COUNT) {
+        // Let go with the pool unlocked: the last reference to go (this one,
+        // or the lease's being dropped) releases the allocator, a host call.
+        COUNTS[DROPPED].fetch_add(1, Relaxed);
+        drop(over);
+    }
 }
 
 /// A thread's allocators for the frame, by kind, and its affine free pool.
@@ -222,7 +253,8 @@ mod tests {
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
 
     use super::{
-        COPY, DIRECT, Home, LEASES_MASK, RECORDING_BIT, TAKEN_BIT, drain_preserving_capacity,
+        COPY, DIRECT, HOME_MOST, Home, LEASES_MASK, RECORDING_BIT, TAKEN_BIT,
+        drain_preserving_capacity, home_keeps,
     };
 
     #[test]
@@ -247,10 +279,10 @@ mod tests {
         let heavy = Arc::new(Home::new());
         let light = Arc::new(Home::new());
 
-        heavy.push(DIRECT, "heavy-1", &free_count);
-        heavy.push(DIRECT, "heavy-2", &free_count);
-        light.push(DIRECT, "light-1", &free_count);
-        light.push(COPY, "light-copy", &free_count);
+        assert!(heavy.keep(DIRECT, "heavy-1", false, &free_count).is_none());
+        assert!(heavy.keep(DIRECT, "heavy-2", false, &free_count).is_none());
+        assert!(light.keep(DIRECT, "light-1", false, &free_count).is_none());
+        assert!(light.keep(COPY, "light-copy", false, &free_count).is_none());
         assert_eq!(free_count.load(Relaxed), 4);
 
         assert_eq!(light.pop(DIRECT, &free_count), Some("light-1"));
@@ -267,8 +299,8 @@ mod tests {
         let home = Arc::new(Home::new());
         let weak = Arc::downgrade(&home);
 
-        home.push(DIRECT, 10u32, &free_count);
-        home.push(COPY, 20u32, &free_count);
+        assert!(home.keep(DIRECT, 10u32, false, &free_count).is_none());
+        assert!(home.keep(COPY, 20u32, false, &free_count).is_none());
         assert_eq!(free_count.load(Relaxed), 2);
 
         let drained = home.drain_all(&free_count);
@@ -308,6 +340,59 @@ mod tests {
         let next = prev - 1;
         assert_eq!(next & LEASES_MASK, 0);
         assert_eq!(next & TAKEN_BIT, 0);
+    }
+
+    #[test]
+    fn home_keeps_below_its_most_and_always_where_command_memory_is_kept() {
+        assert!(home_keeps(0, false));
+        assert!(home_keeps(HOME_MOST - 1, false), "the last place below the most");
+        assert!(!home_keeps(HOME_MOST, false), "full");
+        assert!(!home_keeps(HOME_MOST + 600, false), "a startup burst");
+        assert!(home_keeps(HOME_MOST, true), "command memory kept: no most");
+        assert!(home_keeps(HOME_MOST + 600, true));
+    }
+
+    #[test]
+    fn home_gives_back_what_it_does_not_keep_per_kind() {
+        let free_count = AtomicUsize::new(0);
+        let home = Home::new();
+        for i in 0..HOME_MOST {
+            assert!(home.keep(DIRECT, i, false, &free_count).is_none(), "kept below the most: {i}");
+        }
+        // Past the most, the very allocator given back comes back out to be
+        // dropped, and the count of free ones stays at the most.
+        assert_eq!(home.keep(DIRECT, 1000, false, &free_count), Some(1000));
+        assert_eq!(home.keep(DIRECT, 1001, false, &free_count), Some(1001));
+        assert_eq!(free_count.load(Relaxed), HOME_MOST);
+        // The other kind has a most of its own.
+        assert!(home.keep(COPY, 2000, false, &free_count).is_none(), "copy allocators: their own most");
+        assert_eq!(free_count.load(Relaxed), HOME_MOST + 1);
+        // What was kept comes out last first; nothing given back is in it.
+        assert_eq!(home.pop(DIRECT, &free_count), Some(HOME_MOST - 1));
+        let mut rest = Vec::new();
+        while let Some(item) = home.pop(DIRECT, &free_count) {
+            rest.push(item);
+        }
+        assert_eq!(rest.len(), HOME_MOST - 1);
+        assert!(rest.iter().all(|&item| item < HOME_MOST), "a dropped allocator came back: {rest:?}");
+        // A place freed by a pop is taken again.
+        assert!(home.keep(DIRECT, 3000, false, &free_count).is_none());
+        assert_eq!(home.pop(COPY, &free_count), Some(2000));
+        assert_eq!(home.pop(DIRECT, &free_count), Some(3000));
+        assert_eq!(free_count.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn home_keeps_every_allocator_where_command_memory_is_never_released() {
+        let free_count = AtomicUsize::new(0);
+        let home = Home::new();
+        let burst = HOME_MOST * 4;
+        for i in 0..burst {
+            assert!(home.keep(DIRECT, i, true, &free_count).is_none(), "dropped with command memory kept: {i}");
+        }
+        assert_eq!(free_count.load(Relaxed), burst);
+        assert_eq!(home.drain_all(&free_count).len(), burst);
+        assert_eq!(free_count.load(Relaxed), 0);
     }
 }
 
@@ -469,11 +554,13 @@ const RESET: usize = 1;
 const LISTS: usize = 2;
 const SKIPPED: usize = 3;
 const ALIVE: usize = 4;
+const DROPPED: usize = 5;
 /// Since the last report: allocators a list was opened on in a frame
 /// (counted once a frame each), allocator resets, lists opened on them,
 /// host lists a submission did not send as they held nothing
-/// ([`skipped`]); and allocators alive.
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// ([`skipped`]), reset allocators dropped as their thread's pool kept
+/// [`HOME_MOST`] of their kind ([`free`]); and allocators alive.
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// A submission did not send a host list: it was given back with nothing
 /// recorded since (a title list submitted again with no reset).
@@ -496,7 +583,8 @@ pub(crate) fn skipped_untouched() {
 /// The report's line, per frame (every build, beside the host objects
 /// made).
 pub(crate) fn log(frames: f64) {
-    let [used, reset, lists, skipped] = [USED, RESET, LISTS, SKIPPED].map(|i| COUNTS[i].swap(0, Relaxed));
+    let [used, reset, lists, skipped, dropped] =
+        [USED, RESET, LISTS, SKIPPED, DROPPED].map(|i| COUNTS[i].swap(0, Relaxed));
     let free = FREE_COUNT.load(Relaxed);
     #[cfg(feature = "diagnostics")]
     let untouched = format!(
@@ -507,12 +595,14 @@ pub(crate) fn log(frames: f64) {
     let untouched = "";
     tracing::debug!(
         "command allocators a frame: {:.1} recorded into, {:.1} lists opened on them ({:.1} an allocator), {:.1} reset; \
-         {} alive, {free} of them reset and free; host lists not sent as they held nothing {:.1}{untouched}",
+         {} alive, {free} of them reset and free, {:.1} reset and dropped as their thread kept {HOME_MOST} of their \
+         kind; host lists not sent as they held nothing {:.1}{untouched}",
         used as f64 / frames,
         lists as f64 / frames,
         lists as f64 / used.max(1) as f64,
         reset as f64 / frames,
         COUNTS[ALIVE].load(Relaxed),
+        dropped as f64 / frames,
         skipped as f64 / frames,
     );
 }

@@ -66,11 +66,12 @@ pub(crate) fn writes(state: u32) -> bool {
     state & WRITE_STATES != 0
 }
 
-/// A copy into a texture's readback buffer recorded behind a submission,
-/// sent in that frame: counted once the submission has run ([`ran`]).
-/// Holds the source [`HostTexture`] alive until the flight carrying the copy
-/// finishes on the GPU (required when deferred across submissions to Present).
-pub(crate) struct Back(Arc<buffers::Kept>, u64, Option<Arc<HostTexture>>);
+/// A copy into a texture's readback buffer. Both ends live until [`ran`].
+/// The frame is set by `buffers::sent` after recording succeeds.
+pub(crate) struct Back(Arc<buffers::Kept>, Arc<HostTexture>, u64);
+
+// Placeholder only: frame zero is valid too. buffers::sent overwrites it before deferral.
+const UNSENT: u64 = 0;
 
 /// Maximum deferred graphics submissions before forcing an early flush even
 /// without Present (bounds latency during long no-Present loading loops).
@@ -78,7 +79,7 @@ const MAX_DEFERRED_SUBMISSIONS: u32 = 16;
 
 #[derive(Default)]
 struct Pending {
-    kept: Vec<(Arc<buffers::Kept>, Arc<HostTexture>)>,
+    kept: Vec<Back>,
     buffer_copies: Vec<readbacks::Copy>,
     /// `(Arc<Readback> ptr, guest_start, guest_end)` keys for every entry in
     /// `buffer_copies`, used to hazard-gate CPU->GPU `owned_readback` uploads
@@ -162,15 +163,15 @@ fn collect_readback_keys(runs: &[&HostList]) -> Vec<(usize, usize, usize)> {
 /// and coalescing readback-object ranges by `Arc<Readback>` pointer.
 fn merge_pending(
     pending: &mut Pending,
-    kept: Vec<(Arc<buffers::Kept>, Arc<HostTexture>)>,
+    kept: Vec<Back>,
     buffer_copies: Vec<readbacks::Copy>,
     readback_keys: Vec<(usize, usize, usize)>,
 ) {
-    for (k, copy) in kept {
-        if let Some(slot) = pending.kept.iter_mut().find(|(existing, _)| Arc::ptr_eq(existing, &k)) {
+    for Back(k, copy, _) in kept {
+        if let Some(slot) = pending.kept.iter_mut().find(|Back(existing, _, _)| Arc::ptr_eq(existing, &k)) {
             slot.1 = copy;
         } else {
-            pending.kept.push((k, copy));
+            pending.kept.push(Back(k, copy, UNSENT));
         }
     }
     for c in buffer_copies {
@@ -248,7 +249,7 @@ fn update_pending_flags(pending: &Pending) {
 /// the title thread against the current tracked host-texture layouts, ready to
 /// record into a graphics command list (e.g. Present or an explicit flush).
 pub(crate) struct Prepared {
-    kept: Vec<(Arc<buffers::Kept>, Arc<HostTexture>)>,
+    kept: Vec<Back>,
     buffer_copies: Vec<readbacks::Copy>,
     to: Vec<crate::barriers::Texture>,
     from: Vec<crate::barriers::Texture>,
@@ -283,7 +284,7 @@ impl RecordedBacks {
 }
 
 fn build_brackets(
-    kept: &[(Arc<buffers::Kept>, Arc<HostTexture>)],
+    kept: &[Back],
 ) -> (
     Vec<crate::barriers::Texture>,
     Vec<crate::barriers::Texture>,
@@ -294,8 +295,8 @@ fn build_brackets(
     let mut from = Vec::new();
     let mut moved = Vec::new();
     let mut sources = Vec::new();
-    for (i, (_, copy)) in kept.iter().enumerate() {
-        if !first_pointer(kept, i, |(_, copy)| Arc::as_ptr(copy) as usize) {
+    for (i, Back(_, copy, _)) in kept.iter().enumerate() {
+        if !first_pointer(kept, i, |Back(_, copy, _)| Arc::as_ptr(copy) as usize) {
             continue;
         }
         let (there, back) = crate::barriers::bracket(copy, crate::barriers::ACCESS_COPY_SOURCE);
@@ -347,19 +348,14 @@ impl Prepared {
     /// Records the prepared copyback barriers and copies onto an open graphics
     /// command list `list`, returning completion handles to land when `list`
     /// finishes on the GPU.
-    pub(crate) fn record(self, list: &ID3D12GraphicsCommandList) -> RecordedBacks {
+    pub(crate) fn record(mut self, list: &ID3D12GraphicsCommandList) -> RecordedBacks {
         crate::barriers::record_textures(list, &self.to);
         buffers::record(list, &self.kept);
         crate::barriers::record_textures(list, &self.from);
         readbacks::record(list, &self.buffer_copies);
-        buffers::sent(&self.kept, self.frame);
+        buffers::sent(&mut self.kept, self.frame);
         let readback_backs = readbacks::into_backs(self.buffer_copies, self.frame);
-        let texture_backs = self
-            .kept
-            .into_iter()
-            .map(|(k, copy)| Back(k, self.frame, Some(copy)))
-            .collect();
-        RecordedBacks { texture_backs, readback_backs, moved: self.moved }
+        RecordedBacks { texture_backs: self.kept, readback_backs, moved: self.moved }
     }
 
     /// Re-queues this prepared batch if the caller aborted before recording it
@@ -543,10 +539,10 @@ pub(crate) struct Behind {
 /// eliminating redundant per-submission `behind` lists and `SYNC_ALL` barriers.
 fn drain_pending_state(
     pending: &mut Pending,
-    kept: Vec<(Arc<buffers::Kept>, Arc<HostTexture>)>,
+    kept: Vec<Back>,
     buffer_copies: Vec<readbacks::Copy>,
     readback_keys: Vec<(usize, usize, usize)>,
-) -> (Vec<(Arc<buffers::Kept>, Arc<HostTexture>)>, Vec<readbacks::Copy>) {
+) -> (Vec<Back>, Vec<readbacks::Copy>) {
     merge_pending(pending, kept, buffer_copies, readback_keys);
     let kept = std::mem::take(&mut pending.kept);
     let buffer_copies = std::mem::take(&mut pending.buffer_copies);
@@ -556,10 +552,10 @@ fn drain_pending_state(
 }
 
 fn drain_for_behind(
-    kept: Vec<(Arc<buffers::Kept>, Arc<HostTexture>)>,
+    kept: Vec<Back>,
     buffer_copies: Vec<readbacks::Copy>,
     readback_keys: Vec<(usize, usize, usize)>,
-) -> (Vec<(Arc<buffers::Kept>, Arc<HostTexture>)>, Vec<readbacks::Copy>) {
+) -> (Vec<Back>, Vec<readbacks::Copy>) {
     if !has_pending() {
         return (kept, buffer_copies);
     }
@@ -672,19 +668,21 @@ pub(crate) fn behind_or_defer(
         return None;
     };
     readbacks::recorded(last, buffer_copies, frame);
-    buffers::sent(&kept, frame);
-    if !kept.is_empty() {
-        last.defer_texture_backs(
-            kept.into_iter().map(|(k, copy)| Back(k, frame, Some(copy))).collect(),
-        );
-    }
+    textures_recorded(last, kept, frame);
     Some(Behind { list, sources: scope })
 }
 
-/// The copies into textures' readback buffers of a submission that has
-/// run: counted (`buffers::ran`); nothing else is done with them.
+fn textures_recorded(last: &HostList, mut kept: Vec<Back>, frame: u64) {
+    if !kept.is_empty() {
+        buffers::sent(&mut kept, frame);
+        last.defer_texture_backs(kept);
+    }
+}
+
+/// After the submission completes, count each copy and drop its references
+/// to the source texture and readback buffer.
 pub(crate) fn ran(backs: Vec<Back>) {
-    for Back(k, sent, _keep_alive) in backs {
+    for Back(k, _source, sent) in backs {
         buffers::ran(&k, sent);
     }
 }

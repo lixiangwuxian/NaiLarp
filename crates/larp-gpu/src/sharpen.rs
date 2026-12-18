@@ -8,8 +8,11 @@
 //! The title sharpens neither: its FidelityFX dispatch asks for none (the
 //! FSR object's sharpness, 0 from its constructor), and its own sharpening
 //! pass runs only below upscaler mode 2, so never with TAA2 (6) or
-//! FidelityFX (7). Off
-//! by default, as on the console.
+//! FidelityFX (7). The
+//! console's picture is therefore unsharpened; ours is sharpened lightly by
+//! default ([`DEFAULT`]), since an upscaled picture is softer than the
+//! native one the console's settings were chosen for. `off` in the
+//! settings gives the console's.
 //!
 //! # The pass ([`record`])
 //!
@@ -58,7 +61,15 @@ use windows::core::Interface;
 use crate::barriers::{ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_UNORDERED_ACCESS};
 use crate::host::HostList;
 
-/// The strength asked for, 0 (off) to 1, as an `f32`'s bits.
+/// The strength where the settings name none: light, so that DLSS's and
+/// FSR's pictures lose their softness without ringing at edges. Seen on an
+/// RTX 3070 Ti (DLSS Quality to 2560x1440, linear HDR mode): thin railings
+/// and distant windows crisper, no halo; the pass's own texture is 28 MB
+/// there and the frame rate is within run-to-run spread of off.
+pub const DEFAULT: f64 = 0.2;
+
+/// The strength asked for, 0 (off) to 1, as an `f32`'s bits. Nothing until
+/// the settings have asked ([`ask`]), which they do at the start.
 static ASKED: AtomicU32 = AtomicU32::new(0);
 
 /// Asks for a strength, 0 (off) to 1; taken at the next dispatch.

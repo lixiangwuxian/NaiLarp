@@ -237,7 +237,8 @@ fn packed_scratch_words_read_through_the_raw_srv() {
     // SAFETY: heap is live and the CPU descriptor address is its only slot.
     crate::byteviews::srv(device, &first, &view, 4, unsafe {
         heap.GetCPUDescriptorHandleForHeapStart()
-    });
+    })
+    .expect("scratch slot must show the buffer");
     let range = D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
         NumDescriptors: 1,

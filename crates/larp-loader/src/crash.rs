@@ -702,6 +702,13 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
             line(l);
         }
     }
+    // A crash a refused commit may explain: the refusal and the system's
+    // commit, with what the player can do, before the frames too.
+    if to_file && let Some(note) = commit_note(record) {
+        for l in note.lines() {
+            line(l.to_owned());
+        }
+    }
     line(format!(
         "  rax {:#x} rbx {:#x} rcx {:#x} rdx {:#x} rsi {:#x} rdi {:#x} rsp {:#x} rbp {:#x}",
         context.Rax,
@@ -1103,6 +1110,46 @@ fn known_end_lines(at: usize) -> Option<[String; 2]> {
     ])
 }
 
+/// The commit note ([`larp_core::commit::format_crash_note`]) for the
+/// exception `record`, when a refused commit may explain it
+/// ([`commit_may_explain`]).
+fn commit_note(record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD) -> Option<String> {
+    let failure = larp_core::commit::last_failure();
+    let recorded_limit = failure.is_some_and(|f| larp_core::commit::is_commitment_limit_code(Some(f.os_error)));
+    let reserved = record.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+        && record.NumberParameters >= 2
+        && reserved_uncommitted(record.ExceptionInformation[1]);
+    if !commit_may_explain(record.ExceptionCode, reserved, recorded_limit) {
+        return None;
+    }
+    larp_core::commit::format_crash_note(failure, larp_core::commit::system_commit_mib())
+}
+
+/// Whether a refused commit may explain an exception of `code`: one was
+/// recorded in this run, the access hit memory reserved but never committed
+/// (`reserved_target`: an allocation whose commit failed), or a stack could
+/// not grow (a stack overflow is also what a refused commit of the next
+/// stack page raises).
+fn commit_may_explain(code: i32, reserved_target: bool, recorded: bool) -> bool {
+    recorded || code == EXCEPTION_STACK_OVERFLOW || (code == EXCEPTION_ACCESS_VIOLATION && reserved_target)
+}
+
+/// The address space's record of the region holding `address`, or `None`
+/// above the process's address space.
+fn query(address: usize) -> Option<windows_sys::Win32::System::Memory::MEMORY_BASIC_INFORMATION> {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: reads the address space's bookkeeping, not `address` itself.
+    let n = unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) };
+    (n != 0).then_some(info)
+}
+
+/// Whether `address` is memory reserved but never committed.
+fn reserved_uncommitted(address: usize) -> bool {
+    query(address).is_some_and(|info| info.State == windows_sys::Win32::System::Memory::MEM_RESERVE)
+}
+
 /// What is at `address`, for an access violation there: nothing, memory
 /// reserved but never committed, a guard page, or the protection the access
 /// broke (with the module, for an image's pages). Each points at a different
@@ -1110,19 +1157,14 @@ fn known_end_lines(at: usize) -> Option<[String; 2]> {
 /// overrun, a write to code or constants.
 fn memory_at(address: usize) -> String {
     use windows_sys::Win32::System::Memory::{
-        MEM_FREE, MEM_IMAGE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE,
-        PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD,
-        PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY, VirtualQuery,
+        MEM_FREE, MEM_IMAGE, MEM_RESERVE, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+        PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE, PAGE_WRITECOPY,
     };
-    // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
-    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: reads the address space's bookkeeping, not `address` itself.
-    let n = unsafe { VirtualQuery(address as *const _, &mut info, size_of_val(&info)) };
-    if n == 0 {
+    let Some(info) = query(address) else {
         // Above the process's address space: Windows reports a
         // non-canonical address as all ones.
         return "outside the address space".into();
-    }
+    };
     let protect = match info.State {
         MEM_FREE => return "nothing mapped there".into(),
         MEM_RESERVE => return "reserved, never committed".into(),
@@ -1213,6 +1255,44 @@ mod tests {
                 windows_sys::Win32::System::Memory::MEM_RELEASE,
             )
         };
+    }
+
+    #[test]
+    fn a_commit_note_is_for_crashes_a_refused_commit_may_explain() {
+        // A refusal recorded explains any exception.
+        for code in [EXCEPTION_ACCESS_VIOLATION, EXCEPTION_STACK_OVERFLOW, EXCEPTION_BREAKPOINT] {
+            assert!(commit_may_explain(code, false, true), "{code:#x}");
+        }
+        // With none: a stack overflow, or an access to reserved memory.
+        assert!(commit_may_explain(EXCEPTION_STACK_OVERFLOW, false, false));
+        assert!(commit_may_explain(EXCEPTION_ACCESS_VIOLATION, true, false));
+        // Not a wild pointer into unmapped or committed memory, nor another
+        // exception whose address happens to be reserved.
+        assert!(!commit_may_explain(EXCEPTION_ACCESS_VIOLATION, false, false));
+        assert!(!commit_may_explain(EXCEPTION_BREAKPOINT, true, false));
+        assert!(!commit_may_explain(EXCEPTION_ILLEGAL_INSTRUCTION, false, false));
+    }
+
+    #[test]
+    fn reserved_uncommitted_tells_a_reservation_from_committed_and_free_memory() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // SAFETY: reserves two pages, released below; the second is committed.
+        let reserved = unsafe { VirtualAlloc(std::ptr::null(), 0x2000, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        assert_ne!(reserved, 0);
+        // SAFETY: the second page of the reservation above.
+        let committed = unsafe { VirtualAlloc((reserved + 0x1000) as *const _, 0x1000, MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!committed.is_null());
+        assert!(reserved_uncommitted(reserved + 0x10));
+        assert_eq!(memory_at(reserved + 0x10), "reserved, never committed");
+        assert!(!reserved_uncommitted(reserved + 0x1010), "a committed page");
+        let local = 0u64;
+        assert!(!reserved_uncommitted(std::ptr::from_ref(&local) as usize), "the stack's committed page");
+        assert!(!reserved_uncommitted(usize::MAX - 7), "outside the address space");
+        // SAFETY: the reservation made above.
+        unsafe { VirtualFree(reserved as *mut _, 0, MEM_RELEASE) };
+        assert!(!reserved_uncommitted(reserved + 0x10), "released: free now");
     }
 
     #[test]

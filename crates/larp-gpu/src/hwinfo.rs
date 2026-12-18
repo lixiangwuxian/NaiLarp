@@ -92,14 +92,22 @@ pub const fn windows_of(build: u32) -> Os {
     if build >= 22000 { Os::Windows11 } else { Os::Windows10 }
 }
 
+/// Bytes of physical system memory Windows reports (a little under the
+/// installed size: firmware keeps some back), 0 where it cannot be read.
 #[cfg(windows)]
-fn ram_bytes() -> u64 {
+pub(crate) fn ram_bytes() -> u64 {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: a zeroed MEMORYSTATUSEX with its length set, as the call asks.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
     // SAFETY: `m` lives through the call.
     if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 { m.ullTotalPhys } else { 0 }
+}
+
+/// Bytes of physical system memory: not known off Windows (0).
+#[cfg(not(windows))]
+pub(crate) fn ram_bytes() -> u64 {
+    0
 }
 
 #[cfg(windows)]

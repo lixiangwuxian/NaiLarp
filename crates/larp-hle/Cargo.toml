@@ -53,14 +53,21 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_Input",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Input_XboxController",
+    # `ShellExecuteExW` for `larp nv-profile` from the settings menu (`settings/extra.rs`).
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+loom = "0.7"
 
 [features]
 # Debugging switches (scripted keys and the like).
 diagnostics = ["larp-gpu/diagnostics", "larp-loader/diagnostics"]
 # NVIDIA's Aftermath (`larp-gpu` `aftermath.rs`).
 aftermath = ["larp-gpu/aftermath"]
+# Experimental XMA packet cursor; keep disabled until representative playback A/B data exists.
+xma-packet-cursor = []
 
 [lints]
 workspace = true

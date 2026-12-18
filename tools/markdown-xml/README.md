@@ -23,4 +23,4 @@ column, and the exit code is 1.
 
 To check a release by hand, such as one tagged before that:
 
-    gh release view v1.3.0 -R larpcity/larp --json body --jq .body | python check_markdown_xml.py -
+    gh release view v1.3.0 -R larpcitybackup/larp --json body --jq .body | python check_markdown_xml.py -

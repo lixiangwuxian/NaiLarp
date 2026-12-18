@@ -14,8 +14,15 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-# The ntdll lookup that tells Wine (`wine::on_wine`).
-windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
+# The ntdll lookup that tells Wine (`wine::on_wine`); the system's commit
+# figures (`commit::system_commit`) and the free space of a page file's
+# drive (`commit::drive_free`).
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+    "Win32_System_SystemInformation",
+] }
 
 [features]
 # Lets `LARP_LOG` enable debug and trace output.

@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use crate::Console;
+use crate::fgtools::{OptiScaler, Route};
 
 /// The stream budget Safe Mode assumes when the command line gave none: an
 /// 8 GB card's, where the menu or the title's own choice may be larger.
@@ -60,6 +61,43 @@ pub struct Plan {
     /// Safe Mode is on because the previous run of this executable did not
     /// exit cleanly (the crash marker in the cache).
     pub from_previous_crash: bool,
+    /// OptiScaler beside `larp.exe`, which Safe Mode cannot turn off
+    /// ([`Plan::with_optiscaler`]).
+    pub optiscaler: Option<OptiScalerBeside>,
+}
+
+/// OptiScaler installed beside `larp.exe` under a Windows DLL's name
+/// (`dxgi.dll`, ...). Windows loads a DLL of that name from the
+/// executable's folder, at start or when larp first uses it, so no
+/// variable Safe Mode sets keeps it out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OptiScalerBeside {
+    /// The file name it is installed under.
+    pub file: String,
+    /// `FGInput` and `FGOutput` where `OptiScaler.ini` has it generate
+    /// frames by itself ([`Route::ItsOwn`]): Safe Mode's frame generation
+    /// off is larp's, and does not reach that.
+    pub own_frame_generation: Option<(String, String)>,
+}
+
+impl OptiScalerBeside {
+    /// OptiScaler at `dll`, with its `OptiScaler.ini` if one was read.
+    /// `None` under OptiScaler's own name (`OptiScaler.dll`,
+    /// `OptiScaler.asi`): Windows does not load that by itself, and mods
+    /// are off in Safe Mode.
+    pub fn of(dll: &Path, ini: Option<&OptiScaler>) -> Option<Self> {
+        let file = dll.file_name()?.to_string_lossy().into_owned();
+        if file.to_ascii_lowercase().starts_with("optiscaler.") {
+            return None;
+        }
+        let own_frame_generation = ini
+            .filter(|ini| ini.route() == Route::ItsOwn)
+            .and_then(|ini| Some((ini.input.clone()?, ini.output.clone()?)));
+        Some(Self {
+            file,
+            own_frame_generation,
+        })
+    }
 }
 
 impl Plan {
@@ -67,20 +105,50 @@ impl Plan {
     ///
     /// `asked` is whether Safe Mode was also asked for (`--safe`,
     /// `--safe-strict`, `LARP_SAFE_MODE=1` or `LARP_SAFE_STRICT=1`). Unless it
-    /// was, such a start keeps the budgets the
-    /// command line or the title chose instead of Safe Mode's 2000 MB stream
-    /// and 4096 MB card budgets: with the stream pool cut to 2000 MB the
-    /// title stops itself in its streaming deadlock check (a breakpoint,
-    /// `0x80000003`) when a scripted prestream finds the pool full. That
-    /// crash leaves the marker again, so every later start would be Safe
-    /// Mode and end the same way.
+    /// was, such a start keeps the crash-recovery overrides but leaves three
+    /// things as a normal start has them:
+    ///
+    /// - The budgets: only those the command line gave, so the settings
+    ///   menu's or larp's usual ones apply instead of Safe Mode's 2000 MB
+    ///   stream and 4096 MB card budgets. With the stream pool cut to
+    ///   2000 MB the title stops itself in its streaming deadlock check (a
+    ///   breakpoint, `0x80000003`) when a scripted prestream finds the pool
+    ///   full. That crash leaves the marker again, so every later start
+    ///   would be Safe Mode and end the same way.
+    /// - The pipeline cache: the normal one stays in use so compiled blobs and
+    ///   drawn-pipeline lists from before the crash are reused, while
+    ///   `LARP_WARM_MANIFEST=0` leaves the normal warm manifest untouched on
+    ///   disk while Safe Mode's switches are set. Safe Mode asked for still
+    ///   isolates into `safe-pipelines`.
+    /// - The console: only the command line's, so the settings menu's
+    ///   choice applies instead of Safe Mode's Series S.
     pub fn from_previous_crash(mut self, asked: bool) -> Self {
         self.from_previous_crash = true;
         if !asked && !self.strict {
             self.stream_budget = self.given.stream_budget;
             self.card_budget = self.given.card_budget;
+            self.console = self.given.console;
+            self.overrides.retain(|o| o.var != PIPELINE_CACHE_VAR);
+            self.overrides.push(Override {
+                var: WARM_MANIFEST_VAR,
+                value: "0".to_owned(),
+                why: "the normal warm manifest is left untouched while Safe Mode switches are set",
+            });
         }
         self
+    }
+
+    /// Says OptiScaler is beside `larp.exe` (`beside`), so the banner names
+    /// it among what Safe Mode leaves alone.
+    pub fn with_optiscaler(mut self, beside: Option<OptiScalerBeside>) -> Self {
+        self.optiscaler = beside;
+        self
+    }
+
+    /// The normal pipeline cache is in use, as it is for a start from the
+    /// crash marker alone.
+    fn keeps_the_normal_pipeline_cache(&self) -> bool {
+        !self.overrides.iter().any(|o| o.var == PIPELINE_CACHE_VAR)
     }
 }
 
@@ -158,9 +226,14 @@ fn is_on(value: Option<&str>) -> bool {
     })
 }
 
-/// The folder Safe Mode keeps compiled pipelines in, beside the normal
-/// one: a cache left over from a non-safe run (or a corrupt one) is not
-/// read.
+/// The variable that points larp at another pipeline cache.
+const PIPELINE_CACHE_VAR: &str = "LARP_PIPELINE_CACHE_DIR";
+/// The variable that controls reading and writing the pipeline warm manifest.
+const WARM_MANIFEST_VAR: &str = "LARP_WARM_MANIFEST";
+
+/// The folder Safe Mode asked for keeps compiled pipelines in, beside the
+/// normal one: a cache left over from a non-safe run (or a corrupt one) is
+/// not read.
 pub fn pipelines_dir(cache_dir: &Path) -> PathBuf {
     cache_dir.join("safe-pipelines")
 }
@@ -371,6 +444,7 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             left_alone: Vec::new(),
             given,
             from_previous_crash: false,
+            optiscaler: None,
         };
     }
 
@@ -401,7 +475,7 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
             why: "windowed, so a swap-chain or fullscreen mode is not the cause",
         },
         Override {
-            var: "LARP_PIPELINE_CACHE_DIR",
+            var: PIPELINE_CACHE_VAR,
             value: pipelines_dir(cache_dir).to_string_lossy().into_owned(),
             why: "a separate pipeline cache; stale or corrupt normal caches are not read",
         },
@@ -441,6 +515,7 @@ pub fn plan(safe: bool, strict: bool, cache_dir: &Path, given: Given) -> Plan {
         left_alone,
         given,
         from_previous_crash: false,
+        optiscaler: None,
     }
 }
 
@@ -481,9 +556,28 @@ pub fn banner(plan: &Plan) -> String {
         text.push_str(
             "  refuse automatic Safe Mode    set LARP_SAFE_MODE=0 before the next start\n",
         );
-        if !plan.strict && plan.stream_budget.is_none() {
+        if !plan.strict {
+            match (plan.stream_budget, plan.card_budget) {
+                (None, None) => text.push_str(&format!(
+                    "  budgets                       not lowered: the settings menu's or larp's usual ones; Safe Mode's {STREAM_BUDGET_MB} MB stream budget stops the title in its streaming deadlock check\n",
+                )),
+                (None, Some(_)) => text.push_str(&format!(
+                    "  stream budget                 not lowered: the settings menu's or larp's usual one; Safe Mode's {STREAM_BUDGET_MB} MB stream budget stops the title in its streaming deadlock check\n",
+                )),
+                (Some(_), None) => text.push_str(
+                    "  card budget                   not lowered: the settings menu's or larp's usual one\n",
+                ),
+                (Some(_), Some(_)) => {}
+            }
+        }
+        if !plan.strict && plan.keeps_the_normal_pipeline_cache() {
             text.push_str(
-                "  budgets                       the title's own: a low stream budget stops the title in its streaming deadlock check\n",
+                "  pipeline cache                the normal one is kept (blobs and drawn list reused); --safe uses a separate safe-pipelines cache\n",
+            );
+        }
+        if !plan.strict && plan.console.is_none() {
+            text.push_str(
+                "  console                       not changed: the settings menu's choice, else Series X\n",
             );
         }
     }
@@ -528,6 +622,21 @@ pub fn banner(plan: &Plan) -> String {
     }
     for (var, why) in &plan.left_alone {
         text.push_str(&format!("  {:<32}  not changed: {why}\n", var));
+    }
+    if let Some(opti) = &plan.optiscaler {
+        let file = &opti.file;
+        let label = format!("{file} (OptiScaler)");
+        text.push_str(&format!(
+            "  {label:<32}  not changed: Windows loads a DLL of this name from larp.exe's folder; Safe Mode cannot keep it out. \
+             Rename {file} (e.g. to {file}.off) to start without OptiScaler\n"
+        ));
+        if let Some((input, output)) = &opti.own_frame_generation {
+            text.push_str(&format!(
+                "  {:<32}  not changed: on in OptiScaler.ini (FGInput={input}, FGOutput={output}); \
+                 it generates frames whatever LARP_FRAME_GENERATION says\n",
+                "OptiScaler frame generation"
+            ));
+        }
     }
     text
 }
@@ -717,6 +826,65 @@ mod tests {
             !text.contains("2000 MB"),
             "the default replaced the command line's: {text}"
         );
+    }
+
+    fn beside(name: &str) -> PathBuf {
+        Path::new("Larp").join("bin").join(name)
+    }
+
+    #[test]
+    fn optiscaler_beside_larp_is_named_with_how_to_start_without_it() {
+        let without = banner(&safe_plan());
+        assert!(!without.contains("OptiScaler"), "{without}");
+        // Off, or answering for larp's own frame generation (off in Safe
+        // Mode): the DLL is named, no frame generation of its own.
+        for ini in [
+            None,
+            Some("[FrameGen]\nEnabled=false\nFGInput=upscaler\nFGOutput=fsrfg\n"),
+            Some("[FrameGen]\nEnabled=true\nFGInput=dlssg\nFGOutput=xefg\n"),
+        ] {
+            let ini = ini.map(crate::fgtools::parse_ini);
+            let found = OptiScalerBeside::of(&beside("dxgi.dll"), ini.as_ref());
+            assert_eq!(
+                found.as_ref().map(|o| o.own_frame_generation.is_some()),
+                Some(false),
+                "{ini:?}"
+            );
+            let text = banner(&safe_plan().with_optiscaler(found));
+            assert!(text.contains("dxgi.dll (OptiScaler)"), "{text}");
+            assert!(text.contains("not changed: Windows loads"), "{text}");
+            assert!(text.contains("Safe Mode cannot keep it out"), "{text}");
+            assert!(text.contains("Rename dxgi.dll"), "{text}");
+            assert!(!text.contains("OptiScaler frame generation"), "{text}");
+        }
+        // Generating by itself: also said, with what its file says.
+        let ini = crate::fgtools::parse_ini(
+            "[FrameGen]\nEnabled=true\nFGInput=upscaler\nFGOutput=fsrfg\n",
+        );
+        let found = OptiScalerBeside::of(&beside("dxgi.dll"), Some(&ini));
+        assert_eq!(
+            found.as_ref().and_then(|o| o.own_frame_generation.clone()),
+            Some(("upscaler".to_owned(), "fsrfg".to_owned()))
+        );
+        let text = banner(&safe_plan().with_optiscaler(found));
+        assert!(text.contains("dxgi.dll (OptiScaler)"), "{text}");
+        assert!(text.contains("OptiScaler frame generation"), "{text}");
+        assert!(text.contains("FGInput=upscaler, FGOutput=fsrfg"), "{text}");
+    }
+
+    #[test]
+    fn optiscaler_under_its_own_name_or_outside_safe_mode_adds_nothing() {
+        assert_eq!(OptiScalerBeside::of(&beside("OptiScaler.dll"), None), None);
+        assert_eq!(OptiScalerBeside::of(&beside("optiscaler.asi"), None), None);
+        // Another Windows DLL name is said as it is installed.
+        assert_eq!(
+            OptiScalerBeside::of(&beside("winmm.dll"), None).map(|o| o.file),
+            Some("winmm.dll".to_owned())
+        );
+        let found = OptiScalerBeside::of(&beside("dxgi.dll"), None);
+        assert!(found.is_some());
+        let not_safe = plan(false, false, &cache(), Given::default()).with_optiscaler(found);
+        assert_eq!(banner(&not_safe), "");
     }
 
     #[test]
@@ -994,6 +1162,131 @@ mod tests {
         let strict = plan(true, true, &cache(), Given::default()).from_previous_crash(false);
         assert_eq!(strict.stream_budget, Some(STREAM_BUDGET_MB));
         assert_eq!(strict.card_budget, Some(CARD_BUDGET_MB));
+    }
+
+    #[test]
+    fn a_crash_marker_start_keeps_the_normal_pipeline_cache_and_the_users_console() {
+        // From the crash marker alone, nothing given on the command line.
+        let r = requests(false, false, false, false, true);
+        let marker = plan(
+            r.safe_requested,
+            r.strict_requested,
+            &cache(),
+            Given::default(),
+        )
+        .from_previous_crash(r.safe_asked);
+        assert!(marker.safe && marker.from_previous_crash && !marker.strict);
+        assert_eq!(
+            value(&marker, "LARP_PIPELINE_CACHE_DIR"),
+            None,
+            "the pipelines compiled so far stay in use: {:?}",
+            marker.overrides
+        );
+        assert_eq!(
+            value(&marker, "LARP_WARM_MANIFEST"),
+            Some("0"),
+            "the normal warm manifest must not be overwritten with Safe Mode switches: {:?}",
+            marker.overrides
+        );
+        assert_eq!(
+            marker.console, None,
+            "the settings menu's console stays in effect"
+        );
+        // The rest of the crash-recovery overrides stay.
+        assert_eq!(value(&marker, "LARP_NO_MODS"), Some("1"));
+        assert_eq!(value(&marker, "LARP_MFG_UNLOCKER"), Some("0"));
+        assert_eq!(value(&marker, "LARP_FRAME_GENERATION"), Some("off"));
+        assert_eq!(value(&marker, "LARP_DISPLAY_MODE"), Some("windowed"));
+
+        let text = banner(&marker);
+        assert!(!text.contains("LARP_PIPELINE_CACHE_DIR="), "{text}");
+        assert!(text.contains("LARP_WARM_MANIFEST=0"), "{text}");
+        assert!(text.contains("the normal one is kept"), "{text}");
+        assert!(!text.contains("the title's own"), "{text}");
+        assert!(text.contains("budgets"), "{text}");
+        assert!(text.contains("streaming deadlock check"), "{text}");
+        assert!(!text.contains("Series S"), "{text}");
+
+        // A console the command line gave is kept.
+        let given = Given {
+            console: Some(Console::SeriesX),
+            ..Given::default()
+        };
+        let x = plan(true, false, &cache(), given).from_previous_crash(false);
+        assert_eq!(x.console, Some(Console::SeriesX));
+        assert!(
+            banner(&x).contains("Series X (the command line's)"),
+            "{}",
+            banner(&x)
+        );
+    }
+
+    #[test]
+    fn safe_mode_asked_for_still_isolates_the_pipeline_cache_and_defaults_the_console() {
+        let isolated = cache().join("safe-pipelines");
+        let isolated = isolated.to_string_lossy();
+        let (env_safe, env_strict) = env_flags(Some("1"), None);
+        let (strict_env_safe, strict_env_strict) = env_flags(None, Some("1"));
+        let cases = [
+            ("--safe", false, requests(true, false, false, false, false)),
+            (
+                "--safe after a crash",
+                true,
+                requests(true, false, false, false, true),
+            ),
+            (
+                "LARP_SAFE_MODE=1",
+                false,
+                requests(false, false, env_safe, env_strict, false),
+            ),
+            (
+                "LARP_SAFE_MODE=1 after a crash",
+                true,
+                requests(false, false, env_safe, env_strict, true),
+            ),
+            (
+                "--safe-strict",
+                false,
+                requests(false, true, false, false, false),
+            ),
+            (
+                "--safe-strict after a crash",
+                true,
+                requests(false, true, false, false, true),
+            ),
+            (
+                "LARP_SAFE_STRICT=1 after a crash",
+                true,
+                requests(false, false, strict_env_safe, strict_env_strict, true),
+            ),
+        ];
+        for (case, previous_crash, r) in cases {
+            assert!(r.safe_requested && r.safe_asked, "{case}: {r:?}");
+            let mut p = plan(
+                r.safe_requested,
+                r.strict_requested,
+                &cache(),
+                Given::default(),
+            );
+            if previous_crash {
+                p = p.from_previous_crash(r.safe_asked);
+            }
+            assert_eq!(p.from_previous_crash, previous_crash, "{case}");
+            assert_eq!(
+                value(&p, "LARP_PIPELINE_CACHE_DIR"),
+                Some(isolated.as_ref()),
+                "{case}"
+            );
+            assert_eq!(value(&p, "LARP_WARM_MANIFEST"), None, "{case}");
+            assert_eq!(p.console, Some(Console::SeriesS), "{case}");
+            assert_eq!(p.stream_budget, Some(STREAM_BUDGET_MB), "{case}");
+            assert_eq!(p.card_budget, Some(CARD_BUDGET_MB), "{case}");
+            let text = banner(&p);
+            assert!(!text.contains("the normal one is kept"), "{case}: {text}");
+            assert!(text.contains("LARP_PIPELINE_CACHE_DIR="), "{case}: {text}");
+            assert!(text.contains("safe-pipelines"), "{case}: {text}");
+            assert!(!text.contains("LARP_WARM_MANIFEST="), "{case}: {text}");
+        }
     }
 
     #[test]

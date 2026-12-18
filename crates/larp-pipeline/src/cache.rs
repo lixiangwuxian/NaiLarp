@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -34,7 +35,10 @@ impl CacheKey {
     }
 }
 
-const WRITER_QUEUE_CAP: usize = 512;
+/// Maximum queued entries for the background disk writer.
+/// Sized for cold shader-translation bursts; [`PENDING_BYTES`] still caps
+/// total queued and in-flight payload memory independently.
+const WRITER_QUEUE_CAP: usize = 1024;
 
 enum WriteJob {
     Entry {
@@ -47,6 +51,57 @@ enum WriteJob {
 
 const PENDING_BYTES: usize = 32 << 20;
 
+/// Marks an entry the background writer framed with an integrity trailer:
+/// `[payload][blake3(payload): 32 bytes][INTEGRITY_TRAILER_MAGIC]`.
+const INTEGRITY_TRAILER_MAGIC: &[u8; 8] = b"LRPCHK1\0";
+const INTEGRITY_HASH_LEN: usize = 32;
+const INTEGRITY_TRAILER_LEN: usize = INTEGRITY_HASH_LEN + INTEGRITY_TRAILER_MAGIC.len();
+
+/// What an on-disk entry's integrity trailer says about its bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Integrity {
+    /// The trailer matched; it has been cut off and the payload remains.
+    Verified,
+    /// No trailer: an entry from a build that synced each file before
+    /// publishing it. The bytes are the payload as they are.
+    Legacy,
+    /// A trailer whose hash does not match the payload: a torn or damaged write.
+    Corrupt,
+}
+
+/// Checks and strips the integrity trailer in place, without copying the payload.
+fn verify_trailer(bytes: &mut Vec<u8>) -> Integrity {
+    let len = bytes.len();
+    if len < INTEGRITY_TRAILER_LEN || !bytes.ends_with(INTEGRITY_TRAILER_MAGIC) {
+        return Integrity::Legacy;
+    }
+    let payload_len = len - INTEGRITY_TRAILER_LEN;
+    let stored = &bytes[payload_len..payload_len + INTEGRITY_HASH_LEN];
+    if blake3::hash(&bytes[..payload_len]).as_bytes()[..] != *stored {
+        return Integrity::Corrupt;
+    }
+    bytes.truncate(payload_len);
+    Integrity::Verified
+}
+
+fn integrity_trailer(payload: &[u8]) -> [u8; INTEGRITY_TRAILER_LEN] {
+    let mut trailer = [0u8; INTEGRITY_TRAILER_LEN];
+    trailer[..INTEGRITY_HASH_LEN].copy_from_slice(blake3::hash(payload).as_bytes());
+    trailer[INTEGRITY_HASH_LEN..].copy_from_slice(INTEGRITY_TRAILER_MAGIC);
+    trailer
+}
+
+/// What one disk read for a key found.
+enum DiskRead<T> {
+    Hit(T),
+    Missing,
+    /// Present but unusable (unreadable, or the caller's decoder refused it):
+    /// the miss path replaces it.
+    Unusable,
+    /// The integrity trailer does not match: the miss path replaces it.
+    Corrupt,
+}
+
 #[derive(Debug, Default)]
 struct Pending {
     entries: HashMap<PathBuf, Arc<[u8]>>,
@@ -58,11 +113,27 @@ struct CacheInner {
     root: PathBuf,
     pending: Arc<Mutex<Pending>>,
     writer: OnceLock<Option<SyncSender<WriteJob>>>,
+    /// Entries converted but never handed to the writer. Relaxed: a statistic.
+    dropped_writes: AtomicU64,
+    /// Set by the first dropped write's warning. Relaxed: only gates a log line.
+    warned_drop: AtomicBool,
+    /// Disk entries whose integrity trailer did not match. Relaxed: a statistic.
+    corrupt_reads: AtomicU64,
+    /// Set by the first corrupt read's warning. Relaxed: only gates a log line.
+    warned_corrupt: AtomicBool,
 }
 
 impl CacheInner {
     fn new(root: PathBuf) -> Self {
-        Self { root, pending: Arc::default(), writer: OnceLock::new() }
+        Self {
+            root,
+            pending: Arc::default(),
+            writer: OnceLock::new(),
+            dropped_writes: AtomicU64::new(0),
+            warned_drop: AtomicBool::new(false),
+            corrupt_reads: AtomicU64::new(0),
+            warned_corrupt: AtomicBool::new(false),
+        }
     }
 }
 
@@ -93,6 +164,43 @@ impl Cache {
         self.flush_for(std::time::Duration::from_secs(2));
     }
 
+    /// Converted entries this cache never handed to its background writer
+    /// (queue full, memory budget spent, or no writer thread). Each one is
+    /// converted again on the next start.
+    pub fn dropped_writes(&self) -> u64 {
+        self.inner.dropped_writes.load(Ordering::Relaxed)
+    }
+
+    /// Disk entries whose integrity trailer did not match their contents.
+    /// Each one was converted again and its file replaced.
+    pub fn corrupt_reads(&self) -> u64 {
+        self.inner.corrupt_reads.load(Ordering::Relaxed)
+    }
+
+    fn note_dropped_write(&self, reason: &str, bytes: usize) {
+        let dropped = self.inner.dropped_writes.fetch_add(1, Ordering::Relaxed) + 1;
+        if !self.inner.warned_drop.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "cache: an entry of {bytes} bytes was not saved ({reason}); {dropped} dropped \
+                 so far (expected 0), dropped entries are converted again on the next start \
+                 (said once)"
+            );
+        }
+    }
+
+    fn note_corrupt_read(&self, path: &Path) {
+        let corrupt = self.inner.corrupt_reads.fetch_add(1, Ordering::Relaxed) + 1;
+        if !self.inner.warned_corrupt.swap(true, Ordering::Relaxed) {
+            let name = path.strip_prefix(&self.inner.root).unwrap_or(path);
+            tracing::warn!(
+                entry = %name.display(),
+                "cache: an entry on disk failed its integrity check, likely a write cut short by a \
+                 crash or power loss; {corrupt} so far (expected 0), it is converted again and \
+                 replaced (said once)"
+            );
+        }
+    }
+
     /// Test barrier across crates. Wait for prior write attempts, including failed ones.
     /// Never use this unbounded wait on the exit path.
     #[doc(hidden)]
@@ -104,7 +212,10 @@ impl Cache {
     }
 
     fn flush_for(&self, timeout: std::time::Duration) {
-        let Some(Some(sender)) = self.inner.writer.get() else { return };
+        let Some(Some(sender)) = self.inner.writer.get() else {
+            self.report_unsaved(timeout);
+            return;
+        };
         let start = std::time::Instant::now();
         let (tx, rx) = sync_channel(1);
         let mut barrier = WriteJob::Flush(tx);
@@ -112,22 +223,49 @@ impl Cache {
             match sender.try_send(barrier) {
                 Ok(()) => {
                     let _ = rx.recv_timeout(timeout.saturating_sub(start.elapsed()));
-                    return;
+                    break;
                 }
-                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
+                Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
                 Err(std::sync::mpsc::TrySendError::Full(job)) => barrier = job,
             }
             if start.elapsed() >= timeout {
-                return;
+                break;
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+        self.report_unsaved(timeout);
+    }
+
+    /// Says how many converted entries will not be on disk at the next start.
+    fn report_unsaved(&self, timeout: std::time::Duration) {
+        let dropped = self.dropped_writes();
+        let (waiting, waiting_bytes) = {
+            let pending = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
+            (pending.entries.len(), pending.bytes)
+        };
+        if dropped == 0 && waiting == 0 {
+            return;
+        }
+        tracing::warn!(
+            "cache: {dropped} entries dropped this run (expected 0) and {waiting} entries \
+             ({waiting_bytes} bytes) still waiting to be written when the wait of {} ms ended; \
+             these are converted again on the next start",
+            timeout.as_millis()
+        );
     }
 
     /// Returns a cached value for `key` (single-open read, or in-memory pending
     /// write) or computes `(value, encoded_bytes)` once, returning `value`
     /// directly from memory while persisting `encoded_bytes` on a bounded
     /// background writer. Returns `(value, hit)`.
+    ///
+    /// Contract on `decode`: `decode` must reject zeroed, truncated, or
+    /// trailing-garbage payloads (e.g. via a magic header and exact-length
+    /// check). On power loss after a non-fsynced rename, zeroed data pages
+    /// lose the integrity trailer magic and are treated as legacy entries, so
+    /// `decode` is what catches them and triggers replacement. Each key domain
+    /// should use either `get_or_insert_with` (framed) or `get_or_convert`
+    /// (raw), not mix both on the same key.
     pub fn get_or_insert_with<T>(
         &self,
         key: &CacheKey,
@@ -145,14 +283,19 @@ impl Cache {
                 .cloned()?;
             decode(&arc)
         };
-        let read_disk = || -> (Option<T>, bool) {
+        let read_disk = || -> DiskRead<T> {
             match std::fs::read(&path) {
-                Ok(bytes) => match decode(&bytes) {
-                    Some(value) => (Some(value), false),
-                    None => (None, true),
-                },
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, false),
-                Err(_) => (None, true),
+                Ok(mut bytes) => {
+                    if verify_trailer(&mut bytes) == Integrity::Corrupt {
+                        return DiskRead::Corrupt;
+                    }
+                    match decode(&bytes) {
+                        Some(value) => DiskRead::Hit(value),
+                        None => DiskRead::Unusable,
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => DiskRead::Missing,
+                Err(_) => DiskRead::Unusable,
             }
         };
         {
@@ -161,7 +304,7 @@ impl Cache {
                 tracing::trace!(key = %key.0.to_hex(), "cache: pending hit");
                 return Ok((value, true));
             }
-            if let (Some(value), _) = read_disk() {
+            if let DiskRead::Hit(value) = read_disk() {
                 tracing::trace!(key = %key.0.to_hex(), "cache: hit");
                 return Ok((value, true));
             }
@@ -172,10 +315,17 @@ impl Cache {
         if let Some(value) = try_pending() {
             return Ok((value, true));
         }
-        let (found, replace) = read_disk();
-        if let Some(value) = found {
-            return Ok((value, true));
-        }
+        // Count a corrupt entry here, under the flight lock, so one damaged file
+        // read by both look-ups (and by callers waiting on this flight) counts once.
+        let replace = match read_disk() {
+            DiskRead::Hit(value) => return Ok((value, true)),
+            DiskRead::Missing => false,
+            DiskRead::Unusable => true,
+            DiskRead::Corrupt => {
+                self.note_corrupt_read(&path);
+                true
+            }
+        };
         let (value, output) = convert()?;
 
         self.enqueue_write(path.clone(), output, replace);
@@ -183,9 +333,18 @@ impl Cache {
     }
 
     fn enqueue_write(&self, path: PathBuf, output: Vec<u8>, replace: bool) {
-        let Some(sender) = self.inner.writer.get_or_init(|| spawn_writer(&self.inner)) else { return };
+        let Some(sender) = self.inner.writer.get_or_init(|| spawn_writer(&self.inner)) else {
+            self.note_dropped_write("no background writer thread", output.len());
+            return;
+        };
         let mut pending = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
-        if output.len() > PENDING_BYTES - pending.bytes || pending.entries.contains_key(&path) {
+        // Another caller already queued this entry: nothing is lost.
+        if pending.entries.contains_key(&path) {
+            return;
+        }
+        if output.len() > PENDING_BYTES - pending.bytes {
+            drop(pending);
+            self.note_dropped_write("background writer behind, memory budget spent", output.len());
             return;
         }
         // The retained slice has exactly output.len() bytes, regardless of Vec capacity.
@@ -194,6 +353,9 @@ impl Cache {
         if sender.try_send(job).is_ok() {
             pending.bytes += bytes.len();
             pending.entries.insert(path, bytes);
+        } else {
+            drop(pending);
+            self.note_dropped_write("background writer behind, queue full", bytes.len());
         }
     }
 
@@ -221,6 +383,9 @@ impl Cache {
         if is_empty_file(&path) {
             let _ = std::fs::remove_file(&path);
         }
+        // This path hands the caller a file path, not bytes, so the caller reads
+        // the file with no integrity check: it keeps the raw format and the
+        // per-file sync below. `get_or_insert_with` is the framed, unsynced path.
         let output = converter
             .convert(input)
             .with_context(|| format!("converter {} v{}", converter.id(), converter.version()))?;
@@ -269,7 +434,7 @@ impl Cache {
 fn spawn_writer(inner: &CacheInner) -> Option<SyncSender<WriteJob>> {
     let (sender, rx) = sync_channel(WRITER_QUEUE_CAP);
     let pending = inner.pending.clone();
-    std::thread::Builder::new().name("larp-pipeline-cache".into()).spawn(move || {
+    let spawned = std::thread::Builder::new().name("larp-pipeline-cache".into()).spawn(move || {
         for job in rx {
             match job {
                 WriteJob::Entry { path, bytes, replace } => {
@@ -283,7 +448,14 @@ fn spawn_writer(inner: &CacheInner) -> Option<SyncSender<WriteJob>> {
                 WriteJob::Flush(done) => { let _ = done.send(()); }
             }
         }
-    }).ok()?;
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(
+            error = %e,
+            "cache: could not start the background writer; converted entries are not saved this run"
+        );
+        return None;
+    }
     Some(sender)
 }
 
@@ -312,7 +484,15 @@ fn write_entry(path: &Path, output: &[u8], replace: bool) -> Result<()> {
             Err(e) => return Err(e.into()),
         }
     };
-    let written = file.write_all(output).and_then(|()| file.sync_all());
+    // No per-file `sync_all`: a process crash still leaves the written pages in
+    // the OS cache, which reaches disk. On an OS crash or power loss after the
+    // rename, partially flushed data with an intact trailer magic is caught by
+    // the BLAKE3 hash, while fully zeroed pages lose the trailer magic and rely
+    // on the caller's `decode` refusing invalid/zeroed payloads; either path
+    // converts the entry again and replaces the file.
+    let written = file
+        .write_all(output)
+        .and_then(|()| file.write_all(&integrity_trailer(output)));
     drop(file);
     let published = written.and_then(|()| std::fs::rename(&tmp, path));
     if published.is_err() {
@@ -647,8 +827,9 @@ mod tests {
 
         cache.wait_for_writes_for_test();
         assert_eq!(cache.inner.pending.lock().unwrap().bytes, 0);
+        assert_eq!(cache.dropped_writes(), 0, "an accepted write is not a dropped one");
         let path = cache.path_for(&key);
-        assert_eq!(std::fs::read(&path).unwrap(), b"decoded-in-memory");
+        assert_eq!(std::fs::read(&path).unwrap(), framed(b"decoded-in-memory"));
 
         // Fresh Cache instance on the same root reads persisted file from disk.
         let reopened = Cache {
@@ -675,7 +856,8 @@ mod tests {
         assert!(!hit4);
         assert_eq!(val4, "v2-updated");
         reopened.wait_for_writes_for_test();
-        assert_eq!(std::fs::read(&path).unwrap(), b"v2-updated");
+        assert_eq!(std::fs::read(&path).unwrap(), framed(b"v2-updated"));
+        assert_eq!((reopened.dropped_writes(), reopened.corrupt_reads()), (0, 0));
     }
 
     #[test]
@@ -685,6 +867,10 @@ mod tests {
         let (sender, receiver) = sync_channel(1);
         assert!(cache.inner.writer.set(Some(sender)).is_ok());
         cache.enqueue_write("held".into(), vec![1; 16], false);
+        assert_eq!(cache.dropped_writes(), 0, "the first job fits the queue");
+        // A second write for a key already queued is not lost: not counted.
+        cache.enqueue_write("held".into(), vec![1; 16], false);
+        assert_eq!(cache.dropped_writes(), 0, "a duplicate of a queued key is not a drop");
         std::thread::scope(|scope| {
             for i in 0..16 {
                 scope.spawn(move || cache.enqueue_write(i.to_string().into(), vec![2; 32], false));
@@ -693,17 +879,198 @@ mod tests {
         let state = cache.inner.pending.lock().unwrap();
         assert_eq!((state.entries.len(), state.bytes), (1, 16));
         drop(state);
+        assert_eq!(cache.dropped_writes(), 16, "each write refused by the full queue is counted");
         cache.flush_for(Duration::ZERO);
         let held = receiver.try_recv().unwrap();
         // Queue space is now available but not enough byte budget.
         cache.enqueue_write("excess".into(), vec![0; PENDING_BYTES], false);
         assert_eq!(cache.inner.pending.lock().unwrap().bytes, 16);
+        assert_eq!(cache.dropped_writes(), 17, "a write over the byte budget is counted");
         cache.flush_for(Duration::ZERO);
         drop(dir);
         let WriteJob::Flush(ack) = receiver.try_recv().unwrap() else { panic!("expected barrier") };
         assert!(ack.send(()).is_err(), "flush must have stopped waiting");
         assert!(receiver.recv().is_err());
         drop(held);
+    }
+
+    #[test]
+    fn writer_queue_admits_1024_small_entries_while_pending_bytes_caps_payload() {
+        let dir = TestDir::new();
+        let cache = &dir.0;
+        let (sender, receiver) = sync_channel(WRITER_QUEUE_CAP);
+        assert!(cache.inner.writer.set(Some(sender)).is_ok());
+
+        for i in 0..1024usize {
+            cache.enqueue_write(format!("entry-{i}").into(), vec![1; 16], false);
+        }
+        assert_eq!(cache.dropped_writes(), 0, "all 1024 small entries fit in the queue");
+        {
+            let state = cache.inner.pending.lock().unwrap();
+            assert_eq!((state.entries.len(), state.bytes), (1024, 1024 * 16));
+        }
+
+        // Entry 1025 hits WRITER_QUEUE_CAP without blocking.
+        cache.enqueue_write("overflow".into(), vec![2; 16], false);
+        assert_eq!(cache.dropped_writes(), 1, "entry past WRITER_QUEUE_CAP is dropped");
+
+        // Freeing one queue slot still leaves PENDING_BYTES enforced independently.
+        let _first = receiver.try_recv().unwrap();
+        cache.enqueue_write("oversized".into(), vec![0; PENDING_BYTES], false);
+        assert_eq!(cache.dropped_writes(), 2, "PENDING_BYTES still caps total queued payload");
+        assert_eq!(cache.inner.pending.lock().unwrap().bytes, 1024 * 16);
+
+        drop(receiver);
+    }
+
+    /// The on-disk format, worked out from its definition: the payload, then
+    /// BLAKE3 of the payload, then the 8-byte magic.
+    fn framed(payload: &[u8]) -> Vec<u8> {
+        let mut bytes = payload.to_vec();
+        bytes.extend_from_slice(blake3::hash(payload).as_bytes());
+        bytes.extend_from_slice(b"LRPCHK1\0");
+        bytes
+    }
+
+    fn utf8(bytes: &[u8]) -> Option<String> {
+        std::str::from_utf8(bytes).ok().map(str::to_owned)
+    }
+
+    /// Looks `key` up, counting conversions; a conversion returns `fresh`.
+    fn lookup(cache: &Cache, key: &CacheKey, fresh: &str, calls: &AtomicUsize) -> (String, bool) {
+        cache
+            .get_or_insert_with(key, utf8, || {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok((fresh.to_owned(), fresh.as_bytes().to_vec()))
+            })
+            .unwrap()
+    }
+
+    /// A cache on a fresh `TestDir` root holding `bytes` on disk for `key`.
+    fn seeded(dir: &TestDir, key: &CacheKey, bytes: &[u8]) -> Cache {
+        let path = dir.0.path_for(key);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        Cache { inner: Arc::new(CacheInner::new(dir.0.inner.root.clone())) }
+    }
+
+    #[test]
+    fn framed_entry_round_trips_through_disk() {
+        let dir = TestDir::new();
+        let key = CacheKey::new(&KeyHelper, b"round-trip");
+        let calls = AtomicUsize::new(0);
+        assert_eq!(lookup(&dir.0, &key, "payload-one", &calls), ("payload-one".to_owned(), false));
+        dir.0.wait_for_writes_for_test();
+
+        let on_disk = std::fs::read(dir.0.path_for(&key)).unwrap();
+        assert_eq!(on_disk.len(), b"payload-one".len() + 40);
+        assert!(on_disk.ends_with(b"LRPCHK1\0"));
+        assert_eq!(on_disk, framed(b"payload-one"));
+
+        // A new instance has no pending copy: the decoder sees the bare payload.
+        let reopened = Cache { inner: Arc::new(CacheInner::new(dir.0.inner.root.clone())) };
+        assert_eq!(lookup(&reopened, &key, "unused", &calls), ("payload-one".to_owned(), true));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(reopened.corrupt_reads(), 0);
+    }
+
+    #[test]
+    fn damaged_framed_entry_is_converted_again_and_replaced() {
+        // (what is damaged, byte offset into the framed file)
+        let stored = framed(b"stale-but-valid-payload");
+        let payload_len = b"stale-but-valid-payload".len();
+        for (what, offset) in [("payload", 3), ("hash", payload_len + 5)] {
+            let dir = TestDir::new();
+            let key = CacheKey::new(&KeyHelper, what.as_bytes());
+            let mut damaged = stored.clone();
+            damaged[offset] ^= 0x01;
+            let cache = seeded(&dir, &key, &damaged);
+            let calls = AtomicUsize::new(0);
+
+            assert_eq!(
+                lookup(&cache, &key, "fresh", &calls),
+                ("fresh".to_owned(), false),
+                "a flipped bit in the {what} must not be served"
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), 1, "{what}: converted once");
+            assert_eq!(cache.corrupt_reads(), 1, "{what}: counted once across both look-ups");
+            cache.wait_for_writes_for_test();
+            assert_eq!(std::fs::read(cache.path_for(&key)).unwrap(), framed(b"fresh"), "{what}");
+
+            // The replaced entry is a clean hit for the next start.
+            let reopened = Cache { inner: Arc::new(CacheInner::new(dir.0.inner.root.clone())) };
+            assert_eq!(lookup(&reopened, &key, "unused", &calls), ("fresh".to_owned(), true));
+            assert_eq!((calls.load(Ordering::Relaxed), reopened.corrupt_reads()), (1, 0), "{what}");
+        }
+    }
+
+    #[test]
+    fn legacy_entry_without_trailer_is_a_hit() {
+        // Entries from builds before the trailer: one longer than a trailer, one shorter.
+        let long = "a legacy entry well over forty bytes long, no trailer";
+        assert!(long.len() > 40);
+        for legacy in [long, "short"] {
+            let dir = TestDir::new();
+            let key = CacheKey::new(&KeyHelper, legacy.as_bytes());
+            let cache = seeded(&dir, &key, legacy.as_bytes());
+            let calls = AtomicUsize::new(0);
+            assert_eq!(lookup(&cache, &key, "converted", &calls), (legacy.to_owned(), true));
+            assert_eq!((calls.load(Ordering::Relaxed), cache.corrupt_reads()), (0, 0), "{legacy}");
+            // A hit rewrites nothing: the legacy file stays as it was.
+            assert_eq!(std::fs::read(cache.path_for(&key)).unwrap(), legacy.as_bytes());
+        }
+    }
+
+    #[test]
+    fn undecodable_legacy_entry_is_not_counted_as_corrupt() {
+        // Positive control for the corrupt counter: a decoder refusal heals the
+        // entry like a damaged trailer does, but is not an integrity failure.
+        let dir = TestDir::new();
+        let key = CacheKey::new(&KeyHelper, b"bad-utf8");
+        let cache = seeded(&dir, &key, &[0xFF, 0xFE, 0xFD]);
+        let calls = AtomicUsize::new(0);
+        assert_eq!(lookup(&cache, &key, "healed", &calls), ("healed".to_owned(), false));
+        assert_eq!((calls.load(Ordering::Relaxed), cache.corrupt_reads()), (1, 0));
+        cache.wait_for_writes_for_test();
+        assert_eq!(std::fs::read(cache.path_for(&key)).unwrap(), framed(b"healed"));
+    }
+
+    #[test]
+    fn get_or_convert_keeps_the_raw_format_and_reads_framed_files_as_is() {
+        // get_or_convert hands out a path; its caller reads the bytes itself.
+        let dir = TestDir::new();
+        let cache = &dir.0;
+        let converter = TestConverter(|input: &[u8]| Ok(input.to_vec()));
+        let path = cache.get_or_convert(&converter, b"raw").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"raw", "no trailer on this path");
+        // A framed file already at its key is usable output: served, not rewritten.
+        let key = CacheKey::new(&converter, b"framed");
+        let stored = framed(b"framed");
+        let at = cache.path_for(&key);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(&at, &stored).unwrap();
+        let served = cache.get_or_convert(&converter, b"framed").unwrap();
+        assert_eq!(std::fs::read(served).unwrap(), stored);
+    }
+
+    #[test]
+    fn verify_trailer_classifies_by_magic_and_hash() {
+        let mut ok = framed(b"xyz");
+        assert_eq!(verify_trailer(&mut ok), Integrity::Verified);
+        assert_eq!(ok, b"xyz");
+        // An empty payload is still framed and verified.
+        let mut empty = framed(b"");
+        assert_eq!(empty.len(), 40);
+        assert_eq!(verify_trailer(&mut empty), Integrity::Verified);
+        assert!(empty.is_empty());
+        // The magic alone, shorter than a trailer, is legacy data.
+        let mut short = b"LRPCHK1\0".to_vec();
+        assert_eq!(verify_trailer(&mut short), Integrity::Legacy);
+        assert_eq!(short, b"LRPCHK1\0");
+        let mut torn = framed(b"xyz");
+        torn[0] = b'X';
+        assert_eq!(verify_trailer(&mut torn), Integrity::Corrupt);
+        assert_eq!(torn.len(), 3 + 40, "a corrupt entry is left whole");
     }
 
     #[test]

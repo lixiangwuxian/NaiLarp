@@ -1,5 +1,7 @@
 //! Shared plumbing for every larp crate and tool.
 //!
+//! * [`commit`]: Windows' commit limit: refusals recorded for the crash
+//!   report, and the messages that say them.
 //! * [`config`]: where the user's files live (never inside the repository).
 //! * [`policy`]: the runtime half of rule #1, refusing to write
 //!   game-derived data into the source tree.
@@ -10,6 +12,7 @@
 //! * [`upscale`]: the render size while an upscaler answers, on the title's grid.
 //! * [`wine`]: whether the process runs under Wine.
 
+pub mod commit;
 pub mod config;
 pub mod i18n;
 pub mod logging;

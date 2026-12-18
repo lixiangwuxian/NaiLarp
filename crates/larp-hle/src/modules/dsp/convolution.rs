@@ -4,8 +4,8 @@
 #[cfg(target_arch = "x86_64")]
 use super::fft::has_avx2_fma;
 use super::fft::{
-    CFFT_HALF, FFT_SIZE, HALF_BINS, IFFT_SCALE, Spectrum, bit_reverse_swap, c2r_pack, fft_plan,
-    fft1024, pack_zero_padded_input, r2c_unpack,
+    CFFT_HALF, FFT_SIZE, FftPlan, HALF_BINS, IFFT_SCALE, Spectrum, c2r_pack, fft_plan, fft1024,
+    pack_zero_padded_input, r2c_unpack,
 };
 use super::{BLOCK_SIZE, CONVOLUTION, StreamDesc};
 
@@ -226,8 +226,8 @@ unsafe fn write_output_avx2(buf: &Spectrum, output: &mut [f32; BLOCK_SIZE], gain
             let out0 = _mm256_permute2f128_ps(lo, hi, 0x20);
             let out1 = _mm256_permute2f128_ps(lo, hi, 0x31);
 
-            let g0 = _mm256_fmadd_ps(g_step, idx0, g_start);
-            let g1 = _mm256_fmadd_ps(g_step, idx1, g_start);
+            let g0 = _mm256_add_ps(g_start, _mm256_mul_ps(g_step, idx0));
+            let g1 = _mm256_add_ps(g_start, _mm256_mul_ps(g_step, idx1));
 
             let y0 = _mm256_mul_ps(_mm256_mul_ps(out0, scale), g0);
             let y1 = _mm256_mul_ps(_mm256_mul_ps(out1, scale), g1);
@@ -296,13 +296,9 @@ impl ConvolutionState {
         })
     }
 
-    pub(super) fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
-        let input: &[f32; BLOCK_SIZE] = input[..BLOCK_SIZE].try_into().unwrap();
-        let output: &mut [f32; BLOCK_SIZE] = (&mut output[..BLOCK_SIZE]).try_into().unwrap();
-
+    fn accumulate(&mut self, input: &[f32; BLOCK_SIZE], plan: &FftPlan) {
         #[cfg(target_arch = "x86_64")]
         let avx2 = has_avx2_fma();
-
         // A sample that is not finite is silence: once in the spectra ring
         // it would turn every output sample to NaN for as many blocks as the
         // response has partitions.
@@ -316,8 +312,6 @@ impl ConvolutionState {
         }
         #[cfg(not(target_arch = "x86_64"))]
         clean_input_scalar(input, &mut clean);
-
-        let plan = fft_plan();
         pack_zero_padded_input(&clean, &mut self.fft_buf, plan);
         fft1024::<false, true>(&mut self.fft_buf, plan);
         r2c_unpack(&self.fft_buf, &mut self.ring[self.ring_head], plan);
@@ -353,20 +347,29 @@ impl ConvolutionState {
             }
         }
         self.ring_head = ring_next(head, n);
+    }
 
-        c2r_pack(&mut self.fft_buf, plan);
-        bit_reverse_swap(&mut self.fft_buf, plan);
-        fft1024::<true, false>(&mut self.fft_buf, plan);
+    pub(super) fn process(&mut self, input: &[f32], output: &mut [f32], gains: [f32; 2]) {
+        let input: &[f32; BLOCK_SIZE] = input[..BLOCK_SIZE].try_into().unwrap();
+        let output: &mut [f32; BLOCK_SIZE] = (&mut output[..BLOCK_SIZE]).try_into().unwrap();
+        let plan = fft_plan();
+        self.accumulate(input, plan);
+
+        // The oldest spectrum has contributed its last partition. The next
+        // forward transform overwrites this slot even for a one-partition IR.
+        let time = &mut self.ring[self.ring_head];
+        c2r_pack(&self.fft_buf, time, plan);
+        fft1024::<true, false>(time, plan);
 
         #[cfg(target_arch = "x86_64")]
-        if avx2 {
+        if has_avx2_fma() {
             // SAFETY: runtime AVX2 + FMA feature check succeeded above.
-            unsafe { write_output_avx2(&self.fft_buf, output, gains) };
+            unsafe { write_output_avx2(time, output, gains) };
         } else {
-            write_output_scalar(&self.fft_buf, output, gains);
+            write_output_scalar(time, output, gains);
         }
         #[cfg(not(target_arch = "x86_64"))]
-        write_output_scalar(&self.fft_buf, output, gains);
+        write_output_scalar(time, output, gains);
     }
 }
 
@@ -374,6 +377,7 @@ impl ConvolutionState {
 mod tests {
     use std::sync::OnceLock;
 
+    use super::super::fft::c2r_pack_then_swap;
     use super::*;
     use crate::modules::dsp::test_desc;
 
@@ -920,6 +924,66 @@ mod tests {
             ir[(num_partitions - 1) * FFT_SIZE] = 0.0;
         }
         ir
+    }
+
+    #[test]
+    fn c2r_pack_matches_two_pass_samples_across_ring_wraps() {
+        let plan = fft_plan();
+        let mut rng = 0x7ACE_55AA_1234_5678;
+        for n in [1, 2, 3, 8, 13] {
+            let ir = make_random_ir(n, 0xBEEF_0000 + n as u64);
+            let desc = test_desc(CONVOLUTION, BLOCK_SIZE as u32, 1, &ir);
+            let mut fused = ConvolutionState::from_desc(&desc).expect("valid IR");
+            let mut separate = ConvolutionState::from_desc(&desc).expect("valid IR");
+            let mut out = [0.0; BLOCK_SIZE];
+            for block in 0..(8 + 3 * n) {
+                let input = std::array::from_fn(|i| match block {
+                    0 => f32::from(i == 0),
+                    1 => f32::from(i == BLOCK_SIZE - 1),
+                    2 => 1.0, // DC
+                    3 => {
+                        if i.is_multiple_of(2) {
+                            1.0
+                        } else {
+                            -1.0
+                        }
+                    } // Nyquist
+                    4 | 5 => {
+                        let t = ((block - 4) * BLOCK_SIZE + i) as f32;
+                        (std::f32::consts::PI * t * t / (2 * FFT_SIZE) as f32).sin()
+                    }
+                    _ if block >= 8 + 2 * n => 0.0, // Drain all partitions.
+                    _ => next_rand_f32(&mut rng),
+                });
+                let gains = if block % 2 == 0 {
+                    [1.0, 1.0]
+                } else {
+                    [-0.5, 0.75]
+                };
+                fused.process(&input, &mut out, gains);
+
+                // Keep all history slots intact in the reference state.
+                separate.accumulate(&input, plan);
+                let time = &mut separate.fft_buf;
+                c2r_pack_then_swap(time, plan);
+                fft1024::<true, false>(time, plan);
+                let step = (gains[1] - gains[0]) / BLOCK_SIZE as f32;
+                for (i, sample) in out.iter().enumerate() {
+                    let lane = if i.is_multiple_of(2) {
+                        &time.re
+                    } else {
+                        &time.im
+                    };
+                    let expected =
+                        lane[CFFT_HALF + i / 2] * IFFT_SCALE * (gains[0] + step * i as f32);
+                    assert_eq!(
+                        sample.to_bits(),
+                        expected.to_bits(),
+                        "{n} partitions, block {block}, sample {i}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

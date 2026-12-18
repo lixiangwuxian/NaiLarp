@@ -117,7 +117,10 @@ fn viewport_rect(
 ) -> Option<(f32, f32, f32, f32)> {
     let scale = if minimap { selected_scale } else { 1.0 };
     let edges = minimap && selected_edges;
-    let (stage_width, stage_height) = virtual_size(output, edges, 1.0)?;
+    // The HUD render target is always authored on the 16:9 3840x2160 stage
+    // before `planes.rs` stretches it across the output; keep `edges = false`
+    // here so `ratio` preserves 16:9 proportions even when anchored at `left = 0.0`.
+    let (stage_width, stage_height) = virtual_size(output, false, 1.0)?;
     let (width, height) = output;
     let ratio = (height as f32 * stage_width as f32) / (width as f32 * stage_height as f32);
     virtual_size(output, edges, scale)?;
@@ -160,16 +163,29 @@ mod tests {
 
     #[test]
     fn screen_edge_radar_uses_the_selected_ultrawide_viewport() {
+        let (left, top, width, height) = viewport_rect((3440, 1440), true, true, 1.0).unwrap();
+        assert_eq!(left, 0.0);
+        assert_eq!(top, 0.0);
+        assert!((width - 2857.67).abs() < 0.02);
+        assert_eq!(height, 2160.0);
+
+        let (left_75, top_75, width_75, height_75) =
+            viewport_rect((3440, 1440), true, true, 0.75).unwrap();
+        assert_eq!(left_75, 0.0);
+        assert_eq!(top_75, 540.0);
+        assert!((width_75 - 2143.26).abs() < 0.02);
+        assert_eq!(height_75, 1620.0);
+
+        let (left_2560, _, width_2560, _) = viewport_rect((2560, 1080), true, true, 1.0).unwrap();
+        assert_eq!(left_2560, 0.0);
+        assert!((width_2560 - 2880.0).abs() < 0.02);
+
+        let (left_32x9, _, width_32x9, _) = viewport_rect((5120, 1440), true, true, 1.0).unwrap();
+        assert_eq!(left_32x9, 0.0);
+        assert!((width_32x9 - 1920.0).abs() < 0.02);
+
         assert_eq!(
-            viewport_rect((3440, 1440), true, true, 1.0),
-            Some((0.0, 0.0, 3840.0, 2160.0)),
-        );
-        assert_eq!(
-            viewport_rect((3440, 1440), true, true, 0.75),
-            Some((0.0, 540.0, 2880.0, 1620.0)),
-        );
-        assert_eq!(
-            viewport_rect((5120, 1440), true, true, 1.0),
+            viewport_rect((2560, 1440), true, true, 1.0),
             Some((0.0, 0.0, 3840.0, 2160.0)),
         );
         assert_eq!(
@@ -189,10 +205,10 @@ mod tests {
 
     #[test]
     fn viewport_geometry_covers_portrait_bars_and_changed_output_sizes() {
-        assert_eq!(
-            viewport_rect((1440, 2560), true, true, 1.0),
-            Some((0.0, 0.0, 3840.0, 2160.0)),
-        );
+        let (portrait_left, portrait_top, portrait_width, portrait_height) =
+            viewport_rect((1440, 2560), true, true, 1.0).unwrap();
+        assert_eq!((portrait_left, portrait_top, portrait_height), (0.0, 0.0, 2160.0));
+        assert!((portrait_width - 12136.30).abs() < 0.02);
 
         let (pillarbox_left, _, pillarbox_width, _) =
             viewport_rect((2560, 1080), true, false, 1.0).unwrap();

@@ -1,6 +1,6 @@
 # Setup, Quick Start & Save Migration Guide
 
-> **Important:** This repository (**LarpCity**, `github.com/larpcity/larp`) contains **only** the open-source `larp.exe` compatibility layer (`GPL-3.0-or-later`). It contains **no** game files, assets, or proprietary SDK DLLs.
+> **Important:** This repository (**LarpCity**, `github.com/larpcitybackup/larp`) contains **only** the open-source `larp.exe` compatibility layer (`GPL-3.0-or-later`). It contains **no** game files, assets, or proprietary SDK DLLs.
 
 ---
 
@@ -14,7 +14,7 @@ To run the game, you need **two things**:
 > **Download a `...-FULL.zip` release package (not "Source code (zip)")!**
 > Running `larp.exe` outside a `Larp\bin\` folder without `shader-replace\` will fail immediately with:
 > `Error: no replacement shaders: none of these folders exists: ...\shader-replace`
-> Download the **`...-FULL.zip`** for your channel from [**Releases**](https://github.com/larpcity/larp/releases/latest) for a first install. For an existing installation, follow the [UPDATE steps](releases.md#updating-without-recompiling-shaders) to replace the shipped shaders and keep your saves and caches.
+> Download the **`...-FULL.zip`** for your channel from [**Releases**](https://github.com/larpcitybackup/larp/releases/latest) for a first install. For an existing installation, follow the [UPDATE steps](releases.md#updating-without-recompiling-shaders) to replace the shipped shaders and keep your saves and caches.
 
 Expected `Larp\` folder layout:
 ```text
@@ -33,7 +33,7 @@ Larp\
     ├── launch.ps1
     ├── SDL3.dll          (optional — not in the package; for Switch Pro, 8BitDo and generic pads, see docs/controls-and-input.md §3)
     ├── dlss\               (DLSS; can also hold the Streamline DLLs)
-    ├── streamline\         (optional — NVIDIA Streamline: sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll; needed by MFG Unlocker, also used when LARP_FG_BACKEND=streamline)
+    ├── streamline\         (NVIDIA Streamline, in the Windows NVIDIA package from v1.4.0: sl.interposer.dll, sl.common.dll, sl.dlss_g.dll, sl.reflex.dll, sl.pcl.dll; loaded only for MFG Unlocker, OptiScaler or LARP_FG_BACKEND=streamline)
     ├── fsr\
     ├── mfg\                (optional — MFG Unlocker winmm.dll, alternative to Larp\mfg\)
     └── shader-replace\
@@ -74,12 +74,12 @@ Since **v1.1.8 (#852)**, `larp.exe` automatically prefers high-performance hardw
 |---|---|---|---|
 | **16–32 GB** (RTX 4080/4090/5070 Ti/5080/5090, RX 7900/9070 XT) | `series-x.cmd` | `stream_budget = default` | DLSS/FSR Quality, Frame Gen 2x–4x, Reflex On |
 | **12 GB** (RTX 3060 12GB, 4070, 5070, RX 6700 XT / 9060 XT) | `series-s.cmd` *(or `series-x.cmd` w/ budget)* | `stream_budget = 3000` (if Series X) | DLSS/FSR Quality or Balanced, Frame Gen 2x |
-| **8–10 GB** (RTX 3070, 3070 Ti, 3080 10GB, 4060 Ti 8GB) | **`series-s.cmd`** | `stream_budget =` unset on 8 GB (auto ≈2400–2730 MB if unset in `options.ini` and, if you use F10's new look (Menu style = new), Memory → Memory budgets → Streaming budget = default — sane default, not yet measured on 8 GB; a manual value replaces the automatic one: it can lower the title's budget but never raise it — below the auto value it pins lower, above it it gives back the withheld memory); `2500` on 10 GB (unverified: 10 GB cards may report <10240 MiB and get the auto value instead — check the `streamed memory:` line in `play.log` with no budget set) | DLSS Quality or Balanced, Frame Gen 2x, Texture Detail Default/-1 |
+| **8–10 GB** (RTX 3070, 3070 Ti, 3080 10GB, 4060 Ti 8GB) | **`series-s.cmd`** | `stream_budget =` unset on 8 GB (auto ≈2400–3860 MB — or the title's own pool if the automatic share reaches it — if unset in `options.ini` and, if you use F10's new look (Menu style = new), Memory → Memory budgets → Streaming budget = default; a manual value replaces the automatic one: it can lower the title's budget but never raise it — below the auto value it pins lower, above it it gives back the withheld memory); on 10 GB leave unset first and check the `streamed memory:` line in `play.log` (pin to `2500` only if VRAM fills) | DLSS Quality or Balanced, Frame Gen 2x, Texture Detail Default/-1 |
 | **6 GB** (RTX 2060, 3060 Laptop, 4050 Laptop — *tight!*) | **`series-s.cmd`** | leave `stream_budget` unset (auto: 2400; below about 2200 the game misses roads and faces and may crash, #3080) | DLSS Performance, Texture Detail -2, close browsers/overlays |
 
 **16 GB RAM + 8 GB VRAM (e.g. RTX 5060 Ti 8 GB) — example starting point, not a validated preset:** the suggested base is [`options-16gb-8gb.example.ini`](options-16gb-8gb.example.ini) (`frame_rate = 30` and no `stream_budget` line (and, if you use F10's new look (Menu style = new), Memory → Memory budgets → Streaming budget = default) — automatic on 8 GB cards, the sane default though that automatic value is not yet measured on 8 GB hardware, see the table above; measured on an RTX 5060 Ti 8 GB / 16 GB RAM) plus the `[picture]` rows of [`settings-16gb-8gb.example.ini`](settings-16gb-8gb.example.ini) (Series S, DLSS Performance at 1280×720, texture detail 2 levels down, frame generation **off** to start, Reflex on not Boost) — copy them to `Larp\options.ini` (that `options.ini` route is for the packaged PowerShell launcher, `series-s.cmd`) and `Larp\data\<title id>\settings.ini`, or set the same values in F10/options. For the Linux FULL package's `linux/run.sh`, set `LARP_FRAME_RATE=30` explicitly so the same 30 fps cap applies instead of relying on that script's default. That file's `[untested]` rows (RT shadows/BVH on Low, title qualities at their low floors) are experimental starting values, not hardware-validated as a set: try them and drop any that look or behave wrong. Leave `LARP_PRELOAD_THREADS` unset (it is RAM-capped automatically). Expect the first compile to take tens of minutes on 16 GB; after it, input is released and a grey idle screen waits for Enter/Start (see Step 5). Raise one knob at a time only if the F9 VRAM row stays well under target.
 > [!WARNING]
-> **Don't slash `stream_budget` on small cards.** Left at `default`, the title keeps its own streaming budget (just under 4000 MB with `series-s.cmd`, just under 6000 MB with `series-x.cmd`). On cards with less than 10 GiB of dedicated VRAM, larp lowers it automatically to a third of the card's memory (or of the process's current card budget, whichever is smaller), never below 2400 MB, and `play.log` says so: `streamed memory: the title's pool budget lowered from N MB to M MB`. A manual value far below that starves streaming. Textures and models stay low-detail, missing, or pop in late, and during a scripted streaming wait (prologue, prison → heist, bank heist) the title's own deadlock check can end the run with `0x80000003` at `+0x2279daa` (see [Troubleshooting](troubleshooting-and-crashes.md#3-diagnosing-exit--2147483645-0x80000003-by-exact-crash-offset)). To save VRAM on a 6 GB card, use `series-s.cmd`, lower **Texture Detail** in `F10`, and close other GPU-heavy apps instead.
+> **Don't slash `stream_budget` on small cards.** Left at `default`, the title keeps its own streaming budget (just under 4000 MB with `series-s.cmd`, just under 6000 MB with `series-x.cmd`). On cards with less than 10 GiB of dedicated VRAM, larp lowers it automatically to the card's memory (or the process's current card budget, whichever is smaller) less 4096 MB, never below 2400 MB, and `play.log` says so: `streamed memory: the title's pool budget lowered from N MB to M MB` (if the automatic share is at or above the title's pool, the title's stays). A manual value far below that starves streaming. Textures and models stay low-detail, missing, or pop in late, and during a scripted streaming wait (prologue, prison → heist, bank heist) the title's own deadlock check can end the run with `0x80000003` at `+0x2279daa` (see [Troubleshooting](troubleshooting-and-crashes.md#3-diagnosing-exit--2147483645-0x80000003-by-exact-crash-offset)). To save VRAM on a 6 GB card, use `series-s.cmd`, lower **Texture Detail** in `F10`, and close other GPU-heavy apps instead.
 
 > [!NOTE]
 > **Do I always launch via `series-s.cmd` or `series-x.cmd`?**
@@ -142,7 +142,7 @@ Larp does not require an external launcher, but if you want to build and launch 
    {
      "id": "larp",
      "name": "LarpCity",
-     "gitUrl": "https://github.com/larpcity/larp.git",
+     "gitUrl": "https://github.com/larpcitybackup/larp.git",
      "dependencies": [
        { "name": "Git", "wingetId": "Git.Git", "check": "command:git" },
        { "name": "Visual Studio Build Tools (C++)", "wingetId": "Microsoft.VisualStudio.2022.BuildTools", "check": "vsbuildtools" },
@@ -153,7 +153,7 @@ Larp does not require an external launcher, but if you want to build and launch 
      ],
      "exe": "target\\release\\larp.exe",
      "launchArgs": "run \"{gameExe}\" --execute",
-     "notes": "LarpCity build of larp (github.com/larpcity/larp). Not CNF's original larp or another fork.",
+     "notes": "LarpCity build of larp (github.com/larpcitybackup/larp). Not CNF's original larp or another fork.",
      "recommended": {}
    }
    ```
@@ -189,7 +189,7 @@ On RTX 40 Ada and RTX 50 Blackwell, `LARP_MFG_UNLOCKER=1` enables larp's built-i
 
    Or set `LARP_MFG_UNLOCKER_DLL` to the full path of that DLL (this alone is enough; `LARP_MFG_UNLOCKER=1` is then not required). A `winmm.dll` beside `larp.exe` is also the delay-loaded proxy; if that file is already loaded, it is reused as the unlocker.
 
-2. **Streamline DLLs (NVIDIA-signed).** Put all of these in one folder:
+2. **Streamline DLLs (NVIDIA-signed).** From v1.4.0 the Windows NVIDIA package has them in `bin\streamline\`, and `nvngx_dlssg.dll` in `bin\dlss\`: nothing to do. On an older package, put all of these in one folder:
    `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll`, and `nvngx_dlssg.dll`.
 
    The folder is `LARP_STREAMLINE_DIR` if that is set; otherwise the first of `<exe dir>\streamline`, `<exe dir>\dlss`, and `LARP_DLSS_PATH` that holds `sl.interposer.dll`. larp checks the Authenticode signature of `sl.interposer.dll` before loading it (`LARP_STREAMLINE_VERIFY=0` skips the check). Anything missing: a warning, and larp's plain present stays (the unlocker then typically stays on "Waiting for an active DLSS-G wrapper").
@@ -209,7 +209,7 @@ On some setups an external unlocker stays at 2x even when a higher multiplier is
 Larp does not need a launcher. If you prefer a GUI, **[larp Launcher](https://github.com/jonathansigg/larp-launcher)** (unofficial community tool, GPL-3.0, Windows; by `@jonathansigg`) sets up and runs this repository's builds:
 
 1. Get `larp-launcher.exe` from the [launcher's releases page](https://github.com/jonathansigg/larp-launcher/releases) and check it against the `larp-launcher.exe.sha256` file published next to it (`Get-FileHash .\larp-launcher.exe -Algorithm SHA256`). The exe and its `.sha256` file come from the same third-party release, so a match only shows that the download is complete and unaltered relative to that release; it does not independently authenticate the publisher. It is a **third-party, unsigned** binary from a personal account, not published or reviewed by the larp project, so Windows SmartScreen may warn. It is portable and updates itself from the same releases (each update is checked against its `.sha256` file before it replaces the exe, the same consistency check with the same limit); the source and the release workflow that builds it are public in that repository.
-2. On **Source**, pick a **Release** (checksum-checked) or **Branch** to build `github.com/larpcity/larp` locally; missing Git / Rust / MSVC Build Tools can be installed from there via winget. Extra branches (for example from forks) can be merged into the build.
+2. On **Source**, pick a **Release** (checksum-checked) or **Branch** to build `github.com/larpcitybackup/larp` locally; missing Git / Rust / MSVC Build Tools can be installed from there via winget. Extra branches (for example from forks) can be merged into the build.
 3. Point it to your game folder, choose **Series X** or **Series S** on **Start**, and press **PLAY**. It runs `larp.exe run "<game exe>" --execute` like the package's `series-x.cmd` / `series-s.cmd` (with `-skipToIIS` unless you want the intro) and sets `LARP_DLSS_PATH`, `LARP_FSR_PATH`, `LARP_CACHE_DIR` and `LARP_DATA_DIR` from the `Larp\` folder layout.
 
 According to the launcher project's own documentation, it also edits `settings.ini` and `controls.ini` with larp's own defaults shown, backs up `data\<title>\saves` **and** `storage` together (zip, a folder, or your own Google Drive; see the save warning in section 4), manages `mods\` and VISE, reads `logs\play.log` for frame-time and pipeline hints, can build a debug zip for bug reports here, and never ships or downloads game files. The larp project has not audited the launcher and has not independently verified these statements, including the self-update check described in step 1.

@@ -1,13 +1,13 @@
 //! Let the title see the pad in use drop out. The keyboard's stand-in pad
 //! connects whenever the host has no pad, so when the last one went the
 //! title was handed another gamepad in the same poll: it never showed its
-//! own "controller disconnected" screen (which pauses play, and which it did
-//! show later, when the stand-in it had taken to went as the pad came
-//! back). Now, when the pad in use goes, the stand-in is held back: the
+//! own "controller disconnected" screen (which pauses play). So, when the
+//! pad in use goes, the stand-in is held back: the
 //! title has no gamepad and shows that screen. The next use of the keyboard
 //! or mouse brings the stand-in (the keyboard and mouse carry on, the
 //! title's screen asks for its A); a pad connecting again is the title's to
-//! take.
+//! take (one that connects once the stand-in is back goes on the stand-in's
+//! device, [`super::takeover`]).
 //!
 //! "In use" is the device the player used last, as the button prompts
 //! follow it ([`super::last_input`]): a pad left idle, say switched off on

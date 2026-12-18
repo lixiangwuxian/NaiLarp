@@ -46,13 +46,12 @@
 //! the sends.
 //!
 //! The pieces' buffers ([`Class::Geometry`]) are written from the copy queue (a piece's bytes
-//! going up, `Host::pieces_send`), which nothing above orders against the graphics queue. So
-//! every send that maps a chunk of theirs is followed by a signal of a fence of its own on the
-//! graphics queue (`Host::geometry_tiles_sent`), and the copy queue waits for it before the
-//! copies of that submission or any later one (`Host::copies_behind_tiles`): a copy into a
-//! piece runs with the piece's chunks mapped. An unmapping needs no such wait: a chunk is
-//! unmapped only when no piece holds it, and one a piece takes after that is mapped anew, behind
-//! the unmapping on the same queue. A copy queued for a piece released since
+//! going up, `Host::pieces_send`), and their tile mappings/unmappings are also routed onto
+//! `copy_queue` (`Host::geometry_tiles_send`) so `UpdateTileMappings` and `CopyBufferRegion`
+//! execute on the same queue timeline without cross-queue write hazards (`ID 1047`). Geometry
+//! unmaps wait behind any in-flight `GRAPHICS` / `COMPUTE` work before clearing mappings, and
+//! `COPIES_UNSIGNALLED` ensures subsequent `GRAPHICS` / `COMPUTE` submits wait behind the copy
+//! queue via `signal_copies` / `behind_copies`. A copy queued for a piece released since
 //! may run with its chunk unmapped, and is dropped there: such a buffer is reserved only from
 //! tier 2, where "writes to NULL mappings are discarded" and reads of them give zeros (a read
 //! rounded up past a piece's end may reach a chunk with no memory).
@@ -352,11 +351,26 @@ fn span_chunks(width: u64, chunk: u64, at: u64, len: u64) -> Option<(u32, u32)> 
 /// tile-mapped buffers.
 const GEOMETRY_WHOLE_VRAM: u64 = 14 << 30;
 
-/// Whether an adapter with `dedicated_vram` bytes has enough dedicated VRAM to
-/// commit streamed geometry buffers whole instead of tile-mapping them.
+/// Physical system RAM threshold for committing streamed geometry buffers
+/// whole: 20 GiB.
+///
+/// Under WDDM a committed `D3D12_HEAP_TYPE_DEFAULT` buffer is charged 1:1 to
+/// Windows commit (so it can be paged out on eviction), even while it is
+/// resident in VRAM: `Evict` does not lower the charge, only releasing the
+/// resource does. A whole buffer therefore charges every byte of its width,
+/// where a tile-mapped one charges only the chunks that hold live pieces.
+/// 20 GiB includes 24 GB and larger systems (firmware and integrated GPU
+/// reserve keep the reported size below 24 GiB, as `GEOMETRY_WHOLE_VRAM` sits
+/// below 16 GiB) and keeps 16 GB systems, and an unknown size (0), on
+/// tile-mapped buffers.
+const GEOMETRY_WHOLE_RAM: u64 = 20 << 30;
+
+/// Whether a host with `dedicated_vram` bytes of dedicated VRAM and
+/// `physical_ram` bytes of physical system RAM commits streamed geometry
+/// buffers whole instead of tile-mapping them.
 #[inline]
-fn geometry_whole_fits(dedicated_vram: u64) -> bool {
-    dedicated_vram >= GEOMETRY_WHOLE_VRAM
+fn geometry_whole_fits(dedicated_vram: u64, physical_ram: u64) -> bool {
+    dedicated_vram >= GEOMETRY_WHOLE_VRAM && physical_ram >= GEOMETRY_WHOLE_RAM
 }
 
 /// Dedicated VRAM threshold for committing ray tracing's positions pool whole:
@@ -395,32 +409,34 @@ fn positions_whole_fits(dedicated_vram: u64, size: u64, figures: Option<crate::c
 impl Sparse {
     /// A reserved buffer of `size` bytes (on `chunk`, whole tiles) starting in `state`, with
     /// unordered access, nothing mapped. `None` below the tiled resources tier its class needs
-    /// ([`Class::tier`]), for streamed geometry on GPUs with at least 14 GiB dedicated VRAM,
-    /// for ray tracing's positions pool on GPUs with at least 20 GiB dedicated VRAM and
-    /// headroom, or where it cannot be made (said once): the caller makes the buffer whole.
+    /// ([`Class::tier`]), for streamed geometry on hosts with at least 14 GiB dedicated VRAM and
+    /// 20 GiB physical RAM, for ray tracing's positions pool on GPUs with at least 20 GiB
+    /// dedicated VRAM and headroom, or where it cannot be made (said once): the caller makes the
+    /// buffer whole.
     pub(crate) fn new(size: u64, chunk: u64, state: D3D12_RESOURCE_STATES, class: Class) -> Option<Arc<Sparse>> {
         let host = crate::host::host()?;
-        if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
+        // Streamed geometry on a host with >= 14 GiB dedicated VRAM and >= 20 GiB
+        // physical RAM: commit whole instead of tile-mapping so the large
+        // geometry buffers avoid per-chunk tile-map overhead. `pieces` commits
+        // a DEFAULT buffer whole when `None` is returned, and WDDM charges all of it
+        // to Windows commit although it lies in VRAM (`GEOMETRY_WHOLE_RAM`), so with
+        // less RAM the buffers stay tile-mapped and charge only their mapped chunks.
+        let (vram, ram) = if class == Class::Geometry {
+            (host.adapter_memory(), crate::hwinfo::ram_bytes())
+        } else {
+            (0, 0)
+        };
+        if class == Class::Geometry && geometry_whole_fits(vram, ram) {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    vram_mb = vram >> 20,
+                    ram_mb = ram >> 20,
+                    "streamed geometry: buffers committed whole, not tile-mapped \
+                     (dedicated VRAM >= 14 GiB and physical RAM >= 20 GiB)"
+                );
+            });
             return None;
-        }
-        // Streamed geometry on a card with >= 14 GiB dedicated VRAM: commit
-        // whole in VRAM instead of tile-mapping. Each `UpdateTileMappings` on
-        // the graphics queue stalls the copy queue (`Host::copies_behind_tiles`),
-        // causing streaming hitches; `pieces` commits a DEFAULT VRAM buffer
-        // whole when `None` is returned (zero system RAM commit).
-        if class == Class::Geometry {
-            let vram = host.adapter_memory();
-            if geometry_whole_fits(vram) {
-                static SAID: std::sync::Once = std::sync::Once::new();
-                SAID.call_once(|| {
-                    tracing::info!(
-                        vram_mb = vram >> 20,
-                        "streamed geometry: buffers committed whole in VRAM, not tile-mapped \
-                         (dedicated VRAM >= 14 GiB)"
-                    );
-                });
-                return None;
-            }
         }
         // Ray tracing's positions pool (512 MiB default) on a card with >= 20 GiB
         // dedicated VRAM and healthy budget headroom: commit whole in VRAM instead
@@ -439,6 +455,9 @@ impl Sparse {
                 });
                 return None;
             }
+        }
+        if tier(&host.device) < class.tier() || chunk == 0 || !chunk.is_multiple_of(TILE) {
+            return None;
         }
         let width = round_up_to_chunk(size, chunk)?;
         if width / chunk > u64::from(u32::MAX) {
@@ -465,6 +484,20 @@ impl Sparse {
             });
             return None;
         };
+        // Said only once a reserved buffer exists, so it never contradicts a
+        // whole buffer made for another reason (tier, `LARP_WINE_NO_SPARSE`,
+        // `LARP_RT_WHOLE`, a failed creation).
+        if class == Class::Geometry && vram >= GEOMETRY_WHOLE_VRAM {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::info!(
+                    vram_mb = vram >> 20,
+                    ram_mb = ram >> 20,
+                    "streamed geometry: buffers tile-mapped, not committed whole \
+                     (dedicated VRAM >= 14 GiB but physical RAM < 20 GiB)"
+                );
+            });
+        }
         let id = {
             let mut r = registry();
             let id = r.next;
@@ -632,9 +665,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         idle_us_for(Class::Structures, figures),
         idle_us_for(Class::Geometry, figures),
     ];
-    let (mut maps, mut unmaps) = (Vec::new(), Vec::new());
-    // Whether a chunk of the pieces' buffers is among those mapped (module comment).
-    let mut geometry = false;
+    let (mut maps, mut unmaps, mut geom_maps, mut geom_unmaps) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
     {
@@ -647,14 +678,18 @@ pub(crate) fn send(host: &crate::host::Host) {
                 continue;
             }
             k.mapped = true;
-            geometry |= e.class == Class::Geometry;
             let tiles = (e.chunk / TILE) as u32;
-            maps.push(Op {
+            let op = Op {
                 resource: e.resource.clone(),
                 tile: c * tiles,
                 tiles,
                 heap: Some((k.tiles.heap().clone(), (k.tiles.at() / TILE) as u32)),
-            });
+            };
+            if uses_copy_queue(e.class) {
+                geom_maps.push(op);
+            } else {
+                maps.push(op);
+            }
             MAPPED[e.class as usize].fetch_add(1, Ordering::Relaxed);
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
@@ -671,7 +706,12 @@ pub(crate) fn send(host: &crate::host::Host) {
                 }
                 let Some(k) = e.chunks.remove(&c) else { continue };
                 let tiles = (e.chunk / TILE) as u32;
-                unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
+                let op = Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None };
+                if uses_copy_queue(e.class) {
+                    geom_unmaps.push(op);
+                } else {
+                    unmaps.push(op);
+                }
                 back.push(k.tiles);
                 let class = e.class as usize;
                 MAPPED[class].fetch_sub(1, Ordering::Relaxed);
@@ -682,8 +722,14 @@ pub(crate) fn send(host: &crate::host::Host) {
         for id in std::mem::take(dead) {
             let Some(e) = buffers.remove(&id) else { continue };
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
+            let to_copy = uses_copy_queue(e.class);
             for (c, k) in e.chunks {
-                unmaps.push(Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None });
+                let op = Op { resource: e.resource.clone(), tile: c * tiles, tiles, heap: None };
+                if to_copy {
+                    geom_unmaps.push(op);
+                } else {
+                    unmaps.push(op);
+                }
                 back.push(k.tiles);
                 MAPPED[class].fetch_sub(1, Ordering::Relaxed);
                 UNMAPS[class].fetch_add(1, Ordering::Relaxed);
@@ -702,13 +748,21 @@ pub(crate) fn send(host: &crate::host::Host) {
     if !maps.is_empty() {
         host.tiles_send(false, |queue| update(queue, &mut maps));
     }
-    if geometry {
-        host.geometry_tiles_sent();
+    if !geom_unmaps.is_empty() {
+        host.geometry_tiles_send(true, |queue| update(queue, &mut geom_unmaps));
+    }
+    if !geom_maps.is_empty() {
+        host.geometry_tiles_send(false, |queue| update(queue, &mut geom_maps));
     }
     // The buffers before their pieces: no buffer left maps a piece given back.
     if !back.is_empty() || !ended.is_empty() {
         crate::host::retire((ended, back));
     }
+}
+
+#[inline]
+fn uses_copy_queue(class: Class) -> bool {
+    class == Class::Geometry
 }
 
 /// `ops` on `queue`: one `UpdateTileMappings` a buffer and heap (to NULL: a buffer).
@@ -793,18 +847,55 @@ mod span_tests {
     };
     use crate::cardmem::Figures;
 
+    /// Ample system RAM, so only the VRAM side decides.
+    const RAM_32GB: u64 = 32 << 30;
+
     #[test]
     fn geometry_whole_threshold_includes_16gb_cards_with_os_reserve_and_excludes_12gb() {
         // Unknown (0), 8 GB, and 12 GB cards stay sparse/tiled.
-        assert!(!geometry_whole_fits(0));
-        assert!(!geometry_whole_fits(8 << 30));
-        assert!(!geometry_whole_fits(12 << 30));
-        assert!(!geometry_whole_fits((14 << 30) - 1));
+        assert!(!geometry_whole_fits(0, RAM_32GB));
+        assert!(!geometry_whole_fits(8 << 30, RAM_32GB));
+        assert!(!geometry_whole_fits(12 << 30, RAM_32GB));
+        assert!(!geometry_whole_fits((14 << 30) - 1, RAM_32GB));
         // 14 GiB boundary and 16 GB cards with slightly < 16,384 MiB reported VRAM.
-        assert!(geometry_whole_fits(14 << 30));
-        assert!(geometry_whole_fits(16_064 << 20));
-        assert!(geometry_whole_fits(16_338 << 20));
-        assert!(geometry_whole_fits(24 << 30));
+        assert!(geometry_whole_fits(14 << 30, RAM_32GB));
+        assert!(geometry_whole_fits(16_064 << 20, RAM_32GB));
+        assert!(geometry_whole_fits(16_338 << 20, RAM_32GB));
+        assert!(geometry_whole_fits(24 << 30, RAM_32GB));
+    }
+
+    #[test]
+    fn geometry_whole_needs_20gib_ram_so_16gb_systems_stay_tiled() {
+        // A whole DEFAULT buffer is charged to Windows commit in full, so a
+        // 16 GB system keeps tile-mapped buffers whatever its card has.
+        for vram in [16_338u64 << 20, 24 << 30] {
+            // Unknown (0), 16 GB as installed, 16 GB as Windows reports it, and the boundary.
+            assert!(!geometry_whole_fits(vram, 0), "vram {vram}: unknown RAM");
+            assert!(
+                !geometry_whole_fits(vram, 15_900 << 20),
+                "vram {vram}: 16 GB reported"
+            );
+            assert!(!geometry_whole_fits(vram, 16 << 30), "vram {vram}: 16 GiB");
+            assert!(
+                !geometry_whole_fits(vram, (20 << 30) - 1),
+                "vram {vram}: 20 GiB - 1"
+            );
+            // The boundary, 24 GB as Windows reports it, and 32 GB.
+            assert!(geometry_whole_fits(vram, 20 << 30), "vram {vram}: 20 GiB");
+            assert!(
+                geometry_whole_fits(vram, 23_800 << 20),
+                "vram {vram}: 24 GB reported"
+            );
+            assert!(geometry_whole_fits(vram, 32 << 30), "vram {vram}: 32 GiB");
+        }
+        // The failing configuration: a 16 GB card in a 16 GB PC stays tiled;
+        // the same card with 24 or 32 GB of RAM commits whole.
+        assert!(!geometry_whole_fits(16_338 << 20, 15_900 << 20));
+        assert!(!geometry_whole_fits(16_338 << 20, 16 << 30));
+        assert!(geometry_whole_fits(16_338 << 20, 24 << 30));
+        assert!(geometry_whole_fits(16_338 << 20, 32 << 30));
+        // Ample RAM does not lift a 12 GB card (control for the VRAM side).
+        assert!(!geometry_whole_fits(12 << 30, 32 << 30));
     }
 
     #[test]
@@ -912,5 +1003,12 @@ mod span_tests {
         for value in ["1", "", "00", "off"] {
             assert!(wine_no_sparse(Some(value), false), "{value:?}");
         }
+    }
+
+    #[test]
+    fn only_geometry_tile_mappings_route_to_copy_queue() {
+        assert!(super::uses_copy_queue(super::Class::Geometry));
+        assert!(!super::uses_copy_queue(super::Class::Positions));
+        assert!(!super::uses_copy_queue(super::Class::Structures));
     }
 }

@@ -1,5 +1,5 @@
 //! Where the card's time goes: as zones in the profiler (builds that are
-//! its client, `larp_tracy::ON`), and in any build with
+//! its client or tracing locally, `larp_tracy::card_zones_on()`), and in any build with
 //! `LARP_CARD_TIMES` set as sums by what ran, printed with the frame
 //! line ([`report`]). Nothing otherwise.
 //!
@@ -131,7 +131,7 @@ pub(crate) fn times() -> bool {
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
 pub fn on() -> bool {
-    larp_tracy::ON || times()
+    larp_tracy::card_zones_on() || times()
 }
 
 /// Whether a draw is marked by its pipeline and not by its targets.
@@ -530,6 +530,55 @@ pub(crate) fn ahead_sending(host: &crate::host::Host) {
     });
 }
 
+/// [`layer_close`] for a mark recorded into a coalesced pre-send list whose
+/// send time is stamped later ([`layer_sent_now`] when sent alone, or
+/// [`layer_joined`] when sent with its submission's lists).
+pub(crate) fn layer_close_deferred(list: &ID3D12GraphicsCommandList) {
+    if !on() {
+        return;
+    }
+    let at = list.as_raw() as usize;
+    LAYERS.with(|layers| {
+        if let Some(layer) = layers.borrow_mut().iter_mut().rev().find(|x| x.list == at && x.zones.marks().closed == 0) {
+            close_on(list, &layer.zones);
+        }
+    });
+}
+
+/// Stamps the send time of every coalesced ahead mark recorded on `list`,
+/// right before `list` goes to the graphics queue on its own.
+pub(crate) fn layer_sent_now(list: &ID3D12GraphicsCommandList, host: &crate::host::Host) {
+    if !times() {
+        return;
+    }
+    let at = list.as_raw() as usize;
+    LAYERS.with(|layers| {
+        let mut layers = layers.borrow_mut();
+        if layers.iter().any(|x| x.list == at && x.ahead) {
+            let sent = Sending::now(host, crate::queues::GRAPHICS);
+            for layer in layers.iter_mut().filter(|x| x.list == at && x.ahead) {
+                layer.sent = sent;
+            }
+        }
+    });
+}
+
+/// Marks every coalesced ahead mark recorded on `list` as joined into the
+/// submission's own execute call, so it uses the flight's send stamp.
+pub(crate) fn layer_joined(list: &ID3D12GraphicsCommandList) {
+    if !on() {
+        return;
+    }
+    let at = list.as_raw() as usize;
+    LAYERS.with(|layers| {
+        for layer in layers.borrow_mut().iter_mut().filter(|x| x.list == at && x.ahead) {
+            layer.ahead = false;
+            layer.at = Some(0);
+            layer.sent = Sending::default();
+        }
+    });
+}
+
 /// What a mark of the layer's own work under `name` is told from the one
 /// before it by ([`OnList::key`]).
 fn key(name: &'static str) -> u64 {
@@ -636,6 +685,20 @@ pub(crate) const WAIT_COPY: u8 = 1;
 pub(crate) const WAIT_OTHER: u8 = 2;
 /// The compute queue's, for the relay's fetch of card copies.
 pub(crate) const WAIT_FETCH: u8 = 4;
+/// The present queue's fence (`crate::slfg::present_fence`): frame
+/// generation still reading what a present gave it.
+pub(crate) const WAIT_PRESENT: u8 = 8;
+
+/// How many sets of `WAIT_` bits the report tells apart: every combination
+/// of the kinds above, so none is folded into another or into "no wait".
+const WAIT_KINDS: usize = 16;
+const _: () = assert!(WAIT_KINDS.is_power_of_two());
+const _: () = assert!(((WAIT_COPY | WAIT_OTHER | WAIT_FETCH | WAIT_PRESENT) as usize) < WAIT_KINDS);
+
+/// The report's set for the waits `behind` (`WAIT_` bits).
+fn wait_kind_index(behind: u8) -> usize {
+    usize::from(behind) & (WAIT_KINDS - 1)
+}
 
 /// The waits (`WAIT_`) and their copy-class attribution for each host queue
 /// since a submission's first lists were last sent to it. Low eight bits are
@@ -704,15 +767,28 @@ pub(crate) fn behind(queue: usize, what: u8) {
 }
 
 /// What a submission stood behind, for the report: the waits `behind`
-/// (`WAIT_` bits) put on its queue ahead of it.
+/// (`WAIT_` bits) put on its queue ahead of it, one distinct name per set.
+const BEHIND_NAMES: [&str; WAIT_KINDS] = [
+    "no wait put on the queue",
+    "behind a wait for the copy queue",
+    "behind a wait for the other queue",
+    "behind waits for the copy and other queues",
+    "behind a wait for the relay's fetch",
+    "behind waits for the copy queue and the relay's fetch",
+    "behind waits for the other queue and the relay's fetch",
+    "behind waits for the copy and other queues and the relay's fetch",
+    "behind a wait for the present queue",
+    "behind waits for the copy and present queues",
+    "behind waits for the other and present queues",
+    "behind waits for the copy, other and present queues",
+    "behind waits for the relay's fetch and the present queue",
+    "behind waits for the copy queue, the relay's fetch and the present queue",
+    "behind waits for the other queue, the relay's fetch and the present queue",
+    "behind waits for the copy, other and present queues and the relay's fetch",
+];
+
 fn behind_name(behind: u8) -> &'static str {
-    match behind {
-        0 => "no wait put on the queue",
-        WAIT_COPY => "behind a wait for the copy queue",
-        WAIT_OTHER => "behind a wait for the other queue",
-        WAIT_FETCH => "behind a wait for the relay's fetch",
-        _ => "behind waits of several kinds",
-    }
+    BEHIND_NAMES[wait_kind_index(behind)]
 }
 
 /// How lists came to their queue: the submission they were sent as, by a
@@ -1037,14 +1113,14 @@ struct Gaps {
     /// Before a submission's first list, from when it was sent; and by the
     /// waits put on the queue ahead of the submission (`WAIT_` bits).
     sent: Sum,
-    sent_behind: [Sum; 8],
+    sent_behind: [Sum; WAIT_KINDS],
     /// Of `sent_behind`, the stretches before a submission sent less than
     /// [`SENT_LATE_MS`] before the list ahead of it ended, or after: what
     /// the queue was told to wait for may still have been running.
-    sent_late: [Sum; 8],
+    sent_late: [Sum; WAIT_KINDS],
     /// By the same waits: how long a submission had been sent when the
     /// list ahead of it ended, of those sent before that.
-    sent_lead: [Sum; 8],
+    sent_lead: [Sum; WAIT_KINDS],
     /// Of `sent_behind` with a wait for the copy queue among the waits:
     /// by what the copies the queue waited for and the copy queue had not
     /// run yet carried ([`COPY_WAIT_CLASSES`]), and of them the stretches
@@ -1064,9 +1140,9 @@ impl Default for Gaps {
             inside: Sum::default(),
             unsent: Sum::default(),
             sent: Sum::default(),
-            sent_behind: [Sum::default(); 8],
-            sent_late: [Sum::default(); 8],
-            sent_lead: [Sum::default(); 8],
+            sent_behind: [Sum::default(); WAIT_KINDS],
+            sent_late: [Sum::default(); WAIT_KINDS],
+            sent_lead: [Sum::default(); WAIT_KINDS],
             copy_by: [Sum::default(); COPY_WAIT_SETS],
             copy_late: [Sum::default(); COPY_WAIT_SETS],
             unknown: Sum::default(),
@@ -1120,7 +1196,7 @@ fn between(queue: usize, late: u64) -> Gaps {
                 let cut = s.sent.clock.clamp(spans.reach, s.start);
                 gaps.unsent.add(cut - spans.reach);
                 gaps.sent.add(s.start - cut);
-                let behind = usize::from(s.sent.behind & 7);
+                let behind = wait_kind_index(s.sent.behind);
                 gaps.sent_behind[behind].add(s.start - cut);
                 let lead = spans.reach.saturating_sub(s.sent.clock);
                 gaps.sent_lead[behind].add(lead);
@@ -1490,7 +1566,7 @@ mod owner_landed_tests {
         let run = |value: u64| {
             // SAFETY: an open list, closed before it runs; our fence.
             unsafe { list.Close().unwrap() };
-            host.run_own(&list, &fence, value).unwrap();
+            host.run_own(&list, &fence, value, None).unwrap();
             let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
             // SAFETY: our fence.
             while unsafe { fence.GetCompletedValue() } < value {
@@ -1695,8 +1771,9 @@ mod timestamp_failure_tests {
 #[cfg(test)]
 mod copy_wait_tests {
     use super::{
-        COPY_WAIT_SETS, QueueWaitWord, WAIT_COPY, WAIT_OTHER, clear_queue_waits,
-        copy_wait_set_index, record_copy_wait, record_queue_wait, take_queue_waits,
+        COPY_WAIT_SETS, Gaps, QueueWaitWord, WAIT_COPY, WAIT_FETCH, WAIT_KINDS, WAIT_OTHER,
+        WAIT_PRESENT, behind_name, clear_queue_waits, copy_wait_set_index, record_copy_wait,
+        record_queue_wait, take_queue_waits, wait_kind_index,
     };
     use std::sync::atomic::AtomicU16 as StdAtomicU16;
 
@@ -1745,6 +1822,85 @@ mod copy_wait_tests {
         record_copy_wait(&waits, 0b1000);
         assert_eq!(take_queue_waits(&waits), (WAIT_COPY, 0b1000));
         assert_eq!(take_queue_waits(&waits), (0, 0));
+    }
+
+    /// A wait for the present queue sits in the low byte beside the other
+    /// kinds and leaves the copy classes of the high byte as they were.
+    #[test]
+    fn present_wait_is_taken_with_its_kind_and_leaves_copy_classes_alone() {
+        let waits = StdAtomicU16::new(0);
+
+        record_queue_wait(&waits, WAIT_PRESENT);
+        assert_eq!(take_queue_waits(&waits), (WAIT_PRESENT, 0));
+        assert_eq!(take_queue_waits(&waits), (0, 0));
+
+        record_copy_wait(&waits, 0b0010_0101);
+        record_queue_wait(&waits, WAIT_PRESENT);
+        assert_eq!(
+            take_queue_waits(&waits),
+            (WAIT_COPY | WAIT_PRESENT, 0b0010_0101)
+        );
+        assert_eq!(take_queue_waits(&waits), (0, 0));
+
+        // Control: the other kinds still come back as recorded.
+        record_queue_wait(&waits, WAIT_OTHER);
+        record_queue_wait(&waits, WAIT_FETCH);
+        assert_eq!(take_queue_waits(&waits), (WAIT_OTHER | WAIT_FETCH, 0));
+    }
+
+    #[test]
+    fn each_single_wait_kind_has_its_own_name() {
+        assert_eq!(behind_name(0), "no wait put on the queue");
+        assert_eq!(behind_name(WAIT_COPY), "behind a wait for the copy queue");
+        assert_eq!(behind_name(WAIT_OTHER), "behind a wait for the other queue");
+        assert_eq!(
+            behind_name(WAIT_FETCH),
+            "behind a wait for the relay's fetch"
+        );
+        assert_eq!(
+            behind_name(WAIT_PRESENT),
+            "behind a wait for the present queue"
+        );
+        assert_eq!(
+            behind_name(WAIT_COPY | WAIT_PRESENT),
+            "behind waits for the copy and present queues"
+        );
+    }
+
+    /// The report sums stretches by the set of waits ahead of them: every
+    /// combination keeps its own bucket and its own distinct label, and a set
+    /// with the present queue's wait never lands in "no wait put on the queue".
+    #[test]
+    fn every_wait_set_keeps_a_report_set_of_its_own() {
+        let gaps = Gaps::default();
+        let mut seen = [false; WAIT_KINDS];
+        let mut names = std::collections::HashSet::with_capacity(WAIT_KINDS);
+        let all = WAIT_COPY | WAIT_OTHER | WAIT_FETCH | WAIT_PRESENT;
+        for bits in 0..=all {
+            let set = wait_kind_index(bits);
+            assert_eq!(set, usize::from(bits), "waits {bits:#06b}");
+            assert!(!seen[set], "waits {bits:#06b} share set {set}");
+            seen[set] = true;
+            assert!(names.insert(behind_name(bits)), "waits {bits:#06b} share a label");
+            assert!(gaps.sent_behind.get(set).is_some() && gaps.sent_late.get(set).is_some());
+            assert!(gaps.sent_lead.get(set).is_some(), "waits {bits:#06b}");
+        }
+        for bits in [WAIT_PRESENT, WAIT_COPY | WAIT_PRESENT, all] {
+            let set = wait_kind_index(bits);
+            assert_ne!(set, 0, "waits {bits:#06b}");
+            assert_ne!(behind_name(set as u8), behind_name(0), "waits {bits:#06b}");
+        }
+        assert_eq!(
+            behind_name(wait_kind_index(WAIT_PRESENT) as u8),
+            "behind a wait for the present queue"
+        );
+        // The copy queue's wait is still told apart by its classes when the
+        // present queue's wait comes with it.
+        assert_ne!(
+            wait_kind_index(WAIT_COPY | WAIT_PRESENT) as u8 & WAIT_COPY,
+            0
+        );
+        assert_eq!(wait_kind_index(WAIT_COPY), usize::from(WAIT_COPY));
     }
 
     #[test]

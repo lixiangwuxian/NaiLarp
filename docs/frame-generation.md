@@ -4,7 +4,7 @@ larp generates frames itself (F10 → **Frame generation** and **Frame generator
 
 The OptiScaler + MFG Unlocker method for larp was worked out and tested by **maraciuca** and **ProcyonVan** (Fluxer thread *Frame Generation Method | MFG Unlocker & Optiscaler*, pack: [chelugrasu/larpcity_mfg](https://github.com/chelugrasu/larpcity_mfg)). Thank you both.
 
-larp ships none of these third-party files, and their licences do not let us: NVIDIA's DLSS and Streamline binaries, Intel's XeSS binaries and MFG Unlocker (which carries program data derived from Intel's XeSS SDK) each come from their own source under their own terms. Get each from the place named below.
+From v1.4.0 the Windows NVIDIA package includes NVIDIA Streamline in `Larp\bin\streamline\` (NVIDIA's signed production DLLs, unchanged, with NVIDIA's licence texts beside them), as it already includes NVIDIA's DLSS models in `bin\dlss\`. larp does not ship OptiScaler, Intel's XeSS binaries or MFG Unlocker (which carries program data derived from Intel's XeSS SDK): each comes from its own source under its own terms. Get each from the place named below.
 
 ## 1. What works without adding anything
 
@@ -31,7 +31,7 @@ Close the game first. Everything goes into `Larp\bin\` (the folder of `larp.exe`
 
 1. **OptiScaler 0.9.5 or newer** — <https://github.com/optiscaler/OptiScaler/releases> (GPL-3.0). Copy the archive's contents into `Larp\bin\` (its DLLs, `OptiScaler.ini`, the `D3D12_Optiscaler\` and `Licenses\` folders), then rename `OptiScaler.dll` to **`dxgi.dll`**. The files this setup uses are `dxgi.dll`, `OptiScaler.ini`, and Intel's `libxess_fg.dll` and `libxell.dll`. You do not need its setup script.
 2. **MFG Unlocker 1.7.3 or newer** — <https://github.com/dashdogy/MFG-Unlocker/releases>. Copy `MFGUnlocker.dll`, renamed to **`winmm.dll`**. It is unsigned; security software may ask about it.
-3. **NVIDIA Streamline 2.14 or newer** — <https://github.com/NVIDIA-RTX/Streamline/releases>. Into **`Larp\bin\streamline\`**: `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll`, `sl.pcl.dll` (NVIDIA's signed production DLLs; larp checks the signature). If that folder already holds them, keep them.
+3. **NVIDIA Streamline 2.14 or newer** — already in **`Larp\bin\streamline\`** from v1.4.0 on (Windows NVIDIA package): nothing to download. On an older package, or one without that folder, take `sl.interposer.dll`, `sl.common.dll`, `sl.dlss_g.dll`, `sl.reflex.dll` and `sl.pcl.dll` from <https://github.com/NVIDIA-RTX/Streamline/releases> (NVIDIA's signed production DLLs; larp checks the signature).
 
 The pack also puts a newer `nvngx_dlss.dll` (DLSS 310.9.16, from <https://github.com/NVIDIA/DLSS>) beside `larp.exe`. larp's own DLSS model is the one in `bin\dlss\`; whether OptiScaler needs a copy beside it has not been tested here, so copy it too if DLSS does not come up.
 

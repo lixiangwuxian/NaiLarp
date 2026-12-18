@@ -15,7 +15,8 @@
 //! list that recorded one has it taken at its submission
 //! ([`submitted`], from `crate::host`), and the present of its target
 //! ([`presented`], from `crate::dlssfg`) takes the first copy submitted
-//! for it since the target's last present.
+//! for it since the target's last present attempt. A skipped present
+//! discards its target's submitted copies without tagging a frame.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -65,11 +66,13 @@ static SHOWN: [AtomicUsize; 4] = [const { AtomicUsize::new(0) }; 4];
 static SHOWN_NEXT: AtomicU32 = AtomicU32::new(0);
 
 /// A copy of a presented texture taken in front of the interface composite.
-struct Copied {
-    id: u64,
+pub(crate) struct Copied<T = ID3D12Resource> {
+    /// The recording's identifier on the command list.
+    pub(crate) id: u64,
     /// The host texture copied (its address).
-    target: usize,
-    texture: ID3D12Resource,
+    pub(crate) target: usize,
+    /// The colour captured before the interface draw.
+    pub(crate) texture: T,
 }
 
 /// The copies recorded in lists not submitted yet, and those submitted and
@@ -272,18 +275,45 @@ pub(crate) fn submitted(id: u64) {
     if id == 0 {
         return;
     }
-    let copied = {
-        let mut pending = lock(&HUD_PENDING);
-        let at = pending.iter().position(|c| c.id == id);
-        at.map(|i| pending.swap_remove(i))
-    };
-    if let Some(copied) = copied {
-        let mut submitted = lock(&HUD_SUBMITTED);
+    // Same lock order as hudless_texture: pending, then submitted.
+    let mut pending = lock(&HUD_PENDING);
+    let mut submitted = lock(&HUD_SUBMITTED);
+    submit_copy(&mut pending, &mut submitted, id);
+}
+
+/// Move a recorded copy to the end of the bounded submission queue.
+pub(crate) fn submit_copy<T>(pending: &mut Vec<Copied<T>>, submitted: &mut Vec<Copied<T>>, id: u64) {
+    if let Some(i) = pending.iter().position(|c| c.id == id) {
+        let copied = pending.swap_remove(i);
         if submitted.len() >= 8 {
             submitted.remove(0);
         }
         submitted.push(copied);
     }
+}
+
+/// Remove just this target's copies, in order, for release outside the queue lock.
+pub(crate) fn discard_submitted_for_target<T>(submitted: &mut Vec<Copied<T>>, target: usize) -> Vec<Copied<T>> {
+    submitted.extract_if(.., |c| c.target == target).collect()
+}
+
+/// A skipped frame never reaches `presented`. Retire its submitted colours
+/// without registering the target as shown or consuming pending recordings.
+pub(crate) fn discard_skipped_present(shown: &ID3D12Resource) {
+    let discarded = {
+        let mut submitted = lock(&HUD_SUBMITTED);
+        discard_submitted_for_target(&mut submitted, shown.as_raw() as usize)
+    };
+    drop(discarded);
+}
+
+/// Take the first submitted colour and return any duplicates for release after unlocking.
+pub(crate) fn take_presented_copy<T>(
+    submitted: &mut Vec<Copied<T>>,
+    target: usize,
+) -> (Option<T>, Vec<Copied<T>>) {
+    let mut matches = submitted.extract_if(.., |c| c.target == target);
+    (matches.next().map(|c| c.texture), matches.collect())
 }
 
 /// At a present of host texture `shown`: it is one the title presents
@@ -296,9 +326,8 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown_addr) {
         SHOWN[SHOWN_NEXT.fetch_add(1, Ordering::Relaxed) as usize % SHOWN.len()].store(shown_addr, Ordering::Relaxed);
     }
-    let mut submitted = lock(&HUD_SUBMITTED);
-    let first = submitted.iter().position(|c| c.target == shown_addr).map(|i| submitted.remove(i));
-    submitted.retain(|c| c.target != shown_addr);
+    let (first, duplicates) = take_presented_copy(&mut lock(&HUD_SUBMITTED), shown_addr);
+    drop(duplicates);
     if first.is_some() {
         HUD_COUNTS[HUD_TAGGED].fetch_add(1, Ordering::Relaxed);
     } else if wanted() {
@@ -323,11 +352,96 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
             "frame generation: hudless copies, last ten seconds"
         );
     }
-    first.map(|c| c.texture)
+    first
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// Run with `cargo test -p larp-gpu --lib --locked -- --ignored --exact hudless::tests::discard_on_hardware`.
+    #[test]
+    #[ignore = "requires a hardware D3D12 device"]
+    fn discard_on_hardware() {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC;
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+        use windows::Win32::Graphics::Dxgi::{
+            CreateDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE, IDXGIAdapter1, IDXGIFactory4,
+        };
+
+        crate::host::alone_in_process::alone(module_path!(), "discard_on_hardware", &[], || {
+            let adapter = crate::host::host().and_then(|host| {
+                // SAFETY: query the live device's adapter through a local DXGI factory.
+                unsafe {
+                    CreateDXGIFactory1::<IDXGIFactory4>().ok()?
+                        .EnumAdapterByLuid::<IDXGIAdapter1>(host.device.GetAdapterLuid()).ok()?
+                        .GetDesc1().ok()
+                }
+            });
+            let Some(card) = adapter.filter(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0) else {
+                eprintln!("skipped: no host GPU here");
+                return;
+            };
+            println!("hudless: {}", String::from_utf16_lossy(&card.Description).trim_end_matches('\0'));
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: 16,
+                Height: 16,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let make = || crate::dlssfg::texture(&desc, D3D12_RESOURCE_STATE_COPY_DEST).expect("test texture");
+            let (a, b, copy_b, future) = (make(), make(), make(), make());
+            let record = |id, target: &ID3D12Resource, texture| Copied { id, target: target.as_raw() as usize, texture };
+            let recordings = [
+                record(20, &a, make()),
+                record(21, &b, copy_b.clone()),
+                record(22, &a, future.clone()),
+                record(23, &a, make()),
+            ];
+            lock(&HUD_PENDING).extend(recordings);
+            for id in [20, 21, 23] {
+                submitted(id);
+            }
+            let queued = || lock(&HUD_SUBMITTED).iter().map(|c| c.id).collect::<Vec<_>>();
+            assert_eq!(queued(), [20, 21, 23]);
+            let stats = || HUD_COUNTS.each_ref().map(|n| n.load(Ordering::Relaxed));
+            let shown = || (SHOWN_NEXT.load(Ordering::Relaxed), SHOWN.each_ref().map(|s| s.load(Ordering::Relaxed)));
+            let before = (stats(), shown());
+            discard_skipped_present(&a);
+            assert_eq!((stats(), shown()), before);
+            assert_eq!(queued(), [21]);
+            assert_eq!(presented(&a), None);
+            assert_eq!(presented(&b), Some(copy_b));
+            submitted(22);
+            assert_eq!(presented(&a), Some(future));
+            assert!(lock(&HUD_PENDING).is_empty());
+            assert!(lock(&HUD_SUBMITTED).is_empty());
+        });
+    }
+
+    #[test]
+    fn submission_order_survives_eviction_presentation_and_discard() {
+        let mut pending: Vec<_> = (1..=10).map(|id| Copied { id, target: id as usize % 3, texture: id }).collect();
+        let mut submitted = Vec::new();
+        for id in [2, 1, 4, 3, 5, 6, 8, 7, 9, 4, 42] {
+            submit_copy(&mut pending, &mut submitted, id);
+        }
+        assert_eq!(pending.iter().map(|c| c.id).collect::<Vec<_>>(), [10]);
+        let ids = |copies: &[Copied<u64>]| copies.iter().map(|c| c.texture).collect::<Vec<_>>();
+        assert_eq!(ids(&submitted), [1, 4, 3, 5, 6, 8, 7, 9]);
+        let (first, extras) = take_presented_copy(&mut submitted, 1);
+        assert_eq!(first, Some(1));
+        assert_eq!(ids(&extras), [4, 7]);
+        assert_eq!(ids(&submitted), [3, 5, 6, 8, 9]);
+        assert_eq!(ids(&discard_submitted_for_target(&mut submitted, 0)), [3, 6, 9]);
+        assert_eq!(ids(&submitted), [5, 8]);
+        assert_eq!(take_presented_copy(&mut submitted, 0).0, None);
+    }
+
     #[test]
     fn hudless_off_words_are_case_insensitive() {
         for value in [

@@ -11,6 +11,7 @@
 use std::ffi::c_void;
 
 use anyhow::{Context, Result, bail};
+use larp_hle::settings::{HeapRead, HeapTarget};
 
 /// The driver setting: the size of the shader heap, in bytes (a DWORD).
 pub const SHADER_HEAP_SETTING: u32 = 0x001A_BC0F;
@@ -802,7 +803,13 @@ enum HeapReport {
     Status,
 }
 
-fn report_heap(drs: &impl DrsBackend, exe: &str, report: HeapReport) -> Result<(Option<u32>, bool)> {
+/// Whether a profile, by its name, is larp's own: the one `nv-profile`
+/// creates and changes without `--allow-existing-profile`.
+fn is_ours(profile: &str) -> bool {
+    profile == PROFILE
+}
+
+fn report_heap(drs: &impl DrsBackend, exe: &str, report: HeapReport) -> Result<HeapRead> {
     let (app, same_profile) = effective_application(exe, |key| drs.application(key))?;
     // A basename status row may be used to verify --mb, but never for a different profile.
     let label = match report {
@@ -810,7 +817,7 @@ fn report_heap(drs: &impl DrsBackend, exe: &str, report: HeapReport) -> Result<(
         HeapReport::Status if same_profile => exe.rsplit('\\').next().unwrap_or(exe),
         HeapReport::Status => exe,
     };
-    let bytes = if let Some(app) = app {
+    let (bytes, existing_profile) = if let Some(app) = app {
         let name = drs.profile_name(app.profile)?;
         let bytes = drs.heap(app.profile)?;
         let dxcache = drs
@@ -833,17 +840,22 @@ fn report_heap(drs: &impl DrsBackend, exe: &str, report: HeapReport) -> Result<(
             app.name,
             describe(bytes),
         );
-        bytes
+        (bytes, (!is_ours(&name)).then_some(name))
     } else {
         println!(
             "{label}: in no profile, shader heap not set (the driver's 512 MiB), dxcache dir not set (driver default); lookup \"{exe}\""
         );
-        None
+        (None, None)
     };
     if !same_profile {
         eprintln!("{label}: the basename lookup did not identify the same profile. `nv-profile --mb` uses basenames; check the application's path in NVIDIA Profile Inspector instead.");
     }
-    Ok((bytes.map(heap_mib), same_profile))
+    let target = match existing_profile {
+        _ if !same_profile => HeapTarget::ByPath,
+        Some(name) => HeapTarget::Existing(name),
+        None => HeapTarget::Ours,
+    };
+    Ok(HeapRead { mb: bytes.map(heap_mib), target })
 }
 
 pub fn status(extra: &[String]) -> Result<()> {
@@ -901,14 +913,14 @@ fn report_each(
     Ok(())
 }
 
-/// Effective heap in MiB (unset means driver default), and whether a basename write targets it.
+/// The heap of the profile that applies to `exe`, said in the log.
 /// An unavailable driver or failed lookup is unknown, not the 512 MiB default.
-pub fn startup_heap(exe: Result<String>) -> Option<(Option<u32>, bool)> {
+pub fn startup_heap(exe: Result<String>) -> Option<HeapRead> {
     let drs = Drs::open().ok()?;
     startup_heap_with(&drs, exe)
 }
 
-fn startup_heap_with(drs: &impl DrsBackend, exe: Result<String>) -> Option<(Option<u32>, bool)> {
+fn startup_heap_with(drs: &impl DrsBackend, exe: Result<String>) -> Option<HeapRead> {
     match exe.and_then(|key| report_heap(drs, &key, HeapReport::Startup)) {
         Ok(read) => Some(read),
         Err(error) => {
@@ -926,6 +938,28 @@ pub struct InstallOptions {
     pub dxcache_mb: Option<u32>,
     pub allow_existing_profile: bool,
 }
+
+/// `nv-profile` refused to write: an executable is in a profile other than
+/// [`PROFILE`] and `--allow-existing-profile` was not given. The command then
+/// ends with [`larp_hle::settings::NV_PROFILE_EXISTING_PROFILE_EXIT`], so the
+/// settings menu, which runs it hidden, can say why nothing changed.
+#[derive(Debug)]
+pub struct ExistingProfileRefused {
+    exe: String,
+    profile: String,
+}
+
+impl std::fmt::Display for ExistingProfileRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { exe, profile } = self;
+        write!(
+            f,
+            "{exe} already belongs to existing NVIDIA profile \"{profile}\"; refusing to modify a non-LARP profile because changes can affect other applications sharing it and `larp nv-profile --remove` will not undo them. Pass `--allow-existing-profile` to opt in, or reassign the executable in NVIDIA Profile Inspector."
+        )
+    }
+}
+
+impl std::error::Error for ExistingProfileRefused {}
 
 fn validate_install_options(opts: &InstallOptions) -> Result<()> {
     if opts.heap_mb.is_none() && opts.dxcache_dir.is_none() && opts.dxcache_mb.is_none() {
@@ -970,12 +1004,10 @@ fn install_with<B: DrsBackend>(
     let mut targets = Vec::with_capacity(exes.len());
     for exe in exes {
         let action = match drs.profile_of(exe)? {
-            Some((_, name)) if name == PROFILE => TargetAction::AlreadyInOurs,
+            Some((_, name)) if is_ours(&name) => TargetAction::AlreadyInOurs,
             Some((handle, name)) => {
                 if !opts.allow_existing_profile {
-                    bail!(
-                        "{exe} already belongs to existing NVIDIA profile \"{name}\"; refusing to modify a non-LARP profile because changes can affect other applications sharing it and `larp nv-profile --remove` will not undo them. Pass `--allow-existing-profile` to opt in, or reassign the executable in NVIDIA Profile Inspector."
-                    );
+                    return Err(ExistingProfileRefused { exe: exe.clone(), profile: name }.into());
                 }
                 TargetAction::Foreign { handle, name }
             }
@@ -1468,10 +1500,80 @@ mod tests {
             assert!(report_heap(&drs, path, HeapReport::Status).is_err(), "{fail_read:?}");
             assert_eq!(
                 startup_heap_with(&drs, Ok(path.to_owned())),
-                Some((Some(2), false)),
+                Some(HeapRead { mb: Some(2), target: HeapTarget::ByPath }),
                 "{fail_read:?}"
             );
         }
+    }
+
+    /// A renamed executable that the driver already lists in another
+    /// program's profile: the start names that profile, so the advisor can
+    /// offer `--allow-existing-profile` instead of a command `install` refuses.
+    #[test]
+    fn startup_heap_names_an_existing_profile_that_install_refuses() {
+        let path = r"C:\Games\Larp\bin\victory.exe";
+        // The fake matches keys exactly; the driver also matches a full
+        // path to its basename's entry, so both are listed.
+        let mut drs = FakeDrs::new(vec![
+            FakeProfile {
+                name: "Some Other Game".to_owned(),
+                apps: names(&["victory.exe", path]),
+                ..FakeProfile::default()
+            },
+            // Decoy: larp's own profile holds larp.exe with a heap set; it
+            // is not the profile that applies to victory.exe.
+            FakeProfile {
+                name: PROFILE.to_owned(),
+                apps: names(&["larp.exe"]),
+                heap_bytes: Some(bytes_of(2048)),
+                ..FakeProfile::default()
+            },
+        ]);
+
+        let read = startup_heap_with(&drs, Ok(path.to_owned())).expect("the fake driver answers");
+        assert_eq!(
+            read,
+            HeapRead { mb: None, target: HeapTarget::Existing("Some Other Game".to_owned()) }
+        );
+
+        // The command the advisor would otherwise give is refused for that profile.
+        let exes = exe_names(Some("victory.exe"), &[]);
+        let err = install_with(&mut drs, &InstallOptions {
+            heap_mb: Some(2048),
+            dxcache_dir: None,
+            dxcache_mb: None,
+            allow_existing_profile: false,
+        }, &exes)
+        .unwrap_err();
+        assert!(err.downcast_ref::<ExistingProfileRefused>().is_some(), "{err:#}");
+        assert!(err.to_string().contains("Some Other Game"), "{err:#}");
+    }
+
+    /// larp's own profile, or none, is not an existing profile to warn about.
+    #[test]
+    fn startup_heap_names_no_existing_profile_for_larps_own_or_none() {
+        let path = r"C:\Games\Larp\bin\larp.exe";
+        let drs = FakeDrs::new(vec![
+            FakeProfile {
+                name: "Some Other Game".to_owned(),
+                apps: names(&["victory.exe"]),
+                ..FakeProfile::default()
+            },
+            FakeProfile {
+                name: PROFILE.to_owned(),
+                apps: names(&["larp.exe", path]),
+                heap_bytes: Some(bytes_of(1024)),
+                ..FakeProfile::default()
+            },
+        ]);
+        assert_eq!(
+            startup_heap_with(&drs, Ok(path.to_owned())),
+            Some(HeapRead { mb: Some(1024), target: HeapTarget::Ours })
+        );
+        assert_eq!(
+            startup_heap_with(&drs, Ok(r"C:\Games\Larp\bin\unlisted.exe".to_owned())),
+            Some(HeapRead { mb: None, target: HeapTarget::Ours })
+        );
     }
 
     fn full_opts(allow_existing_profile: bool) -> InstallOptions {
@@ -1497,6 +1599,10 @@ mod tests {
         let exes = vec!["unassigned.exe".to_owned(), "larp.exe".to_owned()];
 
         let err = install_with(&mut drs, &full_opts(false), &exes).unwrap_err();
+        assert!(
+            err.downcast_ref::<ExistingProfileRefused>().is_some(),
+            "the refusal must stay typed for its own exit code: {err:#}"
+        );
         let msg = err.to_string();
         assert!(msg.contains("larp.exe"), "{msg}");
         assert!(msg.contains("Shared Engine Profile"), "{msg}");

@@ -3,7 +3,7 @@
 ## Supported builds
 
 Security fixes land on `main` and in the official releases at
-[github.com/larpcity/larp/releases](https://github.com/larpcity/larp/releases).
+[github.com/larpcitybackup/larp/releases](https://github.com/larpcitybackup/larp/releases).
 Source builds from other branches or forks, community launchers, and repacks are
 not covered by this policy.
 
@@ -14,7 +14,7 @@ or a binary attachment.**
 
 Private vulnerability reporting is enabled for this repository. Submit a report
 using GitHub's **Report a vulnerability** control on the
-[Security advisories page](https://github.com/larpcity/larp/security/advisories).
+[Security advisories page](https://github.com/larpcitybackup/larp/security/advisories).
 Reports submitted through this private form are not public Issues or Discussions.
 
 If the reporting control is unavailable, contact a repository maintainer through
@@ -50,7 +50,7 @@ copy. Report those to the upstream project or vendor.
 ## Verifying a download
 
 Official assets are the files attached to a release at
-[github.com/larpcity/larp/releases](https://github.com/larpcity/larp/releases).
+[github.com/larpcitybackup/larp/releases](https://github.com/larpcitybackup/larp/releases).
 PR test artifacts are not releases and are not supported builds.
 
 Release notes may list a SHA-256 for the archive, and GitHub shows a digest for
@@ -64,7 +64,7 @@ bugs or malware.
 GitHub may also publish a **release attestation** for an asset. Verify it with
 `gh release verify-asset <tag> <asset>`; if your CLI does not have that command,
 pass the release predicate explicitly:
-`gh attestation verify <asset> --repo larpcity/larp --predicate-type https://in-toto.io/attestation/release/v0.2`.
+`gh attestation verify <asset> --repo larpcitybackup/larp --predicate-type https://in-toto.io/attestation/release/v0.2`.
 A release attestation binds an asset to a release; it does not establish a
 reproducible build or a particular builder.
 

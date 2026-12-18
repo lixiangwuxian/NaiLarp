@@ -842,6 +842,13 @@ mod tests {
         writer.join().expect("writer thread completed");
     }
 
+    fn entries_in_layout(layout: u64, persistent: bool, out: &mut Vec<u32>) -> Option<u32> {
+        if layout == 0 {
+            return None;
+        }
+        Some(parse_layout_into(layout, persistent, out))
+    }
+
     fn make_layout_bytes(count: u16, counts: [u8; 5], slots: &[u16]) -> Vec<u8> {
         let mut buf = vec![0u8; 24 + slots.len() * 4];
         buf[8..10].copy_from_slice(&count.to_ne_bytes());
@@ -984,5 +991,77 @@ mod tests {
                 ]
             );
         }
+    }
+
+    fn layout(count: u16, fields: [u8; 6], words: &[u32]) -> Vec<u8> {
+        let mut bytes = vec![0; 24 + words.len() * 4];
+        bytes[8..10].copy_from_slice(&count.to_le_bytes());
+        bytes[10..16].copy_from_slice(&fields);
+        for (i, word) in words.iter().enumerate() {
+            bytes[24 + i * 4..28 + i * 4].copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    }
+
+    fn slot(index: u16) -> u32 {
+        u32::from(index) << 16
+    }
+
+    #[test]
+    fn entries_reads_transient_runs_and_filters_slots_past_count() {
+        let bytes = layout(
+            6,
+            [0, 2, 0, 2, 0, 2],
+            &[slot(1), slot(6), slot(2), slot(3), slot(5), slot(0)],
+        );
+        let mut out = Vec::new();
+
+        assert_eq!(
+            entries_in_layout(bytes.as_ptr() as u64, false, &mut out),
+            Some(6)
+        );
+        assert_eq!(
+            out,
+            vec![
+                1,
+                (UAV << CLASS_SHIFT) | 2,
+                (UAV << CLASS_SHIFT) | 3,
+                (CBV << CLASS_SHIFT) | 5,
+                CBV << CLASS_SHIFT,
+            ]
+        );
+    }
+
+    #[test]
+    fn entries_reads_persistent_split_runs_and_filters_slots_past_count() {
+        let bytes = layout(
+            5,
+            [1, 2, 1, 1, 0, 1],
+            &[slot(0), slot(1), slot(2), slot(3), slot(4), slot(5)],
+        );
+        let mut out = Vec::new();
+
+        assert_eq!(
+            entries_in_layout(bytes.as_ptr() as u64, true, &mut out),
+            Some(5)
+        );
+        assert_eq!(
+            out,
+            vec![0, 1, 2, (UAV << CLASS_SHIFT) | 3, (UAV << CLASS_SHIFT) | 4]
+        );
+    }
+
+    #[test]
+    fn entries_accepts_empty_runs_and_rejects_missing_layouts() {
+        let bytes = layout(0, [0; 6], &[]);
+        let mut out = Vec::new();
+
+        assert_eq!(
+            entries_in_layout(bytes.as_ptr() as u64, false, &mut out),
+            Some(0)
+        );
+        assert!(out.is_empty());
+        assert_eq!(entries_in_layout(0, false, &mut out), None);
+        assert_eq!(entries(Described::None, &mut out), None);
     }
 }

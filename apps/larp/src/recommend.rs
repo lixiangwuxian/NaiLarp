@@ -6,7 +6,8 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use larp_hle::settings::recommend::{self, Place};
+use larp_hle::settings::HeapRead;
+use larp_hle::settings::recommend::{self, Advice, Place};
 
 /// The title's `settings.ini`: by the title's executable (its folder's
 /// `MicrosoftGame.config` names the title), else the game folder's
@@ -43,9 +44,9 @@ fn cpu_line(name: Option<&str>) -> Option<String> {
     (!name.is_empty()).then(|| format!("cpu            {name}"))
 }
 
-pub fn run(exe: Option<&Path>, apply: bool, heap: Option<Option<u32>>) -> Result<()> {
+pub fn run(exe: Option<&Path>, apply: bool, heap: Option<HeapRead>) -> Result<()> {
     let hw = recommend::hardware();
-    let proposal = recommend::propose(hw, heap);
+    let proposal = recommend::propose(hw, heap.as_ref().map(|read| read.mb));
     println!("this PC        {}", recommend::hardware_line(hw));
     if let Some(line) = cpu_line(crate::header::cpu_name().as_deref()) {
         println!("{line}");
@@ -80,6 +81,12 @@ pub fn run(exe: Option<&Path>, apply: bool, heap: Option<Option<u32>>) -> Result
         println!("\n{}", larp_core::i18n::text("recommend.advice"));
         for a in &proposal.advice {
             println!("  - {}", a.text());
+            // The command for this executable, as the advisor gives it at the start.
+            if let (Advice::Heap(mb), Some(read)) = (a, &heap) {
+                for line in crate::advisor::heap_fix_for(None, &read.target, *mb) {
+                    println!("    {line}");
+                }
+            }
         }
     }
     if !apply {

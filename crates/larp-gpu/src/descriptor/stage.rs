@@ -288,7 +288,7 @@ impl Drop for Staged {
         }
         // A running submission may still read it.
         if let Some(resource) = self.resource.take() {
-            crate::host::retire_release(0, resource);
+            crate::host::retire_reference(resource);
         }
     }
 }
@@ -495,9 +495,7 @@ impl Drop for Ended {
         }
         drop(framed);
         // A running submission may still read them.
-        for resource in resources {
-            crate::host::retire_release(0, resource);
-        }
+        crate::host::retire_references(resources);
     }
 }
 
@@ -617,9 +615,23 @@ impl Drop for Live {
 }
 
 /// Changes of the host copies buffer views find by address: a count, and
-/// the last [`LOG`] of them as (count after it, start, end).
+/// the last [`LOG`] of them, including which changed the gaps between taken buffers.
 static SEQ: AtomicU64 = AtomicU64::new(0);
-static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
+static CHANGES: Mutex<VecDeque<Change>> = Mutex::new(VecDeque::new());
+
+struct Change {
+    seq: u64,
+    range: (u64, u64),
+    taken: bool,
+}
+
+/// The heap pass watches exact ranges for every event. Only changes to taken
+/// memory can also move an adjacent loose window.
+#[derive(Default)]
+pub(crate) struct Changes {
+    pub(crate) ranges: Vec<(u64, u64)>,
+    pub(crate) taken: Vec<(u64, u64)>,
+}
 
 /// The host copy that answers for addresses in `[start, end)` may be
 /// another from now on (`crate::shadow`): the staged buffer views there
@@ -628,6 +640,15 @@ static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 /// the copies' table locked: it takes no lock a making holds while it
 /// finds a copy.
 pub(crate) fn changed(start: u64, end: u64) {
+    record_change(start, end, false);
+}
+
+/// As [`changed`], when the write-combined heap took or released a buffer.
+pub(crate) fn taken_changed(start: u64, end: u64) {
+    record_change(start, end, true);
+}
+
+fn record_change(start: u64, end: u64, taken: bool) {
     if end <= start {
         return;
     }
@@ -639,7 +660,7 @@ pub(crate) fn changed(start: u64, end: u64) {
         if log.len() == LOG {
             log.pop_front();
         }
-        log.push_back((seq, start, end));
+        log.push_back(Change { seq, range: (start, end), taken });
     }
     // The kept views whose range it meets: their entries answer no more.
     // (After the count: a making that does not find this here sees it in
@@ -745,15 +766,22 @@ pub(crate) fn seq() -> u64 {
 /// if the log no longer has them all. With `upto` a count read before a
 /// copy was found ([`seq`]), the changes that copy does not show are those
 /// of later counts.
-pub(crate) fn changes_in(after: u64, upto: u64) -> Option<Vec<(u64, u64)>> {
+pub(crate) fn changes_in(after: u64, upto: u64) -> Option<Changes> {
+    let mut changes = Changes::default();
     if upto <= after {
-        return Some(Vec::new());
+        return Some(changes);
     }
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    if log.front().is_none_or(|c| c.0 > after + 1) {
+    if log.front().is_none_or(|c| c.seq > after + 1) {
         return None;
     }
-    Some(log.iter().rev().skip_while(|c| c.0 > upto).take_while(|c| c.0 > after).map(|c| (c.1, c.2)).collect())
+    for change in log.iter().rev().skip_while(|c| c.seq > upto).take_while(|c| c.seq > after) {
+        changes.ranges.push(change.range);
+        if change.taken {
+            changes.taken.push(change.range);
+        }
+    }
+    Some(changes)
 }
 
 /// A buffer view's host copy as `super::host::buffer_copy` resolved it: the
@@ -770,7 +798,8 @@ pub(crate) type Answer<'a> = ((&'a Arc<crate::shadow::Shadow>, u64, u64), u64, (
 /// log no longer has them all.
 pub(crate) fn met_since(stamp: u64, (start, end): (u64, u64)) -> bool {
     let log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
-    log.front().is_some_and(|c| c.0 > stamp + 1) || log.iter().rev().take_while(|c| c.0 > stamp).any(|c| c.1 < end && start < c.2)
+    log.front().is_some_and(|c| c.seq > stamp + 1)
+        || log.iter().rev().take_while(|c| c.seq > stamp).any(|c| c.range.0 < end && start < c.range.1)
 }
 
 /// Hashes a record's two words; and the keys of the per-list maps
@@ -2346,7 +2375,17 @@ struct Mine {
     heap_told: u64,
 }
 
-static MINES: Mutex<Vec<Arc<Mutex<Mine>>>> = Mutex::new(Vec::new());
+impl Drop for Mine {
+    fn drop(&mut self) {
+        // Only unused slots return immediately. The set's
+        // own Drop retires its views after this free-list guard is gone.
+        if !self.slots.is_empty() && let Some(heap) = heap() {
+            heap.free.lock().unwrap_or_else(|e| e.into_inner()).append(&mut self.slots);
+        }
+    }
+}
+
+static MINES: Mutex<Vec<Weak<Mutex<Mine>>>> = Mutex::new(Vec::new());
 
 thread_local! {
     static MINE: Arc<Mutex<Mine>> = {
@@ -2359,7 +2398,7 @@ thread_local! {
             heap: Vec::new(),
             heap_told: u64::MAX,
         }));
-        MINES.lock().unwrap_or_else(|e| e.into_inner()).push(mine.clone());
+        MINES.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&mine));
         mine
     };
 }
@@ -2718,10 +2757,13 @@ fn sweep_table_incremental_with(
 /// the sets of threads that make views no more. Called before a submission
 /// starts, by the thread that submits.
 pub(crate) fn sweep() {
+    sweep_at(crate::frame::current());
+}
+
+fn sweep_at(frame: u64) {
     static SWEPT: AtomicU64 = AtomicU64::new(0);
     static TABLE_CURSOR: AtomicUsize = AtomicUsize::new(0);
     static PLACED_CURSOR: AtomicUsize = AtomicUsize::new(0);
-    let frame = crate::frame::current();
     let last = SWEPT.load(Relaxed);
     if frame < last + SWEEP_FRAMES || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
@@ -2762,7 +2804,21 @@ pub(crate) fn sweep() {
         retire_all(retired);
     }
     // Threads that make views of per-frame memory no more: their sets end.
-    let mines: Vec<Arc<Mutex<Mine>>> = MINES.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    // Release the registry before locking a mine or dropping its last strong
+    // reference: a worker can exit while the sweep holds that reference.
+    let mines = {
+        let mut registry = MINES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut live = Vec::with_capacity(registry.len());
+        registry.retain(|entry| {
+            if let Some(mine) = entry.upgrade() {
+                live.push(mine);
+                true
+            } else {
+                false
+            }
+        });
+        live
+    };
     for mine in mines {
         let Ok(mut mine) = mine.try_lock() else { continue };
         if frame >= mine.framed_in + 4 * SWEEP_FRAMES {
@@ -3171,7 +3227,7 @@ mod tests {
         let heap_obj: ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&desc) }.unwrap();
         let base = unsafe { heap_obj.GetCPUDescriptorHandleForHeapStart() };
         let step = unsafe { device.GetDescriptorHandleIncrementSize(desc.Type) };
-        use_region(&heap_obj, base.ptr, step, 1, 2, None);
+        use_region(&heap_obj, base.ptr, step, 1, 2, None, None);
         let heap = heap().unwrap();
         assert!(region_in(&heap_obj));
         let buffer = crate::host::host().unwrap().upload_buffer(crate::hostmem::Pool::Bind, 256).unwrap().0;
@@ -3187,7 +3243,7 @@ mod tests {
         let mut live = Live::default();
         live.begin();
         for slot in 0..2 {
-            crate::byteviews::srv(device, &buffer, &raw, 4, cpu(heap, slot));
+            crate::byteviews::srv(device, &buffer, &raw, 4, cpu(heap, slot)).expect("staging slot must show the buffer");
         }
         let mut kept = fake_kept(0, None);
         let k = Arc::get_mut(&mut kept).unwrap();
@@ -3325,6 +3381,65 @@ mod tests {
         let ready = order.ready();
         assert_eq!(ready.len(), 40);
         assert!(ready.len() >= REAPED_FROM);
+    }
+
+    #[test]
+    fn sweep_prunes_exited_threads_and_keeps_the_live_mine() {
+        let name = "sweep_prunes_exited_threads_and_keeps_the_live_mine";
+        crate::host::alone_in_process::alone(module_path!(), name, &[], || {
+            let live = MINE.with(Arc::downgrade);
+            let dead = std::thread::spawn(|| MINE.with(Arc::downgrade)).join().unwrap();
+            assert_eq!(MINES.lock().unwrap().len(), 2);
+            sweep_at(SWEEP_FRAMES);
+            let registry = MINES.lock().unwrap();
+            assert_eq!(registry.len(), 1);
+            assert!(registry[0].ptr_eq(&live));
+            assert!(dead.upgrade().is_none());
+        });
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device for the staging heap"]
+    fn thread_exit_returns_only_unused_slots_after_the_last_mine_reference() {
+        let name = "thread_exit_returns_only_unused_slots_after_the_last_mine_reference";
+        crate::host::alone_in_process::alone(module_path!(), name, &[], || {
+            let Some(host) = crate::host::host() else {
+                eprintln!("skipped: no host GPU here");
+                return;
+            };
+            let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: BLOCK,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                ..Default::default()
+            };
+            // SAFETY: the live device creates a heap of BLOCK descriptors of the requested type.
+            let object: ID3D12DescriptorHeap = unsafe { host.device.CreateDescriptorHeap(&desc) }.unwrap();
+            // SAFETY: object is live and step is queried for its descriptor type.
+            let (start, step) = unsafe {
+                (object.GetCPUDescriptorHandleForHeapStart(), host.device.GetDescriptorHandleIncrementSize(desc.Type))
+            };
+            use_region(&object, start.ptr, step, 0, BLOCK, None, None);
+            assert!(region_in(&object));
+            let heap = heap().unwrap();
+            for held_by_sweep in [false, true] {
+                let (used, set, held) = std::thread::spawn(move || {
+                    let (used, set) = with_mine(|mine| (mine.slot(heap).unwrap(), Arc::downgrade(&mine.set)));
+                    let held = held_by_sweep.then(|| MINES.lock().unwrap().last().unwrap().upgrade().unwrap());
+                    (used, set, held)
+                }).join().unwrap();
+                if held_by_sweep {
+                    assert!(heap.free.lock().unwrap().is_empty());
+                    assert!(set.upgrade().is_some());
+                }
+                drop(held);
+                let mut free = heap.free.lock().unwrap();
+                free.sort_unstable();
+                assert_eq!(*free, (0..BLOCK).filter(|&slot| slot != used).collect::<Vec<_>>());
+                assert!(set.upgrade().is_none());
+                free.push(used);
+            }
+        });
     }
 
     #[test]

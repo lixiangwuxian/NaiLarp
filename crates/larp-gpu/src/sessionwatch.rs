@@ -52,6 +52,11 @@ const COLLAPSE_LEAST_MS: f64 = 20.0;
 /// A minute within this many times the best minute's wait (or under
 /// [`COLLAPSE_LEAST_MS`]) is "still near the best".
 const NEAR_TIMES: f64 = 2.0;
+/// A best minute's wait at or under this many ms gives the warning and
+/// "near the best" the same thresholds as no wait at all (the least wait
+/// rules both), so the frame rate ranks such minutes: on a run the CPU
+/// limits, every minute's wait is about 0 ms.
+const NO_WAIT_MS: f64 = COLLAPSE_LEAST_MS / COLLAPSE_TIMES;
 /// Changes under this many MB are left out of a list of changes.
 const SAID_FROM_MB: i64 = 8;
 
@@ -133,6 +138,13 @@ impl Mean {
             self.gpu_ms / f64::from(self.n)
         }
     }
+    /// Whether this minute is a better best than `than`: the lower wait for
+    /// the card, the higher frame rate where the waits are both under
+    /// [`NO_WAIT_MS`] (or equal).
+    fn better_than(&self, than: &Mean) -> bool {
+        let (wait, than_wait) = (self.gpu_ms().max(NO_WAIT_MS), than.gpu_ms().max(NO_WAIT_MS));
+        wait < than_wait || (wait == than_wait && self.fps() > than.fps())
+    }
 }
 
 struct Break {
@@ -157,7 +169,7 @@ pub(crate) struct Watch {
     minutes: u32,
     /// The world's samples of the minute being gathered.
     minute: Mean,
-    /// The best minute so far (the lowest wait for the card).
+    /// The best minute so far ([`Mean::better_than`]).
     best: Option<Mean>,
     /// The figures at the last minute's line, and at the last minute that
     /// was near the best, with its number.
@@ -377,7 +389,7 @@ impl Watch {
             if near {
                 self.near = Some((self.minutes, now.clone()));
             }
-            if m.gpu_ms() < best.gpu_ms() {
+            if m.better_than(&best) {
                 self.best = Some(m);
             }
         }
@@ -624,6 +636,64 @@ mod tests {
         assert!(
             lines.iter().all(|l| matches!(l, Line::Info(_))),
             "{lines:?}"
+        );
+    }
+
+    /// The best minute a minute's line names (it says the best as it stood
+    /// before that minute counted).
+    fn best_said(lines: &[Line]) -> &str {
+        let [Line::Info(l), ..] = lines else {
+            panic!("{lines:?}")
+        };
+        let tag = "(the run's best minute: ";
+        let from = l.find(tag).expect(l) + tag.len();
+        &l[from..from + l[from..].find(')').expect(l)]
+    }
+
+    #[test]
+    fn with_no_wait_for_the_card_the_best_minute_is_the_fastest() {
+        // A run the CPU limits: the card is never waited for, so the wait
+        // cannot rank the minutes and the frame rate does.
+        let (mut w, mut reads) = (Watch::default(), 0);
+        run(&mut w, 60, s(11.4, 0.0, 6000.0), (6000, 3000), &mut reads);
+        let lines = run(&mut w, 60, s(22.9, 0.0, 6000.0), (6000, 3000), &mut reads);
+        assert_eq!(best_said(&lines), "11.4 fps with 0.0 ms");
+        // A slower minute after it does not take its place.
+        let lines = run(&mut w, 60, s(18.0, 0.0, 6000.0), (6000, 3000), &mut reads);
+        assert_eq!(best_said(&lines), "22.9 fps with 0.0 ms");
+        // A faster one whose wait only rounds to 0.0 ms does.
+        let lines = run(&mut w, 60, s(27.8, 0.03, 6000.0), (6000, 3000), &mut reads);
+        assert_eq!(best_said(&lines), "22.9 fps with 0.0 ms");
+        let lines = run(&mut w, 60, s(15.0, 0.0, 6000.0), (6000, 3000), &mut reads);
+        assert_eq!(best_said(&lines), "27.8 fps with 0.0 ms");
+        assert!(
+            lines.iter().all(|l| matches!(l, Line::Info(_))),
+            "a slower minute with no wait for the card is no collapse: {lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_wait_the_warning_can_tell_apart_still_ranks_the_minutes_before_the_frame_rate() {
+        let (mut w, mut reads) = (Watch::default(), 0);
+        run(&mut w, 60, s(60.0, 12.0, 6000.0), (6000, 3000), &mut reads);
+        // A lower wait wins at a lower frame rate.
+        run(&mut w, 60, s(50.0, 8.0, 6000.0), (6000, 3000), &mut reads);
+        // A higher frame rate at a higher wait does not.
+        let lines = run(&mut w, 60, s(70.0, 10.0, 6000.0), (6000, 3000), &mut reads);
+        assert_eq!(best_said(&lines), "50.0 fps with 8.0 ms");
+        // A wait the warning cannot tell from none (5 ms or less) wins over
+        // one it can, whatever the frame rate.
+        run(&mut w, 60, s(30.0, 1.0, 6000.0), (6000, 3000), &mut reads);
+        let lines = run(&mut w, 60, s(5.0, 110.0, 8000.0), (6850, 3720), &mut reads);
+        assert_eq!(best_said(&lines), "30.0 fps with 1.0 ms");
+        let [Line::Info(_), Line::Warn(l)] = &lines[..] else {
+            panic!("{lines:?}")
+        };
+        assert!(
+            l.contains(
+                "110.0 ms in the world this minute, 110 times the run's best minute (1.0 ms)"
+            ),
+            "{l}"
         );
     }
 

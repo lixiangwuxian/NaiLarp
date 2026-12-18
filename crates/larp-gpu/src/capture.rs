@@ -288,9 +288,7 @@ pub(crate) fn wanted(n: u64) -> bool {
 }
 
 /// Saves 8-bit RGBA or BGRA rows (`pitch` bytes apart) as frame `n`.
-pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
-    save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
-}
+
 
 /// Maximum raw PNG scanline bytes (`(w * 3 + 1) * h`) allowed for a single
 /// full-size capture before falling back to half size (~23.7 MiB at 4K).
@@ -467,6 +465,42 @@ fn resolve_capture_plan(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PixelEncoding {
+    Rgba8,
+    Bgra8,
+    Rgb10A2Pq,
+    Rgb10A2Sdr,
+    Rgba16F,
+}
+
+impl PixelEncoding {
+    // DXGI_FORMAT_R10G10B10A2_UNORM is also used for SDR; the format alone
+    // does not say whether the swap chain is presenting PQ or G22.
+    fn from_dxgi(format: DXGI_FORMAT, hdr10_active: bool) -> Option<Self> {
+        match format {
+            DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => Some(Self::Rgba8),
+            DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => Some(Self::Bgra8),
+            DXGI_FORMAT_R10G10B10A2_UNORM if hdr10_active => Some(Self::Rgb10A2Pq),
+            DXGI_FORMAT_R10G10B10A2_UNORM => Some(Self::Rgb10A2Sdr),
+            DXGI_FORMAT_R16G16B16A16_FLOAT => Some(Self::Rgba16F),
+            _ => None,
+        }
+    }
+
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn from_bgra(bgra: bool) -> Self {
+        if bgra { Self::Bgra8 } else { Self::Rgba8 }
+    }
+
+    fn bpp(self) -> usize {
+        match self {
+            Self::Rgba8 | Self::Bgra8 | Self::Rgb10A2Pq | Self::Rgb10A2Sdr => 4,
+            Self::Rgba16F => 8,
+        }
+    }
+}
+
 fn rows_cover_capture(
     width: u32,
     height: u32,
@@ -476,14 +510,27 @@ fn rows_cover_capture(
     step: usize,
     rows_len: usize,
 ) -> bool {
-    if width == 0 || height == 0 || saved_w == 0 || saved_h == 0 {
+    rows_cover_capture_bpp(width, height, pitch, saved_w, saved_h, step, 4, rows_len)
+}
+
+fn rows_cover_capture_bpp(
+    width: u32,
+    height: u32,
+    pitch: usize,
+    saved_w: u32,
+    saved_h: u32,
+    step: usize,
+    bpp: usize,
+    rows_len: usize,
+) -> bool {
+    if width == 0 || height == 0 || saved_w == 0 || saved_h == 0 || bpp == 0 {
         return false;
     }
     let max_y = step.saturating_mul(saved_h as usize - 1).min(height as usize - 1);
     let max_x = step.saturating_mul(saved_w as usize - 1).min(width as usize - 1);
     let Some(needed) = max_y
         .checked_mul(pitch)
-        .and_then(|row_off| max_x.checked_mul(4)?.checked_add(3)?.checked_add(row_off))
+        .and_then(|row_off| max_x.checked_mul(bpp)?.checked_add(bpp - 1)?.checked_add(row_off))
     else {
         return false;
     };
@@ -495,6 +542,7 @@ fn rows_cover_capture(
 /// filter byte 0 per row, then the RGB of every `step`th pixel of every
 /// `step`th row ([`saved_size`]). Returns `None` on zero dimensions, size
 /// overflow, or a truncated `rows` buffer.
+#[cfg(any(test, feature = "diagnostics"))]
 fn png_rows(
     width: u32,
     height: u32,
@@ -503,9 +551,21 @@ fn png_rows(
     rows: &[u8],
     full: bool,
 ) -> Option<(u32, u32, Vec<u8>)> {
+    png_rows_encoded(width, height, pitch, PixelEncoding::from_bgra(bgra), rows, full)
+}
+
+fn png_rows_encoded(
+    width: u32,
+    height: u32,
+    pitch: usize,
+    encoding: PixelEncoding,
+    rows: &[u8],
+    full: bool,
+) -> Option<(u32, u32, Vec<u8>)> {
     let (w, h, step) = saved_size(width, height, full)?;
     let raw_len = raw_byte_len(w, h)?;
-    if !rows_cover_capture(width, height, pitch, w, h, step, rows.len()) {
+    let bpp = encoding.bpp();
+    if !rows_cover_capture_bpp(width, height, pitch, w, h, step, bpp, rows.len()) {
         return None;
     }
     let mut raw = Vec::with_capacity(raw_len);
@@ -513,15 +573,107 @@ fn png_rows(
         raw.push(0);
         let row = &rows[step.saturating_mul(y).min(height as usize - 1) * pitch..];
         for x in 0..w as usize {
-            let p = &row[step.saturating_mul(x).min(width as usize - 1) * 4..][..3];
-            if bgra {
-                raw.extend([p[2], p[1], p[0]]);
-            } else {
-                raw.extend_from_slice(p);
+            let off = step.saturating_mul(x).min(width as usize - 1) * bpp;
+            match encoding {
+                PixelEncoding::Rgba8 => raw.extend_from_slice(&row[off..off + 3]),
+                PixelEncoding::Bgra8 => raw.extend([row[off + 2], row[off + 1], row[off]]),
+                PixelEncoding::Rgb10A2Pq => {
+                    let word = u32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]);
+                    raw.extend(hdr10_pq_to_srgb(word));
+                }
+                PixelEncoding::Rgb10A2Sdr => {
+                    let word =
+                        u32::from_le_bytes([row[off], row[off + 1], row[off + 2], row[off + 3]]);
+                    raw.extend(rgb10a2_g22_to_srgb(word));
+                }
+                PixelEncoding::Rgba16F => {
+                    let ch = |i: usize| {
+                        let bits = u16::from_le_bytes([row[off + i * 2], row[off + i * 2 + 1]]);
+                        f16_to_f32(bits)
+                    };
+                    raw.extend(linear_to_srgb([ch(0), ch(1), ch(2)]));
+                }
             }
         }
     }
     Some((w, h, raw))
+}
+
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let mant = u32::from(bits & 0x03ff);
+    let out = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e = 127 - 14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | (e << 23) | ((m & 0x03ff) << 13)
+        }
+    } else if exp == 0x1f {
+        sign | 0x7f80_0000 | (mant << 13)
+    } else {
+        sign | ((exp + (127 - 15)) << 23) | (mant << 13)
+    };
+    f32::from_bits(out)
+}
+
+fn hdr10_pq_to_srgb(word: u32) -> [u8; 3] {
+    const M1: f32 = 2610.0 / 16384.0;
+    const M2: f32 = 2523.0 / 32.0;
+    const C1: f32 = 3424.0 / 4096.0;
+    const C2: f32 = 2413.0 / 128.0;
+    const C3: f32 = 2392.0 / 128.0;
+    const SDR_WHITE_NITS: f32 = 203.0;
+
+    let pq_to_sdr = |code: u32| -> f32 {
+        let pq = (code as f32 / 1023.0).clamp(0.0, 1.0);
+        let p = pq.powf(1.0 / M2);
+        let num = (p - C1).max(0.0);
+        let den = (C2 - C3 * p).max(1e-6);
+        (num / den).powf(1.0 / M1) * (10000.0 / SDR_WHITE_NITS)
+    };
+    let r20 = pq_to_sdr(word & 0x3ff);
+    let g20 = pq_to_sdr((word >> 10) & 0x3ff);
+    let b20 = pq_to_sdr((word >> 20) & 0x3ff);
+
+    // BT.2020 -> Rec.709 linear matrix
+    let r709 = 1.6605 * r20 - 0.5876 * g20 - 0.0728 * b20;
+    let g709 = -0.1246 * r20 + 1.1329 * g20 - 0.0083 * b20;
+    let b709 = -0.0182 * r20 - 0.1006 * g20 + 1.1187 * b20;
+    linear_to_srgb([r709, g709, b709])
+}
+
+fn rgb10a2_g22_to_srgb(word: u32) -> [u8; 3] {
+    let channel = |shift: u32| {
+        let encoded = ((word >> shift) & 0x3ff) as f32 / 1023.0;
+        let linear = encoded.powf(2.2);
+        let srgb = if linear <= 0.0031308 {
+            12.92 * linear
+        } else {
+            1.055 * linear.powf(1.0 / 2.4) - 0.055
+        };
+        (srgb * 255.0).round().clamp(0.0, 255.0) as u8
+    };
+    [channel(0), channel(10), channel(20)]
+}
+
+fn linear_to_srgb(rgb: [f32; 3]) -> [u8; 3] {
+    rgb.map(|c| {
+        let x = if c.is_finite() { c.max(0.0) } else { 0.0 };
+        let mapped = ((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0.0, 1.0);
+        let srgb = if mapped <= 0.0031308 {
+            12.92 * mapped
+        } else {
+            1.055 * mapped.powf(1.0 / 2.4) - 0.055
+        };
+        (srgb * 255.0).round().clamp(0.0, 255.0) as u8
+    })
 }
 
 struct CaptureFrame<'a> {
@@ -543,6 +695,7 @@ struct CapturePolicy<'a> {
 /// constructing scanline rows; compression and disk I/O run on a thread of
 /// their own (on the submitting thread that was 18% of its time with every
 /// 8th frame saved: a run's profile).
+#[cfg(feature = "diagnostics")]
 fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     let Some(folder) = folder() else { return };
     save_as_with(
@@ -757,20 +910,18 @@ fn read_back_of(
     }
 }
 
-/// Saves a frame read back by [`read_back`] (8-bit color only).
+/// Saves a frame read back by [`read_back`] as an 8-bit sRGB PNG, converting supported back-buffer formats.
 pub(crate) fn save_read_back(
     frame: u64,
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
     let f = footprint.Footprint;
-    let bgra = match f.Format {
-        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
-        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
-        other => {
-            tracing::warn!(format = other.0, "capture: picture not saved; not 8-bit colour");
-            return;
-        }
+    let Some(encoding) =
+        PixelEncoding::from_dxgi(f.Format, crate::hdr::hdr_active())
+    else {
+        tracing::warn!(format = f.Format.0, "capture: picture not saved; unsupported colour format");
+        return;
     };
     let mut data = std::ptr::null_mut();
     // SAFETY: the copy finished (every submission is waited for); the
@@ -781,7 +932,33 @@ pub(crate) fn save_read_back(
         }
         let len = f.RowPitch as usize * f.Height as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-        save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        let Some(folder) = folder() else {
+            buffer.Unmap(0, None);
+            return;
+        };
+        save_as_with(
+            folder,
+            &format!("frame-{frame}"),
+            CaptureFrame {
+                width: f.Width,
+                height: f.Height,
+                pitch: f.RowPitch as usize,
+                bgra: false,
+                rows,
+            },
+            CapturePolicy {
+                full: full_size(),
+                max_full_raw_bytes: MAX_FULL_RAW_BYTES,
+                budget: &WRITER_BUDGET,
+            },
+            |w, h, p, _, r, full| png_rows_encoded(w, h, p, encoding, r, full),
+            |write| {
+                std::thread::Builder::new()
+                    .name("capture".into())
+                    .spawn(write)
+                    .map(|_| ())
+            },
+        );
         buffer.Unmap(0, None);
     }
 }
@@ -2582,5 +2759,63 @@ mod png_tests {
         assert!(!take_warn_once(&said));
         assert!(!take_warn_once(&said));
         assert!(said.load(Ordering::Relaxed));
+    }
+}
+
+#[cfg(test)]
+mod hdr_tests {
+    use super::*;
+
+    fn pack_pq10(r: u32, g: u32, b: u32) -> [u8; 4] {
+        ((r & 0x3ff) | ((g & 0x3ff) << 10) | ((b & 0x3ff) << 20) | (3 << 30)).to_le_bytes()
+    }
+
+    #[test]
+    fn ten_bit_sdr_readback_uses_g22_instead_of_the_hdr10_pq_transfer() {
+        let encoding = PixelEncoding::from_dxgi(DXGI_FORMAT_R10G10B10A2_UNORM, false).unwrap();
+        let px = pack_pq10(512, 512, 512);
+        let rows = [px, px, px, px].concat();
+        let (_, _, raw) = png_rows_encoded(2, 2, 8, encoding, &rows, false).unwrap();
+        assert_eq!(raw, [0, 129, 129, 129]);
+        assert_ne!(
+            rgb10a2_g22_to_srgb(u32::from_le_bytes(px)),
+            hdr10_pq_to_srgb(u32::from_le_bytes(px)),
+            "10-bit SDR must not be interpreted as PQ",
+        );
+    }
+
+    #[test]
+    fn hdr10_pq_and_scrgb_formats_are_accepted_and_tonemapped_to_srgb() {
+        assert_eq!(
+            PixelEncoding::from_dxgi(DXGI_FORMAT_R10G10B10A2_UNORM, true),
+            Some(PixelEncoding::Rgb10A2Pq)
+        );
+        assert_eq!(
+            PixelEncoding::from_dxgi(DXGI_FORMAT_R10G10B10A2_UNORM, false),
+            Some(PixelEncoding::Rgb10A2Sdr)
+        );
+        assert_eq!(
+            PixelEncoding::from_dxgi(DXGI_FORMAT_R16G16B16A16_FLOAT, false),
+            Some(PixelEncoding::Rgba16F)
+        );
+
+        // 0 nits -> black; ~20 nits (18% grey, PQ ~370/1023) -> mid-tone sRGB; 10000 nits -> near white
+        let black = hdr10_pq_to_srgb(u32::from_le_bytes(pack_pq10(0, 0, 0)));
+        let mid = hdr10_pq_to_srgb(u32::from_le_bytes(pack_pq10(370, 370, 370)));
+        let peak = hdr10_pq_to_srgb(u32::from_le_bytes(pack_pq10(1023, 1023, 1023)));
+        assert_eq!(black, [0, 0, 0]);
+        assert!(mid[0] > 70 && mid[0] < 160, "mid-grey PQ should tonemap to mid sRGB, got {mid:?}");
+        assert!(peak[0] >= 250, "peak HDR10 white should tonemap near 255, got {peak:?}");
+
+        let px = pack_pq10(370, 370, 370);
+        let rows = [px, px, px, px].concat();
+        let (_, _, raw) = png_rows_encoded(2, 2, 8, PixelEncoding::Rgb10A2Pq, &rows, false).unwrap();
+        assert_eq!(raw, [0, mid[0], mid[1], mid[2]]);
+
+        assert_eq!(f16_to_f32(0x0000), 0.0);
+        assert!((f16_to_f32(0x3c00) - 1.0).abs() < 1e-6);
+        let sdr_white = linear_to_srgb([f16_to_f32(0x3c00); 3]);
+        assert!(sdr_white[0] > 180 && sdr_white[0] <= 240, "1.0 linear should ACES-tonemap cleanly, got {sdr_white:?}");
+        assert_eq!(linear_to_srgb([f16_to_f32(0x7e00), f16_to_f32(0xbc00), 0.0]), [0, 0, 0]);
     }
 }

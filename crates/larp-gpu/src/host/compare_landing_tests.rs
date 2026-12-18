@@ -46,7 +46,7 @@ fn executor(host: &Host) -> impl Fn(&ID3D12GraphicsCommandList, u64) + '_ {
         // SAFETY: the closure owns the event through the wait. Arm it before
         // submitting so registration cannot fail with a list in flight.
         unsafe { fence.SetEventOnCompletion(value, handle) }.unwrap();
-        host.run_own(list, &fence, value).unwrap();
+        host.run_own(list, &fence, value, None).unwrap();
         wait_card(handle, "the mirrored compare test");
     }
 }

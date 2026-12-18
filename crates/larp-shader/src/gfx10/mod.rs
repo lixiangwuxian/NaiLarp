@@ -194,6 +194,7 @@ pub struct CodeFeatures {
     pub bvh: bool,
     pub perm_or_indexed_vgpr: bool,
     pub backward_branch: bool,
+    pub multi_returning_lds_atomics: bool,
 }
 
 impl CodeFeatures {
@@ -201,10 +202,14 @@ impl CodeFeatures {
         bvh: true,
         perm_or_indexed_vgpr: true,
         backward_branch: true,
+        multi_returning_lds_atomics: true,
     };
 
     fn is_all(self) -> bool {
-        self.bvh && self.perm_or_indexed_vgpr && self.backward_branch
+        self.bvh
+            && self.perm_or_indexed_vgpr
+            && self.backward_branch
+            && self.multi_returning_lds_atomics
     }
 }
 
@@ -213,6 +218,7 @@ impl CodeFeatures {
 /// [`CodeFeatures::ALL`].
 pub fn scan_features(code: &[u8]) -> CodeFeatures {
     let mut features = CodeFeatures::default();
+    let mut returning_lds_atomics = 0u32;
     let res = walk_code(code, |inst, flow| {
         let name = inst.name();
         if inst.encoding == Encoding::Mimg && name.is_some_and(|n| n.starts_with("image_bvh")) {
@@ -228,6 +234,12 @@ pub fn scan_features(code: &[u8]) -> CodeFeatures {
             || matches!(flow, Flow::Jump(target) | Flow::Branch(target) if target <= inst.offset)
         {
             features.backward_branch = true;
+        }
+        if matches!(name, Some("ds_add_rtn_u32" | "ds_sub_rtn_u32")) {
+            returning_lds_atomics += 1;
+            if returning_lds_atomics >= 2 {
+                features.multi_returning_lds_atomics = true;
+            }
         }
         features.is_all()
     });

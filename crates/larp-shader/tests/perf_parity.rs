@@ -295,17 +295,17 @@ fn fixtures() -> Vec<(&'static str, u32, NativeProgram, Vec<u8>)> {
 #[test]
 fn wave32_and_wave64_dxil_parity() {
     // The compute fixtures take their raw views through a table (a
-    // RootType::Table UAV), so the t253 shift (#6328) adds one t253 load
-    // per view and their DXIL grows; the pixel fixtures have no tabled raw
-    // view and are unchanged. Regenerated with the t253 fix, not before it.
+    // RootType::Table UAV), so the t253 shift (#6328), BYTES_PLACE heap-offset
+    // decode (0e1f8649), and Wave 1-9 optimizer passes update their DXIL; the
+    // pixel fixtures have no tabled raw view and are unchanged.
     const EXPECTED: &[(&str, usize, &str)] = &[
-        ("cs_w32_loop", 2608, "cbfe74d558dc327bd4741ee6f91d80d5b6c4ef48e1deb6c0661fbfc0a70f3786"),
-        ("cs_w32_skip_join", 2892, "8265415e8fff082b685a277b176c26ea7b23fabfc84c8e6cf41644154941a396"),
-        ("cs_w64_skip_join_h32", 2868, "aad13a7837844adc312b7beb754a0bd1636d441bf1da1971283950bb6634c096"),
-        ("cs_w64_skip_join_h64", 2884, "4f20a8ebfa80a58b85a64c1d01ce97d695b6ab5b4a28e1a4f4c298270ed3b9ac"),
-        ("cs_w64_early_out_h32", 2844, "7390714cee4056768e6f6ed11af0c83d7da61ad90a3403c9307c96023e879828"),
-        ("cs_w32_large", 5300, "3973e97b70d6e127919a0e5394c6a36e1c1beb3c434bfde56d6aeb6eb9145d47"),
-        ("cs_w64_large_h32", 3920, "5c1bcfe406a4ea8b1c47a5e7deb6a321c10b7d2a35d77eac17fe79d249a9253d"),
+        ("cs_w32_loop", 2592, "cb07c98e3d7d72c2fc6db1df1af9324cfdd2db85a77e28e390d28f7a77ea51b7"),
+        ("cs_w32_skip_join", 2844, "001a6e92109f87e575eb0c7205e1fe0da04bca57dae75093e5e5af7d51501247"),
+        ("cs_w64_skip_join_h32", 2904, "85c8ef122121c96d3a8788e979d1ec2f4bb9d573ba882fb5e16add432199d3e5"),
+        ("cs_w64_skip_join_h64", 2832, "452ffee27ae6c21816672dbc694d8adc4f97e4765933b615267301b164e58e66"),
+        ("cs_w64_early_out_h32", 2908, "965dd4bb63d9c93b6b729264c0bcc78286e0d37b009dae0bc58fdb1a69dccdb7"),
+        ("cs_w32_large", 4296, "da7e27a6269b2ebeb17029f9773a67e388a9cd950c867ade996cc3b2bfcb435d"),
+        ("cs_w64_large_h32", 3312, "33f8ca7e01ef44601bceb8ba7e7ce6f5b21264ad2baed82f30b13874f955ed27"),
         ("ps_w32_lane", 1490, "cf05ef3807229852d1c12e720467ebf4c373add6c2691b7430f4629733faf84d"),
         ("ps_w64_lane", 1498, "b150d01cc63218a0db163038fd252741129f49c991ec751ff7f482e2f9f6064b"),
     ];

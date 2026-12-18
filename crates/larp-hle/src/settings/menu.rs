@@ -8,7 +8,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use larp_game::settings::{Page, Target, When};
+use larp_game::settings::{Page, When};
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
 use crate::modules::gameinput::mouse;
@@ -25,7 +25,7 @@ pub const BACK: u32 = 0x20;
 pub const PREV_PAGE: u32 = 0x40;
 pub const NEXT_PAGE: u32 = 0x80;
 pub const TOGGLE: u32 = 0x100;
-/// Not the menu's: F7 switches the `first_person` option, menu open or not.
+/// F7 switches the active first-person view when allowed for the current context.
 pub const FIRST_PERSON: u32 = 0x200;
 /// The row picked back to its default (X on a pad, Space).
 pub const RESET: u32 = 0x400;
@@ -149,6 +149,7 @@ fn control_rows() -> Vec<ControlRow> {
 #[derive(Clone, Copy, Debug)]
 struct Rebind {
     control_idx: usize,
+    grouped: bool,
     /// Wait for the Enter/A press that started rebinding to be released first.
     wait_release: bool,
 }
@@ -383,6 +384,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     let Some(s) = guard.as_mut() else {
         return false;
     };
+    persist_first_person_start(s);
     let now = Instant::now();
     s.menu.last_pad_buttons = pad_buttons;
     s.menu.last_vks.clear();
@@ -415,7 +417,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
     if s.menu.open
         && let Some(mut rb) = s.menu.rebind
     {
-        if rb.wait_release {
+        if rb.wait_release && !(rb.grouped && raw_vks.contains(&0x1b)) {
             let _ = mouse::take_rebind_mouse_vk();
             if (held & CONFIRM) == 0 && raw_vks.is_empty() {
                 rb.wait_release = false;
@@ -428,19 +430,34 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         // if multiple keys are held at once, while still allowing standalone
         // Shift / Ctrl / Alt bindings.
         let is_modifier = |vk: u8| matches!(vk, 0x10..=0x12 | 0xA0..=0xA5);
-        let key_vk = mouse::take_rebind_mouse_vk()
+        let clicked = mouse::take_rebind_mouse_vk();
+        let key_vk = if rb.grouped { super::bindings::capture_key(raw_vks, clicked) } else { clicked
             .or_else(|| {
                 raw_vks
                     .iter()
                     .copied()
                     .find(|&vk| vk != 0x79 && !is_modifier(vk))
             })
-            .or_else(|| raw_vks.iter().copied().find(|&vk| vk != 0x79));
+            .or_else(|| raw_vks.iter().copied().find(|&vk| vk != 0x79)) };
         if let Some(vk) = key_vk {
             s.menu.rebind = None;
             mouse::set_capturing_rebind(false);
             s.menu.rebind_swallow = Some(Swallow::start(held, pad_buttons, raw_vks, now));
             s.menu.held = held;
+            if rb.grouped {
+                if vk == 0x1b {
+                    s.menu.note = Some(super::look::text("bindings.cancelled").into());
+                } else {
+                    let name = mouse::vk_name(vk);
+                    s.menu.note = Some(match super::bindings::ROWS[rb.control_idx].apply(Some(&name)) {
+                        Ok(_) => super::look::text("bindings.saved").into(),
+                        Err(error) => error,
+                    });
+                }
+                s.menu.repeat = None;
+                show(s);
+                return true;
+            }
             let meta = mouse::CONTROLS[rb.control_idx];
             if vk == 0x1B {
                 s.menu.note = Some(larp_core::i18n::text("controls.note.rebind_cancelled").to_owned());
@@ -501,19 +518,6 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         }
     }
 
-    if let Some(live_fp) = crate::firstperson::take_native_sync()
-        && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
-    {
-        // Keep the live menu row and F7 toggle aligned with the title's native 1P/3P prompt
-        // without rewriting the startup preference in `settings.ini`.
-        let pick = Some(usize::from(live_fp));
-        s.opts[o].wanted = pick;
-        s.opts[o].running = pick;
-        if s.menu.open {
-            show(s);
-        }
-    }
-
     // The first start's question (`super::recommend::offer`): shown once the
     // title polls its input, what is held now not taken as a press.
     if s.menu.prompt_due && !s.menu.open {
@@ -530,14 +534,10 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
 
     let pressed = held & !s.menu.held;
     s.menu.held = held;
-    if pressed & FIRST_PERSON != 0
-        && let Some(o) = s.opts.iter().position(|o| o.def.target == Target::FirstPerson)
-    {
-        // Its choices are off, on.
-        change(s, o, Some(usize::from(!crate::firstperson::on())));
-        if s.menu.open {
-            show(s);
-        }
+    if pressed & FIRST_PERSON != 0 {
+        // F7 switches the active first-person view when allowed for the current context.
+        let _ = crate::firstperson::toggle_current();
+        persist_first_person_start(s);
     }
     let open_requested = OPEN_REQUESTED.swap(false, Ordering::AcqRel);
     if open_requested || pressed & TOGGLE != 0 {
@@ -607,6 +607,16 @@ pub(super) fn close(s: &mut State) {
         Instant::now(),
     ));
     overlay::hide();
+}
+
+pub(super) fn begin_binding(s: &mut State, row: usize) {
+    mouse::set_capturing_action_rebind();
+    s.menu.repeat = None;
+    s.menu.rebind = Some(Rebind { control_idx: row, grouped: true, wait_release: true });
+}
+
+pub(super) fn capturing_binding(s: &State, row: usize) -> bool {
+    s.menu.rebind.is_some_and(|r| r.grouped && r.control_idx == row)
 }
 
 fn keep_cursor_in_view(s: &mut State) {
@@ -936,6 +946,7 @@ fn act_on_controls(s: &mut State, act: u32) {
                 mouse::set_capturing_rebind(true);
                 s.menu.rebind = Some(Rebind {
                     control_idx,
+                    grouped: false,
                     wait_release: true,
                 });
                 s.menu.note = Some(larp_core::i18n::text("controls.note.press_key").to_owned());
@@ -996,6 +1007,19 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
         was,
         opt.text(to)
     );
+}
+
+fn persist_first_person_start(s: &mut State) {
+    let Some(on) = crate::firstperson::take_start_view_dirty() else {
+        return;
+    };
+    s.file.set("first_person", if on { "on" } else { "off" }, Page::Picture);
+    if let Err(error) = save(&s.path, &s.file.text()) {
+        tracing::warn!(
+            "settings: first-person start view was not saved to {} ({error})",
+            s.path.display()
+        );
+    }
 }
 
 /// Words / characters of `text` in lines of at most `width` display columns.

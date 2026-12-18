@@ -566,7 +566,7 @@ pub(crate) struct Stage {
     pub(crate) quad: bool,
     /// Whether this stage uses the shader's cached unreplaced translation after
     /// its replacement was refused by host PSO creation.
-    fallback: bool,
+    pub(super) fallback: bool,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
 }
@@ -952,6 +952,12 @@ impl Stage {
         // SAFETY: `self.user_data_words` points into `self.translated().host.user_data`.
         unsafe { &*self.user_data_words }
     }
+
+    /// Its host code (DXIL), made again if `super::evict_dxil` let it go
+    /// ([`Shader::dxil`]). Hold the `Arc` while a description points at it.
+    pub(crate) fn dxil(&self) -> Result<Arc<[u8]>, String> {
+        self.shader.dxil(self.translated(), self.quad)
+    }
 }
 
 /// Auto-exposure compute shader hashes requiring explicit host barriers before
@@ -1050,12 +1056,6 @@ pub(crate) struct HostPipeline {
     /// Precomputed `(root_param, user_data_dword)` for `USER_GROUP_BASE` on
     /// compute pipelines.
     pub(crate) group_base: Option<(u32, u32)>,
-    /// Precomputed `group_base` filtered by `!crate::indirect::bounded(...)`
-    /// for indirect dispatch splitting.
-    pub(crate) indirect_split_base: Option<(u32, u32)>,
-    /// Diagnostics: precomputed `crate::indirect::bounded` classification.
-    #[cfg(feature = "diagnostics")]
-    pub(crate) indirect_bounded: Option<crate::indirect::Bound>,
     /// Precomputed static eligibility for `crate::draw` `BindFast` caching.
     #[cfg_attr(feature = "diagnostics", allow(dead_code))]
     pub(crate) bind_fast_eligible: bool,
@@ -1113,7 +1113,7 @@ fn with_rect_fallback<T>(
         return Fallback::PassedOver;
     }
     let (made, gs) = match made {
-        Err(_) if gs => {
+        Err(ref e) if gs && !super::blobs::device_lost(e.code()) => {
             retrying();
             (make(false), false)
         }
@@ -1147,7 +1147,7 @@ impl HostPipeline {
         // once per pipeline.
         static IS_AMD: OnceLock<bool> = OnceLock::new();
         let is_amd = *IS_AMD.get_or_init(|| host.is_amd());
-        Self::make_on(
+        let made = Self::make_on(
             &host.device,
             is_amd,
             host.mesh_shaders(),
@@ -1158,7 +1158,12 @@ impl HostPipeline {
             shaders,
             g,
             quad,
-        )
+        );
+        if made.is_some() {
+            // The NVIDIA driver maps and reads its shader cache as pipelines are made.
+            crate::drivercache::pipeline_made();
+        }
+        made
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1540,27 +1545,29 @@ impl HostPipeline {
             };
             (bound, root, root_blob, places)
         };
+        // Each stage's code, held until the pipeline is made:
+        // `super::evict_dxil` may let its translation's copy go meanwhile.
+        let codes = match bound.iter().map(Stage::dxil).collect::<Result<Vec<_>, _>>() {
+            Ok(codes) => codes,
+            Err(e) => {
+                tracing::info!(error = %e, ?shaders, "host pipeline: refused, a stage's code could not be made again");
+                return Err(BuildOutcome::Refused);
+            }
+        };
         let code = |i: usize| {
-            bound.get(i).map_or(
+            codes.get(i).map_or(
                 D3D12_SHADER_BYTECODE::default(),
-                |s| {
-                    let t = s.translated();
-                    D3D12_SHADER_BYTECODE {
-                        pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                        BytecodeLength: t.host.dxil.len(),
-                    }
+                |c| D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: c.as_ptr().cast(),
+                    BytecodeLength: c.len(),
                 },
             )
         };
         // The same code as bytes for the pipeline's name on disk, borrowed
         // (a stage's DXIL runs to hundreds of kilobytes).
-        let dxil = |i: usize| code_slice(bound.get(i).map(Stage::translated));
+        let dxil = |i: usize| code_slice(codes.get(i));
         let exposure_barriers = exposure_barriers_for_stages(&bound);
         let group_base = compute_group_base(is_compute, &bound);
-        let indirect_bounded = group_base
-            .and(bound.first())
-            .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
-        let indirect_split_base = group_base.filter(|_| indirect_bounded.is_none());
         let bind_fast_eligible = is_bind_fast_eligible(&bound);
         if is_compute {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -1574,6 +1581,7 @@ impl HostPipeline {
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
             let made = super::blobs::pipeline(
+                device,
                 &name,
                 "compute",
                 // SAFETY: the description points at live data; the cached
@@ -1601,9 +1609,6 @@ impl HostPipeline {
                 stages: bound,
                 exposure_barriers,
                 group_base,
-                indirect_split_base,
-                #[cfg(feature = "diagnostics")]
-                indirect_bounded,
                 bind_fast_eligible,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -1671,9 +1676,6 @@ impl HostPipeline {
                 stages: bound,
                 exposure_barriers,
                 group_base,
-                indirect_split_base,
-                #[cfg(feature = "diagnostics")]
-                indirect_bounded,
                 bind_fast_eligible,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -1693,9 +1695,7 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = bound.get(1).map(Stage::translated);
-            let vs = &bound[0].translated().host.dxil;
-            match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            match larp_shader::emit::rect_list_gs(&codes[0], codes.get(1).map(|c| &c[..])) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
@@ -1706,11 +1706,10 @@ impl HostPipeline {
         let mut bary_gs = None;
         if rect_gs.is_none()
             && g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
-            && let Some(ps) = bound.get(1).map(Stage::translated)
-            && larp_shader::emit::reads_emulated_barycentrics(&ps.host.dxil)
+            && let Some(ps) = codes.get(1)
+            && larp_shader::emit::reads_emulated_barycentrics(ps)
         {
-            let vs = &bound[0].translated().host.dxil;
-            match larp_shader::emit::barycentric_gs(vs, &ps.host.dxil) {
+            match larp_shader::emit::barycentric_gs(&codes[0], ps) {
                 Ok(gs) => bary_gs = Some(gs),
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "barycentric geometry stage: not made")
@@ -1768,6 +1767,7 @@ impl HostPipeline {
                 return graphics_depth_bounds_pipeline(device, &root, desc, g.depth1(), name);
             }
             super::blobs::pipeline(
+                device,
                 name,
                 "graphics",
                 // SAFETY: the description points at live data; the cached
@@ -1832,9 +1832,6 @@ impl HostPipeline {
             stages: bound,
             exposure_barriers,
             group_base,
-            indirect_split_base,
-            #[cfg(feature = "diagnostics")]
-            indirect_bounded,
             bind_fast_eligible,
             name: format!("{shaders:?}"),
             slots: g.slots(),
@@ -1922,7 +1919,7 @@ fn stream_pipeline<S>(
         pPipelineStateSubobjectStream: std::ptr::from_mut(stream).cast(),
     };
     let cast;
-    let device = match device2(device) {
+    let device2 = match device2(device) {
         Some(device) => device,
         None => {
             cast = device.cast::<ID3D12Device2>()?;
@@ -1930,11 +1927,12 @@ fn stream_pipeline<S>(
         }
     };
     super::blobs::pipeline(
+        device,
         name,
         kind,
         |cached| match cached {
             // SAFETY: the stream holds whole subobjects pointing at live data.
-            None => unsafe { device.CreatePipelineState(&desc) },
+            None => unsafe { device2.CreatePipelineState(&desc) },
             Some(_) => {
                 let mut with = Cached {
                     // SAFETY: subobjects of plain data and borrowed
@@ -1947,7 +1945,7 @@ fn stream_pipeline<S>(
                     pPipelineStateSubobjectStream: std::ptr::from_mut(&mut with).cast(),
                 };
                 // SAFETY: as above; the cached blob outlives the call.
-                unsafe { device.CreatePipelineState(&desc) }
+                unsafe { device2.CreatePipelineState(&desc) }
             }
         },
     )
@@ -2108,11 +2106,11 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of a stage's shader code, borrowed from its translation (none
-/// for an absent stage): what [`HostPipeline::new`]'s `code` points the
-/// description at.
-fn code_slice(t: Option<&Translated>) -> &[u8] {
-    t.map_or(&[], |t| &t.host.dxil[..])
+/// The bytes of a stage's shader code, borrowed from what [`Stage::dxil`]
+/// gave (none for an absent stage): what [`HostPipeline::new`]'s `code`
+/// points the description at.
+fn code_slice(code: Option<&Arc<[u8]>>) -> &[u8] {
+    code.map_or(&[], |c| &c[..])
 }
 
 /// Root-descriptor flags for a non-tabled root parameter:
@@ -3253,8 +3251,10 @@ mod replacement_fallback_tests {
     }
 
     fn translated(stage: HwStage, dxil: Vec<u8>, user_data_count: u32, replaced: bool) -> Translated {
+        let mut host = host_shader(stage, dxil, user_data_count);
         Translated {
-            host: host_shader(stage, dxil, user_data_count),
+            code: super::super::Code::take(&mut host),
+            host,
             used: Vec::new(),
             stores: false,
             stores_by_address: false,
@@ -3346,14 +3346,13 @@ mod replacement_fallback_tests {
             translated(HwStage::Vs, replaced_dxil.clone(), 0, true),
             Some(translated(HwStage::Vs, fallback_dxil.clone(), 0, false)),
         );
-        assert_eq!(
-            super::super::quad_mask_source(&vertex, false).unwrap().host.dxil,
-            replaced_dxil
-        );
-        assert_eq!(
-            super::super::quad_mask_source(&vertex, true).unwrap().host.dxil,
-            fallback_dxil
-        );
+        let code = |fallback| {
+            let source = super::super::quad_mask_source(&vertex, fallback).unwrap();
+            assert!(source.host.dxil.is_empty(), "the code is kept apart from what draws read");
+            vertex.dxil(source, false).unwrap().to_vec()
+        };
+        assert_eq!(code(false), replaced_dxil);
+        assert_eq!(code(true), fallback_dxil);
     }
 
     #[test]
@@ -3422,7 +3421,7 @@ mod replacement_fallback_tests {
         let fallback_blob = super::super::blobs::take_last_name().expect("fallback blob name");
 
         assert!(!fallback_pso.stages[1].translated().replaced);
-        assert_eq!(fallback_pso.stages[1].translated().host.dxil, ps_original);
+        assert_eq!(&fallback_pso.stages[1].dxil().expect("fallback code")[..], &ps_original[..]);
         // Off an Intel adapter the pipeline's root signature is cut to its own views.
         assert_eq!(fallback_pso.stages[1].user_data, Some((0, 4)));
         assert!(!fallback_pso.stages[1].heap_structures);

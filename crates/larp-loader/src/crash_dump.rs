@@ -15,7 +15,9 @@
 //! the crash log is set up ([`prepare`]) and parked until a crash wakes it:
 //! at crash time no thread is started, so no `DllMain` runs under the
 //! loader lock and the faulting thread allocates nothing, and the dump gets
-//! a fresh stack (the faulting thread may have none left). The faulting
+//! a fresh stack (the faulting thread may have none left). That stack is
+//! committed as the thread starts ([`precommit_stack`]): a crash at the
+//! system's commit limit could not grow it page by page. The faulting
 //! thread waits for it a bounded time ([`Kind::wait_ms`]) and then goes on to
 //! the title's filter either way, so a crash that left a lock held ends the
 //! process, perhaps without a dump, rather than hanging it. That thread is
@@ -26,7 +28,7 @@
 //! [`KEEP`] completed dumps are kept. Interrupted writes can leave parts behind.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
@@ -39,7 +41,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, INFINITE, SetEvent,
-    WaitForSingleObject,
+    SetThreadStackGuarantee, WaitForSingleObject,
 };
 
 /// Dumps kept in the folder; the oldest beyond these are deleted.
@@ -50,6 +52,13 @@ const PREFIX: &str = "crash-";
 const PART: &str = ".part";
 /// The dump thread's stack.
 const STACK: usize = 1 << 20;
+/// The dump thread's stack committed as it starts, well inside [`STACK`]:
+/// what `MiniDumpWriteDump` and the file calls around it use, with room.
+const PRECOMMIT_STACK: usize = 512 << 10;
+/// The host's page: the step [`precommit_stack`] touches the stack in.
+const STACK_PAGE: usize = 4096;
+/// The stack kept for the dump thread's own stack-overflow handling.
+const STACK_GUARANTEE: u32 = 64 << 10;
 
 /// What `LARP_CRASH_DUMP` asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,6 +178,8 @@ impl Worker {
             .name("larp-crash-dump".into())
             .stack_size(STACK)
             .spawn(move || {
+                guarantee_stack();
+                precommit_stack();
                 loop {
                     if !worker.ask.wait(INFINITE) {
                         return;
@@ -194,14 +205,16 @@ impl Worker {
         std::mem::take(&mut *self.request.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
-    /// Has the dump thread write the dump of exception `info` on thread
-    /// `thread`, and waits for it at most `wait_ms`.
+    /// Outcome of one dump attempt: written, timed out (the worker is still
+    /// running and left to finish if it can), or failed outright.
     ///
     /// # Safety
     /// `info` and both records are null or readable until this returns.
-    unsafe fn dump(&self, thread: u32, info: *const EXCEPTION_POINTERS, wait_ms: u32) -> Result<(PathBuf, u64), String> {
+    unsafe fn dump_outcome(&self, thread: u32, info: *const EXCEPTION_POINTERS, wait_ms: u32) -> DumpOutcome {
         {
-            let mut saved = self.request.try_lock().map_err(|_| "dump request busy")?;
+            let Ok(mut saved) = self.request.try_lock() else {
+                return DumpOutcome::Failed("dump request busy".into());
+            };
             saved.thread = thread;
             // SAFETY: the caller keeps the exception and records readable
             // during this copy. No borrowed data survives the lock release.
@@ -222,16 +235,117 @@ impl Worker {
         }
         self.ask.set();
         if !self.done.wait(wait_ms) {
-            return Err(format!(
+            return DumpOutcome::TimedOut(format!(
                 "the dump was not written within {} s (a lock the crash left held?); left to finish if it can",
                 wait_ms / 1000
             ));
         }
-        self.result
+        match self.result
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take()
-            .unwrap_or_else(|| Err("the dump's thread gave no result".into()))
+        {
+            Some(Ok((path, size))) => DumpOutcome::Written(path, size),
+            Some(Err(why)) => DumpOutcome::Failed(why),
+            None => DumpOutcome::Failed("the dump's thread gave no result".into()),
+        }
+    }
+
+    /// Has the dump thread write the dump of exception `info` on thread
+    /// `thread`, and waits for it at most `wait_ms`.
+    ///
+    /// # Safety
+    /// `info` and both records are null or readable until this returns.
+    #[cfg(test)]
+    unsafe fn dump(&self, thread: u32, info: *const EXCEPTION_POINTERS, wait_ms: u32) -> Result<(PathBuf, u64), String> {
+        // SAFETY: forwarded from the caller.
+        match unsafe { self.dump_outcome(thread, info, wait_ms) } {
+            DumpOutcome::Written(path, size) => Ok((path, size)),
+            DumpOutcome::TimedOut(why) | DumpOutcome::Failed(why) => Err(why),
+        }
+    }
+}
+
+/// What [`Worker::dump_outcome`] ended in.
+enum DumpOutcome {
+    Written(PathBuf, u64),
+    /// The wait ended while the worker was still running; keep the gate in
+    /// progress so a second fault does not call it failed.
+    TimedOut(String),
+    Failed(String),
+}
+
+/// Raises the stack this thread keeps for its own stack-overflow handling
+/// to [`STACK_GUARANTEE`]. Best effort: without it the dump is still tried.
+fn guarantee_stack() {
+    let mut guarantee = STACK_GUARANTEE;
+    // SAFETY: the calling thread's own guarantee, through a writable u32.
+    if unsafe { SetThreadStackGuarantee(&mut guarantee) } == 0 {
+        tracing::warn!(
+            guarantee_kib = STACK_GUARANTEE >> 10,
+            error = %std::io::Error::last_os_error(),
+            "crash dump: the dump thread's stack guarantee could not be raised; a dump is still tried"
+        );
+    }
+}
+
+/// Commits [`PRECOMMIT_STACK`] bytes of the calling thread's stack below
+/// the caller's frame. A thread's stack is committed a page at a time as it
+/// grows, through its guard page; at the system's commit limit that growth
+/// fails, and the thread dies of a stack overflow. Touched once while commit
+/// is plentiful, the pages stay committed for the thread's life.
+///
+/// One frame of [`STACK_PAGE`] bytes a call, each touched before the next
+/// call goes deeper, so no page is skipped past the guard page whatever the
+/// compiler's stack probes do.
+#[inline(never)]
+fn precommit_stack() {
+    touch_stack(PRECOMMIT_STACK / STACK_PAGE);
+}
+
+#[inline(never)]
+fn touch_stack(pages: usize) {
+    let mut page = [0u8; STACK_PAGE];
+    std::hint::black_box(&mut page);
+    if pages > 1 {
+        touch_stack(pages - 1);
+    }
+    // Read after the call, so the frame is live across it and the call is
+    // not made a jump.
+    std::hint::black_box(&page);
+}
+
+/// Whether a dump was tried, and how it ended: once per process.
+struct DumpGate(AtomicU8);
+
+impl DumpGate {
+    const IDLE: u8 = 0;
+    const ATTEMPTING: u8 = 1;
+    const WRITTEN: u8 = 2;
+    const FAILED: u8 = 3;
+
+    const fn new() -> DumpGate {
+        DumpGate(AtomicU8::new(Self::IDLE))
+    }
+
+    /// Takes the one attempt, or says why there is none: one is under way
+    /// (perhaps on a thread that faulted again), or one ended.
+    fn try_begin(&self) -> Result<(), &'static str> {
+        // AcqRel on success: pairs with the Release in `finish` and in
+        // another taker's success; Acquire on failure, to read how the
+        // other attempt ended.
+        match self.0.compare_exchange(Self::IDLE, Self::ATTEMPTING, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => Ok(()),
+            Err(Self::ATTEMPTING) => Err("a dump attempt is already in progress (the dump thread may have failed)"),
+            Err(Self::WRITTEN) => Err("one already written by this process"),
+            Err(_) => Err("a previous dump attempt by this process failed"),
+        }
+    }
+
+    /// Ends the attempt [`DumpGate::try_begin`] took: written if `ok`.
+    fn finish(&self, ok: bool) {
+        // Release: pairs with the Acquire of a later `try_begin`.
+        self.0.store(if ok { Self::WRITTEN } else { Self::FAILED }, Ordering::Release);
     }
 }
 
@@ -256,21 +370,33 @@ pub(crate) fn prepare(folder: &Path) {
 /// `info` is null or comes from the system, for an exception being
 /// dispatched on this thread.
 pub(crate) unsafe fn write(info: *const EXCEPTION_POINTERS) -> Result<(PathBuf, u64), String> {
-    static DONE: AtomicBool = AtomicBool::new(false);
+    static GATE: DumpGate = DumpGate::new();
     let worker = match WORKER.get() {
         Some(Ok(worker)) => *worker,
         Some(Err(why)) => return Err(why.clone()),
         None => return Err("no crash log set up".into()),
     };
-    if DONE.swap(true, Ordering::AcqRel) {
-        return Err("one already written by this process".into());
-    }
+    GATE.try_begin()?;
     // The dump names the faulting thread: this one.
     // SAFETY: no arguments.
     let thread = unsafe { GetCurrentThreadId() };
     // SAFETY: forwarded from the caller; the exception is being dispatched
-    // on this thread, which waits in `dump`.
-    unsafe { worker.dump(thread, info, worker.kind.wait_ms()) }
+    // on this thread, which waits in `dump_outcome`.
+    match unsafe { worker.dump_outcome(thread, info, worker.kind.wait_ms()) } {
+        DumpOutcome::Written(path, size) => {
+            GATE.finish(true);
+            Ok((path, size))
+        }
+        DumpOutcome::TimedOut(why) => {
+            // Worker is still running; leave the gate in ATTEMPTING so a
+            // second fault sees "in progress" rather than "failed".
+            Err(why)
+        }
+        DumpOutcome::Failed(why) => {
+            GATE.finish(false);
+            Err(why)
+        }
+    }
 }
 
 /// Writes the dump of exception `info` on thread `thread` into `folder`.
@@ -371,6 +497,76 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         true
+    }
+
+    #[test]
+    fn the_gate_takes_one_attempt_and_says_how_the_last_ended() {
+        let gate = DumpGate::new();
+        assert_eq!(gate.try_begin(), Ok(()));
+        // Under way: never said as written.
+        let busy = gate.try_begin().unwrap_err();
+        assert!(busy.contains("already in progress"), "{busy}");
+        assert!(!busy.contains("written"), "{busy}");
+        gate.finish(true);
+        assert_eq!(gate.try_begin(), Err("one already written by this process"));
+        // Asked again, still written: the state does not move.
+        assert_eq!(gate.try_begin(), Err("one already written by this process"));
+    }
+
+    #[test]
+    fn a_failed_attempt_is_never_said_as_written() {
+        let gate = DumpGate::new();
+        assert_eq!(gate.try_begin(), Ok(()));
+        gate.finish(false);
+        let why = gate.try_begin().unwrap_err();
+        assert_eq!(why, "a previous dump attempt by this process failed");
+        assert!(!why.contains("written"), "{why}");
+    }
+
+    /// Whether every page from `depth` bytes below `top` (a local's address
+    /// in the caller's frame) up to `top` is committed.
+    fn committed_below(top: usize, depth: usize) -> bool {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+        let mut at = (top - depth) & !(STACK_PAGE - 1);
+        while at < top {
+            // SAFETY: a zeroed MEMORY_BASIC_INFORMATION is valid.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: reads the address space's bookkeeping, not `at`.
+            if unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) } == 0 || info.State != MEM_COMMIT {
+                return false;
+            }
+            at = info.BaseAddress as usize + info.RegionSize;
+        }
+        true
+    }
+
+    #[test]
+    fn a_fresh_thread_has_its_stack_committed_after_precommit() {
+        // 384 KiB: inside the 512 KiB touched, with room for the frames
+        // between this one and the first page touched.
+        const DEPTH: usize = 384 << 10;
+        let committed = |precommit: bool| {
+            std::thread::Builder::new()
+                .stack_size(STACK)
+                .spawn(move || {
+                    if precommit {
+                        precommit_stack();
+                    }
+                    let top = 0u8;
+                    committed_below(std::hint::black_box(&raw const top) as usize, DEPTH)
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        };
+        // Precondition: on native Windows a fresh thread commits its stack as
+        // it grows, so that far below is reserved only. Platforms that commit
+        // the whole stack up front (such as Wine) cannot exercise precommit.
+        if committed(false) {
+            eprintln!("skipping precommit_stack control: host commits fresh thread stacks up front");
+            return;
+        }
+        assert!(committed(true), "precommit_stack left the stack below uncommitted");
     }
 
     #[test]

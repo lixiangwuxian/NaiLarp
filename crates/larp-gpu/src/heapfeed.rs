@@ -58,7 +58,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
 use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
-use crate::staging::{Made, Piece, Staging, Want};
+use crate::staging::{Made, Piece, RingHeap, Staging, Want};
 
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,25 +115,25 @@ static NOT_FED: AtomicBool = AtomicBool::new(false);
 /// The title-side hooks are all in: announcements will come. Without this
 /// the heap is not fed.
 pub fn hooked() {
-    HOOKED.store(true, Ordering::Relaxed);
+    set_hooked(true);
 }
 
 /// Whether the heap is fed here (or is to be, once its title buffer is
 /// asked for): otherwise a hook has nothing to tell.
 pub fn on() -> bool {
-    HOOKED.load(Ordering::Relaxed) && !NOT_FED.load(Ordering::Acquire)
+    is_hooked() && !is_not_fed()
 }
 
 /// A title buffer `[start, start + len)` of the graphics heap is asked for
 /// a copy (`crate::shadow`): whether the heap is fed. Says once why not.
 pub(crate) fn feeding(start: u64, len: u64) -> bool {
-    if NOT_FED.load(Ordering::Acquire) {
+    if is_not_fed() {
         return false;
     }
     if made() {
         return true;
     }
-    if !HOOKED.load(Ordering::Relaxed) {
+    if !is_hooked() {
         refused(
             start,
             len,
@@ -152,14 +152,14 @@ pub(crate) fn feeding(start: u64, len: u64) -> bool {
 /// The heap is not fed from now on, for `why`: each title buffer in it has
 /// a host copy of its own, as other title memory (said once).
 pub(crate) fn refused(start: u64, len: u64, why: &str) {
-    if !NOT_FED.swap(true, Ordering::AcqRel) {
+    if mark_not_fed() {
         tracing::warn!("the title's graphics heap {start:#x}+{len:#x} is not fed, its buffers have host copies of their own: {why}");
     }
 }
 
 /// Whether the card buffer is made ([`fill`]).
 pub(crate) fn made() -> bool {
-    RANGE[1].load(Ordering::Acquire) != 0
+    watch_range().1 != 0
 }
 
 /// A title buffer `[start, start + len)` of the graphics heap that the fed
@@ -218,7 +218,9 @@ struct Heap {
 const SMALL_MAX: usize = 64 << 10;
 /// Default maximum byte gap between two buffered fed-heap writes that may be
 /// bridged (from CPU title memory, only when outside `cards_own`) into a single
-/// sequential staging write and `CopyBufferRegion`.
+/// sequential staging write and `CopyBufferRegion` (covers the ~670-byte gaps
+/// between small writes into consecutive draw records as well as 4 KiB page
+/// coalescing).
 const COALESCE_GAP: u64 = 4096;
 /// Maximum cached-RAM scratch buffered before forcing a flush to upload staging.
 /// Sized to 16 MiB so multi-megabyte Downtown sends do not overflow mid-submission.
@@ -233,7 +235,10 @@ const MAX_PENDING_WRITES: usize = 16384;
 /// per-block upload staging allocation even under sparse 1-byte writes, while
 /// staying well below `Staging::ARENA_PIECE_MOST` = 4 MiB).
 const MAX_SPAN_BYTES: u64 = 512 << 10;
-/// Maximum total gap bytes bridged across one flush batch.
+/// Maximum total gap bytes bridged across one flush batch: upload memory and bus
+/// traffic one flush may add to its payload. Gaps over 64 B may take three
+/// quarters of it ([`coalesce_spans_into`]), which holds the ~500 KB of a flush
+/// full of draw records.
 const MAX_BRIDGED_GAP_BYTES: u64 = 1 << 20;
 
 /// Whether small heap-feed write coalescing is enabled (`LARP_HEAP_COALESCE`
@@ -1124,7 +1129,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     scratch_used: 0,
     in_flight_large: None,
     block_buf: Vec::new(),
-    staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
+    staging: Staging::new("upload memory of the fed graphics heap", RingHeap::CardMappedOnWine, uploads_made),
     cards_own: Vec::new(),
     cards_own_min: usize::MAX,
     cards_own_max: 0,
@@ -1174,6 +1179,84 @@ pub(crate) fn trim_uploads(finished: u64, now: u64) {
 /// The heap's title range `[start, end)` once its card buffer is made (0, 0
 /// before): asked with no lock. Set once, under the feed's lock.
 static RANGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct TestWatchState {
+    start: u64,
+    end: u64,
+    hooked: bool,
+    not_fed: bool,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_WATCH_STATE: std::cell::Cell<Option<TestWatchState>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[inline]
+fn watch_range() -> (u64, u64) {
+    #[cfg(test)]
+    if let Some(state) = TEST_WATCH_STATE.with(|slot| slot.get()) {
+        return (state.start, state.end);
+    }
+    (
+        RANGE[0].load(Ordering::Acquire),
+        RANGE[1].load(Ordering::Acquire),
+    )
+}
+
+#[inline]
+fn is_hooked() -> bool {
+    #[cfg(test)]
+    if let Some(state) = TEST_WATCH_STATE.with(|slot| slot.get()) {
+        return state.hooked;
+    }
+    HOOKED.load(Ordering::Relaxed)
+}
+
+#[inline]
+fn is_not_fed() -> bool {
+    #[cfg(test)]
+    if let Some(state) = TEST_WATCH_STATE.with(|slot| slot.get()) {
+        return state.not_fed;
+    }
+    NOT_FED.load(Ordering::Acquire)
+}
+
+fn set_hooked(value: bool) {
+    #[cfg(test)]
+    if TEST_WATCH_STATE.with(|slot| {
+        if let Some(mut state) = slot.get() {
+            state.hooked = value;
+            slot.set(Some(state));
+            true
+        } else {
+            false
+        }
+    }) {
+        return;
+    }
+    HOOKED.store(value, Ordering::Relaxed);
+}
+
+#[inline]
+fn mark_not_fed() -> bool {
+    #[cfg(test)]
+    if let Some(was_not_fed) = TEST_WATCH_STATE.with(|slot| {
+        let Some(mut state) = slot.get() else {
+            return None;
+        };
+        let was_not_fed = state.not_fed;
+        state.not_fed = true;
+        slot.set(Some(state));
+        Some(was_not_fed)
+    }) {
+        return !was_not_fed;
+    }
+    !NOT_FED.swap(true, Ordering::AcqRel)
+}
 
 /// Whether copies are queued (asked at every submission).
 static QUEUED: AtomicBool = AtomicBool::new(false);
@@ -1989,16 +2072,16 @@ pub(crate) fn holding(start: u64, len: u64) -> Option<Arc<Shadow>> {
 
 /// Whether title memory `[at, at + len)` lies in the fed heap (two loads).
 pub(crate) fn holds(at: u64, len: u64) -> bool {
-    let end = RANGE[1].load(Ordering::Acquire);
-    end != 0 && at >= RANGE[0].load(Ordering::Acquire) && at.saturating_add(len) <= end
+    let (start, end) = watch_range();
+    end != 0 && at >= start && at.saturating_add(len) <= end
 }
 
 /// Lock-free 2-atomic-load check whether `addr` falls inside the fed graphics
 /// heap `[start, end)`.
 #[inline]
 pub(crate) fn in_fed_heap(addr: usize) -> bool {
-    let end = RANGE[1].load(Ordering::Acquire) as usize;
-    end != 0 && addr < end && addr >= RANGE[0].load(Ordering::Relaxed) as usize
+    let (start, end) = watch_range();
+    end != 0 && addr < end as usize && addr >= start as usize
 }
 
 /// The fed heap's copy once its card buffer is made, with no lock: it is
@@ -2018,11 +2101,10 @@ pub(crate) fn copy_holding(at: u64, len: u64) -> Option<&'static Arc<Shadow>> {
 /// is made. Lock-free: `fill` initializes [`FED`] and `RANGE[0]` before
 /// releasing `RANGE[1]`.
 pub(crate) fn card_buffer() -> Option<(ID3D12Resource, u64, u64)> {
-    let end = RANGE[1].load(Ordering::Acquire);
+    let (start, end) = watch_range();
     if end == 0 {
         return None;
     }
-    let start = RANGE[0].load(Ordering::Acquire);
     let fed = FED.get()?;
     Some((fed.buffer.clone(), start, end - start))
 }
@@ -2307,7 +2389,8 @@ pub fn try_written_batch(ranges: &[(usize, usize)], event: Event) -> bool {
         return true;
     }
     // Outside the heap, once its range is known: no lock.
-    let (range_start, range_stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    let (range_start, range_stop) = watch_range();
+    let (range_start, range_stop) = (range_start as usize, range_stop as usize);
     if !any_range_in_bounds(ranges, range_start, range_stop) {
         return true;
     }
@@ -2483,7 +2566,8 @@ pub fn try_written_batch(ranges: &[(usize, usize)], event: Event) -> bool {
 /// in the fed heap goes up to the card buffer as an announcement does, since
 /// title memory is the truth of every byte the CPU writes there.
 pub(crate) fn layer_wrote(at: usize, len: usize) {
-    let (start, end) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
+    let (start, end) = watch_range();
+    let (start, end) = (start as usize, end as usize);
     if end != 0 && at < end && at.saturating_add(len) > start {
         written(at, len, Event::Layer);
     }
@@ -4242,6 +4326,45 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
 }
 
 #[cfg(test)]
+pub(crate) struct TestRangeGuard {
+    prev: Option<TestWatchState>,
+    _not_send: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+#[cfg(test)]
+impl Drop for TestRangeGuard {
+    fn drop(&mut self) {
+        TEST_WATCH_STATE.with(|slot| slot.set(self.prev));
+    }
+}
+
+/// Temporarily exposes `[start, end)` as the fed-heap address range so GPU-free
+/// unit tests can observe [`layer_wrote`] notifications via [`test_dropped_counts`].
+/// Restores the prior thread-local test state on drop.
+#[cfg(test)]
+pub(crate) fn test_watch_range(start: usize, end: usize) -> TestRangeGuard {
+    let prev = TEST_WATCH_STATE.with(|slot| {
+        slot.replace(Some(TestWatchState {
+            start: start as u64,
+            end: end as u64,
+            hooked: true,
+            not_fed: false,
+        }))
+    });
+    TestRangeGuard {
+        prev,
+        _not_send: std::marker::PhantomData,
+    }
+}
+
+/// Cumulative `(events, bytes)` recorded by [`written`] when no card buffer is
+/// installed yet (`DROPPED`), for delta assertions in GPU-free unit tests.
+#[cfg(test)]
+pub(crate) fn test_dropped_counts() -> (u64, u64) {
+    (COUNTS[DROPPED].load(Ordering::Relaxed), COUNTS[DROPPED + 1].load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
 mod coalesce_tests {
     use super::*;
 
@@ -4347,8 +4470,8 @@ mod coalesce_tests {
     #[test]
     fn caps_coalesced_span_and_total_bridged_gap_budget() {
         let heap_start = 0x3000_0000usize;
-        // 2,000 sparse 1-byte writes separated by COALESCE_GAP (512 B):
-        // without caps this would amplify 2 KiB of scratch into a ~1 MiB single span!
+        // 2,000 sparse 1-byte writes separated by COALESCE_GAP: without caps
+        // this would amplify 2 KB of scratch into a single span of ~2 MB!
         let mut writes: Vec<SmallWrite> = (0..2000u32)
             .map(|i| SmallWrite { at: u64::from(i) * (COALESCE_GAP + 1), scratch_off: i, len: 1 })
             .collect();
@@ -4367,6 +4490,130 @@ mod coalesce_tests {
         assert!(blocks.len() > 2, "sparse writes must split once span/gap caps are hit");
     }
 
+    /// `n` writes of `len` bytes, one every `stride` bytes.
+    fn strided(n: u32, stride: u64, len: u32) -> Vec<SmallWrite> {
+        (0..n).map(|i| SmallWrite { at: u64::from(i) * stride, scratch_off: i * len, len }).collect()
+    }
+
+    /// The flush's plan for `writes`, with the limits the feed runs with.
+    fn planned(writes: &mut [SmallWrite], heap_start: usize, cards_own: &[(usize, usize)]) -> Vec<CoalescedBlock> {
+        let mut blocks = Vec::new();
+        coalesce_spans_into(
+            writes,
+            heap_start,
+            cards_own,
+            COALESCE_GAP,
+            MAX_SPAN_BYTES,
+            MAX_BRIDGED_GAP_BYTES,
+            &mut blocks,
+        );
+        blocks
+    }
+
+    #[test]
+    fn draw_record_writes_merge_up_to_the_span_cap() {
+        // 92 bytes written of every 768-byte record: gaps of 676 bytes. With
+        // MAX_SPAN_BYTES = 512 KiB (524,288 B), 683 records end at
+        // 682 * 768 + 92 = 523,868 bytes, inside the span cap; the 684th would
+        // end past it.
+        let mut writes = strided(750, 768, 92);
+        let blocks = planned(&mut writes, 0x3000_0000, &[]);
+        assert_eq!(blocks.iter().map(|b| b.count).collect::<Vec<_>>(), [683, 67]);
+        assert_eq!((blocks[0].start, blocks[0].end), (0, 682 * 768 + 92));
+        for b in &blocks {
+            assert!(b.end - b.start <= MAX_SPAN_BYTES, "span {} over the cap", b.end - b.start);
+        }
+    }
+
+    #[test]
+    fn a_gap_merges_at_the_limit_and_not_one_byte_past_it() {
+        let after = |gap: u64| {
+            let mut writes = vec![
+                SmallWrite { at: 0, scratch_off: 0, len: 92 },
+                SmallWrite { at: 92 + gap, scratch_off: 92, len: 92 },
+            ];
+            planned(&mut writes, 0x3000_0000, &[]).len()
+        };
+        assert_eq!(after(COALESCE_GAP), 1);
+        assert_eq!(after(COALESCE_GAP + 1), 2);
+    }
+
+    #[test]
+    fn the_cards_own_range_inside_a_record_gap_blocks_the_merge() {
+        let heap_start = 0x3000_0000usize;
+        // The 676-byte gap is [92, 768).
+        let gap = (heap_start + 92, heap_start + 768);
+        for own in [
+            (gap.0 + 300, gap.0 + 301), // one byte in the middle
+            (gap.0, gap.0 + 1),         // its first byte
+            (gap.1 - 1, gap.1),         // its last byte
+            gap,                        // all of it
+        ] {
+            let mut writes = strided(2, 768, 92);
+            assert_eq!(planned(&mut writes, heap_start, &[own]).len(), 2, "bridged over {own:#x?}");
+        }
+        // Control: ranges that only touch the span or the gap do not block it.
+        let beside = [(heap_start - 64, heap_start), (heap_start + 768 + 92, heap_start + 4096)];
+        assert_eq!(planned(&mut strided(2, 768, 92), heap_start, &beside).len(), 1);
+    }
+
+    #[test]
+    fn the_flushs_gap_budget_holds_a_frame_of_records_and_stops_past_its_share() {
+        let bridged = |writes: &[SmallWrite], blocks: &[CoalescedBlock]| -> u64 {
+            blocks
+                .iter()
+                .map(|b| {
+                    let group = &writes[b.first..b.first + b.count];
+                    (b.end - b.start) - group.iter().map(|w| u64::from(w.len)).sum::<u64>()
+                })
+                .sum()
+        };
+        // 750 records: 748 gaps of 676 bytes are bridged across 2 spans (the
+        // other gap falls on the 512 KiB span boundary), and the budget breaks
+        // none up.
+        let mut records = strided(750, 768, 92);
+        let blocks = planned(&mut records, 0, &[]);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(bridged(&records, &blocks), 748 * 676);
+        // Many more: gaps over 64 bytes stop at three quarters of 1 MiB, and
+        // the rest go up apart.
+        let mut many = strided(MAX_PENDING_WRITES as u32, 768, 92);
+        let blocks = planned(&mut many, 0, &[]);
+        let total = bridged(&many, &blocks);
+        assert!(total <= 786_432, "bridged {total} bytes");
+        assert!(total > 786_432 - 676, "the budget must be used up before it stops: {total} bytes");
+        assert!(blocks.len() > 6_000, "writes past the budget go up apart: {} blocks", blocks.len());
+        // Narrow gaps may take all of it, and no more.
+        let mut narrow = strided(40_000, 65, 1);
+        let blocks = planned(&mut narrow, 0, &[]);
+        let total = bridged(&narrow, &blocks);
+        assert!(total <= 1 << 20 && total > (1 << 20) - 64, "bridged {total} bytes");
+    }
+
+    #[test]
+    fn a_late_write_inside_a_bridged_record_gap_wins_over_title_memory() {
+        let mut scratch = Vec::new();
+        let mut push = |at: u64, bytes: &[u8]| {
+            let w = SmallWrite { at, scratch_off: scratch.len() as u32, len: bytes.len() as u32 };
+            scratch.extend_from_slice(bytes);
+            w
+        };
+        let mut writes =
+            vec![push(0, &[0x11; 92]), push(768, &[0x22; 92]), push(400, &[0x33; 16]), push(408, &[0x44; 16])];
+        let blocks = planned(&mut writes, 0x3000_0000, &[]);
+        assert_eq!(blocks.len(), 1);
+        let b = blocks[0];
+        assert_eq!((b.start, b.end, b.count), (0, 860, 4));
+        let mut out = Vec::new();
+        assemble_block(b.start, b.end, &mut writes[b.first..b.first + b.count], &scratch, &mut out, |_, dst| dst.fill(0x77));
+        assert_eq!(out[..92], [0x11; 92]);
+        assert_eq!(out[92..400], [0x77; 308]);
+        assert_eq!(out[400..408], [0x33; 8]);
+        assert_eq!(out[408..424], [0x44; 16], "the later of two writes in the gap");
+        assert_eq!(out[424..768], [0x77; 344]);
+        assert_eq!(out[768..], [0x22; 92]);
+    }
+
     #[test]
     fn pending_metadata_cap_bounds_sparse_one_byte_writes() {
         // The predicate `queue()` uses: the count cap flips exactly at
@@ -4376,8 +4623,8 @@ mod coalesce_tests {
         assert!(!pending_over_cap(0, SCRATCH_CAP - 1, 1));
         assert!(pending_over_cap(0, SCRATCH_CAP, 1));
 
-        // Adversarial feed: 1-byte writes 514 B apart (gap 513 > COALESCE_GAP),
-        // so none merge and each one needs its own `CoalescedBlock`. 16,384
+        // Adversarial feed: 1-byte writes one gap byte too far apart to merge
+        // (gap COALESCE_GAP + 1), so none merge and each one needs its own `CoalescedBlock`. 16,384
         // writes is two full cap windows plus change.
         let step = COALESCE_GAP + 2;
         let mut pending: Vec<SmallWrite> = Vec::new();
@@ -4885,6 +5132,13 @@ mod coalesce_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_feeds_upload_memory_is_the_cards_only_under_wine() {
+        let heap = feed().staging.heap();
+        assert!(!heap.card_mapped(false), "on Windows title threads write the PC's memory");
+        assert!(heap.card_mapped(true), "under Wine the arenas stay in the card's memory");
+    }
 
     fn old_outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
@@ -5672,7 +5926,7 @@ mod tests {
             scratch_used: 0,
             in_flight_large: None,
             block_buf: Vec::new(),
-            staging: Staging::new("test", uploads_made),
+            staging: Staging::new("test", RingHeap::CardMappedOnWine, uploads_made),
             cards_own: Vec::new(),
             cards_own_min: usize::MAX,
             cards_own_max: 0,

@@ -40,13 +40,15 @@
 //! track slots for all its contexts (the render thread's and five threads'
 //! two each are eleven).
 //!
-//! After the arrays are moved, a step that fails leaves the title's count
-//! at five: the moved arrays alone change nothing it does.
+//! Once installation may have changed the image, a failure stops startup.
+//! Even with five threads, constructors and sized frees use the patched sizes.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use larp_game::subrender::{Act, By, Fill, Subrender, Table};
+use larp_game::subrender::{Act, Built, By, Fill, Site, Subrender, Table};
+
+mod schedule;
 
 /// The build's recording threads, and the elements it has by slot.
 const BUILT: usize = 5;
@@ -965,18 +967,18 @@ fn asked(most: usize) -> Option<usize> {
 /// [`asked`] says, if it is a build we have the table
 /// for. Call before any other hook is placed (a detour's moved
 /// instructions would keep an address this aims elsewhere) and before the
-/// title runs.
-pub fn recording_threads(blake3_hex: &str, base: usize) {
+/// title runs. On error the image may be partially patched and must not run.
+pub fn recording_threads(blake3_hex: &str, base: usize) -> Result<(), String> {
     let Some(s) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.subrender) else {
         tracing::warn!("hook: none for this build (recording threads); the title keeps its {BUILT}");
-        return;
+        return Ok(());
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else { return };
+    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else { return Ok(()) };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = larp_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
-        return;
+        return Ok(());
     };
     let highest = *s.added.iter().max().unwrap_or(&0);
 
@@ -990,14 +992,16 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
     // `base`; no title code has run and no hook is placed.
     let homes = match unsafe { larp_loader::move_data(base, &moved) } {
         Ok(homes) => homes,
+        // Earlier sections may already point at the moved arrays.
+        Err(e @ larp_loader::MoveError::Protect(_)) => return Err(incomplete_installation(e)),
         Err(e) => {
             tracing::warn!("recording threads: the title's arrays not moved: {e}; the title keeps its {BUILT}");
-            return;
+            return Ok(());
         }
     };
     let sites: u32 = s.tables.iter().map(|t| t.sites).sum();
     tracing::debug!("hook: recording threads: {} arrays moved, {sites} instructions aimed at them", s.tables.len());
-    let live = LIVE.get_or_init(|| Live { table: s, base, homes, added });
+    let live = Live { table: s, base, homes, added };
     for (i, t) in s.tables.iter().enumerate() {
         if t.fill == Fill::Ones {
             // SAFETY: elements of an array of ours.
@@ -1005,17 +1009,50 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         }
     }
 
-    match place(s, base, tls, threads) {
-        Ok(replayed) => tracing::info!(
-            "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
-        ),
-        Err(e) => tracing::warn!("recording threads: {e}; the title keeps its {BUILT}"),
+    let scheduled = schedule::requested(blake3_hex, s.run_phases);
+    install(&LIVE, live, |live| place(live, tls, scheduled))?;
+    if scheduled {
+        schedule::activate(base);
     }
+    let replayed = s.replay.len();
+    tracing::info!(
+        "recording threads: {threads} (index bytes {added:?} for the added ones), {replayed} setters reach each; async compute off"
+    );
+    Ok(())
 }
 
-/// Steps 3 to 5, the count last: with any of them missing the title keeps
-/// its five threads.
-fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result<usize, String> {
+fn incomplete_installation(error: impl std::fmt::Display) -> String {
+    format!("recording threads: {error}. Installation incomplete. Restart with LARP_SUBRENDER_WORKERS={BUILT}.")
+}
+
+// Nothing runs the title during placement. Publish the callback state only
+// after every patch, including the final thread count, has succeeded.
+fn install(published: &OnceLock<Live>, live: Live, place: impl FnOnce(&Live) -> Result<(), String>) -> Result<(), String> {
+    place(&live).map_err(incomplete_installation)?;
+    published.set(live).map_err(|_| "recording threads: callback state already installed. Restart the application.".to_owned())
+}
+
+// The copies in `built` reach beyond the original objects even before
+// the title starts its recording threads. Grow every allocation and free first.
+fn place_viewports(
+    s: &Subrender,
+    mut grow: impl FnMut(&Site, u32) -> Result<(), String>,
+    mut hook: impl FnMut(usize, &Built) -> Result<(), String>,
+) -> Result<(), String> {
+    for (site, size) in s.grown {
+        grow(site, *size)?;
+    }
+    for (k, b) in s.built.iter().enumerate() {
+        hook(k, b)?;
+    }
+    Ok(())
+}
+
+/// Steps 3 to 5, the count last. Individual patches cannot undo earlier ones.
+fn place(live: &Live, tls: u32, scheduled: bool) -> Result<(), String> {
+    let s = live.table;
+    let base = live.base;
+    let threads = BUILT + live.added.len();
     // SAFETY (every call below): the table is for this exact image (its
     // hash), mapped at `base`; each patch compares the bytes it replaces,
     // each detour decodes the function it is placed in, and no title code
@@ -1035,7 +1072,7 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         let (start, end) = ends(&[rva])?[0];
         unsafe { larp_loader::detour_found(start, end, hook, original) }.map_err(|e| format!("{what} at title+{rva:#x} not placed: {e}"))
     };
-    let with_last = |site: &larp_game::subrender::Site, last: &[u8]| -> Vec<u8> {
+    let with_last = |site: &Site, last: &[u8]| -> Vec<u8> {
         let mut new = site.old.to_vec();
         let at = new.len() - last.len();
         new[at..].copy_from_slice(last);
@@ -1044,7 +1081,7 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
 
     // 3. The setters.
     larp_loader::replay_bytes(tls, s.flag_at, s.index_at);
-    let dirty = LIVE.get().map_or(0, |live| live.homes[s.dirty_words]);
+    let dirty = live.homes[s.dirty_words];
     larp_loader::replay_dirty(std::array::from_fn(|row| dirty + s.tables[s.dirty_words].rows[row]));
     let starts: Vec<usize> = s.replay.iter().map(|&(start, _)| start).collect();
     let functions: Vec<(usize, usize, u32)> = ends(&starts)?.iter().zip(s.replay).map(|(&(start, end), &(_, dirty))| (start, end, dirty)).collect();
@@ -1068,13 +1105,16 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("the async queue's size", q.free.rva, q.free.old, &with_last(&q.free, &size))?;
     unsafe { larp_loader::call_site(base + q.construct.rva, &q.construct.bytes, async_queue as *const () as usize) }
         .map_err(|e| format!("the async queue's constructor call not replaced: {e}"))?;
-    for (k, b) in s.built.iter().enumerate() {
-        unsafe { larp_loader::call_after(base + b.call.rva, &b.call.bytes, built, k) }
-            .map_err(|e| format!("the call at title+{:#x} not replaced: {e}", b.call.rva))?;
-    }
-    for (site, size) in s.grown {
-        patch("an object's size", site.rva, site.old, &with_last(site, &size.to_le_bytes()))?;
-    }
+    place_viewports(
+        s,
+        |site, size| patch("an object's size", site.rva, site.old, &with_last(site, &size.to_le_bytes())),
+        |k, b| {
+            // SAFETY: the build table identifies this direct call and its returning callee.
+            // No title thread runs during installation.
+            unsafe { larp_loader::call_after(base + b.call.rva, &b.call.bytes, built, k) }
+                .map_err(|e| format!("the call at title+{:#x} not replaced: {e}", b.call.rva))
+        },
+    )?;
     detour("the slot viewports' maker", s.slot_viewports.create, viewports_create as *const () as usize, &VIEWPORTS_CREATE)?;
     detour("the slot viewports' refresh", s.slot_viewports.refresh, viewports_refresh as *const () as usize, &VIEWPORTS_REFRESH)?;
     detour("the reset of an array", s.reset.0, reset as *const () as usize, &RESET)?;
@@ -1117,15 +1157,108 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
         .map_err(|e| format!("the state record's clearing at title+{:#x} not replaced: {e}", s.track_made.rva))?;
     patch("the contexts' slot mask", s.context_slots.rva, s.context_slots.old, &with_last(&s.context_slots, &[((1u32 << threads) - 1) as u8]))?;
     detour("frame_subrender_worker_main", s.worker_main, worker_main as *const () as usize, &WORKER_MAIN)?;
-    detour("frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
+    let runner = if scheduled {
+        schedule::place(base, detour)?;
+        schedule::run as *const ()
+    } else {
+        run_phases as *const ()
+    };
+    detour("frame_run_render_phases", s.run_phases, runner as usize, &RUN_PHASES)?;
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
-    Ok(s.replay.len())
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn subrender_table() -> &'static Subrender {
+        larp_game::KNOWN_BUILDS
+            .iter()
+            .filter_map(|build| larp_game::hooks::hooks(build.blake3))
+            .find_map(|hooks| hooks.subrender)
+            .expect("a build with recording thread hooks")
+    }
+
+    #[test]
+    fn viewport_hooks_require_every_allocation_and_sized_free() {
+        let s = subrender_table();
+        assert_eq!(s.grown.len(), 8, "allocation and sized free for each of four objects");
+        assert!(s.built.len() >= 2);
+        for fail in 0..=s.grown.len() {
+            let mut grown = 0;
+            let mut hooks = Vec::new();
+            let result = place_viewports(
+                s,
+                |_, _| {
+                    if grown == fail {
+                        return Err("size patch failed".into());
+                    }
+                    grown += 1;
+                    Ok(())
+                },
+                |k, b| {
+                    hooks.push((k, b.call.rva));
+                    Ok(())
+                },
+            );
+            assert_eq!(grown, fail);
+            if fail < s.grown.len() {
+                assert!(result.unwrap_err().contains("size patch"));
+                assert!(hooks.is_empty(), "installed hooks after only {fail} size patches");
+            } else {
+                result.unwrap();
+                assert_eq!(hooks, s.built.iter().enumerate().map(|(k, b)| (k, b.call.rva)).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    #[test]
+    fn partial_placement_returns_an_error_without_publishing_callbacks() {
+        let s = subrender_table();
+        // A private instance of LIVE lets the success case publish without affecting other tests.
+        let published = OnceLock::new();
+        let live = || Live { table: s, base: 0, homes: vec![], added: &s.added[..1] };
+        for (fail_size, expected) in [(true, "sized free failed"), (false, "second hook failed")] {
+            let result = install(&published, live(), |_| {
+                assert!(published.get().is_none(), "callbacks active before placement finished");
+                place_viewports(
+                    s,
+                    |site, _| {
+                        if fail_size && site.rva == s.grown[1].0.rva {
+                            return Err("sized free failed".into());
+                        }
+                        Ok(())
+                    },
+                    |k, _| {
+                        if k == 1 {
+                            return Err("second hook failed".into());
+                        }
+                        Ok(())
+                    },
+                )
+            });
+            let error = result.unwrap_err();
+            assert!(error.contains(expected), "{error}");
+            assert!(error.contains("LARP_SUBRENDER_WORKERS=5"), "{error}");
+            assert!(published.get().is_none(), "callbacks active after {expected}");
+        }
+
+        install(&published, live(), |_| place_viewports(s, |_, _| Ok(()), |_, _| Ok(()))).unwrap();
+        assert!(published.get().is_some(), "callbacks inactive after placement");
+    }
+
+    #[test]
+    fn duplicate_install_preserves_the_original_callback_state() {
+        let s = subrender_table();
+        let published = OnceLock::new();
+        let live = |base| Live { table: s, base, homes: vec![], added: &s.added[..1] };
+        install(&published, live(1), |_| Ok(())).unwrap();
+        let error = install(&published, live(2), |_| Ok(())).unwrap_err();
+        assert!(error.contains("callback state already installed"), "{error}");
+        assert_eq!(published.get().map(|live| live.base), Some(1));
+    }
 
     #[test]
     fn track_cell_tls_returns_stable_pointers_and_observes_in_place_reset() {

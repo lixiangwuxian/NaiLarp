@@ -31,7 +31,7 @@ Press `Alt + Enter` in-game to toggle borderless fullscreen. To start that way e
 
 ### 4. I don't see `series-s.cmd`, `series-x.cmd`, or `configure.cmd`!
 - **Windows may be hiding the file extensions.** Look for `configure`, `series-s` and `series-x` in your `Larp\` folder.
-- **You may have the source code instead of the program.** Download the `...-FULL.zip` from [Releases](https://github.com/larpcity/larp/releases), not "Source code (zip)". The `...-UPDATE.zip` is only for updating an existing `Larp\` folder. See [which release to download](releases.md).
+- **You may have the source code instead of the program.** Download the `...-FULL.zip` from [Releases](https://github.com/larpcitybackup/larp/releases), not "Source code (zip)". The `...-UPDATE.zip` is only for updating an existing `Larp\` folder. See [which release to download](releases.md).
 
 ---
 
@@ -77,7 +77,7 @@ Both work at the same time by default: press a controller button or move the mou
 ---
 
 ### 9. Where did the source code come from, and what if I don't trust prebuilt `.exe` files?
-LarpCity started from the `src.zip` that CNF published in its Fluxer announcements (commit `1c2a608`, `GPL-3.0-or-later`). The [`stock-original`](https://github.com/larpcity/larp/tree/stock-original) branch holds that source unmodified, and every change since is in the commit history of `main`.
+LarpCity started from the `src.zip` that CNF published in its Fluxer announcements (commit `1c2a608`, `GPL-3.0-or-later`). The [`stock-original`](https://github.com/larpcitybackup/larp/tree/stock-original) branch holds that source unmodified, and every change since is in the commit history of `main`.
 
 If you'd rather not run a prebuilt `.exe`, [build it from source](../README.md#building-from-source).
 

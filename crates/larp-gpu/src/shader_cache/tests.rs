@@ -92,9 +92,11 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         host_native_16bit: false,
         host_nvidia: true,
         shader_opt: 0x7f,
+        shader_d2: false,
         loop_report: false,
         mesh_edge_flags: false,
         ps_keep_waterfall_enabled: false,
+        native_f16: false,
         barycentrics_emulated: false,
         host_is_intel: false,
         intel_forms: 0,
@@ -409,8 +411,10 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
     let typed_switches = [
         "LARP_SHADER_LOOP_LIMIT",
         "LARP_SHADER_OPT",
+        "LARP_SHADER_D2",
         "LARP_LOOP_REPORT",
         "LARP_MESH_EDGE_FLAGS",
+        "LARP_HOST_NATIVE16",
     ];
 
     for sw in typed_switches {
@@ -420,7 +424,7 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
         );
     }
 
-    // All 4 typed-accessor switches are skipped by collect_extra_switches in
+    // All typed-accessor switches are skipped by collect_extra_switches in
     // favor of the canonical typed fields on SettingsKeyInputs/BuildKeyInputs,
     // and unrelated LARP_* env vars not in `names` are ignored completely.
     for raw_env in [
@@ -428,23 +432,29 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
         HashMap::from([
             ("LARP_SHADER_LOOP_LIMIT", OsString::from("1048576")),
             ("LARP_SHADER_OPT", OsString::from("0x7f")),
+            ("LARP_SHADER_D2", OsString::from("on")),
             ("LARP_LOOP_REPORT", OsString::from("0")),
             ("LARP_MESH_EDGE_FLAGS", OsString::from("0")),
+            ("LARP_HOST_NATIVE16", OsString::from("0")),
             ("TEST_UNRELATED_VAR", OsString::from("anything")),
             ("LARP_PIPELINE_BLOBS", OsString::from("0")),
         ]),
         HashMap::from([
             ("LARP_SHADER_LOOP_LIMIT", OsString::from("0x100000")),
             ("LARP_SHADER_OPT", OsString::from("  127  ")),
+            ("LARP_SHADER_D2", OsString::from("off")),
             ("LARP_LOOP_REPORT", OsString::from("1")),
             ("LARP_MESH_EDGE_FLAGS", OsString::from("1")),
+            ("LARP_HOST_NATIVE16", OsString::from("1")),
             ("LARP_GAME_DIR", OsString::from("unused-test-directory")),
         ]),
         HashMap::from([
             ("LARP_SHADER_LOOP_LIMIT", OsString::new()),
             ("LARP_SHADER_OPT", OsString::new()),
+            ("LARP_SHADER_D2", OsString::new()),
             ("LARP_LOOP_REPORT", OsString::new()),
             ("LARP_MESH_EDGE_FLAGS", OsString::new()),
+            ("LARP_HOST_NATIVE16", OsString::new()),
         ]),
     ] {
         for names in [&typed_switches[..], larp_shader::SWITCHES] {
@@ -466,15 +476,15 @@ fn typed_switches_are_skipped_by_extra_switch_collection() {
         }
     }
 
-    // When every switch in `larp_shader::SWITCHES` is set, the 4 typed switches
-    // are still skipped while any additional untyped switch in `SWITCHES` is
-    // collected cleanly.
+    // The per-program rule must not invalidate unrelated translations.
+    let scoped = "LARP_WIDE_JOINS_ANY_GROUP";
+    assert!(larp_shader::SWITCHES.contains(&scoped));
     let all_set = collect_extra_switches(larp_shader::SWITCHES, |_| Some(OsString::from("1")));
     for &sw in larp_shader::SWITCHES {
-        if typed_switches.contains(&sw) {
+        if typed_switches.contains(&sw) || sw == scoped {
             assert!(
                 !all_set.contains_key(sw),
-                "typed switch `{sw}` must not be collected into extra_switches"
+                "typed or scoped switch `{sw}` must not be collected into extra_switches"
             );
         } else {
             assert_eq!(
@@ -1628,6 +1638,14 @@ fn host_vendor_changes_both_translation_digests() {
 }
 
 #[test]
+fn native_f16_changes_both_translation_digests() {
+    let base = base_inputs();
+    let settings = SettingsKeyInputs { native_f16: true, ..base.settings };
+    assert_ne!(settings_digest_from(&settings), settings_digest_from(&base.settings));
+    assert_ne!(build_digest(&BuildKeyInputs { settings, ..base }), build_digest(&base));
+}
+
+#[test]
 fn resolved_host_settings_change_both_keys() {
     let base = base_inputs();
     let check = |settings| {
@@ -1641,6 +1659,7 @@ fn resolved_host_settings_change_both_keys() {
     check(SettingsKeyInputs { join_edges: true, ..base.settings });
     check(SettingsKeyInputs { defer_pixel_discards: true, ..base.settings });
     check(SettingsKeyInputs { single_return: true, ..base.settings });
+    check(SettingsKeyInputs { shader_d2: true, ..base.settings });
     check(SettingsKeyInputs { no_live_quads: Some("all"), ..base.settings });
     check(SettingsKeyInputs { barycentrics_emulated: true, ..base.settings });
     check(SettingsKeyInputs { host_is_intel: true, ..base.settings });
@@ -1778,7 +1797,7 @@ fn vsh2_encode_decode_round_trips_all_fields() {
     let (shader, meta) = sample_shader_and_meta();
     let code_key = Some((704, 0x38bf_6bf8_a176_2414));
     let rules = [0x5Au8; 32];
-    let facts = emit::ProgramFacts::from_bits(0b10_0101).expect("valid facts");
+    let facts = emit::ProgramFacts::from_bits(0b110_0101).expect("valid facts");
     let encoded = encode_entry(&shader, &meta, code_key, facts, &rules);
     assert_eq!(&encoded[..4], b"VSH2");
 
@@ -1788,6 +1807,17 @@ fn vsh2_encode_decode_round_trips_all_fields() {
     assert_eq!(decoded.code_key, code_key);
     assert_eq!(decoded.facts, facts);
     assert_eq!(decoded.rules, rules);
+
+    let rules_pos = encoded
+        .windows(32)
+        .position(|w| w == rules)
+        .expect("rules bytes in VSH2");
+    let flags_pos = rules_pos - 44;
+    let mut bad_flags = encoded.clone();
+    let raw_flags = u32::from_le_bytes(bad_flags[flags_pos..flags_pos + 4].try_into().unwrap());
+    assert_eq!(raw_flags >> 8, 0b110_0101);
+    bad_flags[flags_pos..flags_pos + 4].copy_from_slice(&(raw_flags | ((1u32 << 7) << 8)).to_le_bytes());
+    assert!(decode_entry(&bad_flags).is_none());
 
     // Corruptions / older headers must be rejected cleanly.
     let mut bad_magic = encoded.clone();
@@ -1951,9 +1981,21 @@ fn vsh2_cold_miss_returns_in_memory_and_persists_in_background() {
 
     cache.wait_for_writes_for_test();
     assert!(path.is_file(), "background writer must persist VSH2 file on flush");
-    let disk_entry = decode_entry(&std::fs::read(&path).unwrap()).unwrap();
-    assert_eq!(disk_entry.shader, shader);
-    assert_eq!(disk_entry.meta, meta);
+    let reopened = Cache::open(&dir.0).unwrap();
+    let (disk_shader, disk_meta) = cached_with(
+        &reopened,
+        "shader.dxil",
+        &b,
+        true,
+        false,
+        &c,
+        h,
+        &container,
+        || panic!("must read persisted VSH2 entry from disk"),
+    )
+    .unwrap();
+    assert_eq!(disk_shader, shader);
+    assert_eq!(disk_meta, meta);
 }
 
 fn empty_meta() -> NativeMeta {

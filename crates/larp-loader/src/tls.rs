@@ -36,6 +36,28 @@ pub fn title_tls_index() -> Option<u32> {
     (index != u32::MAX).then_some(index)
 }
 
+/// The calling thread's block of the title's static TLS: what the title's
+/// redirected `[gs:58h][0]` loads reach, taken from the slot
+/// [`title_tls_index`] names. `None` before the image is mapped, if it has
+/// no static TLS, or on a thread whose TLS array or block is not allocated;
+/// never another slot, since slot 0 belongs to another module and a title
+/// offset there lands past that module's block.
+pub fn title_tls_block() -> Option<usize> {
+    let index = title_tls_index()?;
+    let array: usize;
+    // SAFETY: the thread's TLS array pointer (TEB+0x58), a plain load.
+    unsafe {
+        std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags))
+    };
+    if array == 0 {
+        return None;
+    }
+    // SAFETY: the array has a slot for every TLS index of the process, and
+    // `index` is the one the OS gave the title's image.
+    let block = unsafe { ((array + index as usize * 8) as *const usize).read() };
+    (block != 0).then_some(block)
+}
+
 /// Redirects the image's TLS-array loads if the OS gave it an index other
 /// than 0. Returns the number of loads patched.
 ///
@@ -194,6 +216,27 @@ pub(crate) fn near_block(base: usize, size: usize, len: usize) -> Result<*mut u8
             };
             if !p.is_null() {
                 return Ok(p.cast());
+            }
+            // At the commit limit every other address fails the same way:
+            // said at once, not as a full search's "no free page".
+            let error = std::io::Error::last_os_error();
+            if larp_core::commit::is_commitment_limit(&error) {
+                larp_core::commit::record_failure(
+                    larp_core::commit::Subsystem::TlsNear,
+                    hint,
+                    len,
+                    larp_core::commit::ERROR_COMMITMENT_LIMIT,
+                );
+                bail!(
+                    "{}",
+                    larp_core::commit::format_limit_message(
+                        "a code page near the title's image",
+                        len,
+                        &error,
+                        larp_core::commit::system_commit_mib(),
+                    )
+                    .trim_end()
+                );
             }
         }
     }

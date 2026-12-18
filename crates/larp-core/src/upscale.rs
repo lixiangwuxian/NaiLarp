@@ -2,7 +2,7 @@
 //! title's own upscaler: one source for the size the upscaler is given
 //! and the size the settings menu shows for it.
 
-/// Both sides of the title's render size are multiples of this: it makes
+/// Both sides of a scaled render size are multiples of this: it makes
 /// targets of a half, a quarter and a sixteenth of the size rounding down
 /// and counts the 16-pixel tiles they hold rounding up.
 pub const GRID: i32 = 16;
@@ -20,8 +20,15 @@ pub fn lit_scale(width: i32, height: i32, scale: f64) -> f64 {
 }
 
 /// Each side `scale` of the output's, to the nearest line of the title's
-/// grid ([`GRID`]) that is not past the output's.
+/// grid ([`GRID`]) that is not past the output's. At a scale of 1 (native)
+/// the output's own size, on the grid or not: the upscaler then only
+/// anti-aliases, and the grid line below a 1080-line output would leave it
+/// 8 lines short. The title renders off the grid on its own path too (two
+/// thirds of a 2560-pixel output is 1706).
 pub fn scaled_size(width: i32, height: i32, scale: f64) -> (i32, i32) {
+    if scale >= 1.0 {
+        return (width.max(1), height.max(1));
+    }
     let side = |output: i32| {
         let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
         lines.min(output / GRID).max(1) * GRID
@@ -89,13 +96,29 @@ mod tests {
 
     #[test]
     fn a_render_size_never_reads_past_the_output() {
-        // The nearest grid line above a 1080-line output is 1088, which is
-        // more lines than the output has: the size is the line below it.
-        assert_eq!(scaled_size(1920, 1080, 1.0), (1920, 1072));
-        assert_eq!(render_size(1920, 1080, 1.0), (1920, 1072));
+        // 0.999 of a 1100-line output (1098.9) is nearest to the grid line
+        // 1104, more lines than the output has: the size is the line below.
+        assert_eq!(scaled_size(1920, 1100, 0.999), (1920, 1088));
+        assert_eq!(render_size(1920, 1100, 0.999), (1920, 1088));
         // Half of a 1080-line output is nearest to 544, which the output holds.
         assert_eq!(render_size(1920, 1080, 0.5), (960, 544));
         // A 16-line output holds one line of the grid.
-        assert_eq!(scaled_size(1920, 16, 1.0), (1920, 16));
+        assert_eq!(scaled_size(1920, 16, 0.99), (1904, 16));
+    }
+
+    #[test]
+    fn native_is_the_output_size_on_the_grid_or_not() {
+        // 1080 and 936 lines are not multiples of 16: native is still every
+        // line of the output, not the grid line below it (1072, 928).
+        assert_eq!(render_size(1920, 1080, 1.0), (1920, 1080));
+        assert_eq!(render_size(1664, 936, 1.0), (1664, 936));
+        assert_eq!(render_size(2560, 1440, 1.0), (2560, 1440));
+        assert_eq!(render_size(3440, 1440, 1.0), (3440, 1440));
+        // Past the lighting's 4096 pixels a side the scale is held below 1,
+        // and the held size is on the grid as before.
+        assert_eq!(render_size(5120, 1440, 1.0), (4096, 1152));
+        // The scaled modes stay on the grid.
+        assert_eq!(render_size(1920, 1080, 2.0 / 3.0), (1280, 720));
+        assert_eq!(render_size(1920, 1080, f64::from(0.77f32)), (1472, 832));
     }
 }

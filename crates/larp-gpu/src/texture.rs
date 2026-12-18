@@ -541,20 +541,83 @@ pub(crate) struct Part {
     pub(crate) rows: u32,
 }
 
+/// Returns the padded byte span `RowPitch * rows * Depth` that
+/// [`detile_into`] slices mutably for one subresource part.
+///
+/// `GetCopyableFootprints` omits trailing row padding on the last row of the
+/// last subresource, whereas [`detile_into`] builds a `&mut [u8]` covering
+/// every pitched row across all depth slices.
+pub(crate) fn part_slice_bytes(
+    footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    rows: u32,
+) -> Option<u64> {
+    u64::from(footprint.Footprint.RowPitch)
+        .checked_mul(u64::from(rows))?
+        .checked_mul(u64::from(footprint.Footprint.Depth))
+}
+
+/// Returns the minimum upload byte capacity required to hold `base_bytes`
+/// and every part's padded `[Offset, Offset + part_slice_bytes)` slice for
+/// [`detile_into`].
+pub(crate) fn detile_upload_bytes(base_bytes: u64, parts: &[Part]) -> Option<u64> {
+    parts.iter().try_fold(base_bytes, |max_end, p| {
+        let slice_bytes = part_slice_bytes(&p.footprint, p.rows)?;
+        let end = p.footprint.Offset.checked_add(slice_bytes)?;
+        Some(max_end.max(end))
+    })
+}
+
 /// Detiles the subresources `parts` of a texture laid out as `layout` from
 /// `tiled` (its memory from the start, at least as far as the levels named
 /// reach) into upload memory at `data`. False if one could not be detiled
 /// (said once).
+///
+/// Callers must size the allocation at `data` with [`detile_upload_bytes`] (or
+/// [`part_slice_bytes`] per part) so every padded row slice stays in bounds.
 pub(crate) fn detile_into(layout: &larp_formats::texture::Layout, tiled: &[u8], data: *mut u8, parts: &[Part]) -> bool {
     let _zone = larp_tracy::zone!("texture: detile");
+    if parts.is_empty() {
+        return true;
+    }
+    if data.is_null() {
+        once!(desc = ?layout.desc, "texture of a title event not detiled");
+        return false;
+    }
     for p in parts {
         let f = p.footprint.Footprint;
+        let Some((offset, len, depth_pitch)) =
+            part_slice_bytes(&p.footprint, p.rows).and_then(|slice_bytes| {
+                let end = p.footprint.Offset.checked_add(slice_bytes)?;
+                if end > isize::MAX as u64 {
+                    return None;
+                }
+                let offset = usize::try_from(p.footprint.Offset).ok()?;
+                let len = usize::try_from(slice_bytes).ok()?;
+                let depth_pitch = (f.RowPitch as usize).checked_mul(p.rows as usize)?;
+                Some((offset, len, depth_pitch))
+            })
+        else {
+            once!(
+                mip = p.mip,
+                slice = p.slice,
+                desc = ?layout.desc,
+                "texture of a title event not detiled"
+            );
+            return false;
+        };
         let pitch = f.RowPitch as usize;
-        let len = pitch * p.rows as usize * f.Depth as usize;
-        // SAFETY: the caller's upload memory holds every part's footprint.
-        let linear = unsafe { std::slice::from_raw_parts_mut(data.add(p.footprint.Offset as usize), len) };
-        if let Err(e) = layout.detile(tiled, p.mip, p.slice, linear, pitch, pitch * p.rows as usize) {
-            once!(?e, mip = p.mip, slice = p.slice, desc = ?layout.desc, "texture of a title event not detiled");
+        // SAFETY: callers size upload memory with `detile_upload_bytes` /
+        // `part_slice_bytes` so `[offset, offset + len)` lies within the
+        // mapped allocation at `data`, and `isize::MAX` bounds were checked.
+        let linear = unsafe { std::slice::from_raw_parts_mut(data.add(offset), len) };
+        if let Err(e) = layout.detile(tiled, p.mip, p.slice, linear, pitch, depth_pitch) {
+            once!(
+                ?e,
+                mip = p.mip,
+                slice = p.slice,
+                desc = ?layout.desc,
+                "texture of a title event not detiled"
+            );
             return false;
         }
     }
@@ -687,4 +750,90 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         block += n;
     }
     there
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_part(offset: u64, pitch: u32, rows: u32, depth: u32) -> Part {
+        Part {
+            mip: 0,
+            slice: 0,
+            footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: offset,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    RowPitch: pitch,
+                    Depth: depth,
+                    ..Default::default()
+                },
+            },
+            rows,
+        }
+    }
+
+    #[test]
+    fn part_slice_bytes_and_detile_upload_bytes_include_last_row_padding() {
+        let one_by_one = test_part(0, 256, 1, 1);
+        assert_eq!(part_slice_bytes(&one_by_one.footprint, one_by_one.rows), Some(256));
+        assert_eq!(detile_upload_bytes(4, &[one_by_one]), Some(256));
+
+        let tex_32 = test_part(0, 256, 32, 1);
+        assert_eq!(part_slice_bytes(&tex_32.footprint, tex_32.rows), Some(8_192));
+        assert_eq!(detile_upload_bytes(8_064, &[tex_32]), Some(8_192));
+
+        let tex_64 = test_part(0, 256, 64, 1);
+        assert_eq!(part_slice_bytes(&tex_64.footprint, tex_64.rows), Some(16_384));
+        assert_eq!(detile_upload_bytes(16_384, &[tex_64]), Some(16_384));
+
+        let multi = [test_part(0, 256, 1, 1), test_part(512, 256, 1, 1)];
+        assert_eq!(detile_upload_bytes(516, &multi), Some(768));
+        assert_eq!(detile_upload_bytes(1_024, &multi), Some(1_024));
+
+        let slice_overflow = test_part(0, u32::MAX, u32::MAX, 2);
+        assert_eq!(
+            part_slice_bytes(&slice_overflow.footprint, slice_overflow.rows),
+            None
+        );
+        assert_eq!(detile_upload_bytes(0, &[slice_overflow]), None);
+
+        let offset_overflow = test_part(u64::MAX - 10, 256, 1, 1);
+        assert_eq!(detile_upload_bytes(0, &[offset_overflow]), None);
+    }
+
+    #[test]
+    fn detile_into_writes_within_detile_upload_bytes_for_short_last_row() {
+        use larp_formats::texture::{Desc, Dimension, Layout, Swizzle};
+
+        for (width, height, footprints_bytes, expected_upload) in [
+            (1u32, 1u32, 4u64, 256u64),
+            (32u32, 32u32, 8_064u64, 8_192u64),
+        ] {
+            let layout = Layout::new(&Desc {
+                dimension: Dimension::Tex2d,
+                width,
+                height,
+                depth: 1,
+                mips: 1,
+                element_bytes: 4,
+                block: 1,
+                samples: 1,
+                swizzle: Swizzle::LINEAR,
+            })
+            .expect("valid linear layout");
+            let tiled = vec![0xABu8; layout.size as usize];
+            let part = test_part(0, 256, height, 1);
+            let upload_bytes =
+                detile_upload_bytes(footprints_bytes, std::slice::from_ref(&part))
+                    .expect("upload bytes");
+            assert_eq!(upload_bytes, expected_upload);
+            let mut dst = vec![0u8; upload_bytes as usize];
+            assert!(detile_into(&layout, &tiled, dst.as_mut_ptr(), &[part]));
+            let row_bytes = width as usize * 4;
+            for row in 0..height as usize {
+                let start = row * 256;
+                assert!(dst[start..start + row_bytes].iter().all(|&b| b == 0xAB));
+            }
+        }
+    }
 }

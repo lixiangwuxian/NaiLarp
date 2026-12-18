@@ -1910,22 +1910,25 @@ mod host {
                             super::super::touchpad::parse_report(kind, report, bluetooth);
                         let (create_held, click_held) = raw_clicks(kind, report, bluetooth);
                         let now = Instant::now();
+                        let map_generation = crate::mapmouse::active_input_generation();
                         let out = touchpad.update(
                             touchpad_mode,
                             &packets,
                             click_held,
-                            crate::mapmouse::is_map_active(),
+                            map_generation.is_some(),
                             crate::settings::is_open(),
                             now,
                         );
                         if out.click_as_menu {
                             apply_split_click(&mut state, create_held);
                         }
-                        if out.map_pan != [0.0, 0.0] {
-                            crate::mapmouse::on_touchpad_drag(out.map_pan[0], out.map_pan[1]);
-                        }
-                        if out.map_zoom != 0 {
-                            crate::mapmouse::on_touchpad_zoom(out.map_zoom);
+                        if let Some(generation) = map_generation {
+                            if out.map_pan != [0.0, 0.0] {
+                                crate::mapmouse::on_touchpad_drag(generation, out.map_pan[0], out.map_pan[1]);
+                            }
+                            if out.map_zoom != 0 {
+                                crate::mapmouse::on_touchpad_zoom(generation, out.map_zoom);
+                            }
                         }
                         if out.clear_pulse {
                             pulse_update = Some(None);

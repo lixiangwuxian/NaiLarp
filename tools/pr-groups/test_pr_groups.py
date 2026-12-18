@@ -41,9 +41,9 @@ class LinkTests(unittest.TestCase):
 
     def test_repo_reference_and_url_link_like_a_number(self):
         prs = [
-            pr(1, body="Fixes larpcity/larp#12"),
-            pr(2, body="Closes https://github.com/larpcity/larp/issues/12"),
-            pr(3, body="Supersedes https://github.com/larpcity/larp/pull/1"),
+            pr(1, body="Fixes larpcitybackup/larp#12"),
+            pr(2, body="Closes https://github.com/larpcitybackup/larp/issues/12"),
+            pr(3, body="Supersedes https://github.com/larpcitybackup/larp/pull/1"),
         ]
         links = pr_groups.find_links(prs)
         self.assertEqual(links[(1, 2)]["refs"], {12})
@@ -61,7 +61,7 @@ class LinkTests(unittest.TestCase):
             pr(1663),
             pr(771, body="- [x] Depends on: `#1663` (and sequential coordination)"),
             pr(2421),
-            pr(4235, body="Based on [#2421](https://github.com/larpcity/larp/pull/2421)."),
+            pr(4235, body="Based on [#2421](https://github.com/larpcitybackup/larp/pull/2421)."),
             pr(3582),
             pr(4079, body="merge `#4079` first and close `#3582` as superseded"),
             pr(2776),
@@ -315,7 +315,7 @@ class FetchTests(unittest.TestCase):
 
                 with mock.patch.object(pr_groups, "gh", fake_gh):
                     with self.assertRaises(SystemExit) as cm:
-                        pr_groups.fetch_open_prs("larpcity/larp")
+                        pr_groups.fetch_open_prs("larpcitybackup/larp")
                 self.assertIn("pagination", str(cm.exception))
                 self.assertLessEqual(len(calls), 2)
 

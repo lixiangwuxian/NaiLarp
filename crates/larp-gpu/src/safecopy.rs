@@ -402,6 +402,26 @@ fn install_slow() {
     INSTALLED.store(true, std::sync::atomic::Ordering::Release);
 }
 
+/// Returns `true` when `rip` lies inside the in-place copy routines whose
+/// page faults are intentionally caught and redirected by [`on_fault`].
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn is_fault_rip(rip: usize) -> bool {
+    let fast_start = std::ptr::addr_of!(larp_read_in_place_fast_start) as usize;
+    let fast_end = std::ptr::addr_of!(larp_read_in_place_fast_end) as usize;
+    let avx2_start = std::ptr::addr_of!(larp_read_in_place_avx2_start) as usize;
+    let avx2_end = std::ptr::addr_of!(larp_read_in_place_avx2_end) as usize;
+    let avx512_start = std::ptr::addr_of!(larp_read_in_place_avx512_start) as usize;
+    let avx512_end = std::ptr::addr_of!(larp_read_in_place_avx512_end) as usize;
+    (fast_start..fast_end).contains(&rip)
+        || (avx2_start..avx2_end).contains(&rip)
+        || (avx512_start..avx512_end).contains(&rip)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn is_fault_rip(_rip: usize) -> bool {
+    false
+}
+
 /// Since the last frame-rate line, reads of title memory that went through
 /// the kernel, by why, as (reads, bytes): 0 into title memory (a title
 /// buffer copy), 1 unused, 2 the runtime was changing the
@@ -473,7 +493,9 @@ impl Step {
 
 #[cfg(feature = "diagnostics")]
 impl Drop for Step {
+    #[inline]
     fn drop(&mut self) {
+        #[cfg(feature = "diagnostics")]
         STEP.with(|s| s.set(NOT_STEP));
     }
 }

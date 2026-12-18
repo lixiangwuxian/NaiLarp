@@ -14,7 +14,7 @@ jobs:
   pr-guardrails:
     if: github.event.workflow_run.event == 'pull_request'
     name: Auto-label Cache Impact, Size & Risk
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, larp-linux-fast]
     steps:
       - name: Inspect PR metadata via GitHub API (no untrusted checkout)
         uses: actions/github-script@v7

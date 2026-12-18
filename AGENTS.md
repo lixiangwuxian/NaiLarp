@@ -1,4 +1,4 @@
-# AGENTS.md — Contributor & AI Agent Rules for `larpcity/larp`
+# AGENTS.md — Contributor & AI Agent Rules for `larpcitybackup/larp`
 
 Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex, Cursor, Copilot, custom harnesses) and contributors must follow these rules before creating issues, opening PRs, or posting reviews.
 
@@ -29,7 +29,7 @@ Keep work focused, verified, and lightweight. All AI agents (Claude Code, Codex,
 
 ## 3. Opening Pull Requests
 - Keep each PR focused on one useful change; check for genuine duplicates and relevant existing work first.
-- Check the PR catalog (`#4765` and `#4766`) for overlapping work in the relevant area before opening a PR.
+- Check the PR catalog (`#120` and `#121`) for overlapping work in the relevant area before opening a PR.
 - A linked issue is useful context, not a universal admission requirement. Do not reject a clear, reproducible fix only because no issue exists.
 - State the purpose, user/project benefit, risk, relevant evidence and anything not verified.
 - Apply verification requirements according to the change's risk and claims; do not require unrelated checks or boilerplate.

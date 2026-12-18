@@ -73,6 +73,7 @@ use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::host::HostList;
 use crate::resource::HostTexture;
+use super::{Back, UNSENT};
 
 macro_rules! once {
     ($($arg:tt)*) => {{
@@ -436,38 +437,46 @@ pub(crate) fn forget(resource: usize) {
 /// The buffers to copy behind a submission of `runs`: of each texture the
 /// runs' lists moved into a write state, and each asked for since the last
 /// submission with a host copy already made.
-pub(super) fn written(runs: &[&HostList]) -> Vec<(Arc<Kept>, Arc<HostTexture>)> {
-    let mut work: Vec<(Arc<Kept>, Arc<HostTexture>)> = Vec::new();
+pub(super) fn written(runs: &[&HostList]) -> Vec<Back> {
+    let mut work = Vec::new();
     let any_first = {
         let kepts = kept();
         if kepts.by_resource.is_empty() {
             return work;
         }
+        // Order: the map's lock, then each list's. Most textures the lists
+        // wrote have no buffer: a host copy is counted up only for those
+        // that have.
         for run in runs {
-            for (resource, copy) in run.wrote() {
-                if let Some(k) = kepts.by_resource.get(&resource)
-                    && !work.iter().any(|(w, _)| Arc::ptr_eq(w, k))
-                {
-                    work.push((k.clone(), copy));
-                }
-            }
+            run.for_each_wrote(|resource, copy| note_written(&kepts.by_resource, &mut work, resource, copy));
         }
         !kepts.first.is_empty()
     };
     if any_first {
         let mut first = std::mem::take(&mut kept_mut().first);
-        first.retain(|(f, _)| !work.iter().any(|(w, _)| Arc::ptr_eq(w, f)));
+        first.retain(|(f, _)| !work.iter().any(|Back(w, _, _)| Arc::ptr_eq(w, f)));
         add(FIRST_COPIES, first.len() as u64);
-        work.extend(first);
+        work.extend(first.into_iter().map(|(k, copy)| Back(k, copy, UNSENT)));
     }
     work
+}
+
+/// A list wrote texture `resource`, whose host copy is `copy`: both join
+/// `work` if the texture has a buffer in `by_resource` that is not in it yet.
+/// `work` owns the host copy from here until the copy out of it has run.
+fn note_written(by_resource: &HashMap<usize, Arc<Kept>>, work: &mut Vec<Back>, resource: usize, copy: &Arc<HostTexture>) {
+    if let Some(k) = by_resource.get(&resource)
+        && !work.iter().any(|Back(w, _, _)| Arc::ptr_eq(w, k))
+    {
+        work.push(Back(k.clone(), copy.clone(), UNSENT));
+    }
 }
 
 /// Records the copies of `work` ([`written`]) into `list`: each host
 /// texture's subresource 0 into its buffer. The textures are in the copy
 /// source state (`super::behind`'s barriers).
-pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<HostTexture>)]) {
-    for (k, copy) in work {
+pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[Back]) {
+    for Back(k, copy, _) in work {
         // SAFETY: an open list; the buffer and the texture are live (the
         // map and the work hold them; a released buffer is retired past
         // this submission).
@@ -488,8 +497,9 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList, work: &[(Arc<Kept>, Arc<H
 }
 
 /// The copies of `work` were recorded behind a submission sent in `frame`.
-pub(super) fn sent(work: &[(Arc<Kept>, Arc<HostTexture>)], frame: u64) {
-    for (k, _) in work {
+pub(super) fn sent(work: &mut [Back], frame: u64) {
+    for Back(k, _, sent) in work {
+        *sent = frame;
         add(COPIES_BY + k.case as usize, 1);
         add(COPY_BYTES_BY + k.case as usize, k.size);
         k.in_air.lock().unwrap_or_else(|e| e.into_inner()).push_back(frame);
@@ -498,10 +508,10 @@ pub(super) fn sent(work: &[(Arc<Kept>, Arc<HostTexture>)], frame: u64) {
 
 /// The copies of `work` were not recorded (no list behind): each is owed
 /// behind the next submission, while its texture lives.
-pub(super) fn not_recorded(work: &[(Arc<Kept>, Arc<HostTexture>)]) {
+pub(super) fn not_recorded(work: &[Back]) {
     add(NOT_RECORDED, work.len() as u64);
     let mut kepts = kept_mut();
-    for (k, copy) in work {
+    for Back(k, copy, _) in work {
         if kepts.by_resource.values().any(|live| Arc::ptr_eq(live, k)) && !kepts.first.iter().any(|(f, _)| Arc::ptr_eq(f, k)) {
             kepts.first.push((k.clone(), copy.clone()));
         }
@@ -847,8 +857,73 @@ pub(super) fn report(frames: f64) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    fn readback_buffer() -> Arc<Kept> {
+        Arc::new(Kept {
+            case: Case::ReadMap,
+            buffer: crate::resource::copyback_tests::resource_interface(),
+            data: 0,
+            size: 0,
+            footprint: Default::default(),
+            in_air: Mutex::default(),
+            ran_sent: AtomicU64::new(0),
+            #[cfg(feature = "diagnostics")]
+            checked: AtomicU64::new(0),
+        })
+    }
+
+    // Both tests drain the process-wide first-copy queue.
+    pub(crate) fn in_copyback_child() -> bool {
+        const CHILD: &str = "LARP_TEST_COPYBACK_CHILD";
+        let thread = std::thread::current();
+        let test = thread.name().expect("libtest names the test thread");
+        if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new(test)) {
+            return true;
+        }
+        let output = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args(["--exact", test])
+            .env(CHILD, test)
+            .output()
+            .expect("start the isolated test");
+        let report = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && report.contains("test result: ok. 1 passed;"),
+            "{report}{}", String::from_utf8_lossy(&output.stderr));
+        false
+    }
+
+    pub(crate) fn queue_first(resource: usize, copy: Arc<HostTexture>) -> Arc<Kept> {
+        let k = readback_buffer();
+        let mut kepts = kept_mut();
+        kepts.by_resource.insert(resource, k.clone());
+        kepts.first.push((k.clone(), copy));
+        k
+    }
+
+    pub(crate) fn take_first_sources() -> Vec<Arc<HostTexture>> {
+        written(&[]).into_iter().map(|Back(_, copy, _)| copy).collect()
+    }
+
+    #[test]
+    fn recorded_copy_owns_source_until_the_list_completes() {
+        if !in_copyback_child() {
+            return;
+        }
+        let (list, _) = crate::host::pix_test_support::mock_host_list();
+        let copy = crate::resource::copyback_tests::host_texture();
+        let source = Arc::downgrade(&copy);
+        let key = Arc::as_ptr(&copy) as usize;
+        let k = queue_first(key, copy);
+        let work = written(&[]);
+        assert_eq!(work.len(), 1);
+        crate::copyback::textures_recorded(&list, work, 7);
+        forget(key);
+        assert_eq!(source.strong_count(), 1, "the submitted copy must own the source");
+        list.land_readbacks_for_test();
+        assert_eq!(source.strong_count(), 0);
+        assert_eq!(k.ran_sent.load(Relaxed), 8);
+    }
 
     fn tex_desc(dimension: D3D12_RESOURCE_DIMENSION, mips: u16, depth_or_array: u16) -> D3D12_RESOURCE_DESC {
         D3D12_RESOURCE_DESC {
@@ -868,6 +943,55 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    /// The work for lists that wrote these `(texture, host copy)`, each
+    /// entry by its texture's place in `buffers`, whose textures are read
+    /// through the buffer beside them.
+    fn work_for(buffers: &[(usize, Arc<Kept>)], lists: &[&[(usize, &Arc<HostTexture>)]]) -> Vec<(usize, Back)> {
+        let by_resource = buffers.iter().cloned().collect();
+        let mut work = Vec::new();
+        for list in lists {
+            for &(resource, copy) in *list {
+                note_written(&by_resource, &mut work, resource, copy);
+            }
+        }
+        let texture = |k: &Arc<Kept>| buffers.iter().find(|(_, b)| Arc::ptr_eq(b, k)).expect("a buffer of the map").0;
+        work.into_iter().map(|back| (texture(&back.0), back)).collect()
+    }
+
+    #[test]
+    fn written_textures_with_a_buffer_are_the_work_and_only_they_are_counted_up() {
+        let [a, b, other] = [(); 3].map(|()| crate::resource::copyback_tests::host_texture());
+        let buffers = [1, 2, 3].map(|texture| (texture, readback_buffer()));
+        let work = work_for(&buffers, &[&[(9, &other), (2, &b)], &[(8, &other), (1, &a)]]);
+        let [(2, Back(_, from_b, UNSENT)), (1, Back(_, from_a, UNSENT))] = work.as_slice() else {
+            panic!("the work is texture 2's copy, then texture 1's, neither sent");
+        };
+        assert!(Arc::ptr_eq(from_b, &b) && Arc::ptr_eq(from_a, &a));
+        assert_eq!((Arc::strong_count(&a), Arc::strong_count(&b)), (2, 2), "the work owns its sources");
+        assert_eq!(Arc::strong_count(&other), 1, "no buffer: not held");
+    }
+
+    #[test]
+    fn a_texture_two_lists_wrote_is_copied_once_from_the_first() {
+        let [first, second, b] = [(); 3].map(|()| crate::resource::copyback_tests::host_texture());
+        let buffers = [1, 2, 3].map(|texture| (texture, readback_buffer()));
+        let work = work_for(&buffers, &[&[(3, &first)], &[(3, &second), (2, &b)], &[(3, &first)]]);
+        let [(3, Back(_, from_first, UNSENT)), (2, Back(_, from_b, UNSENT))] = work.as_slice() else {
+            panic!("the work is texture 3's copy once, then texture 2's");
+        };
+        assert!(Arc::ptr_eq(from_first, &first) && Arc::ptr_eq(from_b, &b));
+        assert_eq!(Arc::strong_count(&second), 1);
+    }
+
+    #[test]
+    fn written_textures_without_a_buffer_make_no_work() {
+        let copy = crate::resource::copyback_tests::host_texture();
+        let buffers = [1, 2, 3].map(|texture| (texture, readback_buffer()));
+        assert!(work_for(&buffers, &[&[(4, &copy), (0, &copy)], &[]]).is_empty());
+        assert!(work_for(&buffers, &[]).is_empty());
+        assert_eq!(Arc::strong_count(&copy), 1);
     }
 
     #[test]

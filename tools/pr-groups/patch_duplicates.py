@@ -7,7 +7,7 @@ import subprocess
 import sys
 from collections import defaultdict
 
-DEFAULT_REPO = "larpcity/larp"
+DEFAULT_REPO = "larpcitybackup/larp"
 
 
 def _run(args, operation, *, data=None):

@@ -58,7 +58,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "controls",
         store: Store::Menu,
-        values: &[("auto", "menu.choice.auto"), ("mnk", "look.controls.mnk"), ("pad", "look.controls.pad")],
+        values: &[("auto", "menu.choice.auto"), ("direct", "look.controls.direct"), ("mnk", "look.controls.mnk"), ("pad", "look.controls.pad")],
         first: Some("LARP_CONTROLS"),
     },
     Start {
@@ -648,19 +648,63 @@ pub(super) fn restart() -> bool {
 
 // ------------------------------------------------------------ shader heap
 
-/// NVIDIA's shader heap for larp.exe as read at the start: none if it
-/// could not be read (no NVIDIA driver), else the profile's size in MiB
-/// (none: the driver's default, 512).
-static HEAP: Mutex<Option<Option<u32>>> = Mutex::new(None);
+/// Whether `larp nv-profile --mb`, which writes by executable name, can
+/// change the NVIDIA profile the driver applies to larp's executable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HeapTarget {
+    /// larp's own profile applies, or none yet: the command can.
+    Ours,
+    /// The profile of another program, by its name. The command changes it
+    /// only with `--allow-existing-profile`, and then for every program in
+    /// it, which `larp nv-profile --remove` does not undo.
+    Existing(String),
+    /// The driver matches larp's executable by its full path to another
+    /// profile than its name finds: the command's write does not reach it.
+    ByPath,
+}
+
+/// NVIDIA's shader heap for larp's executable, as read at the start.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeapRead {
+    /// The profile's size in MiB; none when it sets none (the driver's 512 MiB).
+    pub mb: Option<u32>,
+    /// Whether `larp nv-profile --mb` can change it.
+    pub target: HeapTarget,
+}
+
+/// The heap as read at the start: none if it could not be read (no NVIDIA
+/// driver).
+static HEAP: Mutex<Option<HeapRead>> = Mutex::new(None);
 
 /// The shader heap as `larp run` read it at the start; said in the log, as
 /// device-removed reports need it (the driver's 512 MiB default is a known
 /// cause of 0x887A0005, #2925).
-pub fn shader_heap_is(read: Option<Option<u32>>) {
-    if let Some(line) = heap_line(read) {
+///
+/// `own_exe` is larp's executable as it was started (before any host-name
+/// alias), which the device-removal report names in its command.
+pub fn shader_heap_is(read: Option<HeapRead>, own_exe: Option<&std::path::Path>) {
+    if let Some(line) = heap_line(read.as_ref().map(|r| r.mb)) {
         println!("nvidia         {line}");
     }
+    // The device-removal report names a heap left at the driver's default.
+    if let Some(read) = &read {
+        larp_gpu::nvheap::shader_heap_is(read.mb, removal_target(&read.target, own_exe));
+    }
     *HEAP.lock().unwrap_or_else(|e| e.into_inner()) = read;
+}
+
+/// The target as the device-removal report keeps it, which offers the plain
+/// `nv-profile --mb` only where it raises the heap, and through `own_exe`:
+/// the command writes for the name of the executable that runs it, so a
+/// renamed copy has to be the one named (as [`nv_heap_command`] has it).
+fn removal_target(target: &HeapTarget, own_exe: Option<&std::path::Path>) -> larp_gpu::nvheap::Target {
+    match target {
+        HeapTarget::Ours => larp_gpu::nvheap::Target::Ours(
+            own_exe.map(|path| powershell_invocation(&path.display().to_string())),
+        ),
+        HeapTarget::Existing(name) => larp_gpu::nvheap::Target::Existing(name.clone()),
+        HeapTarget::ByPath => larp_gpu::nvheap::Target::ByPath,
+    }
 }
 
 /// The log's line for the heap read at the start (`None`: no NVIDIA driver,
@@ -673,35 +717,250 @@ fn heap_line(read: Option<Option<u32>>) -> Option<String> {
 }
 
 pub(super) fn heap() -> Option<Option<u32>> {
-    *HEAP.lock().unwrap_or_else(|e| e.into_inner())
+    HEAP.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| r.mb)
+}
+
+pub(super) fn heap_target() -> Option<HeapTarget> {
+    HEAP.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map(|r| r.target.clone())
 }
 
 /// The sizes `larp nv-profile` sets.
 pub(super) const HEAPS: [u32; 2] = [1024, 2048];
 
-/// The heap's size asked of `larp nv-profile` in this run, if any.
-static ASKED: Mutex<Option<u32>> = Mutex::new(None);
+/// The exit code of `larp nv-profile` when it refused to change an NVIDIA
+/// profile that is not larp's own, because `--allow-existing-profile` was
+/// not given. Other failures end with 1, and a command-line error with 2.
+pub const NV_PROFILE_EXISTING_PROFILE_EXIT: u32 = 3;
 
-pub(super) fn asked() -> Option<u32> {
-    *ASKED.lock().unwrap_or_else(|e| e.into_inner())
+/// How long the menu waits for `larp nv-profile` to end before it stops
+/// waiting and says the result is unknown. The command loads and saves the
+/// driver's profiles, which takes a few seconds at most.
+const NV_PROFILE_WAIT_MS: u32 = 120_000;
+
+/// What became of a heap size the menu asked of `larp nv-profile`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HeapAsk {
+    /// Started as Administrator and not ended yet.
+    Running(u32),
+    /// Ended having set it, or with a result that cannot be known: the size
+    /// takes effect at the next start.
+    Asked(u32),
+    /// Ended without changing the heap.
+    Failed(HeapFailure),
 }
 
-#[link(name = "shell32")]
-unsafe extern "system" {
-    fn ShellExecuteW(
-        hwnd: *mut std::ffi::c_void,
-        verb: *const u16,
-        file: *const u16,
-        params: *const u16,
-        dir: *const u16,
-        show: i32,
-    ) -> isize;
+/// Why `larp nv-profile` ended without changing the heap.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum HeapFailure {
+    /// An executable (larp's or the title's) is in an NVIDIA profile of
+    /// another program, which the command changes only when asked with
+    /// `--allow-existing-profile`; the menu never asks that for the player.
+    ExistingProfile,
+    /// Any other failure, by its exit code.
+    Exit(u32),
+}
+
+/// The menu's last request to `larp nv-profile` in this run, numbered so an
+/// earlier request that ends late does not overwrite a later one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct HeapRequest {
+    id: u64,
+    ask: HeapAsk,
+}
+
+static ASKED: Mutex<Option<HeapRequest>> = Mutex::new(None);
+
+fn request() -> Option<HeapAsk> {
+    let request = *ASKED.lock().unwrap_or_else(|e| e.into_inner());
+    request.map(|r| r.ask)
+}
+
+/// The heap's size asked of `larp nv-profile` in this run and not known to
+/// have failed, if any.
+pub(super) fn asked() -> Option<u32> {
+    match request()? {
+        HeapAsk::Running(mb) | HeapAsk::Asked(mb) => Some(mb),
+        HeapAsk::Failed(_) => None,
+    }
+}
+
+/// The size `larp nv-profile` ended having set (or may have), for the
+/// menu's "restart to use it" note.
+pub(super) fn heap_set() -> Option<u32> {
+    match request()? {
+        HeapAsk::Asked(mb) => Some(mb),
+        HeapAsk::Running(_) | HeapAsk::Failed(_) => None,
+    }
+}
+
+/// Why the menu's last heap change failed, if it did.
+pub(super) fn heap_failure() -> Option<HeapFailure> {
+    match request()? {
+        HeapAsk::Failed(why) => Some(why),
+        HeapAsk::Running(_) | HeapAsk::Asked(_) => None,
+    }
+}
+
+/// What an exit code of `larp nv-profile` means for the heap.
+fn heap_outcome(code: u32) -> Result<(), HeapFailure> {
+    match code {
+        0 => Ok(()),
+        NV_PROFILE_EXISTING_PROFILE_EXIT => Err(HeapFailure::ExistingProfile),
+        code => Err(HeapFailure::Exit(code)),
+    }
+}
+
+/// Records that request `id` for `mb` ended, with `code` when it is known.
+/// A request the player has since replaced keeps the newer one's state.
+fn settle(slot: &mut Option<HeapRequest>, id: u64, mb: u32, code: Option<u32>) {
+    if let Some(current) = slot.as_mut()
+        && current.id == id
+    {
+        current.ask = match code.map(heap_outcome) {
+            Some(Err(why)) => HeapAsk::Failed(why),
+            Some(Ok(())) | None => HeapAsk::Asked(mb),
+        };
+    }
+}
+
+/// `nv-profile --mb <mb>` for `exe`, with `--allow-existing-profile` when
+/// `allow_existing_profile`. An administrator PowerShell starts in
+/// `System32`, where a bare `larp.exe` is not found, so every user-facing
+/// command names the executable in full through this helper.
+pub fn nv_heap_command(exe: &str, mb: u32, allow_existing_profile: bool) -> String {
+    let opt_in = if allow_existing_profile { " --allow-existing-profile" } else { "" };
+    format!("{} nv-profile --mb {mb}{opt_in}", powershell_invocation(exe))
+}
+
+/// How PowerShell runs `exe`: the bare path when it needs no quoting, which
+/// runs in cmd.exe and PowerShell alike; otherwise a PowerShell call with the
+/// path as a literal single-quoted string (quotes doubled), so `$` and
+/// backticks in a folder name are not expanded.
+fn powershell_invocation(exe: &str) -> String {
+    let bare = exe
+        .chars()
+        .all(|c| c.is_alphanumeric() || matches!(c, '\\' | ':' | '.' | '_' | '-'));
+    if bare {
+        return exe.to_owned();
+    }
+    let mut quoted = String::with_capacity(exe.len() + 2);
+    for c in exe.chars() {
+        // PowerShell also reads the typographic single quotes as quotes.
+        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
+            quoted.push(c);
+        }
+        quoted.push(c);
+    }
+    format!("& '{quoted}'")
+}
+
+/// The log's words for a request that ended with `outcome`.
+fn heap_ended_line(exe: &str, mb: u32, outcome: Result<(), HeapFailure>) -> String {
+    match outcome {
+        Ok(()) => format!("settings       menu: shader heap {mb} MiB set by larp nv-profile; it takes effect at the next start"),
+        Err(HeapFailure::ExistingProfile) => format!(
+            "settings       menu: shader heap {mb} MiB NOT changed: larp.exe or the title's executable belongs to an existing NVIDIA profile shared with other programs, which larp nv-profile changes only with --allow-existing-profile; the [advisor] lines at the start give the choices"
+        ),
+        Err(HeapFailure::Exit(code)) => {
+            let cmd = nv_heap_command(exe, mb, false);
+            format!(
+                "settings       menu: shader heap {mb} MiB NOT changed: larp nv-profile ended with exit code {code}; run `{cmd}` from an Administrator PowerShell to see why"
+            )
+        }
+    }
+}
+
+/// Why the menu does not start `larp nv-profile` for `target`: the log's
+/// words. None when it can start it. The row's help panel already displays
+/// the matching `Existing` or `ByPath` note, so no duplicate footer note is
+/// returned.
+fn heap_preflight(mb: u32, target: Option<&HeapTarget>) -> Option<String> {
+    match target? {
+        HeapTarget::Ours => None,
+        HeapTarget::Existing(name) => Some(format!(
+            "settings       menu: shader heap {mb} MiB not changed: larp's executable is in the NVIDIA profile \"{name}\" of other programs, which the menu does not change; the [advisor] lines at the start give the choices"
+        )),
+        HeapTarget::ByPath => Some(format!(
+            "settings       menu: shader heap {mb} MiB not changed: the driver matches larp's executable by its full path to a profile larp nv-profile does not write; change that profile's shader heap in NVIDIA Profile Inspector"
+        )),
+    }
+}
+
+/// A process handle from `ShellExecuteExW`, closed when dropped.
+struct Child(windows_sys::Win32::Foundation::HANDLE);
+
+// SAFETY: a process handle is a kernel handle, valid on any thread of the
+// process; after `set_heap` hands it over only the waiting thread uses it.
+unsafe impl Send for Child {}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from `ShellExecuteExW` with
+        // `SEE_MASK_NOCLOSEPROCESS`, is non-null, and is closed only here.
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0) };
+    }
+}
+
+/// Waits, bounded, for request `id`'s `larp nv-profile` to end, then says
+/// in the log and in the menu whether the heap was changed.
+fn wait_for_heap(child: Child, id: u64, mb: u32, exe: String) {
+    use windows_sys::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+
+    let settle_as = |code: Option<u32>| {
+        settle(&mut ASKED.lock().unwrap_or_else(|e| e.into_inner()), id, mb, code);
+    };
+    // SAFETY: `child.0` is a live process handle owned by `child`.
+    let waited = unsafe { WaitForSingleObject(child.0, NV_PROFILE_WAIT_MS) };
+    if waited != WAIT_OBJECT_0 {
+        let why = if waited == WAIT_TIMEOUT {
+            format!("has not ended after {} s", NV_PROFILE_WAIT_MS / 1000)
+        } else {
+            format!("could not be waited for ({})", std::io::Error::last_os_error())
+        };
+        println!("settings       menu: larp nv-profile for shader heap {mb} MiB {why}; its result is unknown");
+        settle_as(None);
+        return;
+    }
+    let mut code = 0u32;
+    // SAFETY: as above; `code` is a valid place for the exit code.
+    if unsafe { GetExitCodeProcess(child.0, &mut code) } == 0 {
+        println!(
+            "settings       menu: larp nv-profile for shader heap {mb} MiB ended, its exit code could not be read ({}); its result is unknown",
+            std::io::Error::last_os_error()
+        );
+        settle_as(None);
+        return;
+    }
+    settle_as(Some(code));
+    println!("{}", heap_ended_line(&exe, mb, heap_outcome(code)));
 }
 
 /// Runs `larp nv-profile --mb <mb>` as Administrator (Windows asks first)
-/// for larp.exe and the title's executable. True if it was started.
-pub(super) fn set_heap(mb: u32) -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
+/// for larp.exe and the title's executable, and follows it on a thread of
+/// its own, so a refusal reaches the log and the menu. Never passes
+/// `--allow-existing-profile`: changing another program's NVIDIA profile is
+/// the player's own decision, and the advisor says how. On `Err(Some(note))`,
+/// the menu's footer note for why nothing was started; `Err(None)` when the
+/// row's own help panel already states why.
+pub(super) fn set_heap(mb: u32) -> Result<(), Option<String>> {
+    use windows_sys::Win32::Foundation::ERROR_CANCELLED;
+    use windows_sys::Win32::UI::Shell::{
+        SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    static REQUESTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let text = |key: &str| larp_core::i18n::text(key).to_owned();
+
+    if let Some(line) = heap_preflight(mb, heap_target().as_ref()) {
+        println!("{line}");
+        return Err(None);
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        println!("settings       menu: shader heap {mb} MiB not changed: larp's own path could not be read");
+        return Err(Some(text("look.heap.not_started")));
+    };
     let mut params = format!("nv-profile --mb {mb}");
     // `larp run <title exe> ...`: the title's executable by its name.
     if let Some(title) = std::env::args().nth(2).as_deref().and_then(|a| std::path::Path::new(a).file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -709,16 +968,51 @@ pub(super) fn set_heap(mb: u32) -> bool {
     {
         params.push_str(&format!(" --exe \"{title}\""));
     }
+    let exe_str = exe.to_string_lossy().into_owned();
     let wide = |t: &str| t.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let (verb, file, params) = (wide("runas"), wide(&exe.to_string_lossy()), wide(&params));
-    // SAFETY: zero-ended strings that live through the call; no window.
-    let r = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), params.as_ptr(), std::ptr::null(), 0) };
-    let started = r > 32;
-    if started {
-        *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(mb);
+    let (verb, file, params) = (wide("runas"), wide(&exe_str), wide(&params));
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI,
+        lpVerb: verb.as_ptr(),
+        lpFile: file.as_ptr(),
+        lpParameters: params.as_ptr(),
+        nShow: SW_HIDE,
+        ..Default::default()
+    };
+    // SAFETY: `info` is sized and zero-filled apart from the fields set
+    // above; its strings are zero-ended and outlive the call. Windows shows
+    // its Administrator prompt before this returns, as `ShellExecuteW` did.
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_CANCELLED as i32) {
+            println!("settings       menu: shader heap {mb} MiB not changed: the Administrator prompt was declined");
+            return Err(Some(text("look.heap.refused")));
+        }
+        println!("settings       menu: shader heap {mb} MiB not changed: larp nv-profile could not be started as Administrator ({error})");
+        return Err(Some(text("look.heap.not_started")));
     }
-    println!("settings       menu: shader heap {mb} MiB {}", if started { "asked as Administrator" } else { "not asked (refused)" });
-    started
+    // Relaxed: the number only tells requests apart; ASKED's lock orders
+    // what is stored with it.
+    let id = REQUESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    println!("settings       menu: shader heap {mb} MiB asked as Administrator");
+    if info.hProcess.is_null() {
+        // Started without a process to follow (the shell handed it on).
+        *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(HeapRequest { id, ask: HeapAsk::Asked(mb) });
+        println!("settings       menu: larp nv-profile for shader heap {mb} MiB gave no process to follow; its result is unknown");
+        return Ok(());
+    }
+    *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = Some(HeapRequest { id, ask: HeapAsk::Running(mb) });
+    let child = Child(info.hProcess);
+    let spawned = std::thread::Builder::new()
+        .name("larp nv-profile wait".to_owned())
+        .spawn(move || wait_for_heap(child, id, mb, exe_str));
+    if let Err(error) = spawned {
+        // The closure, and the handle with it, is dropped on failure.
+        settle(&mut ASKED.lock().unwrap_or_else(|e| e.into_inner()), id, mb, None);
+        println!("settings       menu: larp nv-profile for shader heap {mb} MiB cannot be followed ({error}); its result is unknown");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -764,6 +1058,117 @@ mod tests {
             assert!(value.to_str().is_none(), "{wide:?} is not text");
             assert!(!env_chooses(Some(&value)), "{wide:?}");
         }
+    }
+
+    /// `larp nv-profile`'s exit codes, as `main.rs` ends it: 0 set, the
+    /// existing-profile refusal its own code, anything else by its number.
+    #[test]
+    fn nv_profile_exit_codes_say_what_became_of_the_heap() {
+        assert_eq!(heap_outcome(0), Ok(()));
+        assert_eq!(heap_outcome(NV_PROFILE_EXISTING_PROFILE_EXIT), Err(HeapFailure::ExistingProfile));
+        assert_eq!(heap_outcome(1), Err(HeapFailure::Exit(1)));
+        assert_ne!(NV_PROFILE_EXISTING_PROFILE_EXIT, 1, "1 is every other failure of `larp`");
+        assert_ne!(NV_PROFILE_EXISTING_PROFILE_EXIT, 2, "2 is a command-line error");
+    }
+
+    /// A failure takes the size off the menu (it no longer says it is
+    /// pending), success and an unknown end keep it, and an earlier request
+    /// that ends late leaves the later one alone.
+    #[test]
+    fn a_request_that_ends_settles_only_itself() {
+        let running = |id, mb| Some(HeapRequest { id, ask: HeapAsk::Running(mb) });
+
+        let mut slot = running(7, 2048);
+        settle(&mut slot, 6, 1024, Some(1));
+        assert_eq!(slot, running(7, 2048), "a replaced request must not touch the newer one");
+        settle(&mut slot, 7, 2048, Some(NV_PROFILE_EXISTING_PROFILE_EXIT));
+        assert_eq!(slot.map(|r| r.ask), Some(HeapAsk::Failed(HeapFailure::ExistingProfile)));
+
+        let mut slot = running(1, 1024);
+        settle(&mut slot, 1, 1024, Some(5));
+        assert_eq!(slot.map(|r| r.ask), Some(HeapAsk::Failed(HeapFailure::Exit(5))));
+
+        for code in [Some(0), None] {
+            let mut slot = running(1, 1024);
+            settle(&mut slot, 1, 1024, code);
+            assert_eq!(slot.map(|r| r.ask), Some(HeapAsk::Asked(1024)), "{code:?}");
+        }
+
+        let mut empty = None;
+        settle(&mut empty, 1, 1024, Some(1));
+        assert_eq!(empty, None);
+    }
+
+    /// The device-removal report keeps whose profile the heap is in, so it
+    /// offers the plain command only for larp's own.
+    #[test]
+    fn the_removal_report_keeps_the_heap_target() {
+        use larp_gpu::nvheap::Target;
+        let larp = std::path::Path::new(r"D:\Games\Larp\bin\larp.exe");
+        assert_eq!(
+            removal_target(&HeapTarget::Ours, Some(larp)),
+            Target::Ours(Some(r"D:\Games\Larp\bin\larp.exe".to_owned()))
+        );
+        assert_eq!(removal_target(&HeapTarget::Ours, None), Target::Ours(None));
+        assert_eq!(
+            removal_target(&HeapTarget::Existing("Some Other Game".to_owned()), Some(larp)),
+            Target::Existing("Some Other Game".to_owned())
+        );
+        assert_eq!(removal_target(&HeapTarget::ByPath, Some(larp)), Target::ByPath);
+    }
+
+    /// A renamed copy is named by its own path, in the words the advisor's
+    /// command starts with, so the two cannot name different executables:
+    /// `larp.exe` asking would write `larp.exe`'s profile and leave the
+    /// copy's name out.
+    #[test]
+    fn the_removal_report_names_the_started_executable_as_the_advisor_does() {
+        use larp_gpu::nvheap::Target;
+        for exe in [r"D:\Games\Larp\bin\unlisted.exe", r"C:\My Games\O'Neil\unlisted.exe"] {
+            let Target::Ours(Some(run)) = removal_target(&HeapTarget::Ours, Some(std::path::Path::new(exe))) else {
+                panic!("{exe}: no command");
+            };
+            assert!(run.contains("unlisted.exe") && !run.contains("larp.exe"), "{run}");
+            assert_eq!(format!("{run} nv-profile --mb 1024"), nv_heap_command(exe, 1024, false));
+        }
+    }
+
+    /// The menu starts `larp nv-profile` only when its write reaches the
+    /// profile that applies, and never opts in to another program's.
+    #[test]
+    fn the_menu_does_not_start_nv_profile_for_a_profile_it_may_not_change() {
+        assert_eq!(heap_preflight(2048, None), None, "no read: nothing to stop it");
+        assert_eq!(heap_preflight(2048, Some(&HeapTarget::Ours)), None, "larp's own profile");
+
+        let existing = HeapTarget::Existing("Some Other Game".to_owned());
+        let line = heap_preflight(2048, Some(&existing)).expect("another program's profile");
+        assert!(line.contains("\"Some Other Game\""), "{line}");
+        assert!(line.contains("2048 MiB not changed"), "{line}");
+        assert!(!line.contains("--allow-existing-profile"), "{line}");
+
+        let note = larp_core::i18n::format("look.heap.existing_profile", &[&"Some Other Game"]);
+        assert!(note.contains("Some Other Game"), "{note}");
+        assert!(!note.contains("--allow-existing-profile"), "{note}");
+
+        let line = heap_preflight(1024, Some(&HeapTarget::ByPath)).expect("a full-path match");
+        assert!(line.contains("1024 MiB not changed"), "{line}");
+        assert!(line.contains("NVIDIA Profile Inspector"), "{line}");
+    }
+
+    #[test]
+    fn the_log_says_whether_nv_profile_changed_the_heap() {
+        let exe = r"C:\My Games\Larp\bin\larp.exe";
+        assert!(heap_ended_line(exe, 2048, Ok(())).contains("2048 MiB set by larp nv-profile"));
+        let refused = heap_ended_line(exe, 2048, Err(HeapFailure::ExistingProfile));
+        assert!(refused.contains("2048 MiB NOT changed"), "{refused}");
+        assert!(refused.contains("existing NVIDIA profile"), "{refused}");
+        let failed = heap_ended_line(exe, 1024, Err(HeapFailure::Exit(5)));
+        assert!(failed.contains("1024 MiB NOT changed"), "{failed}");
+        assert!(failed.contains("exit code 5"), "{failed}");
+        assert!(
+            failed.contains(r"& 'C:\My Games\Larp\bin\larp.exe' nv-profile --mb 1024"),
+            "failure log must name the full quoted executable path: {failed}"
+        );
     }
 
     /// The heap's size reaches the log at the start (#2925), and nothing is
@@ -838,6 +1243,27 @@ mod tests {
                 assert!(!seen.contains(v), "{}: {v} twice", o.key);
                 seen.push(v);
             }
+        }
+    }
+
+    /// `larp run` sets each start option's variable from the menu's file, so
+    /// a variable in the warm manifest's identity throws the manifest away at
+    /// the next start whenever the option changes in the menu. Every option's
+    /// variable keeps the manifest, except the ones named here, which a
+    /// pipeline may depend on: an option added later is classified here.
+    #[test]
+    fn every_start_variable_is_classified_for_the_warm_manifest() {
+        const IN_THE_IDENTITY: [&str; 2] = ["LARP_MFG_UNLOCKER", "LARP_FG_BACKEND"];
+        let vars: Vec<&str> = STARTS.iter().filter_map(|o| o.first).filter(|f| f.starts_with("LARP_")).collect();
+        for named in ["LARP_PANEL_COLOR", "LARP_DISPLAY_MODE"].iter().chain(&IN_THE_IDENTITY) {
+            assert!(vars.contains(named), "{named} is no start option's variable: {vars:?}");
+        }
+        for var in vars {
+            assert_eq!(
+                larp_gpu::pipeline::keeps_warm_manifest(var),
+                !IN_THE_IDENTITY.contains(&var),
+                "{var}: a start option's variable the warm manifest's identity treats otherwise than listed here"
+            );
         }
     }
 
