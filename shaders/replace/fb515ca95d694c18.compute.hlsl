@@ -160,8 +160,6 @@ struct SPIRV_Cross_Input
     uint gl_LocalInvocationIndex : SV_GroupIndex;
 };
 
-groupshared uint _72[512];
-
 uint spvPackHalf2x16(float2 value)
 {
     uint2 Packed = f32tof16(value);
@@ -173,666 +171,93 @@ float2 spvUnpackHalf2x16(uint value)
     return f16tof32(uint2(value & 0xffff, value >> 16));
 }
 
-// Preserve each distinct alpha test. The suffix identifies
-// its first site.
-bool site0_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, uint a0, float a1, uint a2, float a3, uint a4, float a5, uint a6, SamplerState a7)
+// Deduplicated alpha-test candidate body shared across all RTShadowTrace32 sites.
+// Tables and view shifts are hoisted once at comp_main entry into RtShadowTables.
+struct RtShadowTables
 {
-    bool b0 = 0u != 1u;
-    bool b1 = 1u != 0u;
-    uint b2 = cand_contribution;
-    uint b3;
-    if (b0 ? (!b1) : true)
-    {
-        b3 = 0u;
-    }
-    else
-    {
-        b3 = asuint(asfloat((cand_geometry << 8u))) >> 8u;
-    }
-    uint b4 = min((((a0 + 256u) >> 5u) << 2u), 2147483584u);
-    uint b5 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-    uint b6 = min(b5, NULL_SLOT);
-    uint b7 = asuint(asfloat(view_shifts.Load<uint>((min((min(b5, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-    uint b8 = (16383u & asuint(asfloat(b2))) + b3;
-    uint b9 = b8 * 116u;
-    uint b10 = b9 + 4u;
-    uint b11 = b10 + b7;
-    bool b12 = 0u == (32u & asuint(asfloat(heap_ByteAddressBuffer(b6).Load<uint>((min(((b11 < b7) ? b10 : b11), 2147483584u) >> 2u) * 4 + 0))));
-    uint b13;
-    if (b12)
-    {
-        uint b14 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-        uint b15 = min(b14, NULL_SLOT);
-        uint b16 = asuint(asfloat(view_shifts.Load<uint>((min((min(b14, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b17 = b9 + b16;
-        b13 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b15).Load<uint>((min(((b17 < b16) ? b9 : b17), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
-    }
-    else
-    {
-        b13 = b8;
-    }
-    uint b18;
-    if (b12)
-    {
-        b18 = b13;
-    }
-    else
-    {
-        uint b19 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-        uint b20 = min(b19, NULL_SLOT);
-        uint b21 = asuint(asfloat(view_shifts.Load<uint>((min((min(b19, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        precise float b22 = a1 * cand_t;
-        precise float b23 = b22 + asfloat(a2);
-        precise float b24 = a3 * cand_t;
-        precise float b25 = b24 + asfloat(a4);
-        uint b26 = (b13 * 116u) + 84u;
-        uint b27 = b26 + b21;
-        uint b28 = asuint(asfloat(cand_instance_id));
-        uint b29 = ((b28 >> 10u) & 8191u) * 68u;
-        uint b30 = b29 + 48u;
-        uint b31 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b32 = min(b31, NULL_SLOT);
-        uint b33 = asuint(asfloat(view_shifts.Load<uint>((min((min(b31, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b34 = b29 + 60u;
-        uint b35 = b30 + b33;
-        uint b36 = b34 + b33;
-        precise float b37 = a5 * cand_t;
-        precise float b38 = b37 + asfloat(a6);
-        uint b39 = ((asuint(asfloat(heap_ByteAddressBuffer(b32).Load<uint>((min(((b36 < b33) ? b34 : b36), 2147483584u) >> 2u) * 4 + 0))) >> 16u) + (1023u & b28)) << 5u;
-        uint b40 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b41 = min(b40, NULL_SLOT);
-        uint b42 = asuint(asfloat(view_shifts.Load<uint>((min((min(b40, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b43 = b39 + b42;
-        ByteAddressBuffer b41_buf = heap_ByteAddressBuffer(b41);
-        uint b43_off = (min(((b43 < b42) ? b39 : b43), 2147483584u) >> 2u) * 4u;
-        uint4 b43_m0 = b41_buf.Load4(b43_off);
-        uint4 b43_m1 = b41_buf.Load4(b43_off + 16u);
-        precise float b58 = asfloat(b43_m0.y) * b38;
-        precise float b59 = asfloat(b43_m1.y) * b38;
-        precise float b60 = asfloat(b43_m0.z) * b25;
-        precise float b61 = b60 + asfloat(b43_m0.w);
-        precise float b62 = asfloat(b43_m0.x) * b23;
-        precise float b63 = b62 + b58;
-        precise float b64 = asfloat(b43_m1.x) * b23;
-        precise float b65 = b64 + b59;
-        precise float b66 = asfloat(b43_m1.z) * b25;
-        precise float b67 = b66 + asfloat(b43_m1.w);
-        precise float b68 = b63 + b61;
-        precise float b69 = b65 + b67;
-        float4 b70 = heap_Texture2D_float4(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_ByteAddressBuffer(b32).Load<uint>((min(((b35 < b33) ? b30 : b35), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(a7, float2(b68, b69), 0.0f);
-        uint b71 = asuint(b70.x);
-        uint b81 = asuint(b70.y);
-        uint b91 = ((uint(asuint16(float16_t(asfloat(b71)))) | (uint(asuint16(float16_t(asfloat(b81)))) << 16u)) >> 16u) & 65535u;
-        b18 = (true && (true && (true && (spvUnpackHalf2x16(b91).x >= asfloat(heap_ByteAddressBuffer(b20).Load<uint>((min(((b27 < b21) ? b26 : b27), 2147483584u) >> 2u) * 4 + 0)))))) ? 4294967295u : 0u;
-    }
-    return 4294967295u == b18;
+    uint rec_slot;
+    uint rec_shift;
+    uint tex_slot;
+    uint tex_shift;
+    uint mat_slot;
+    uint mat_shift;
+};
+
+uint rt_slot_shift(uint slot)
+{
+    return view_shifts.Load<uint>(min(slot, 2097151u) * 4u);
 }
 
-bool site1_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, uint a0, float a1, float a2, float a3, float a4, uint a5, float a6, float a7, SamplerState a8)
+uint rt_shifted_aligned(uint sh, uint off)
 {
-    bool b0 = 0u != 1u;
-    bool b1 = 1u != 0u;
-    uint b2 = cand_contribution;
-    uint b3 = 16383u & asuint(asfloat(b2));
-    uint b4;
-    if (b0 ? (!b1) : true)
-    {
-        b4 = 0u;
-    }
-    else
-    {
-        b4 = asuint(asfloat((cand_geometry << 8u))) >> 8u;
-    }
-    uint b5 = asuint(asfloat(table_lists.Load<uint>((a0 >> 2u) * 4 + 0)));
-    uint b6 = min(b5, NULL_SLOT);
-    uint b7 = asuint(asfloat(view_shifts.Load<uint>((min((min(b5, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-    uint b8 = b3 + b4;
-    uint b9 = b8 * 116u;
-    uint b10 = b9 + 4u;
-    uint b11 = b10 + b7;
-    bool b12 = 0u == (32u & asuint(asfloat(heap_ByteAddressBuffer(b6).Load<uint>((min(((b11 < b7) ? b10 : b11), 2147483584u) >> 2u) * 4 + 0))));
-    uint b13;
-    if (b12)
-    {
-        uint b14 = asuint(asfloat(table_lists.Load<uint>((a0 >> 2u) * 4 + 0)));
-        uint b15 = min(b14, NULL_SLOT);
-        uint b16 = asuint(asfloat(view_shifts.Load<uint>((min((min(b14, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b17 = b9 + b16;
-        b13 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b15).Load<uint>((min(((b17 < b16) ? b9 : b17), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
-    }
-    else
-    {
-        b13 = b8;
-    }
-    uint b18;
-    if (b12)
-    {
-        b18 = b13;
-    }
-    else
-    {
-        uint b19 = asuint(asfloat(table_lists.Load<uint>((a0 >> 2u) * 4 + 0)));
-        uint b20 = min(b19, NULL_SLOT);
-        uint b21 = asuint(asfloat(view_shifts.Load<uint>((min((min(b19, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        precise float b22 = a1 * cand_t;
-        precise float b23 = b22 + a2;
-        precise float b24 = a3 * cand_t;
-        precise float b25 = b24 + a4;
-        uint b26 = (b13 * 116u) + 84u;
-        uint b27 = b26 + b21;
-        uint b28 = asuint(asfloat(cand_instance_id));
-        uint b29 = ((b28 >> 10u) & 8191u) * 68u;
-        uint b30 = b29 + 48u;
-        uint b31 = asuint(asfloat(table_lists.Load<uint>((min((((a5 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b32 = min(b31, NULL_SLOT);
-        uint b33 = asuint(asfloat(view_shifts.Load<uint>((min((min(b31, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b34 = b29 + 60u;
-        uint b35 = b30 + b33;
-        uint b36 = b34 + b33;
-        precise float b37 = a6 * cand_t;
-        precise float b38 = b37 + a7;
-        uint b39 = ((asuint(asfloat(heap_ByteAddressBuffer(b32).Load<uint>((min(((b36 < b33) ? b34 : b36), 2147483584u) >> 2u) * 4 + 0))) >> 16u) + (1023u & b28)) << 5u;
-        uint b40 = asuint(asfloat(table_lists.Load<uint>((min((((a5 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b41 = min(b40, NULL_SLOT);
-        uint b42 = asuint(asfloat(view_shifts.Load<uint>((min((min(b40, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b43 = b39 + b42;
-        ByteAddressBuffer b41_buf = heap_ByteAddressBuffer(b41);
-        uint b43_off = (min(((b43 < b42) ? b39 : b43), 2147483584u) >> 2u) * 4u;
-        uint4 b43_m0 = b41_buf.Load4(b43_off);
-        uint4 b43_m1 = b41_buf.Load4(b43_off + 16u);
-        precise float b58 = asfloat(b43_m0.y) * b38;
-        precise float b59 = asfloat(b43_m1.y) * b38;
-        precise float b60 = asfloat(b43_m0.z) * b25;
-        precise float b61 = b60 + asfloat(b43_m0.w);
-        precise float b62 = asfloat(b43_m0.x) * b23;
-        precise float b63 = b62 + b58;
-        precise float b64 = asfloat(b43_m1.x) * b23;
-        precise float b65 = b64 + b59;
-        precise float b66 = asfloat(b43_m1.z) * b25;
-        precise float b67 = b66 + asfloat(b43_m1.w);
-        precise float b68 = b63 + b61;
-        precise float b69 = b65 + b67;
-        float4 b70 = heap_Texture2D_float4(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_ByteAddressBuffer(b32).Load<uint>((min(((b35 < b33) ? b30 : b35), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(a8, float2(b68, b69), 0.0f);
-        uint b71 = asuint(b70.x);
-        uint b81 = asuint(b70.y);
-        uint b91 = ((uint(asuint16(float16_t(asfloat(b71)))) | (uint(asuint16(float16_t(asfloat(b81)))) << 16u)) >> 16u) & 65535u;
-        b18 = (true && (true && (true && (spvUnpackHalf2x16(b91).x >= asfloat(heap_ByteAddressBuffer(b20).Load<uint>((min(((b27 < b21) ? b26 : b27), 2147483584u) >> 2u) * 4 + 0)))))) ? 4294967295u : 0u;
-    }
-    return 4294967295u == b18;
+    uint b = off + sh;
+    return (min((b < sh) ? off : b, 2147483584u) >> 2u) * 4u;
 }
 
-bool site7_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, uint a0, float a1, float a2, float a3, float a4, uint a5, float a6, float a7, SamplerState a8)
+RtShadowTables load_rt_shadow_tables(uint tbl_base)
 {
-    bool b0 = 0u != 1u;
-    bool b1 = 1u != 0u;
-    uint b2 = cand_contribution;
-    uint b3;
-    if (b0 ? (!b1) : true)
-    {
-        b3 = 0u;
-    }
-    else
-    {
-        b3 = asuint(asfloat((cand_geometry << 8u))) >> 8u;
-    }
-    uint b4 = asuint(asfloat(table_lists.Load<uint>((a0 >> 2u) * 4 + 0)));
-    uint b5 = min(b4, NULL_SLOT);
-    uint b6 = asuint(asfloat(view_shifts.Load<uint>((min((min(b4, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-    uint b7 = (16383u & asuint(asfloat(b2))) + b3;
-    uint b8 = b7 * 116u;
-    uint b9 = b8 + 4u;
-    uint b10 = b9 + b6;
-    bool b11 = 0u == (32u & asuint(asfloat(heap_ByteAddressBuffer(b5).Load<uint>((min(((b10 < b6) ? b9 : b10), 2147483584u) >> 2u) * 4 + 0))));
-    uint b12;
-    if (b11)
-    {
-        uint b13 = asuint(asfloat(table_lists.Load<uint>((a0 >> 2u) * 4 + 0)));
-        uint b14 = min(b13, NULL_SLOT);
-        uint b15 = asuint(asfloat(view_shifts.Load<uint>((min((min(b13, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b16 = b8 + b15;
-        b12 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b14).Load<uint>((min(((b16 < b15) ? b8 : b16), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
-    }
-    else
-    {
-        b12 = b7;
-    }
-    uint b17;
-    if (b11)
-    {
-        b17 = b12;
-    }
-    else
-    {
-        uint b18 = asuint(asfloat(table_lists.Load<uint>((a0 >> 2u) * 4 + 0)));
-        uint b19 = min(b18, NULL_SLOT);
-        uint b20 = asuint(asfloat(view_shifts.Load<uint>((min((min(b18, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        precise float b21 = a1 * cand_t;
-        precise float b22 = b21 + a2;
-        precise float b23 = a3 * cand_t;
-        precise float b24 = b23 + a4;
-        uint b25 = (b12 * 116u) + 84u;
-        uint b26 = b25 + b20;
-        uint b27 = asuint(asfloat(cand_instance_id));
-        uint b28 = ((b27 >> 10u) & 8191u) * 68u;
-        uint b29 = b28 + 48u;
-        uint b30 = asuint(asfloat(table_lists.Load<uint>((min((((a5 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b31 = min(b30, NULL_SLOT);
-        uint b32 = asuint(asfloat(view_shifts.Load<uint>((min((min(b30, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b33 = b28 + 60u;
-        uint b34 = b29 + b32;
-        uint b35 = b33 + b32;
-        precise float b36 = a6 * cand_t;
-        precise float b37 = b36 + a7;
-        uint b38 = ((asuint(asfloat(heap_ByteAddressBuffer(b31).Load<uint>((min(((b35 < b32) ? b33 : b35), 2147483584u) >> 2u) * 4 + 0))) >> 16u) + (1023u & b27)) << 5u;
-        uint b39 = asuint(asfloat(table_lists.Load<uint>((min((((a5 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b40 = min(b39, NULL_SLOT);
-        uint b41 = asuint(asfloat(view_shifts.Load<uint>((min((min(b39, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b42 = b38 + b41;
-        ByteAddressBuffer b40_buf = heap_ByteAddressBuffer(b40);
-        uint b42_off = (min(((b42 < b41) ? b38 : b42), 2147483584u) >> 2u) * 4u;
-        uint4 b42_m0 = b40_buf.Load4(b42_off);
-        uint4 b42_m1 = b40_buf.Load4(b42_off + 16u);
-        precise float b57 = asfloat(b42_m0.y) * b37;
-        precise float b58 = asfloat(b42_m1.y) * b37;
-        precise float b59 = asfloat(b42_m0.z) * b24;
-        precise float b60 = b59 + asfloat(b42_m0.w);
-        precise float b61 = asfloat(b42_m0.x) * b22;
-        precise float b62 = b61 + b57;
-        precise float b63 = asfloat(b42_m1.x) * b22;
-        precise float b64 = b63 + b58;
-        precise float b65 = asfloat(b42_m1.z) * b24;
-        precise float b66 = b65 + asfloat(b42_m1.w);
-        precise float b67 = b62 + b60;
-        precise float b68 = b64 + b66;
-        float4 b69 = heap_Texture2D_float4(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_ByteAddressBuffer(b31).Load<uint>((min(((b34 < b32) ? b29 : b34), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(a8, float2(b67, b68), 0.0f);
-        uint b70 = asuint(b69.x);
-        uint b80 = asuint(b69.y);
-        uint b90 = ((uint(asuint16(float16_t(asfloat(b70)))) | (uint(asuint16(float16_t(asfloat(b80)))) << 16u)) >> 16u) & 65535u;
-        b17 = (true && (true && (true && (spvUnpackHalf2x16(b90).x >= asfloat(heap_ByteAddressBuffer(b19).Load<uint>((min(((b26 < b20) ? b25 : b26), 2147483584u) >> 2u) * 4 + 0)))))) ? 4294967295u : 0u;
-    }
-    return 4294967295u == b17;
+    RtShadowTables t;
+    uint r_raw = table_lists.Load<uint>(min((((tbl_base + 256u) >> 5u) << 2u), 2147483584u));
+    t.rec_slot = min(r_raw, NULL_SLOT);
+    t.rec_shift = rt_slot_shift(r_raw);
+    uint x_raw = table_lists.Load<uint>(min((((tbl_base + 32u) >> 5u) << 2u), 2147483584u));
+    t.tex_slot = min(x_raw, NULL_SLOT);
+    t.tex_shift = rt_slot_shift(x_raw);
+    uint m_raw = table_lists.Load<uint>(min((((tbl_base + 672u) >> 5u) << 2u), 2147483584u));
+    t.mat_slot = min(m_raw, NULL_SLOT);
+    t.mat_shift = rt_slot_shift(m_raw);
+    return t;
 }
 
-bool site18_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, uint a0, float a1, uint a2, float a3, uint a4, float a5, uint a6, SamplerState a7)
+bool rt_shadow_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry,
+                       RtShadowTables tbl, float3 rq_origin, float3 rq_direction, SamplerState samp)
 {
-    bool b0 = 0u != 1u;
-    bool b1 = 1u != 0u;
-    uint b2 = cand_contribution;
-    uint b3;
-    if (b0 ? (!b1) : true)
+    uint r = ((cand_geometry & 16777215u) + (16383u & cand_contribution)) * 116u;
+    ByteAddressBuffer rec_buf = heap_ByteAddressBuffer(tbl.rec_slot);
+    uint2 r01 = rec_buf.Load2(rt_shifted_aligned(tbl.rec_shift, r));
+    if (0u == (32u & r01.y))
     {
-        b3 = 0u;
+        return 3u == (7u & r01.x);
     }
-    else
-    {
-        b3 = asuint(asfloat((cand_geometry << 8u))) >> 8u;
-    }
-    uint b4 = min((((a0 + 256u) >> 5u) << 2u), 2147483584u);
-    uint b5 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-    uint b6 = min(b5, NULL_SLOT);
-    uint b7 = asuint(asfloat(view_shifts.Load<uint>((min((min(b5, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-    uint b8 = (16383u & asuint(asfloat(b2))) + b3;
-    uint b9 = b8 * 116u;
-    uint b10 = b9 + 4u;
-    uint b11 = b10 + b7;
-    bool b12 = 0u == (32u & asuint(asfloat(heap_ByteAddressBuffer(b6).Load<uint>((min(((b11 < b7) ? b10 : b11), 2147483584u) >> 2u) * 4 + 0))));
-    uint b13;
-    if (b12)
-    {
-        uint b14 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-        uint b15 = min(b14, NULL_SLOT);
-        uint b16 = asuint(asfloat(view_shifts.Load<uint>((min((min(b14, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b17 = b9 + b16;
-        b13 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b15).Load<uint>((min(((b17 < b16) ? b9 : b17), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
-    }
-    else
-    {
-        b13 = b8;
-    }
-    uint b18;
-    if (b12)
-    {
-        b18 = b13;
-    }
-    else
-    {
-        uint b19 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-        uint b20 = min(b19, NULL_SLOT);
-        uint b21 = asuint(asfloat(view_shifts.Load<uint>((min((min(b19, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        precise float b22 = a1 * cand_t;
-        precise float b23 = b22 + asfloat(a2);
-        precise float b24 = a3 * cand_t;
-        precise float b25 = b24 + asfloat(a4);
-        uint b26 = (b13 * 116u) + 84u;
-        uint b27 = b26 + b21;
-        float b28 = asfloat(heap_ByteAddressBuffer(b20).Load<uint>((min(((b27 < b21) ? b26 : b27), 2147483584u) >> 2u) * 4 + 0));
-        uint b29 = asuint(asfloat(cand_instance_id));
-        uint b30 = ((b29 >> 10u) & 8191u) * 68u;
-        uint b31 = b30 + 48u;
-        uint b32 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b33 = min(b32, NULL_SLOT);
-        uint b34 = asuint(asfloat(view_shifts.Load<uint>((min((min(b32, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b35 = b30 + 60u;
-        uint b36 = b31 + b34;
-        uint b37 = b35 + b34;
-        precise float b38 = a5 * cand_t;
-        precise float b39 = b38 + asfloat(a6);
-        uint b40 = ((asuint(asfloat(heap_ByteAddressBuffer(b33).Load<uint>((min(((b37 < b34) ? b35 : b37), 2147483584u) >> 2u) * 4 + 0))) >> 16u) + (1023u & b29)) << 5u;
-        uint b41 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b42 = min(b41, NULL_SLOT);
-        uint b43 = asuint(asfloat(view_shifts.Load<uint>((min((min(b41, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b44 = b40 + b43;
-        ByteAddressBuffer b42_buf = heap_ByteAddressBuffer(b42);
-        uint b44_off = (min(((b44 < b43) ? b40 : b44), 2147483584u) >> 2u) * 4u;
-        uint4 b44_m0 = b42_buf.Load4(b44_off);
-        uint4 b44_m1 = b42_buf.Load4(b44_off + 16u);
-        precise float b59 = asfloat(b44_m0.y) * b39;
-        precise float b60 = asfloat(b44_m1.y) * b39;
-        precise float b61 = asfloat(b44_m0.z) * b25;
-        precise float b62 = b61 + asfloat(b44_m0.w);
-        precise float b63 = asfloat(b44_m0.x) * b23;
-        precise float b64 = b63 + b59;
-        precise float b65 = asfloat(b44_m1.x) * b23;
-        precise float b66 = b65 + b60;
-        precise float b67 = asfloat(b44_m1.z) * b25;
-        precise float b68 = b67 + asfloat(b44_m1.w);
-        precise float b69 = b64 + b62;
-        precise float b70 = b66 + b68;
-        float4 b71 = heap_Texture2D_float4(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_ByteAddressBuffer(b33).Load<uint>((min(((b36 < b34) ? b31 : b36), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(a7, float2(b69, b70), 0.0f);
-        uint b72 = asuint(b71.x);
-        uint b82 = asuint(b71.y);
-        uint b92 = ((uint(asuint16(float16_t(asfloat(b72)))) | (uint(asuint16(float16_t(asfloat(b82)))) << 16u)) >> 16u) & 65535u;
-        b18 = (true && (true && (true && (spvUnpackHalf2x16(b92).x >= b28)))) ? 4294967295u : 0u;
-    }
-    return 4294967295u == b18;
+    precise float px_m = rq_direction.x * cand_t;
+    precise float px = px_m + rq_origin.x;
+    precise float py_m = rq_direction.y * cand_t;
+    precise float py = py_m + rq_origin.y;
+    precise float pz_m = rq_direction.z * cand_t;
+    precise float pz = pz_m + rq_origin.z;
+    uint inst_off = ((cand_instance_id >> 10u) & 8191u) * 68u;
+    uint4 tex_rec = heap_ByteAddressBuffer(tbl.tex_slot).Load4(rt_shifted_aligned(tbl.tex_shift, inst_off + 48u));
+    uint mat_off = ((tex_rec.w >> 16u) + (1023u & cand_instance_id)) << 5u;
+    ByteAddressBuffer mat_buf = heap_ByteAddressBuffer(tbl.mat_slot);
+    uint mat_addr = rt_shifted_aligned(tbl.mat_shift, mat_off);
+    float4 m0 = asfloat(mat_buf.Load4(mat_addr));
+    float4 m1 = asfloat(mat_buf.Load4(mat_addr + 16u));
+    precise float ux = m0.x * px;
+    precise float uy = m0.y * py;
+    precise float uz = m0.z * pz;
+    precise float uzw = uz + m0.w;
+    precise float uxy = ux + uy;
+    precise float u = uxy + uzw;
+    precise float vx = m1.x * px;
+    precise float vy = m1.y * py;
+    precise float vz = m1.z * pz;
+    precise float vzw = vz + m1.w;
+    precise float vxy = vx + vy;
+    precise float v = vxy + vzw;
+    uint tex_slot = min(min(((tex_rec.x << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT);
+    float alpha = float(float16_t(heap_Texture2D_float4(NonUniformResourceIndex(tex_slot)).SampleLevel(samp, float2(u, v), 0.0f).y));
+    float thresh = asfloat(rec_buf.Load<uint>(rt_shifted_aligned(tbl.rec_shift, r + 84u)));
+    return alpha >= thresh;
 }
 
-bool site24_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, uint a0, float a1, uint a2, float a3, uint a4, float a5, uint a6, SamplerState a7)
-{
-    bool b0 = 0u != 1u;
-    bool b1 = 1u != 0u;
-    uint b2 = cand_contribution;
-    uint b3;
-    if (b0 ? (!b1) : true)
-    {
-        b3 = 0u;
-    }
-    else
-    {
-        b3 = asuint(asfloat((cand_geometry << 8u))) >> 8u;
-    }
-    uint b4 = min((((a0 + 256u) >> 5u) << 2u), 2147483584u);
-    uint b5 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-    uint b6 = min(b5, NULL_SLOT);
-    uint b7 = asuint(asfloat(view_shifts.Load<uint>((min((min(b5, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-    uint b8 = b3 + (16383u & asuint(asfloat(b2)));
-    uint b9 = b8 * 116u;
-    uint b10 = b9 + 4u;
-    uint b11 = b10 + b7;
-    bool b12 = 0u == (32u & asuint(asfloat(heap_ByteAddressBuffer(b6).Load<uint>((min(((b11 < b7) ? b10 : b11), 2147483584u) >> 2u) * 4 + 0))));
-    uint b13;
-    if (b12)
-    {
-        uint b14 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-        uint b15 = min(b14, NULL_SLOT);
-        uint b16 = asuint(asfloat(view_shifts.Load<uint>((min((min(b14, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b17 = b9 + b16;
-        b13 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b15).Load<uint>((min(((b17 < b16) ? b9 : b17), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
-    }
-    else
-    {
-        b13 = b8;
-    }
-    uint b18;
-    if (b12)
-    {
-        b18 = b13;
-    }
-    else
-    {
-        uint b19 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-        uint b20 = min(b19, NULL_SLOT);
-        uint b21 = asuint(asfloat(view_shifts.Load<uint>((min((min(b19, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        precise float b22 = a1 * cand_t;
-        precise float b23 = b22 + asfloat(a2);
-        precise float b24 = a3 * cand_t;
-        precise float b25 = b24 + asfloat(a4);
-        uint b26 = (b13 * 116u) + 84u;
-        uint b27 = b26 + b21;
-        uint b28 = asuint(asfloat(cand_instance_id));
-        precise float b29 = a5 * cand_t;
-        precise float b30 = b29 + asfloat(a6);
-        uint b31 = ((b28 >> 10u) & 8191u) * 68u;
-        uint b32 = b31 + 48u;
-        uint b33 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b34 = min(b33, NULL_SLOT);
-        uint b35 = asuint(asfloat(view_shifts.Load<uint>((min((min(b33, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b36 = b31 + 60u;
-        uint b37 = b32 + b35;
-        uint b38 = b36 + b35;
-        uint b39 = ((asuint(asfloat(heap_ByteAddressBuffer(b34).Load<uint>((min(((b38 < b35) ? b36 : b38), 2147483584u) >> 2u) * 4 + 0))) >> 16u) + (1023u & b28)) << 5u;
-        uint b40 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b41 = min(b40, NULL_SLOT);
-        uint b42 = asuint(asfloat(view_shifts.Load<uint>((min((min(b40, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b43 = b39 + b42;
-        ByteAddressBuffer b41_buf = heap_ByteAddressBuffer(b41);
-        uint b43_off = (min(((b43 < b42) ? b39 : b43), 2147483584u) >> 2u) * 4u;
-        uint4 b43_m0 = b41_buf.Load4(b43_off);
-        uint4 b43_m1 = b41_buf.Load4(b43_off + 16u);
-        precise float b58 = asfloat(b43_m0.y) * b23;
-        precise float b59 = asfloat(b43_m1.y) * b23;
-        precise float b60 = asfloat(b43_m0.z) * b25;
-        precise float b61 = b60 + asfloat(b43_m0.w);
-        precise float b62 = asfloat(b43_m0.x) * b30;
-        precise float b63 = b62 + b58;
-        precise float b64 = asfloat(b43_m1.x) * b30;
-        precise float b65 = b64 + b59;
-        precise float b66 = asfloat(b43_m1.z) * b25;
-        precise float b67 = b66 + asfloat(b43_m1.w);
-        precise float b68 = b63 + b61;
-        precise float b69 = b65 + b67;
-        float4 b70 = heap_Texture2D_float4(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_ByteAddressBuffer(b34).Load<uint>((min(((b37 < b35) ? b32 : b37), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(a7, float2(b68, b69), 0.0f);
-        uint b71 = asuint(b70.x);
-        uint b81 = asuint(b70.y);
-        uint b91 = ((uint(asuint16(float16_t(asfloat(b71)))) | (uint(asuint16(float16_t(asfloat(b81)))) << 16u)) >> 16u) & 65535u;
-        b18 = (true && (true && (true && (spvUnpackHalf2x16(b91).x >= asfloat(heap_ByteAddressBuffer(b20).Load<uint>((min(((b27 < b21) ? b26 : b27), 2147483584u) >> 2u) * 4 + 0)))))) ? 4294967295u : 0u;
-    }
-    return 4294967295u == b18;
-}
-
-bool site25_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, uint a0, float a1, float a2, float a3, float a4, float a5, float a6, uint a7, SamplerState a8)
-{
-    bool b0 = 0u != 1u;
-    bool b1 = 1u != 0u;
-    uint b2 = cand_contribution;
-    uint b3;
-    if (b0 ? (!b1) : true)
-    {
-        b3 = 0u;
-    }
-    else
-    {
-        b3 = asuint(asfloat((cand_geometry << 8u))) >> 8u;
-    }
-    uint b4 = asuint(asfloat(table_lists.Load<uint>((a0 >> 2u) * 4 + 0)));
-    uint b5 = min(b4, NULL_SLOT);
-    uint b6 = asuint(asfloat(view_shifts.Load<uint>((min((min(b4, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-    uint b7 = b3 + (16383u & asuint(asfloat(b2)));
-    uint b8 = b7 * 116u;
-    uint b9 = b8 + 4u;
-    uint b10 = b9 + b6;
-    bool b11 = 0u == (32u & asuint(asfloat(heap_ByteAddressBuffer(b5).Load<uint>((min(((b10 < b6) ? b9 : b10), 2147483584u) >> 2u) * 4 + 0))));
-    uint b12;
-    if (b11)
-    {
-        uint b13 = asuint(asfloat(table_lists.Load<uint>((a0 >> 2u) * 4 + 0)));
-        uint b14 = min(b13, NULL_SLOT);
-        uint b15 = asuint(asfloat(view_shifts.Load<uint>((min((min(b13, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b16 = b8 + b15;
-        b12 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b14).Load<uint>((min(((b16 < b15) ? b8 : b16), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
-    }
-    else
-    {
-        b12 = b7;
-    }
-    uint b17;
-    if (b11)
-    {
-        b17 = b12;
-    }
-    else
-    {
-        uint b18 = asuint(asfloat(table_lists.Load<uint>((a0 >> 2u) * 4 + 0)));
-        uint b19 = min(b18, NULL_SLOT);
-        uint b20 = asuint(asfloat(view_shifts.Load<uint>((min((min(b18, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        precise float b21 = a1 * cand_t;
-        precise float b22 = b21 + a2;
-        precise float b23 = a3 * cand_t;
-        precise float b24 = b23 + a4;
-        uint b25 = (b12 * 116u) + 84u;
-        uint b26 = b25 + b20;
-        uint b27 = asuint(asfloat(cand_instance_id));
-        precise float b28 = a5 * cand_t;
-        precise float b29 = b28 + a6;
-        uint b30 = ((b27 >> 10u) & 8191u) * 68u;
-        uint b31 = b30 + 48u;
-        uint b32 = asuint(asfloat(table_lists.Load<uint>((min((((a7 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b33 = min(b32, NULL_SLOT);
-        uint b34 = asuint(asfloat(view_shifts.Load<uint>((min((min(b32, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b35 = b30 + 60u;
-        uint b36 = b31 + b34;
-        uint b37 = b35 + b34;
-        uint b38 = ((asuint(asfloat(heap_ByteAddressBuffer(b33).Load<uint>((min(((b37 < b34) ? b35 : b37), 2147483584u) >> 2u) * 4 + 0))) >> 16u) + (1023u & b27)) << 5u;
-        uint b39 = asuint(asfloat(table_lists.Load<uint>((min((((a7 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b40 = min(b39, NULL_SLOT);
-        uint b41 = asuint(asfloat(view_shifts.Load<uint>((min((min(b39, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b42 = b38 + b41;
-        ByteAddressBuffer b40_buf = heap_ByteAddressBuffer(b40);
-        uint b42_off = (min(((b42 < b41) ? b38 : b42), 2147483584u) >> 2u) * 4u;
-        uint4 b42_m0 = b40_buf.Load4(b42_off);
-        uint4 b42_m1 = b40_buf.Load4(b42_off + 16u);
-        precise float b57 = asfloat(b42_m0.y) * b22;
-        precise float b58 = asfloat(b42_m1.y) * b22;
-        precise float b59 = asfloat(b42_m0.z) * b24;
-        precise float b60 = b59 + asfloat(b42_m0.w);
-        precise float b61 = asfloat(b42_m0.x) * b29;
-        precise float b62 = b61 + b57;
-        precise float b63 = asfloat(b42_m1.x) * b29;
-        precise float b64 = b63 + b58;
-        precise float b65 = asfloat(b42_m1.z) * b24;
-        precise float b66 = b65 + asfloat(b42_m1.w);
-        precise float b67 = b62 + b60;
-        precise float b68 = b64 + b66;
-        float4 b69 = heap_Texture2D_float4(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_ByteAddressBuffer(b33).Load<uint>((min(((b36 < b34) ? b31 : b36), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(a8, float2(b67, b68), 0.0f);
-        uint b70 = asuint(b69.x);
-        uint b80 = asuint(b69.y);
-        uint b90 = ((uint(asuint16(float16_t(asfloat(b70)))) | (uint(asuint16(float16_t(asfloat(b80)))) << 16u)) >> 16u) & 65535u;
-        b17 = (true && (true && (true && (spvUnpackHalf2x16(b90).x >= asfloat(heap_ByteAddressBuffer(b19).Load<uint>((min(((b26 < b20) ? b25 : b26), 2147483584u) >> 2u) * 4 + 0)))))) ? 4294967295u : 0u;
-    }
-    return 4294967295u == b17;
-}
-
-bool site26_commits(float cand_t, uint cand_instance_id, uint cand_contribution, uint cand_geometry, uint a0, float a1, uint a2, float a3, uint a4, float a5, uint a6, SamplerState a7)
-{
-    bool b0 = 0u != 1u;
-    bool b1 = 1u != 0u;
-    uint b2 = cand_contribution;
-    uint b3;
-    if (b0 ? (!b1) : true)
-    {
-        b3 = 0u;
-    }
-    else
-    {
-        b3 = asuint(asfloat((cand_geometry << 8u))) >> 8u;
-    }
-    uint b4 = min((((a0 + 256u) >> 5u) << 2u), 2147483584u);
-    uint b5 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-    uint b6 = min(b5, NULL_SLOT);
-    uint b7 = asuint(asfloat(view_shifts.Load<uint>((min((min(b5, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-    uint b8 = b3 + (16383u & asuint(asfloat(b2)));
-    uint b9 = b8 * 116u;
-    uint b10 = b9 + 4u;
-    uint b11 = b10 + b7;
-    bool b12 = 0u == (32u & asuint(asfloat(heap_ByteAddressBuffer(b6).Load<uint>((min(((b11 < b7) ? b10 : b11), 2147483584u) >> 2u) * 4 + 0))));
-    uint b13;
-    if (b12)
-    {
-        uint b14 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-        uint b15 = min(b14, NULL_SLOT);
-        uint b16 = asuint(asfloat(view_shifts.Load<uint>((min((min(b14, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b17 = b9 + b16;
-        b13 = (true && (true && (true && (3u == (7u & asuint(asfloat(heap_ByteAddressBuffer(b15).Load<uint>((min(((b17 < b16) ? b9 : b17), 2147483584u) >> 2u) * 4 + 0)))))))) ? 4294967295u : 0u;
-    }
-    else
-    {
-        b13 = b8;
-    }
-    uint b18;
-    if (b12)
-    {
-        b18 = b13;
-    }
-    else
-    {
-        uint b19 = asuint(asfloat(table_lists.Load<uint>((b4 >> 2u) * 4 + 0)));
-        uint b20 = min(b19, NULL_SLOT);
-        uint b21 = asuint(asfloat(view_shifts.Load<uint>((min((min(b19, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        precise float b22 = a1 * cand_t;
-        precise float b23 = b22 + asfloat(a2);
-        precise float b24 = a3 * cand_t;
-        precise float b25 = b24 + asfloat(a4);
-        uint b26 = (b13 * 116u) + 84u;
-        uint b27 = b26 + b21;
-        float b28 = asfloat(heap_ByteAddressBuffer(b20).Load<uint>((min(((b27 < b21) ? b26 : b27), 2147483584u) >> 2u) * 4 + 0));
-        uint b29 = asuint(asfloat(cand_instance_id));
-        precise float b30 = a5 * cand_t;
-        precise float b31 = b30 + asfloat(a6);
-        uint b32 = ((b29 >> 10u) & 8191u) * 68u;
-        uint b33 = b32 + 48u;
-        uint b34 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 32u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b35 = min(b34, NULL_SLOT);
-        uint b36 = asuint(asfloat(view_shifts.Load<uint>((min((min(b34, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b37 = b32 + 60u;
-        uint b38 = b33 + b36;
-        uint b39 = b37 + b36;
-        uint b40 = ((asuint(asfloat(heap_ByteAddressBuffer(b35).Load<uint>((min(((b39 < b36) ? b37 : b39), 2147483584u) >> 2u) * 4 + 0))) >> 16u) + (1023u & b29)) << 5u;
-        uint b41 = asuint(asfloat(table_lists.Load<uint>((min((((a0 + 672u) >> 5u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b42 = min(b41, NULL_SLOT);
-        uint b43 = asuint(asfloat(view_shifts.Load<uint>((min((min(b41, 2097151u) << 2u), 2147483584u) >> 2u) * 4 + 0)));
-        uint b44 = b40 + b43;
-        ByteAddressBuffer b42_buf = heap_ByteAddressBuffer(b42);
-        uint b44_off = (min(((b44 < b43) ? b40 : b44), 2147483584u) >> 2u) * 4u;
-        uint4 b44_m0 = b42_buf.Load4(b44_off);
-        uint4 b44_m1 = b42_buf.Load4(b44_off + 16u);
-        precise float b59 = asfloat(b44_m0.y) * b23;
-        precise float b60 = asfloat(b44_m1.y) * b23;
-        precise float b61 = asfloat(b44_m0.z) * b25;
-        precise float b62 = b61 + asfloat(b44_m0.w);
-        precise float b63 = asfloat(b44_m0.x) * b31;
-        precise float b64 = b63 + b59;
-        precise float b65 = asfloat(b44_m1.x) * b31;
-        precise float b66 = b65 + b60;
-        precise float b67 = asfloat(b44_m1.z) * b25;
-        precise float b68 = b67 + asfloat(b44_m1.w);
-        precise float b69 = b64 + b62;
-        precise float b70 = b66 + b68;
-        float4 b71 = heap_Texture2D_float4(NonUniformResourceIndex(min(min(((asuint(asfloat(heap_ByteAddressBuffer(b35).Load<uint>((min(((b38 < b36) ? b33 : b38), 2147483584u) >> 2u) * 4 + 0))) << 5u) >> 5u), TITLE_LIMIT), NULL_SLOT))).SampleLevel(a7, float2(b69, b70), 0.0f);
-        uint b72 = asuint(b71.x);
-        uint b82 = asuint(b71.y);
-        uint b92 = ((uint(asuint16(float16_t(asfloat(b72)))) | (uint(asuint16(float16_t(asfloat(b82)))) << 16u)) >> 16u) & 65535u;
-        b18 = (true && (true && (true && (spvUnpackHalf2x16(b92).x >= b28)))) ? 4294967295u : 0u;
-    }
-    return 4294967295u == b18;
-}
-
-// Sites 0, 3, 6, 9, 12, 15, 21.
-bool trace_near_0(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
+bool trace_near(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
-    uint a0, float a1, uint a2, float a3, uint a4, float a5, uint a6)
+    RtShadowTables tbl)
 {
-    RayDesc rq_ray = { float3(ox, oy, oz), tmin, float3(dx, dy, dz), tmax };
+    float3 rq_origin = float3(ox, oy, oz);
+    float3 rq_direction = float3(dx, dy, dz);
+    RayDesc rq_ray = { rq_origin, tmin, rq_direction, tmax };
     t = u = v = 0.0f;
     front = false;
     count = contribution = geometry = primitive = 0u;
@@ -848,8 +273,8 @@ bool trace_near_0(float ox, float oy, float oz, float tmin, float dx, float dy, 
         }
         count = count + 1u;
         // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-        if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site0_commits(rq.CandidateTriangleRayT(),
-            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), a0, a1, a2, a3, a4, a5, a6, _68))
+        if (rt_shadow_commits(rq.CandidateTriangleRayT(),
+            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), tbl, rq_origin, rq_direction, _68))
         {
             rq.CommitNonOpaqueTriangleHit();
             break;
@@ -870,57 +295,14 @@ bool trace_near_0(float ox, float oy, float oz, float tmin, float dx, float dy, 
     return false;
 }
 
-// Sites 1, 4, 13, 16.
-bool trace_near_1(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
+bool trace_far(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
-    uint a0, float a1, float a2, float a3, float a4, uint a5, float a6, float a7)
+    uint flags, RtShadowTables tbl)
 {
-    RayDesc rq_ray = { float3(ox, oy, oz), tmin, float3(dx, dy, dz), tmax };
-    t = u = v = 0.0f;
-    front = false;
-    count = contribution = geometry = primitive = 0u;
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, rq_ray);
-    while (rq.Proceed())
-    {
-        // Bound candidate passes as in the original walk.
-        if (!(65535u > count))
-        {
-            rq.Abort();
-            break;
-        }
-        count = count + 1u;
-        // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-        if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site1_commits(rq.CandidateTriangleRayT(),
-            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), a0, a1, a2, a3, a4, a5, a6, a7, _68))
-        {
-            rq.CommitNonOpaqueTriangleHit();
-            break;
-        }
-    }
-    if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-    {
-        t = rq.CommittedRayT();
-        float2 bary = rq.CommittedTriangleBarycentrics();
-        u = bary.x;
-        v = bary.y;
-        front = rq.CommittedTriangleFrontFace();
-        contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-        geometry = rq.CommittedGeometryIndex();
-        primitive = rq.CommittedPrimitiveIndex();
-        return true;
-    }
-    return false;
-}
-
-// Sites 2, 5, 8, 11, 14, 17, 23.
-bool trace_far_0(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
-    out float t, out float u, out float v, out bool front, out uint count,
-    out uint contribution, out uint geometry, out uint primitive,
-    uint flags, uint a0, float a1, uint a2, float a3, uint a4, float a5, uint a6)
-{
-    RayDesc rq_ray = { float3(ox, oy, oz), tmin, float3(dx, dy, dz), tmax };
+    float3 rq_origin = float3(ox, oy, oz);
+    float3 rq_direction = float3(dx, dy, dz);
+    RayDesc rq_ray = { rq_origin, tmin, rq_direction, tmax };
     t = u = v = 0.0f;
     front = false;
     count = contribution = geometry = primitive = 0u;
@@ -936,316 +318,8 @@ bool trace_far_0(float ox, float oy, float oz, float tmin, float dx, float dy, f
         }
         count = count + 1u;
         // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-        if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site0_commits(rq.CandidateTriangleRayT(),
-            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), a0, a1, a2, a3, a4, a5, a6, _68))
-        {
-            rq.CommitNonOpaqueTriangleHit();
-            break;
-        }
-    }
-    if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-    {
-        t = rq.CommittedRayT();
-        float2 bary = rq.CommittedTriangleBarycentrics();
-        u = bary.x;
-        v = bary.y;
-        front = rq.CommittedTriangleFrontFace();
-        contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-        geometry = rq.CommittedGeometryIndex();
-        primitive = rq.CommittedPrimitiveIndex();
-        return true;
-    }
-    return false;
-}
-
-// Sites 7, 10, 19, 22.
-bool trace_near_7(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
-    out float t, out float u, out float v, out bool front, out uint count,
-    out uint contribution, out uint geometry, out uint primitive,
-    uint a0, float a1, float a2, float a3, float a4, uint a5, float a6, float a7)
-{
-    RayDesc rq_ray = { float3(ox, oy, oz), tmin, float3(dx, dy, dz), tmax };
-    t = u = v = 0.0f;
-    front = false;
-    count = contribution = geometry = primitive = 0u;
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, rq_ray);
-    while (rq.Proceed())
-    {
-        // Bound candidate passes as in the original walk.
-        if (!(65535u > count))
-        {
-            rq.Abort();
-            break;
-        }
-        count = count + 1u;
-        // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-        if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site7_commits(rq.CandidateTriangleRayT(),
-            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), a0, a1, a2, a3, a4, a5, a6, a7, _68))
-        {
-            rq.CommitNonOpaqueTriangleHit();
-            break;
-        }
-    }
-    if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-    {
-        t = rq.CommittedRayT();
-        float2 bary = rq.CommittedTriangleBarycentrics();
-        u = bary.x;
-        v = bary.y;
-        front = rq.CommittedTriangleFrontFace();
-        contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-        geometry = rq.CommittedGeometryIndex();
-        primitive = rq.CommittedPrimitiveIndex();
-        return true;
-    }
-    return false;
-}
-
-// Sites 18.
-bool trace_near_18(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
-    out float t, out float u, out float v, out bool front, out uint count,
-    out uint contribution, out uint geometry, out uint primitive,
-    uint a0, float a1, uint a2, float a3, uint a4, float a5, uint a6)
-{
-    RayDesc rq_ray = { float3(ox, oy, oz), tmin, float3(dx, dy, dz), tmax };
-    t = u = v = 0.0f;
-    front = false;
-    count = contribution = geometry = primitive = 0u;
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, rq_ray);
-    while (rq.Proceed())
-    {
-        // Bound candidate passes as in the original walk.
-        if (!(65535u > count))
-        {
-            rq.Abort();
-            break;
-        }
-        count = count + 1u;
-        // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-        if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site18_commits(rq.CandidateTriangleRayT(),
-            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), a0, a1, a2, a3, a4, a5, a6, _68))
-        {
-            rq.CommitNonOpaqueTriangleHit();
-            break;
-        }
-    }
-    if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-    {
-        t = rq.CommittedRayT();
-        float2 bary = rq.CommittedTriangleBarycentrics();
-        u = bary.x;
-        v = bary.y;
-        front = rq.CommittedTriangleFrontFace();
-        contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-        geometry = rq.CommittedGeometryIndex();
-        primitive = rq.CommittedPrimitiveIndex();
-        return true;
-    }
-    return false;
-}
-
-// Sites 20.
-bool trace_far_18(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
-    out float t, out float u, out float v, out bool front, out uint count,
-    out uint contribution, out uint geometry, out uint primitive,
-    uint flags, uint a0, float a1, uint a2, float a3, uint a4, float a5, uint a6)
-{
-    RayDesc rq_ray = { float3(ox, oy, oz), tmin, float3(dx, dy, dz), tmax };
-    t = u = v = 0.0f;
-    front = false;
-    count = contribution = geometry = primitive = 0u;
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-    rq.TraceRayInline(scene1, flags, 0xA0u, rq_ray);
-    while (rq.Proceed())
-    {
-        // Bound candidate passes as in the original walk.
-        if (!(65535u > count))
-        {
-            rq.Abort();
-            break;
-        }
-        count = count + 1u;
-        // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-        if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site18_commits(rq.CandidateTriangleRayT(),
-            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), a0, a1, a2, a3, a4, a5, a6, _68))
-        {
-            rq.CommitNonOpaqueTriangleHit();
-            break;
-        }
-    }
-    if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-    {
-        t = rq.CommittedRayT();
-        float2 bary = rq.CommittedTriangleBarycentrics();
-        u = bary.x;
-        v = bary.y;
-        front = rq.CommittedTriangleFrontFace();
-        contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-        geometry = rq.CommittedGeometryIndex();
-        primitive = rq.CommittedPrimitiveIndex();
-        return true;
-    }
-    return false;
-}
-
-// Sites 24, 27, 30, 33.
-bool trace_near_24(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
-    out float t, out float u, out float v, out bool front, out uint count,
-    out uint contribution, out uint geometry, out uint primitive,
-    uint a0, float a1, uint a2, float a3, uint a4, float a5, uint a6)
-{
-    RayDesc rq_ray = { float3(ox, oy, oz), tmin, float3(dx, dy, dz), tmax };
-    t = u = v = 0.0f;
-    front = false;
-    count = contribution = geometry = primitive = 0u;
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, rq_ray);
-    while (rq.Proceed())
-    {
-        // Bound candidate passes as in the original walk.
-        if (!(65535u > count))
-        {
-            rq.Abort();
-            break;
-        }
-        count = count + 1u;
-        // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-        if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site24_commits(rq.CandidateTriangleRayT(),
-            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), a0, a1, a2, a3, a4, a5, a6, _68))
-        {
-            rq.CommitNonOpaqueTriangleHit();
-            break;
-        }
-    }
-    if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-    {
-        t = rq.CommittedRayT();
-        float2 bary = rq.CommittedTriangleBarycentrics();
-        u = bary.x;
-        v = bary.y;
-        front = rq.CommittedTriangleFrontFace();
-        contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-        geometry = rq.CommittedGeometryIndex();
-        primitive = rq.CommittedPrimitiveIndex();
-        return true;
-    }
-    return false;
-}
-
-// Sites 25, 28, 31, 34.
-bool trace_near_25(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
-    out float t, out float u, out float v, out bool front, out uint count,
-    out uint contribution, out uint geometry, out uint primitive,
-    uint a0, float a1, float a2, float a3, float a4, float a5, float a6, uint a7)
-{
-    RayDesc rq_ray = { float3(ox, oy, oz), tmin, float3(dx, dy, dz), tmax };
-    t = u = v = 0.0f;
-    front = false;
-    count = contribution = geometry = primitive = 0u;
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-    rq.TraceRayInline(scene0, RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES, 0xE5u, rq_ray);
-    while (rq.Proceed())
-    {
-        // Bound candidate passes as in the original walk.
-        if (!(65535u > count))
-        {
-            rq.Abort();
-            break;
-        }
-        count = count + 1u;
-        // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-        if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site25_commits(rq.CandidateTriangleRayT(),
-            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), a0, a1, a2, a3, a4, a5, a6, a7, _68))
-        {
-            rq.CommitNonOpaqueTriangleHit();
-            break;
-        }
-    }
-    if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-    {
-        t = rq.CommittedRayT();
-        float2 bary = rq.CommittedTriangleBarycentrics();
-        u = bary.x;
-        v = bary.y;
-        front = rq.CommittedTriangleFrontFace();
-        contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-        geometry = rq.CommittedGeometryIndex();
-        primitive = rq.CommittedPrimitiveIndex();
-        return true;
-    }
-    return false;
-}
-
-// Sites 26, 29.
-bool trace_far_26(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
-    out float t, out float u, out float v, out bool front, out uint count,
-    out uint contribution, out uint geometry, out uint primitive,
-    uint flags, uint a0, float a1, uint a2, float a3, uint a4, float a5, uint a6)
-{
-    RayDesc rq_ray = { float3(ox, oy, oz), tmin, float3(dx, dy, dz), tmax };
-    t = u = v = 0.0f;
-    front = false;
-    count = contribution = geometry = primitive = 0u;
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-    rq.TraceRayInline(scene1, flags, 0xA0u, rq_ray);
-    while (rq.Proceed())
-    {
-        // Bound candidate passes as in the original walk.
-        if (!(65535u > count))
-        {
-            rq.Abort();
-            break;
-        }
-        count = count + 1u;
-        // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-        if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site26_commits(rq.CandidateTriangleRayT(),
-            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), a0, a1, a2, a3, a4, a5, a6, _68))
-        {
-            rq.CommitNonOpaqueTriangleHit();
-            break;
-        }
-    }
-    if (rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-    {
-        t = rq.CommittedRayT();
-        float2 bary = rq.CommittedTriangleBarycentrics();
-        u = bary.x;
-        v = bary.y;
-        front = rq.CommittedTriangleFrontFace();
-        contribution = rq.CommittedInstanceContributionToHitGroupIndex();
-        geometry = rq.CommittedGeometryIndex();
-        primitive = rq.CommittedPrimitiveIndex();
-        return true;
-    }
-    return false;
-}
-
-// Sites 32, 35.
-bool trace_far_24(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
-    out float t, out float u, out float v, out bool front, out uint count,
-    out uint contribution, out uint geometry, out uint primitive,
-    uint flags, uint a0, float a1, uint a2, float a3, uint a4, float a5, uint a6)
-{
-    RayDesc rq_ray = { float3(ox, oy, oz), tmin, float3(dx, dy, dz), tmax };
-    t = u = v = 0.0f;
-    front = false;
-    count = contribution = geometry = primitive = 0u;
-    RayQuery<RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> rq;
-    rq.TraceRayInline(scene1, flags, 0xA0u, rq_ray);
-    while (rq.Proceed())
-    {
-        // Bound candidate passes as in the original walk.
-        if (!(65535u > count))
-        {
-            rq.Abort();
-            break;
-        }
-        count = count + 1u;
-        // a non-opaque candidate: the body decides; its commit ends the walk (accept-first)
-        if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && site24_commits(rq.CandidateTriangleRayT(),
-            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), a0, a1, a2, a3, a4, a5, a6, _68))
+        if (rt_shadow_commits(rq.CandidateTriangleRayT(),
+            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), tbl, rq_origin, rq_direction, _68))
         {
             rq.CommitNonOpaqueTriangleHit();
             break;
@@ -1275,6 +349,7 @@ void comp_main()
     uint _101 = _85.y;
     uint _109 = min((((_101 + 128u) >> 5u) << 2u), 2147483584u);
     uint _133 = _85.x;
+    RtShadowTables _rt_tbl = load_rt_shadow_tables(_133);
     uint4 _136 = asuint(_62_m0[2u]);
     uint _137 = _136.x;
     uint _138 = _136.y;
@@ -3649,10 +2724,10 @@ void comp_main()
                                     if ((rq_tmin < rq_tmax) && !isnan(_3757) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                     {
                                         uint contribution, geometry, primitive;
-                                        rq_hit = trace_near_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                        rq_hit = trace_near(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                             rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                             rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                            _133, _1951, _3712, _1955, _3714, _1966, _3713);
+                                            _rt_tbl);
                                         if (rq_hit)
                                         {
                                             rt_contribution = contribution;
@@ -3960,10 +3035,10 @@ void comp_main()
                                                     if ((rq_tmin < rq_tmax) && !isnan(_3757) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                     {
                                                         uint contribution, geometry, primitive;
-                                                        rq_hit = trace_near_1(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                                        rq_hit = trace_near(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                             rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                             rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                            _7540, _1951, _7626, _1955, _7582, _133, _1966, _7586);
+                                                            _rt_tbl);
                                                         if (rq_hit)
                                                         {
                                                             rt_contribution = contribution;
@@ -4341,10 +3416,10 @@ void comp_main()
                                                 if ((rq_tmin < rq_tmax) && !isnan(_3823) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                 {
                                                     uint contribution, geometry, primitive;
-                                                    rq_hit = trace_far_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                                    rq_hit = trace_far(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                         rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                         rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                        _11195, _133, _1951, _3712, _1955, _3714, _1966, _3713);
+                                                        _11195, _rt_tbl);
                                                     if (rq_hit)
                                                     {
                                                         rt_contribution = contribution;
@@ -5607,10 +4682,10 @@ void comp_main()
                                             if ((rq_tmin < rq_tmax) && !isnan(_16226) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                             {
                                                 uint contribution, geometry, primitive;
-                                                rq_hit = trace_near_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                                rq_hit = trace_near(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                     rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                     rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                    _133, _15785, _16185, _15789, _16187, _15780, _16186);
+                                                    _rt_tbl);
                                                 if (rq_hit)
                                                 {
                                                     rt_contribution = contribution;
@@ -5846,10 +4921,10 @@ void comp_main()
                                                             if ((rq_tmin < rq_tmax) && !isnan(_16226) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                             {
                                                                 uint contribution, geometry, primitive;
-                                                                rq_hit = trace_near_1(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                                                rq_hit = trace_near(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                     rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                     rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                    _19940, _15785, _20026, _15789, _19982, _133, _15780, _19986);
+                                                                    _rt_tbl);
                                                                 if (rq_hit)
                                                                 {
                                                                     rt_contribution = contribution;
@@ -6125,10 +5200,10 @@ void comp_main()
                                                         if ((rq_tmin < rq_tmax) && !isnan(_16288) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                         {
                                                             uint contribution, geometry, primitive;
-                                                            rq_hit = trace_far_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                                            rq_hit = trace_far(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                 rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                 rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                _23564, _133, _15785, _16185, _15789, _16187, _15780, _16186);
+                                                                _23564, _rt_tbl);
                                                             if (rq_hit)
                                                             {
                                                                 rt_contribution = contribution;
@@ -8876,10 +7951,10 @@ void comp_main()
                                                 if ((rq_tmin < rq_tmax) && !isnan(_30917) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                 {
                                                     uint contribution, geometry, primitive;
-                                                    rq_hit = trace_near_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                                    rq_hit = trace_near(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                         rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                         rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                        _133, _29241, _30828, _29244, _30830, _29253, _30829);
+                                                        _rt_tbl);
                                                     if (rq_hit)
                                                     {
                                                         rt_contribution = contribution;
@@ -9200,10 +8275,10 @@ void comp_main()
                                                                 if ((rq_tmin < rq_tmax) && !isnan(_30917) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                                 {
                                                                     uint contribution, geometry, primitive;
-                                                                    rq_hit = trace_near_7(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                                                    rq_hit = trace_near(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                         rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                         rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                        _34433, _29241, _34519, _29244, _34475, _133, _29253, _34479);
+                                                                        _rt_tbl);
                                                                     if (rq_hit)
                                                                     {
                                                                         rt_contribution = contribution;
@@ -9586,10 +8661,10 @@ void comp_main()
                                                             if ((rq_tmin < rq_tmax) && !isnan(_30929) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                             {
                                                                 uint contribution, geometry, primitive;
-                                                                rq_hit = trace_far_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                                                rq_hit = trace_far(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                     rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                     rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                    _38021, _133, _29241, _30828, _29244, _30830, _29253, _30829);
+                                                                    _38021, _rt_tbl);
                                                                 if (rq_hit)
                                                                 {
                                                                     rt_contribution = contribution;
@@ -11003,10 +10078,10 @@ void comp_main()
                                                         if ((rq_tmin < rq_tmax) && !isnan(_43080) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                         {
                                                             uint contribution, geometry, primitive;
-                                                            rq_hit = trace_near_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                                            rq_hit = trace_near(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                 rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                 rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                _133, _42603, _42991, _42607, _42993, _42598, _42992);
+                                                                _rt_tbl);
                                                             if (rq_hit)
                                                             {
                                                                 rt_contribution = contribution;
@@ -11238,10 +10313,10 @@ void comp_main()
                                                                         if ((rq_tmin < rq_tmax) && !isnan(_43080) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                                         {
                                                                             uint contribution, geometry, primitive;
-                                                                            rq_hit = trace_near_7(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                                                            rq_hit = trace_near(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                                 rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                                 rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                                _46563, _42603, _46649, _42607, _46605, _133, _42598, _46609);
+                                                                                _rt_tbl);
                                                                             if (rq_hit)
                                                                             {
                                                                                 rt_contribution = contribution;
@@ -11502,10 +10577,10 @@ void comp_main()
                                                                     if ((rq_tmin < rq_tmax) && !isnan(_43092) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                                     {
                                                                         uint contribution, geometry, primitive;
-                                                                        rq_hit = trace_far_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                                                        rq_hit = trace_far(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                             rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                             rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                            _49981, _133, _42603, _42991, _42607, _42993, _42598, _42992);
+                                                                            _49981, _rt_tbl);
                                                                         if (rq_hit)
                                                                         {
                                                                             rt_contribution = contribution;
@@ -14571,10 +13646,10 @@ void comp_main()
                                     if ((rq_tmin < rq_tmax) && !isnan(_57504) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                     {
                                         uint contribution, geometry, primitive;
-                                        rq_hit = trace_near_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                        rq_hit = trace_near(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                             rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                             rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                            _133, _55857, _57463, _55861, _57465, _55872, _57464);
+                                            _rt_tbl);
                                         if (rq_hit)
                                         {
                                             rt_contribution = contribution;
@@ -14874,10 +13949,10 @@ void comp_main()
                                                     if ((rq_tmin < rq_tmax) && !isnan(_57504) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                     {
                                                         uint contribution, geometry, primitive;
-                                                        rq_hit = trace_near_1(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                                        rq_hit = trace_near(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                             rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                             rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                            _61236, _55857, _61322, _55861, _61278, _133, _55872, _61282);
+                                                            _rt_tbl);
                                                         if (rq_hit)
                                                         {
                                                             rt_contribution = contribution;
@@ -15242,10 +14317,10 @@ void comp_main()
                                                 if ((rq_tmin < rq_tmax) && !isnan(_57566) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                 {
                                                     uint contribution, geometry, primitive;
-                                                    rq_hit = trace_far_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                                    rq_hit = trace_far(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                         rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                         rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                        _64886, _133, _55857, _57463, _55861, _57465, _55872, _57464);
+                                                        _64886, _rt_tbl);
                                                     if (rq_hit)
                                                     {
                                                         rt_contribution = contribution;
@@ -16490,10 +15565,10 @@ void comp_main()
                                             if ((rq_tmin < rq_tmax) && !isnan(_69903) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                             {
                                                 uint contribution, geometry, primitive;
-                                                rq_hit = trace_near_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                                rq_hit = trace_near(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                     rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                     rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                    _133, _69462, _69862, _69466, _69864, _69457, _69863);
+                                                    _rt_tbl);
                                                 if (rq_hit)
                                                 {
                                                     rt_contribution = contribution;
@@ -16729,10 +15804,10 @@ void comp_main()
                                                             if ((rq_tmin < rq_tmax) && !isnan(_69903) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                             {
                                                                 uint contribution, geometry, primitive;
-                                                                rq_hit = trace_near_1(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                                                rq_hit = trace_near(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                     rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                     rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                    _73615, _69462, _73701, _69466, _73657, _133, _69457, _73661);
+                                                                    _rt_tbl);
                                                                 if (rq_hit)
                                                                 {
                                                                     rt_contribution = contribution;
@@ -17008,10 +16083,10 @@ void comp_main()
                                                         if ((rq_tmin < rq_tmax) && !isnan(_69965) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                         {
                                                             uint contribution, geometry, primitive;
-                                                            rq_hit = trace_far_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                                            rq_hit = trace_far(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                 rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                 rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                _77238, _133, _69462, _69862, _69466, _69864, _69457, _69863);
+                                                                _77238, _rt_tbl);
                                                             if (rq_hit)
                                                             {
                                                                 rt_contribution = contribution;
@@ -19745,10 +18820,10 @@ void comp_main()
                                                 if ((rq_tmin < rq_tmax) && !isnan(_84575) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                 {
                                                     uint contribution, geometry, primitive;
-                                                    rq_hit = trace_near_18(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                                    rq_hit = trace_near(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                         rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                         rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                        _133, _82905, _84486, _82908, _84488, _82918, _84487);
+                                                        _rt_tbl);
                                                     if (rq_hit)
                                                     {
                                                         rt_contribution = contribution;
@@ -20077,10 +19152,10 @@ void comp_main()
                                                                 if ((rq_tmin < rq_tmax) && !isnan(_84575) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                                 {
                                                                     uint contribution, geometry, primitive;
-                                                                    rq_hit = trace_near_7(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                                                    rq_hit = trace_near(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                         rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                         rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                        _88103, _82905, _88189, _82908, _88145, _133, _82918, _88149);
+                                                                        _rt_tbl);
                                                                     if (rq_hit)
                                                                     {
                                                                         rt_contribution = contribution;
@@ -20476,10 +19551,10 @@ void comp_main()
                                                             if ((rq_tmin < rq_tmax) && !isnan(_84587) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                             {
                                                                 uint contribution, geometry, primitive;
-                                                                rq_hit = trace_far_18(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                                                rq_hit = trace_far(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                     rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                     rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                    _91700, _133, _82905, _84486, _82908, _84488, _82918, _84487);
+                                                                    _91700, _rt_tbl);
                                                                 if (rq_hit)
                                                                 {
                                                                     rt_contribution = contribution;
@@ -21901,10 +20976,10 @@ void comp_main()
                                                         if ((rq_tmin < rq_tmax) && !isnan(_96777) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                         {
                                                             uint contribution, geometry, primitive;
-                                                            rq_hit = trace_near_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                                            rq_hit = trace_near(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                 rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                 rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                _133, _96300, _96688, _96304, _96690, _96295, _96689);
+                                                                _rt_tbl);
                                                             if (rq_hit)
                                                             {
                                                                 rt_contribution = contribution;
@@ -22134,10 +21209,10 @@ void comp_main()
                                                                         if ((rq_tmin < rq_tmax) && !isnan(_96777) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                                         {
                                                                             uint contribution, geometry, primitive;
-                                                                            rq_hit = trace_near_7(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                                                            rq_hit = trace_near(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                                 rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                                 rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                                _100258, _96300, _100344, _96304, _100300, _133, _96295, _100304);
+                                                                                _rt_tbl);
                                                                             if (rq_hit)
                                                                             {
                                                                                 rt_contribution = contribution;
@@ -22392,10 +21467,10 @@ void comp_main()
                                                                     if ((rq_tmin < rq_tmax) && !isnan(_96789) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                                     {
                                                                         uint contribution, geometry, primitive;
-                                                                        rq_hit = trace_far_0(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                                                        rq_hit = trace_far(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                             rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                             rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                            _103676, _133, _96300, _96688, _96304, _96690, _96295, _96689);
+                                                                            _103676, _rt_tbl);
                                                                         if (rq_hit)
                                                                         {
                                                                             rt_contribution = contribution;
@@ -25325,10 +24400,10 @@ void comp_main()
                                 if ((rq_tmin < rq_tmax) && !isnan(_111312) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                 {
                                     uint contribution, geometry, primitive;
-                                    rq_hit = trace_near_24(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                    rq_hit = trace_near(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                         rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                         rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                        _133, _109634, _111213, _109624, _111214, _109620, _111212);
+                                        _rt_tbl);
                                     if (rq_hit)
                                     {
                                         rt_contribution = contribution;
@@ -25606,10 +24681,10 @@ void comp_main()
                                                 if ((rq_tmin < rq_tmax) && !isnan(_111312) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                 {
                                                     uint contribution, geometry, primitive;
-                                                    rq_hit = trace_near_25(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                                    rq_hit = trace_near(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                         rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                         rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                        _114986, _109634, _115032, _109624, _115028, _109620, _115072, _133);
+                                                        _rt_tbl);
                                                     if (rq_hit)
                                                     {
                                                         rt_contribution = contribution;
@@ -25951,10 +25026,10 @@ void comp_main()
                                             if ((rq_tmin < rq_tmax) && !isnan(_111315) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                             {
                                                 uint contribution, geometry, primitive;
-                                                rq_hit = trace_far_26(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                                rq_hit = trace_far(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                     rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                     rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                    _118634, _133, _109634, _111213, _109624, _111214, _109620, _111212);
+                                                    _118634, _rt_tbl);
                                                 if (rq_hit)
                                                 {
                                                     rt_contribution = contribution;
@@ -27194,10 +26269,10 @@ void comp_main()
                                         if ((rq_tmin < rq_tmax) && !isnan(_123723) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                         {
                                             uint contribution, geometry, primitive;
-                                            rq_hit = trace_near_24(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                            rq_hit = trace_near(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                 rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                 rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                _133, _123217, _123624, _123226, _123625, _123222, _123623);
+                                                _rt_tbl);
                                             if (rq_hit)
                                             {
                                                 rt_contribution = contribution;
@@ -27415,10 +26490,10 @@ void comp_main()
                                                         if ((rq_tmin < rq_tmax) && !isnan(_123723) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                         {
                                                             uint contribution, geometry, primitive;
-                                                            rq_hit = trace_near_25(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                                            rq_hit = trace_near(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                 rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                 rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                _127370, _123217, _127416, _123226, _127412, _123222, _127456, _133);
+                                                                _rt_tbl);
                                                             if (rq_hit)
                                                             {
                                                                 rt_contribution = contribution;
@@ -27662,10 +26737,10 @@ void comp_main()
                                                     if ((rq_tmin < rq_tmax) && !isnan(_123726) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                     {
                                                         uint contribution, geometry, primitive;
-                                                        rq_hit = trace_far_26(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                                        rq_hit = trace_far(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                             rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                             rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                            _130972, _133, _123217, _123624, _123226, _123625, _123222, _123623);
+                                                            _130972, _rt_tbl);
                                                         if (rq_hit)
                                                         {
                                                             rt_contribution = contribution;
@@ -30357,10 +29432,10 @@ void comp_main()
                                             if ((rq_tmin < rq_tmax) && !isnan(_138290) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                             {
                                                 uint contribution, geometry, primitive;
-                                                rq_hit = trace_near_24(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                                rq_hit = trace_near(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                     rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                     rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                    _133, _136632, _138205, _136622, _138206, _136619, _138204);
+                                                    _rt_tbl);
                                                 if (rq_hit)
                                                 {
                                                     rt_contribution = contribution;
@@ -30680,10 +29755,10 @@ void comp_main()
                                                             if ((rq_tmin < rq_tmax) && !isnan(_138290) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                             {
                                                                 uint contribution, geometry, primitive;
-                                                                rq_hit = trace_near_25(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                                                rq_hit = trace_near(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                     rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                     rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                    _141816, _136632, _141862, _136622, _141858, _136619, _141902, _133);
+                                                                    _rt_tbl);
                                                                 if (rq_hit)
                                                                 {
                                                                     rt_contribution = contribution;
@@ -31067,10 +30142,10 @@ void comp_main()
                                                         if ((rq_tmin < rq_tmax) && !isnan(_138305) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                         {
                                                             uint contribution, geometry, primitive;
-                                                            rq_hit = trace_far_24(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                                            rq_hit = trace_far(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                 rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                 rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                _145267, _133, _136632, _138205, _136622, _138206, _136619, _138204);
+                                                                _145267, _rt_tbl);
                                                             if (rq_hit)
                                                             {
                                                                 rt_contribution = contribution;
@@ -32431,10 +31506,10 @@ void comp_main()
                                                     if ((rq_tmin < rq_tmax) && !isnan(_150185) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                     {
                                                         uint contribution, geometry, primitive;
-                                                        rq_hit = trace_near_24(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                                        rq_hit = trace_near(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                             rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                             rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                            _133, _149706, _150100, _149715, _150101, _149711, _150099);
+                                                            _rt_tbl);
                                                         if (rq_hit)
                                                         {
                                                             rt_contribution = contribution;
@@ -32638,10 +31713,10 @@ void comp_main()
                                                                     if ((rq_tmin < rq_tmax) && !isnan(_150185) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                                     {
                                                                         uint contribution, geometry, primitive;
-                                                                        rq_hit = trace_near_25(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                                                        rq_hit = trace_near(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                             rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                             rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                            _153652, _149706, _153698, _149715, _153694, _149711, _153738, _133);
+                                                                            _rt_tbl);
                                                                         if (rq_hit)
                                                                         {
                                                                             rt_contribution = contribution;
@@ -32855,10 +31930,10 @@ void comp_main()
                                                                 if ((rq_tmin < rq_tmax) && !isnan(_150200) && !any(isnan(rq_origin)) && !any(isnan(rq_direction)))
                                                                 {
                                                                     uint contribution, geometry, primitive;
-                                                                    rq_hit = trace_far_24(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
+                                                                    rq_hit = trace_far(rq_origin.x, rq_origin.y, rq_origin.z, rq_tmin,
                                                                         rq_direction.x, rq_direction.y, rq_direction.z, rq_tmax,
                                                                         rq_t, rq_bary.x, rq_bary.y, rq_front, rq_count, contribution, geometry, primitive,
-                                                                        _157042, _133, _149706, _150100, _149715, _150101, _149711, _150099);
+                                                                        _157042, _rt_tbl);
                                                                     if (rq_hit)
                                                                     {
                                                                         rt_contribution = contribution;

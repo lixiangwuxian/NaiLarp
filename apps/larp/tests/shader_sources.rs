@@ -119,22 +119,34 @@ fn normalized(source: &str) -> String {
         .join(" ")
 }
 
-// Fixtures are from the inline walks at b20145818, in comp_main order. Use the first N with an
-// identical siteN_commits signature + body, then prefix near/far from scene0/scene1.
-// The first section records helper, typed payload and BLAKE3 of the normalized candidate
-// from its opening parenthesis through the closing brace, excluding the function name.
+// Fixtures track the canonical rt_shadow_commits predicate and inline trace_near/trace_far
+// walks, in comp_main order. The first section records walk kind, payload parameter, and
+// BLAKE3 of the normalized rt_shadow_commits from its opening parenthesis through its closing
+// brace, excluding the function name.
 fn check_walk(hash: &str, helpers: &str, row: &str) {
-    let [name, params, digest]: [&str; 3] = row.split('|').collect::<Vec<_>>().try_into().unwrap();
-    let (scene, candidate) = name.split_once('_').unwrap();
-    let candidate = format!("site{candidate}_commits");
-    let body = helpers.split_once(&format!("bool {candidate}")).unwrap().1;
-    // These predicates have one final return after all nested branches.
-    let end = body.find(" return ").unwrap();
-    let body = &body[..end + body[end..].find(" }").unwrap() + 2];
+    let [scene, params, digest]: [&str; 3] = row.split('|').collect::<Vec<_>>().try_into().unwrap();
+    let body = helpers.split_once("bool rt_shadow_commits").unwrap().1;
+    let mut depth = 0usize;
+    let mut end = 0usize;
+    for (idx, ch) in body.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = idx + 1;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(end > 0, "{hash} rt_shadow_commits did not close");
+    let body = &body[..end];
     assert_eq!(
         blake3::hash(body.as_bytes()).to_hex().as_str(),
         digest,
-        "{hash} {candidate}"
+        "{hash} rt_shadow_commits"
     );
 
     let (flags, trace) = match scene {
@@ -145,19 +157,16 @@ fn check_walk(hash: &str, helpers: &str, row: &str) {
         "far" => ("uint flags, ", "scene1, flags, 0xA0u"),
         _ => panic!("unknown scene {scene}"),
     };
-    let args = params
-        .split(", ")
-        .map(|p| p.split_once(' ').unwrap().1)
-        .collect::<Vec<_>>()
-        .join(", ");
     let expected = format!(
         r#"
-bool trace_{name}(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
+bool trace_{scene}(float ox, float oy, float oz, float tmin, float dx, float dy, float dz, float tmax,
     out float t, out float u, out float v, out bool front, out uint count,
     out uint contribution, out uint geometry, out uint primitive,
     {flags}{params})
 {{
-    RayDesc rq_ray = {{ float3(ox, oy, oz), tmin, float3(dx, dy, dz), tmax }};
+    float3 rq_origin = float3(ox, oy, oz);
+    float3 rq_direction = float3(dx, dy, dz);
+    RayDesc rq_ray = {{ rq_origin, tmin, rq_direction, tmax }};
     t = u = v = 0.0f;
     front = false;
     count = contribution = geometry = primitive = 0u;
@@ -171,8 +180,8 @@ bool trace_{name}(float ox, float oy, float oz, float tmin, float dx, float dy, 
             break;
         }}
         count = count + 1u;
-        if ((rq.CandidateType() == CANDIDATE_NON_OPAQUE_TRIANGLE) && {candidate}(rq.CandidateTriangleRayT(),
-            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), {args}, _68))
+        if (rt_shadow_commits(rq.CandidateTriangleRayT(),
+            rq.CandidateInstanceID(), rq.CandidateInstanceContributionToHitGroupIndex(), rq.CandidateGeometryIndex(), tbl, rq_origin, rq_direction, _68))
         {{
             rq.CommitNonOpaqueTriangleHit();
             break;
@@ -196,7 +205,7 @@ bool trace_{name}(float ox, float oy, float oz, float tmin, float dx, float dy, 
     );
     assert!(
         helpers.contains(&normalized(&expected)),
-        "{hash} trace_{name} walk changed"
+        "{hash} trace_{scene} walk changed"
     );
 }
 
@@ -204,7 +213,15 @@ bool trace_{name}(float ox, float oy, float oz, float tmin, float dx, float dy, 
 fn shadow_queries_preserve_inline_walks_and_site_arguments() {
     for (hash, source, fixture) in SHADOWS {
         let source = normalized(source);
+        assert!(
+            !source.contains("groupshared"),
+            "{hash} has unused groupshared memory"
+        );
         let (helpers, main) = source.split_once("void comp_main()").unwrap();
+        assert!(
+            main.contains("RtShadowTables _rt_tbl = load_rt_shadow_tables("),
+            "{hash} missing hoisted RtShadowTables"
+        );
         let fixture = fixture.replace("\r\n", "\n");
         let (walks, rows) = fixture.split_once("\n\n").unwrap();
         assert_eq!(helpers.matches("bool trace_").count(), walks.lines().count());
