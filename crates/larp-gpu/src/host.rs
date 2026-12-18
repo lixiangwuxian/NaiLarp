@@ -655,6 +655,76 @@ static RETIRED_QUEUED: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Tracks contiguous completed submission numbers so out-of-order completions
+/// (for example a `dlssfg::send_frame` flight numbered `N + 1` landing ahead
+/// of an async `larp-emit` flight numbered `N`) never advance `FINISHED` past
+/// an earlier unlanded submission and prematurely reclaim its retired
+/// resources or upload staging slices.
+struct FinishedTracker {
+    contiguous: u64,
+    ahead: std::collections::BTreeSet<u64>,
+}
+
+impl FinishedTracker {
+    const fn new() -> Self {
+        Self {
+            contiguous: 0,
+            ahead: std::collections::BTreeSet::new(),
+        }
+    }
+
+    /// Marks `numbers` completed on the GPU and returns the new contiguous
+    /// watermark if it advanced past `current_finished`.
+    fn complete(
+        &mut self,
+        current_finished: u64,
+        numbers: impl IntoIterator<Item = u64>,
+    ) -> Option<u64> {
+        if current_finished > self.contiguous {
+            self.contiguous = current_finished;
+            self.ahead.retain(|&n| n > self.contiguous);
+        }
+        let before = self.contiguous;
+        for n in numbers {
+            if n <= self.contiguous {
+                continue;
+            }
+            if n == self.contiguous + 1 && self.ahead.is_empty() {
+                self.contiguous = n;
+            } else {
+                self.ahead.insert(n);
+                while let Some(&first) = self.ahead.first() {
+                    if first == self.contiguous + 1 {
+                        self.ahead.pop_first();
+                        self.contiguous = first;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        }
+        (self.contiguous > before).then_some(self.contiguous)
+    }
+
+    #[cfg(test)]
+    fn reset(&mut self, stamp: u64) {
+        self.contiguous = stamp;
+        self.ahead.clear();
+    }
+}
+
+static FINISHED_TRACKER: Mutex<FinishedTracker> = Mutex::new(FinishedTracker::new());
+
+/// Marks submission `numbers` completed on the GPU, advancing `FINISHED` only
+/// across contiguous completed numbers (never past an earlier unlanded flight).
+fn finish_submissions(numbers: impl IntoIterator<Item = u64>) -> Option<u64> {
+    let mut tracker = FINISHED_TRACKER.lock().unwrap_or_else(|e| e.into_inner());
+    let cur = FINISHED.load(Ordering::SeqCst);
+    let advanced = tracker.complete(cur, numbers)?;
+    FINISHED.store(advanced, Ordering::SeqCst);
+    Some(advanced)
+}
 /// Packed pre-[`STARTED`] registration and idle retire-gate state:
 /// - bits `0..40` (`& REG_TOKEN_MASK`): monotonic submit registration token issued atomically
 ///   with the active pre-[`STARTED`] submitter count increment on [`enter_submit_guard`] entry;
@@ -3666,6 +3736,7 @@ pub(crate) fn test_mark_submission_started(stamp: u64) {
 /// to `stamp` via [`bury`]. Intended for isolated single-test child processes.
 #[cfg(test)]
 pub(crate) fn test_finish_submission(stamp: u64) {
+    FINISHED_TRACKER.lock().unwrap_or_else(|e| e.into_inner()).reset(stamp);
     FINISHED.store(stamp, Ordering::SeqCst);
     bury(stamp);
 }
@@ -19245,12 +19316,12 @@ impl Host {
             }
         }
         // In the order given: what tells the title the card is done.
-        let mut last = 0;
+        let mut completed = Vec::new();
         let mut landed = Vec::new();
         for item in items {
             match item {
                 Late::Run(mut flight) => {
-                    last = flight.number;
+                    completed.push(flight.number);
                     for (run, &i) in flight.order.iter().enumerate() {
                         crate::cardzones::layers_landed(&mut flight.layers, run, flight.sent_at);
                         read_backs(flight.lists[i].host());
@@ -19270,13 +19341,13 @@ impl Host {
                 }
                 Late::Write(at, what, bytes, _) => what.write(at as *mut u8, bytes),
                 Late::Signal(fence, value) => settle_late_signal(fence, value),
-                Late::Finish(number) => last = last.max(number),
+                Late::Finish(number) => completed.push(number),
             }
         }
-        if last > 0 {
-            FINISHED.store(last, Ordering::SeqCst);
+        let finished = finish_submissions(completed);
+        if let Some(finished) = finished {
             crate::descriptor::wake_slot_upkeep_after_landing();
-            presents_landed(last);
+            presents_landed(finished);
         }
         self.log_messages();
         {
@@ -19348,8 +19419,8 @@ impl Host {
         // counts on these objects being gone when it wakes (a settle is for
         // title memory, a fence, a value or the count of lists in the air,
         // all set above; the card's budget figures are read, not waited on).
-        if last > 0 {
-            bury_within(last, REAPER_RELAY_BYTE_LIMIT);
+        if let Some(finished) = finished {
+            bury_within(finished, REAPER_RELAY_BYTE_LIMIT);
         }
         RELAY_STATS[4].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
     }
@@ -22613,7 +22684,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let _ = &firsts;
         crate::cardzones::layers_unread();
-        FINISHED.store(this_submission, Ordering::SeqCst);
+        let finished = finish_submissions([this_submission]);
         let gpu = prepared.elapsed();
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
@@ -22698,7 +22769,9 @@ impl Host {
         }
         // What waited for this submission goes before the caller hears that the
         // submission is done.
-        bury(this_submission);
+        if let Some(finished) = finished {
+            bury(finished);
+        }
         working(was_working);
         None
     }
@@ -30406,6 +30479,10 @@ mod execute_own_retirement_tests {
             Self::clear_thread_hooks();
             let prev_started = STARTED.swap(started, Ordering::SeqCst);
             let prev_finished = FINISHED.swap(finished, Ordering::SeqCst);
+            FINISHED_TRACKER
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reset(finished);
             let prev_registering = REGISTERING.swap(0, Ordering::SeqCst);
             let retired_contiguous = {
                 let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
@@ -30455,6 +30532,10 @@ mod execute_own_retirement_tests {
             REGISTERING.store(self.registering, Ordering::SeqCst);
             STARTED.store(self.started, Ordering::SeqCst);
             FINISHED.store(self.finished, Ordering::SeqCst);
+            FINISHED_TRACKER
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reset(self.finished);
         }
     }
 
@@ -31575,6 +31656,47 @@ mod execute_own_retirement_tests {
         FINISHED.store(91, Ordering::SeqCst);
         bury(91);
         assert!(active_flags.iter().all(|f| f.load(Ordering::SeqCst)));
+        assert_eq!(retired_waiting(), 0);
+    }
+
+    #[test]
+    fn out_of_order_submission_completion_holds_finished_and_retirement_until_gap_closes() {
+        let _state = StateGuard::enter(25065, 25065);
+
+        // Simulate `larp-emit` Phase A taking submission 25066, then `dlssfg::send_frame`
+        // racing ahead to take 25067 and submitting/landing on the GPU before 25066.
+        let g_emit = enter_submit_guard();
+        let n_emit = g_emit.advance_started();
+        assert_eq!(n_emit, 25066);
+        let dropped_25066 = Arc::new(AtomicBool::new(false));
+        retire(FlagOnDrop(Arc::clone(&dropped_25066)));
+
+        let g_fg = enter_submit_guard();
+        let n_fg = g_fg.advance_started();
+        assert_eq!(n_fg, 25067);
+        // Simulate `larp-emit` Phase B retiring upload buffers for 25066 after STARTED=25067.
+        let dropped_25067 = Arc::new(AtomicBool::new(false));
+        retire(FlagOnDrop(Arc::clone(&dropped_25067)));
+
+        // 25067 lands first: FINISHED must stay at 25065 and neither retirement may drop.
+        assert_eq!(finish_submissions([25067]), None);
+        assert_eq!(FINISHED.load(Ordering::SeqCst), 25065);
+        bury(FINISHED.load(Ordering::SeqCst));
+        assert!(!dropped_25066.load(Ordering::SeqCst));
+        assert!(!dropped_25067.load(Ordering::SeqCst));
+
+        // 25068 also lands ahead of 25066: still blocked at 25065.
+        let g_next = enter_submit_guard();
+        assert_eq!(g_next.advance_started(), 25068);
+        assert_eq!(finish_submissions([25068]), None);
+        assert_eq!(FINISHED.load(Ordering::SeqCst), 25065);
+
+        // Once 25066 lands, the contiguous watermark jumps cleanly across 25066..=25068.
+        assert_eq!(finish_submissions([25066]), Some(25068));
+        assert_eq!(FINISHED.load(Ordering::SeqCst), 25068);
+        bury(25068);
+        assert!(dropped_25066.load(Ordering::SeqCst));
+        assert!(dropped_25067.load(Ordering::SeqCst));
         assert_eq!(retired_waiting(), 0);
     }
 
