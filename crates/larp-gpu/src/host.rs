@@ -21847,6 +21847,7 @@ impl Host {
     ) -> windows::core::Result<()> {
         let mut no_number = None;
         let mut no_objects = None;
+        let mut no_copyback = None;
         self.run_own_with_submission(
             list,
             fence,
@@ -21855,15 +21856,17 @@ impl Host {
             &mut no_number,
             &mut no_objects,
             &[],
-            None,
+            &mut no_copyback,
         )
     }
 
     /// Executes a frame-generation list, optionally consuming a pre-allocated
-    /// submission `number` + `CapturedObjects` from `EmitDlssfgPresent`,
-    /// ordering behind active compute flights touching `textures` / `backs.moved`,
-    /// and attaching `copyback::RecordedBacks` so `larp-relay` lands them on
-    /// GPU fence completion without an extra command list.
+    /// submission `number`, `CapturedObjects`, and `copyback::Prepared` from
+    /// `EmitDlssfgPresent` only once all fallible setup (`list.cast`,
+    /// `CreateEventW`) has succeeded, ordering behind active compute flights
+    /// touching `textures` / `copyback.moved`, and attaching the committed
+    /// `copyback::RecordedBacks` so `larp-relay` lands them on GPU fence
+    /// completion without an extra command list.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn run_own_with_submission(
         &self,
@@ -21874,7 +21877,7 @@ impl Host {
         preallocated: &mut Option<u64>,
         objects: &mut Option<CapturedObjects>,
         textures: &[(usize, bool)],
-        backs: Option<crate::copyback::RecordedBacks>,
+        copyback: &mut Option<crate::copyback::Prepared>,
     ) -> windows::core::Result<()> {
         let cmd = list.cast()?;
         let ahead = late();
@@ -21887,10 +21890,10 @@ impl Host {
             value,
             ahead,
             reflex,
-            preallocated.take(),
-            objects.take(),
+            preallocated,
+            objects,
             textures,
-            backs,
+            copyback,
         )
     }
 
@@ -21903,7 +21906,20 @@ impl Host {
         ahead: bool,
         reflex: Option<crate::reflex::FrameWork<'_, '_>>,
     ) -> windows::core::Result<()> {
-        self.send_frame_with_submission(cmd, fence, value, ahead, reflex, None, None, &[], None)
+        let mut no_number = None;
+        let mut no_objects = None;
+        let mut no_copyback = None;
+        self.send_frame_with_submission(
+            cmd,
+            fence,
+            value,
+            ahead,
+            reflex,
+            &mut no_number,
+            &mut no_objects,
+            &[],
+            &mut no_copyback,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -21914,18 +21930,23 @@ impl Host {
         value: u64,
         ahead: bool,
         reflex: Option<crate::reflex::FrameWork<'_, '_>>,
-        preallocated: Option<u64>,
-        objects: Option<CapturedObjects>,
+        preallocated: &mut Option<u64>,
+        objects: &mut Option<CapturedObjects>,
         textures: &[(usize, bool)],
-        backs: Option<crate::copyback::RecordedBacks>,
+        copyback: &mut Option<crate::copyback::Prepared>,
     ) -> windows::core::Result<()> {
         let graphics = crate::queues::GRAPHICS;
         // Timing mode has no relay. Keep registration through completion, using
         // a private event because the submission thread owns self.event.
         if !ahead {
-            let _active = preallocated.is_none().then(enter_submit_guard);
-            // SAFETY: private auto-reset event, closed after the wait.
+            // SAFETY: private auto-reset event, closed after the wait. Do this
+            // before consuming `preallocated`, `objects`, or `copyback` so an
+            // early `Err` leaves the caller's fallback state completely intact.
             let event = unsafe { CreateEventW(None, false, false, None) }?;
+            let preallocated = preallocated.take();
+            let objects = objects.take();
+            let backs = copyback.take().map(crate::copyback::Prepared::commit);
+            let _active = preallocated.is_none().then(enter_submit_guard);
             // Drain any early feed that began before this ActiveGuard. Later
             // feeds see REGISTERING until the caller fence has completed.
             let submitted = lock_submitted(&self.submitted);
@@ -21978,6 +21999,9 @@ impl Host {
         // Order: submitted, graphics turn, line. Publish a real flight before
         // another submit can pass us. The relay cannot land it until the mark
         // below, even when an earlier flight or later compute finishes first.
+        let preallocated = preallocated.take();
+        let objects = objects.take();
+        let backs = copyback.take().map(crate::copyback::Prepared::commit);
         let active = preallocated.is_none().then(enter_submit_guard);
         let mut submitted = lock_submitted(&self.submitted);
         let number = match (preallocated, active) {

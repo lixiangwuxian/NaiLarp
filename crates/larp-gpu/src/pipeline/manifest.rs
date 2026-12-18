@@ -2689,9 +2689,11 @@ mod tests {
             crate::shader_cache::tests::assert_key_reuse(&shader, &candidate_shader, reuse);
         };
         check("host wave capability", probe(&[], "32", "0"), false);
-        // A host that could run native 16-bit code keeps its translations until it is asked for.
-        check("native16 host, not asked for", probe(&[], "64", "1"), true);
+        // NATIVE_F16 is enabled by default in Wave 10, so a native16-capable host
+        // diverges from a non-native16 host unless NATIVE_F16 is masked off (e.g. 127).
+        check("native16 host, asked by default", probe(&[], "64", "1"), false);
         let opt = |mask, native16| probe(&[("LARP_SHADER_OPT", mask)], "64", native16);
+        assert_eq!(opt("127", "1"), opt("127", "0"), "native16 host, not asked for when NATIVE_F16 bit is off");
         check("native16 in use", opt("1151", "1"), false);
         assert_ne!(opt("1151", "1"), opt("1151", "0"), "native 16-bit code and its fallback");
         check("native16 switch", probe(&[("LARP_HOST_NATIVE16", "0")], "64", "0"), true);
@@ -2712,19 +2714,19 @@ mod tests {
         );
 
         let d2 = "LARP_SHADER_D2";
-        check("default passes", opt("127", "0"), true);
-        for value in ["0", "off", "false", "no", "", "invalid"] {
+        check("default passes", opt("8191", "0"), true);
+        for value in ["1", "on", "true", "yes", "", "invalid"] {
             check(d2, probe(&[(d2, value)], "64", "0"), true);
         }
-        let on = probe(&[(d2, "1")], "64", "0");
-        check(d2, on, false);
-        for value in ["on", "true", "yes"] {
-            assert_eq!(probe(&[(d2, value)], "64", "0"), on, "{d2}={value}");
+        let off = probe(&[(d2, "0")], "64", "0");
+        check(d2, off, false);
+        for value in ["off", "false", "no"] {
+            assert_eq!(probe(&[(d2, value)], "64", "0"), off, "{d2}={value}");
         }
-        assert_eq!(probe(&[("LARP_SHADER_OPT", "127"), (d2, "1")], "64", "0"), on);
+        assert_eq!(probe(&[("LARP_SHADER_OPT", "8191"), (d2, "0")], "64", "0"), off);
 
-        // Keep every default pass except LOADS.
-        let no_loads = ("LARP_SHADER_OPT", "111");
+        // Keep every default pass except LOADS (8191 & !16 = 8175).
+        let no_loads = ("LARP_SHADER_OPT", "8175");
         let without_loads = probe(&[no_loads], "64", "0");
         check("LOADS disabled", without_loads, false);
         for value in ["1", "on", "true", "0", "off", "false"] {

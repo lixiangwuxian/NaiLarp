@@ -3408,11 +3408,13 @@ impl Presenting {
     ) -> bool {
         let mut no_number = None;
         let mut no_objects = None;
-        self.run_with(host, name, &mut no_number, &mut no_objects, &[], |list, zones| {
-            (record(list, zones), None, None)
+        let mut no_copyback = None;
+        self.run_with(host, name, &mut no_number, &mut no_objects, &[], &mut no_copyback, |list, zones, _| {
+            (record(list, zones), false, None)
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_with<'a, 'frame: 'a>(
         &mut self,
         host: &Host,
@@ -3420,12 +3422,14 @@ impl Presenting {
         preallocated: &mut Option<u64>,
         objects: &mut Option<crate::host::CapturedObjects>,
         textures: &[(usize, bool)],
+        copyback: &mut Option<crate::copyback::Prepared>,
         record: impl FnOnce(
             &ID3D12GraphicsCommandList,
             &crate::cardzones::OwnerLanded,
+            Option<&crate::copyback::Prepared>,
         ) -> (
             Option<crate::reflex::FrameWork<'a, 'frame>>,
-            Option<crate::copyback::RecordedBacks>,
+            bool,
             Option<Shown>,
         ),
     ) -> bool {
@@ -3478,12 +3482,14 @@ impl Presenting {
                 own.allocator.Reset()?;
                 own.list.Reset(&own.allocator, None)?;
                 own.zones.begin(&own.list, name);
-                let (reflex, backs, shown) = record(&own.list, &own.zones);
+                let (reflex, copyback_recorded, shown) = record(&own.list, &own.zones, copyback.as_ref());
                 if shown.is_some() {
                     own.shown = shown;
                 }
                 own.zones.close(host, &own.list);
                 own.list.Close()?;
+                let mut no_copyback = None;
+                let cb_arg = if copyback_recorded { copyback } else { &mut no_copyback };
                 host.run_own_with_submission(
                     &own.list,
                     &self.fence,
@@ -3492,7 +3498,7 @@ impl Presenting {
                     preallocated,
                     objects,
                     textures,
-                    backs,
+                    cb_arg,
                 )
             })()
         };
@@ -4961,18 +4967,26 @@ fn present_inner(
     let mut fused_panel: Option<Box<dyn std::any::Any + Send>> = None;
     let mut fused_shown: Option<Shown> = None;
     let before = p.sent;
-    let ran = p.run_with(host, CARD_KEPT, preallocated, objects, &compute_textures, |list, zones| {
-        if !use_proxy && feature.is_none() {
-            made = Some(make_feature(list, wanted).map(Arc::new));
-            feature = made.clone().flatten();
-        }
-        let mut recorded_backs = None;
-        if !use_proxy
-            && let Some(cb) = copyback_slot.take()
-        {
-            zones.mark(list, "layer: copies back behind the lists");
-            recorded_backs = Some(cb.record(list));
-        }
+    let ran = p.run_with(
+        host,
+        CARD_KEPT,
+        preallocated,
+        objects,
+        &compute_textures,
+        copyback_slot,
+        |list, zones, cb_ref| {
+            if !use_proxy && feature.is_none() {
+                made = Some(make_feature(list, wanted).map(Arc::new));
+                feature = made.clone().flatten();
+            }
+            let mut copyback_recorded = false;
+            if !use_proxy
+                && let Some(cb) = cb_ref
+            {
+                zones.mark(list, "layer: copies back behind the lists");
+                cb.record_commands(list);
+                copyback_recorded = true;
+            }
         // SAFETY: an open list of ours; the title's textures, read where
         // the layouts they have hold a copy's read or bracketed to where
         // one does (`crate::barriers::bracket`); our pictures and copies in
@@ -4998,7 +5012,7 @@ fn present_inner(
                     fov: inputs.fov, frame_ms, reset, position, up, right, forward, hudless: None,
                 };
                 failure = proxy.prepare(list, &frame, wanted.flags).err();
-                return (Some(crate::reflex::FrameWork::Start(reflex)), None, None);
+                return (Some(crate::reflex::FrameWork::Start(reflex)), false, None);
             }
             list.ResourceBarrier(&[transition(
                 &pictures.kept,
@@ -5138,9 +5152,9 @@ fn present_inner(
             zones.mark(list, CARD_SHOWN);
             fused_panel = Presenting::record_show_into_back(host, list, back, source, &pictures, window, format);
             fused_shown = Some(shown_kind);
-            (Some(crate::reflex::FrameWork::Finish(reflex)), recorded_backs, Some(shown_kind))
+            (Some(crate::reflex::FrameWork::Finish(reflex)), copyback_recorded, Some(shown_kind))
         } else {
-            (Some(crate::reflex::FrameWork::Start(reflex)), recorded_backs, None)
+            (Some(crate::reflex::FrameWork::Start(reflex)), copyback_recorded, None)
         }
     });
     let submitted_at = Instant::now();

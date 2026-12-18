@@ -346,16 +346,29 @@ pub(crate) fn prepare_pending() -> Option<Prepared> {
 
 impl Prepared {
     /// Records the prepared copyback barriers and copies onto an open graphics
-    /// command list `list`, returning completion handles to land when `list`
-    /// finishes on the GPU.
-    pub(crate) fn record(mut self, list: &ID3D12GraphicsCommandList) -> RecordedBacks {
+    /// command list `list` without mutating global `in_air` or readback queues.
+    /// Pair with [`Prepared::commit`] only once submission is guaranteed.
+    pub(crate) fn record_commands(&self, list: &ID3D12GraphicsCommandList) {
         crate::barriers::record_textures(list, &self.to);
         buffers::record(list, &self.kept);
         crate::barriers::record_textures(list, &self.from);
         readbacks::record(list, &self.buffer_copies);
+    }
+
+    /// Commits global `in_air` and readback completion state after the command
+    /// list recorded by [`Prepared::record_commands`] is certain to execute.
+    pub(crate) fn commit(mut self) -> RecordedBacks {
         buffers::sent(&mut self.kept, self.frame);
         let readback_backs = readbacks::into_backs(self.buffer_copies, self.frame);
         RecordedBacks { texture_backs: self.kept, readback_backs, moved: self.moved }
+    }
+
+    /// Records the prepared copyback barriers and copies onto an open graphics
+    /// command list `list`, returning completion handles to land when `list`
+    /// finishes on the GPU.
+    pub(crate) fn record(self, list: &ID3D12GraphicsCommandList) -> RecordedBacks {
+        self.record_commands(list);
+        self.commit()
     }
 
     /// Re-queues this prepared batch if the caller aborted before recording it
