@@ -1163,6 +1163,21 @@ struct Inputs {
     camera: Option<Camera>,
 }
 
+/// Frame generation inputs detached from [`SUBMITTED`] on the title thread
+/// (under `Host::capture`) and transferred in FIFO order to `larp-emit` so
+/// frame N+1's `dlssfg::submitted` never overwrites frame N's inputs.
+pub(crate) struct SubmittedInputs(Inputs);
+
+// SAFETY: `Inputs` holds `Arc<InputCopies>` (free-threaded D3D12 COM
+// resources) and plain value fields.
+unsafe impl Send for SubmittedInputs {}
+
+/// Detaches the latest submitted upscaler inputs for an async frame-generation
+/// present queued onto `larp-emit`.
+pub(crate) fn take_submitted() -> Option<SubmittedInputs> {
+    held(&SUBMITTED).take().map(SubmittedInputs)
+}
+
 /// The most sets of copies frames take in turn ([`COPIES`]) where the swap
 /// chain presents on a queue of its own: frame generation then reads a
 /// frame's copies on that queue while the next frames are drawn on ours, so
@@ -2770,17 +2785,25 @@ fn midframe_finish_frame<A: MidframeWord>(
 }
 
 /// Whether single-queue GPU-work-midpoint pacing is enabled for 2x FG
-/// ([`midframe_decide`] of `LARP_FG_MIDFRAME` and the driver's graphics
-/// queue count). Decided once, and said once with the count where it can be
-/// read ([`Host::graphics_queues`]: under vkd3d-proton).
+/// ([`midframe_decide`] of `LARP_FG_MIDFRAME`, the driver's graphics queue
+/// count, and native Windows NVIDIA detection). Decided once, and said once
+/// with the count where it can be read ([`Host::graphics_queues`]: under
+/// vkd3d-proton).
 fn midframe_on(host: &Host) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let queues = host.graphics_queues();
         let asked = larp_core::switch::asked("LARP_FG_MIDFRAME");
-        let on = midframe_decide(asked, queues.ok().map(|q| q.count));
+        let native_nvidia = !crate::host::on_wine() && host.is_nvidia();
+        let on = midframe_decide(asked, queues.ok().map(|q| q.count), native_nvidia);
         let state = if on { "on" } else { "off" };
-        let why = if asked.is_some() { "set by LARP_FG_MIDFRAME" } else { "the default" };
+        let why = if asked.is_some() {
+            "set by LARP_FG_MIDFRAME"
+        } else if native_nvidia && queues.is_err() {
+            "the default on native Windows NVIDIA"
+        } else {
+            "the default"
+        };
         match queues {
             Ok(q) => tracing::info!(
                 graphics_queues = q.count,
@@ -2796,6 +2819,7 @@ fn midframe_on(host: &Host) -> bool {
             ),
             Err(e) => tracing::info!(
                 error = e,
+                native_nvidia,
                 "frame generation: midframe pacing {state} ({why}; graphics queues not known)"
             ),
         }
@@ -2804,24 +2828,21 @@ fn midframe_on(host: &Host) -> bool {
 }
 
 /// Midframe pacing from `LARP_FG_MIDFRAME` (`asked`: on or off wins) and,
-/// when it is unset, [`midframe_default`] of the graphics queue count.
-fn midframe_decide(asked: Option<bool>, queue_count: Option<u32>) -> bool {
-    asked.unwrap_or_else(|| midframe_default(queue_count))
+/// when it is unset, [`midframe_default`] of the graphics queue count and
+/// native Windows NVIDIA host detection.
+fn midframe_decide(asked: Option<bool>, queue_count: Option<u32>, native_nvidia: bool) -> bool {
+    asked.unwrap_or_else(|| midframe_default(queue_count, native_nvidia))
 }
 
 /// Midframe pacing's default: on wherever the driver's graphics queue count
-/// (its queue family's `queueCount`) is known, which is under vkd3d-proton
-/// ([`Host::graphics_queues`]), whatever the count; off where it is not (a
-/// native D3D12 driver: measured on one card only, below, so there
-/// `LARP_FG_MIDFRAME=1` turns it on until a second card is measured).
+/// (its queue family's `queueCount`) is known (under vkd3d-proton) OR on
+/// native Windows NVIDIA (`native_nvidia`), where title graphics work and FG
+/// display lists share host queue [`crate::queues::GRAPHICS`]; off by default
+/// on native non-NVIDIA drivers unless enabled with `LARP_FG_MIDFRAME=1`.
+/// `LARP_FG_MIDFRAME=0` overrides to off on every host.
 ///
-/// The count does not decide whether the pictures need it: the title's
-/// graphics work and the lists that put our pictures into the window both
-/// run on host queue [`crate::queues::GRAPHICS`], one D3D12 queue (and under
-/// vkd3d-proton one Vulkan queue, with 1 graphics queue in the family or
-/// 16). A picture timed from the CPU lands on the card behind whatever of
-/// the title's next frame was sent before it. Steps on the card's clock
-/// (`LARP_CARD_TIMES`, `ShownMeter`), without it and with it:
+/// Steps on the card's clock (`LARP_CARD_TIMES`, `ShownMeter`), without it and
+/// with it:
 ///
 /// - RTX 4090 under Proton, 16 queues: the title's picture reached the
 ///   window a median 7-10 ms before the next generated one and 21-23 ms
@@ -2832,8 +2853,8 @@ fn midframe_decide(asked: Option<bool>, queue_count: Option<u32>) -> bool {
 ///   picture and 40-44 ms into the title's, 39-40% of the steps under a
 ///   quarter of the average, 95th percentile 44-51 ms; with it, 23 ms each
 ///   way, 0-0.3% and 29 ms.
-fn midframe_default(queue_count: Option<u32>) -> bool {
-    queue_count.is_some()
+fn midframe_default(queue_count: Option<u32>, native_nvidia: bool) -> bool {
+    queue_count.is_some() || native_nvidia
 }
 
 /// [`Presenting::anchor`]: the first generated picture the pacer waits for.
@@ -3385,6 +3406,29 @@ impl Presenting {
         name: &'static str,
         record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded) -> Option<crate::reflex::FrameWork<'a, 'frame>>,
     ) -> bool {
+        let mut no_number = None;
+        let mut no_objects = None;
+        self.run_with(host, name, &mut no_number, &mut no_objects, &[], |list, zones| {
+            (record(list, zones), None, None)
+        })
+    }
+
+    fn run_with<'a, 'frame: 'a>(
+        &mut self,
+        host: &Host,
+        name: &'static str,
+        preallocated: &mut Option<u64>,
+        objects: &mut Option<crate::host::CapturedObjects>,
+        textures: &[(usize, bool)],
+        record: impl FnOnce(
+            &ID3D12GraphicsCommandList,
+            &crate::cardzones::OwnerLanded,
+        ) -> (
+            Option<crate::reflex::FrameWork<'a, 'frame>>,
+            Option<crate::copyback::RecordedBacks>,
+            Option<Shown>,
+        ),
+    ) -> bool {
         // SAFETY: our fence.
         let finished = unsafe { self.fence.GetCompletedValue() };
         if fence_device_removed(finished) {
@@ -3434,10 +3478,22 @@ impl Presenting {
                 own.allocator.Reset()?;
                 own.list.Reset(&own.allocator, None)?;
                 own.zones.begin(&own.list, name);
-                let reflex = record(&own.list, &own.zones);
+                let (reflex, backs, shown) = record(&own.list, &own.zones);
+                if shown.is_some() {
+                    own.shown = shown;
+                }
                 own.zones.close(host, &own.list);
                 own.list.Close()?;
-                host.run_own(&own.list, &self.fence, self.sent + 1, reflex)
+                host.run_own_with_submission(
+                    &own.list,
+                    &self.fence,
+                    self.sent + 1,
+                    reflex,
+                    preallocated,
+                    objects,
+                    textures,
+                    backs,
+                )
             })()
         };
         match ran {
@@ -3448,6 +3504,7 @@ impl Presenting {
             }
             Err(e) => {
                 own.zones.not_sent();
+                own.shown = None;
                 tracing::warn!(error = %e, "frame generation: a list of ours did not run");
                 false
             }
@@ -3457,6 +3514,58 @@ impl Presenting {
     /// Keeps `thing` until the list of ours run last has finished.
     fn retire(&mut self, thing: Box<dyn std::any::Any + Send>) {
         self.retiring.push((self.sent, thing));
+    }
+
+    /// Records `source` (plus any `pictures.over` planes and active F9/F10
+    /// overlay) into swap-chain buffer `back` and transitions `back` back to
+    /// `D3D12_RESOURCE_STATE_PRESENT`. Returns any overlay resource that must
+    /// stay alive until the list finishes on the GPU.
+    fn record_show_into_back(
+        host: &Host,
+        list: &ID3D12GraphicsCommandList,
+        back: &ID3D12Resource,
+        source: &ID3D12Resource,
+        pictures: &Pictures,
+        size: [u32; 2],
+        format: DXGI_FORMAT,
+    ) -> Option<Box<dyn std::any::Any + Send>> {
+        // Copied where it has the window's size, drawn stretched where not.
+        let whole = [pictures.made_for.0, pictures.made_for.1] == size
+            && !crate::planes::exposure_active()
+            && crate::planes::aspect_viewport(size).is_none();
+        let mut state = D3D12_RESOURCE_STATE_PRESENT;
+        let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
+            if *state != next {
+                // SAFETY: an open list of ours and the swap chain's
+                // current buffer, in the state the list left it in.
+                unsafe { list.ResourceBarrier(&[transition(back, *state, next)]) };
+                *state = next;
+            }
+        };
+        let mut panel: Option<Box<dyn std::any::Any + Send>> = None;
+        // SAFETY: an open list of ours, the swap chain's current buffer
+        // and textures of ours in their states of rest.
+        unsafe {
+            if whole {
+                to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
+                list.CopyResource(back, source);
+            }
+            if !whole || !pictures.over.is_empty() {
+                to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
+                if !whole {
+                    crate::planes::record(host, list, back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
+                }
+                for (plane, viewed) in &pictures.over {
+                    crate::planes::record(host, list, back, size, format, plane, *viewed, true);
+                }
+            }
+            if crate::overlay::shown() {
+                panel = crate::overlay::record_with_state(host, list, back, &mut state, format, size[0], size[1])
+                    .map(|p| Box::new(p) as Box<dyn std::any::Any + Send>);
+            }
+            to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
+        }
+        panel
     }
 
     /// Shows one of our pictures: put into the swap chain's buffer on a
@@ -3478,51 +3587,17 @@ impl Presenting {
         };
         let Ok(back) = back else { return false };
         let (size, format) = self.window;
-        // Copied where it has the window's size, drawn stretched where not.
-        let whole = [pictures.made_for.0, pictures.made_for.1] == size
-            && !crate::planes::exposure_active()
-            && crate::planes::aspect_viewport(size).is_none();
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
         self.showing = Some(shown);
         let display = reflex.as_deref_mut().map(crate::reflex::FrameWork::Finish);
         let ran = self.run(host, CARD_SHOWN, |list, _| {
-            let mut state = D3D12_RESOURCE_STATE_PRESENT;
-            let to = |state: &mut D3D12_RESOURCE_STATES, next: D3D12_RESOURCE_STATES| {
-                if *state != next {
-                    // SAFETY: an open list of ours and the swap chain's
-                    // current buffer, in the state the list left it in.
-                    unsafe { list.ResourceBarrier(&[transition(&back, *state, next)]) };
-                    *state = next;
-                }
-            };
-            // SAFETY: an open list of ours, the swap chain's current buffer
-            // and textures of ours in their states of rest.
-            unsafe {
-                if whole {
-                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                    list.CopyResource(&back, source);
-                }
-                if !whole || !pictures.over.is_empty() {
-                    to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                    if !whole {
-                        crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
-                    }
-                    for (plane, viewed) in &pictures.over {
-                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
-                    }
-                }
-                if crate::overlay::shown() {
-                    to(&mut state, D3D12_RESOURCE_STATE_COPY_DEST);
-                    panel = crate::overlay::record(host, list, &back, format, size[0], size[1]);
-                }
-                to(&mut state, D3D12_RESOURCE_STATE_PRESENT);
-            }
+            panel = Self::record_show_into_back(host, list, &back, source, &pictures, size, format);
             display
         });
         if let Some(panel) = panel {
             // Until that list has run (or at once, if it did not).
-            self.retire(Box::new(panel));
+            self.retire(panel);
         }
         if ran {
             self.present(host, generated, reflex);
@@ -4537,7 +4612,7 @@ pub(crate) fn present(
     window: [u32; 2],
     format: DXGI_FORMAT,
     plain: bool,
-    mut proxy: Option<&mut crate::fsrfg::Proxy>,
+    proxy: Option<&mut crate::fsrfg::Proxy>,
     reflex: &mut Presentation<'_>,
 ) -> bool {
     // The frame's colour without the interface: this present's texture joins the
@@ -4546,6 +4621,95 @@ pub(crate) fn present(
     // here whether or not this frame is generated: a copy of an earlier
     // frame's composite is never taken for a later one's.
     let hudless = crate::hudless::presented(&shown.texture);
+    let mut no_copyback = None;
+    let mut no_number = None;
+    let mut no_objects = None;
+    present_inner(
+        host,
+        swap_chain,
+        shown,
+        over,
+        size,
+        window,
+        format,
+        plain,
+        proxy,
+        hudless,
+        None,
+        None,
+        &mut no_copyback,
+        &mut no_number,
+        &mut no_objects,
+        reflex,
+        false,
+    )
+}
+
+/// Offloaded frame-generation presentation executed on `larp-emit` strictly in
+/// FIFO order behind frame N's submissions and ahead of frame N+1's. Consumes
+/// title-thread-captured `hudless`, `inputs`, `read_barriers`/`unread_barriers`,
+/// `copyback`, `preallocated` submission number, and `objects`. Returns `false`
+/// (leaving `copyback`, `preallocated`, and `objects` untouched) when FG
+/// declines and the caller must fall back to plain `emit_present`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn present_async(
+    host: &Host,
+    swap_chain: &IDXGISwapChain3,
+    shown: &crate::resource::HostTexture,
+    over: &[Over],
+    size: [u32; 2],
+    window: [u32; 2],
+    format: DXGI_FORMAT,
+    hudless: Option<ID3D12Resource>,
+    inputs: Option<SubmittedInputs>,
+    read_barriers: &[crate::barriers::Texture],
+    unread_barriers: &[crate::barriers::Texture],
+    copyback: &mut Option<crate::copyback::Prepared>,
+    preallocated: &mut Option<u64>,
+    objects: &mut Option<crate::host::CapturedObjects>,
+    reflex: &mut Presentation<'_>,
+) -> bool {
+    present_inner(
+        host,
+        swap_chain,
+        shown,
+        over,
+        size,
+        window,
+        format,
+        false,
+        None,
+        hudless,
+        inputs.map(|s| s.0),
+        Some((read_barriers, unread_barriers)),
+        copyback,
+        preallocated,
+        objects,
+        reflex,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn present_inner(
+    host: &Host,
+    swap_chain: &IDXGISwapChain3,
+    shown: &crate::resource::HostTexture,
+    over: &[Over],
+    size: [u32; 2],
+    window: [u32; 2],
+    format: DXGI_FORMAT,
+    plain: bool,
+    mut proxy: Option<&mut crate::fsrfg::Proxy>,
+    hudless: Option<ID3D12Resource>,
+    pre_inputs: Option<Inputs>,
+    pre_barriers: Option<(&[crate::barriers::Texture], &[crate::barriers::Texture])>,
+    async_copyback: &mut Option<crate::copyback::Prepared>,
+    preallocated: &mut Option<u64>,
+    objects: &mut Option<crate::host::CapturedObjects>,
+    reflex: &mut Presentation<'_>,
+    is_async: bool,
+) -> bool {
     let target = wanted();
     if target.1 == 0 && let Some(proxy) = proxy.as_deref_mut() {
         proxy.disable(swap_chain.as_raw());
@@ -4580,7 +4744,7 @@ pub(crate) fn present(
         let step = clamp_step(p.step);
         p.interval = (p.interval + step) / 2;
     }
-    let inputs = held(&SUBMITTED).take();
+    let inputs = if is_async { pre_inputs } else { held(&SUBMITTED).take() };
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
         disable_midframe();
@@ -4754,23 +4918,67 @@ pub(crate) fn present(
     // plane of the present ([`crate::hudless`]).
     let hudless = if over.is_empty() && !use_proxy { hudless } else { None };
     let mut replaced_history = None;
-    let ran = p.run(host, CARD_KEPT, |list, zones| {
+    // Fuse List 1 (`kept` + FG evaluate) + `copyback` + List 2 (`Gen(0)` / `Kept`
+    // -> swap chain back buffer + overlay + `PRESENT`) into ONE command list +
+    // ONE `run_own` on the non-proxy path (`use_proxy` stays untouched).
+    let fused_back = if !use_proxy {
+        // SAFETY: our swap chain.
+        unsafe {
+            let index = p.swap_chain.GetCurrentBackBufferIndex();
+            p.swap_chain.GetBuffer::<ID3D12Resource>(index).ok()
+        }
+    } else {
+        None
+    };
+    let mut sync_copyback = if !is_async && !use_proxy {
+        crate::copyback::prepare_pending()
+    } else {
+        None
+    };
+    let copyback_slot: &mut Option<crate::copyback::Prepared> = if is_async {
+        async_copyback
+    } else {
+        &mut sync_copyback
+    };
+    let (owned_read, owned_unread) = if pre_barriers.is_none() {
+        let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
+        for plane in over {
+            let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
+            read.extend(there);
+            unread.extend(from);
+        }
+        (read, unread)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let (read_barriers, unread_barriers) = pre_barriers.unwrap_or((&owned_read, &owned_unread));
+    let bracket_present = !read_barriers.is_empty();
+    let mut compute_textures: Vec<(usize, bool)> = Vec::with_capacity(1 + over.len());
+    compute_textures.push((std::ptr::from_ref(shown) as usize, bracket_present));
+    for plane in over {
+        compute_textures.push((std::ptr::from_ref(plane.0) as usize, bracket_present));
+    }
+    let mut fused_panel: Option<Box<dyn std::any::Any + Send>> = None;
+    let mut fused_shown: Option<Shown> = None;
+    let before = p.sent;
+    let ran = p.run_with(host, CARD_KEPT, preallocated, objects, &compute_textures, |list, zones| {
         if !use_proxy && feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
             feature = made.clone().flatten();
+        }
+        let mut recorded_backs = None;
+        if !use_proxy
+            && let Some(cb) = copyback_slot.take()
+        {
+            zones.mark(list, "layer: copies back behind the lists");
+            recorded_backs = Some(cb.record(list));
         }
         // SAFETY: an open list of ours; the title's textures, read where
         // the layouts they have hold a copy's read or bracketed to where
         // one does (`crate::barriers::bracket`); our pictures and copies in
         // their states of rest, which they are left in.
         unsafe {
-            let (mut read, mut unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_COPY_SOURCE);
-            for plane in over {
-                let (there, from) = crate::barriers::bracket(plane.0, crate::barriers::ACCESS_COPY_SOURCE);
-                read.extend(there);
-                unread.extend(from);
-            }
-            crate::barriers::record_textures(list, &read);
+            crate::barriers::record_textures(list, read_barriers);
             list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
             list.CopyResource(&pictures.kept, &shown.texture);
             for ((ours, _), plane) in pictures.over.iter().zip(over) {
@@ -4778,7 +4986,7 @@ pub(crate) fn present(
                 list.CopyResource(ours, &plane.0.texture);
                 list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
             }
-            crate::barriers::record_textures(list, &unread);
+            crate::barriers::record_textures(list, unread_barriers);
             if let Some(proxy) = proxy.as_deref_mut().filter(|_| use_proxy) {
                 list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_COPY_DEST, PICTURE_REST)]);
                 zones.mark(list, Generator::Fsr.card_name());
@@ -4790,7 +4998,7 @@ pub(crate) fn present(
                     fov: inputs.fov, frame_ms, reset, position, up, right, forward, hudless: None,
                 };
                 failure = proxy.prepare(list, &frame, wanted.flags).err();
-                return Some(crate::reflex::FrameWork::Start(reflex));
+                return (Some(crate::reflex::FrameWork::Start(reflex)), None, None);
             }
             list.ResourceBarrier(&[transition(
                 &pictures.kept,
@@ -4917,8 +5125,31 @@ pub(crate) fn present(
             }
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
-        Some(crate::reflex::FrameWork::Start(reflex))
+        if let Some(back) = &fused_back {
+            let shown_kind = if feature.is_some() && failure.is_none() {
+                Shown::Generated(0)
+            } else {
+                Shown::Kept
+            };
+            let source = match shown_kind {
+                Shown::Kept => &pictures.kept,
+                Shown::Generated(i) => &pictures.generated[i],
+            };
+            zones.mark(list, CARD_SHOWN);
+            fused_panel = Presenting::record_show_into_back(host, list, back, source, &pictures, window, format);
+            fused_shown = Some(shown_kind);
+            (Some(crate::reflex::FrameWork::Finish(reflex)), recorded_backs, Some(shown_kind))
+        } else {
+            (Some(crate::reflex::FrameWork::Start(reflex)), recorded_backs, None)
+        }
     });
+    let submitted_at = Instant::now();
+    if let Some(cb) = sync_copyback {
+        cb.not_recorded();
+    }
+    if let Some(panel) = fused_panel {
+        p.retire(panel);
+    }
     // What the list names, until it has run.
     p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
     // Earlier lists can still name these even though the same MVFG context now owns new copies.
@@ -4991,7 +5222,12 @@ pub(crate) fn present(
         // The title's picture is in ours: shown from there, once.
         p.anew = true;
         p.earlier = None;
-        p.show(host, Shown::Kept, Some(reflex));
+        if fused_shown == Some(Shown::Kept) {
+            p.present(host, false, Some(reflex));
+            p.meter.shown(Shown::Kept, 0, Instant::now());
+        } else {
+            p.show(host, Shown::Kept, Some(reflex));
+        }
         return true;
     }
     if let Some(proxy) = proxy.as_deref_mut().filter(|_| use_proxy) {
@@ -5042,13 +5278,21 @@ pub(crate) fn present(
     crate::host::frames_generated();
     // The first generated frame now; the others and the title's own at
     // even steps of its frame time.
-    let before = p.sent;
-    p.show(host, Shown::Generated(0), Some(reflex));
+    let (gen_sent, sent) = if fused_shown == Some(Shown::Generated(0)) {
+        p.present(host, true, Some(reflex));
+        if !pace_from_made() {
+            p.meter.shown(Shown::Generated(0), 0, Instant::now());
+        }
+        (p.sent > before, submitted_at)
+    } else {
+        let before_show = p.sent;
+        p.show(host, Shown::Generated(0), Some(reflex));
+        (p.sent > before_show, Instant::now())
+    };
     // On the queue from here; `now`, the title's present, is a generation's
     // preparation earlier and stays the start of the pictures' times.
-    let sent = Instant::now();
     if midframe_on(host) {
-        let arm = p.sent > before && each == 1;
+        let arm = gen_sent && each == 1;
         if arm {
             p.mid.push_observe(p.sent, sent, true, false);
         }
@@ -5060,7 +5304,7 @@ pub(crate) fn present(
     // The steps start when the card has made that picture (`pacer`), if
     // one was presented.
     p.let_go_of_anchor();
-    p.anchor = (pace_from_made() && p.sent > before).then_some(Anchor { value: p.sent, since: now, sent });
+    p.anchor = (pace_from_made() && gen_sent).then_some(Anchor { value: p.sent, since: now, sent });
     let step = p.interval / (each + 1);
     for k in 1..each {
         p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
@@ -7031,7 +7275,7 @@ mod midframe_tests {
     #[test]
     fn midframe_default_is_on_with_one_graphics_queue() {
         assert!(
-            midframe_default(Some(1)),
+            midframe_default(Some(1), false),
             "one graphics queue: the pictures share it with the title's work"
         );
     }
@@ -7042,43 +7286,56 @@ mod midframe_tests {
     fn midframe_default_is_on_with_several_graphics_queues() {
         for count in [2, 16] {
             assert!(
-                midframe_default(Some(count)),
+                midframe_default(Some(count), false),
                 "{count} graphics queues: the pictures still share one with the title's work"
             );
         }
     }
 
     #[test]
-    fn midframe_default_is_off_when_the_count_is_not_known() {
+    fn midframe_default_is_on_on_native_windows_nvidia_and_off_on_native_non_nvidia() {
         assert!(
-            !midframe_default(None),
-            "unknown count (a native D3D12 driver): pacing stays off"
+            midframe_default(None, true),
+            "native Windows NVIDIA: midframe pacing defaults to on"
+        );
+        assert!(
+            !midframe_default(None, false),
+            "native non-NVIDIA with unknown queue count: pacing stays off by default"
         );
     }
 
     #[test]
-    fn midframe_switch_wins_over_the_queue_count_both_ways() {
-        for count in [Some(1), Some(16), None] {
+    fn midframe_switch_wins_over_the_queue_count_and_native_nvidia_both_ways() {
+        for (count, native_nvidia) in [
+            (Some(1), false),
+            (Some(16), false),
+            (None, true),
+            (None, false),
+        ] {
             assert!(
-                midframe_decide(Some(true), count),
-                "LARP_FG_MIDFRAME=1 with {count:?}: on"
+                midframe_decide(Some(true), count, native_nvidia),
+                "LARP_FG_MIDFRAME=1 with ({count:?}, native_nvidia={native_nvidia}): on"
             );
             assert!(
-                !midframe_decide(Some(false), count),
-                "LARP_FG_MIDFRAME=0 with {count:?}: off"
+                !midframe_decide(Some(false), count, native_nvidia),
+                "LARP_FG_MIDFRAME=0 with ({count:?}, native_nvidia={native_nvidia}): off"
             );
         }
         assert!(
-            midframe_decide(None, Some(1)),
+            midframe_decide(None, Some(1), false),
             "unset with one queue: the default, on"
         );
         assert!(
-            midframe_decide(None, Some(16)),
+            midframe_decide(None, Some(16), false),
             "unset with 16 queues: the default, on"
         );
         assert!(
-            !midframe_decide(None, None),
-            "unset with the count unknown: the default, off"
+            midframe_decide(None, None, true),
+            "unset on native Windows NVIDIA: the default, on"
+        );
+        assert!(
+            !midframe_decide(None, None, false),
+            "unset on native non-NVIDIA with unknown count: the default, off"
         );
     }
 

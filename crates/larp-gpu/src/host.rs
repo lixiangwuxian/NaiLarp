@@ -13834,6 +13834,43 @@ struct PendingEmitInfo {
     back: Vec<Declared>,
     backs: Vec<(usize, usize)>,
     closed: Vec<Closed>,
+    /// Sorted, deduplicated `Arc<Shadow>` pointers touched by this queued
+    /// `EmitSubmit` so Phase A only drains `larp-emit` when an incoming carded
+    /// shadow refresh actually overlaps a shadow referenced by an in-flight submit.
+    carded_shadows: Vec<usize>,
+    /// Shared heap-view span batches referenced by this queued `EmitSubmit`
+    /// (`held_keys` is sorted for binary search).
+    heap_batches: Vec<std::sync::Arc<crate::draw::HeapSpanBatch>>,
+}
+
+impl PendingEmitInfo {
+    #[inline]
+    fn touches_shadow(&self, key: usize) -> bool {
+        self.carded_shadows.binary_search(&key).is_ok()
+            || self
+                .heap_batches
+                .iter()
+                .any(|b| b.held_keys.binary_search(&key).is_ok())
+    }
+}
+
+/// Whether any queued `EmitSubmit` in `pending` references any carded shadow
+/// pointer in `carded_ptrs`.
+fn pending_emit_overlaps_carded(pending: &[PendingEmitInfo], carded_ptrs: &[usize]) -> bool {
+    if pending.is_empty() || carded_ptrs.is_empty() {
+        return false;
+    }
+    carded_ptrs
+        .iter()
+        .any(|&ptr| pending.iter().any(|info| info.touches_shadow(ptr)))
+}
+
+fn pending_emit_touches_any(carded_ptrs: &[usize]) -> bool {
+    if carded_ptrs.is_empty() {
+        return false;
+    }
+    let line = line();
+    pending_emit_overlaps_carded(&line.pending_emit, carded_ptrs)
 }
 
 struct Line {
@@ -15169,28 +15206,120 @@ fn stale_under_flights(
     spans.iter().any(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left))
 }
 
-/// Whether `runs` (or any planned fill in `PLANNED`) will refresh a carded
-/// shadow during Phase A capture (`stale_under_flights`, `run_deferred`, or
-/// `batch.flush()`), so `larp-emit` should drain first and never consume newer
-/// dirty staging updates ahead of earlier draws.
-fn runs_refresh_any_carded(
+/// Collects the sorted, deduplicated shadow pointers and heap-view span batches
+/// referenced by a captured submission so subsequent Phase A captures only drain
+/// `larp-emit` when refreshing an overlapping carded shadow.
+fn collect_pending_emit_shadows(
+    runs: &[&HostList],
+    summaries: &[Option<std::sync::Arc<ClosedSummary>>],
+    back: &[Declared],
+    closed: &[Closed],
+    card_copies: &[CardCopy],
+    emit_ops: &[EmitOp],
+    noted: &PreludeNotes,
+) -> (Vec<usize>, Vec<std::sync::Arc<crate::draw::HeapSpanBatch>>) {
+    use std::sync::Arc;
+    let mut shadows: Vec<usize> = Vec::new();
+    let mut heap_batches: Vec<Arc<crate::draw::HeapSpanBatch>> = Vec::new();
+    for (&list, summary) in runs.iter().zip(summaries) {
+        let bits = list.summary_bits.load(Ordering::Acquire);
+        let is_closed = bits & SUMMARY_CLOSED != 0;
+        if is_closed {
+            if bits & (SUMMARY_HAS_REFRESH_OR_EXACT | SUMMARY_HAS_GPU_WRITE | SUMMARY_HAS_COPIES_HELD) != 0
+                && let Some(s) = summary
+            {
+                shadows.extend(s.touch_reads.iter().map(|&(ptr, _)| ptr));
+                shadows.extend(s.touch_writes.iter().map(|&(ptr, _)| ptr));
+                shadows.extend(s.copies_held_keys.iter().copied());
+                for batch in &s.heap_batches {
+                    if !heap_batches.iter().any(|b| Arc::ptr_eq(b, batch)) {
+                        heap_batches.push(Arc::clone(batch));
+                    }
+                }
+            }
+        } else {
+            let deferred = list.deferred();
+            for step in &deferred.copies {
+                match step {
+                    Step::Refresh(shadow, ..) | Step::Exact(shadow, ..) | Step::GpuWrite(shadow, ..) => {
+                        shadows.push(Arc::as_ptr(shadow) as usize);
+                    }
+                    _ => {}
+                }
+            }
+            shadows.extend(deferred.copies_held.keys().copied());
+            shadows.extend(deferred.refresh_holds.keys().copied());
+            for batch in &deferred.heap_batches {
+                if !heap_batches.iter().any(|b| Arc::ptr_eq(b, batch)) {
+                    heap_batches.push(Arc::clone(batch));
+                }
+            }
+        }
+        if list.has_card_declared.load(Ordering::Relaxed) {
+            for (shadow, _, _) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                shadows.push(Arc::as_ptr(shadow) as usize);
+            }
+        }
+        if list.has_card_closed.load(Ordering::Relaxed) {
+            for (shadow, _, _, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+                shadows.push(Arc::as_ptr(shadow) as usize);
+                shadows.push(Arc::as_ptr(from) as usize);
+            }
+        }
+        if !is_closed || bits & SUMMARY_HAS_CARD_READS != 0 {
+            shadows.extend(list.recording().card_reads.iter().map(|&(shadow, _, _)| shadow));
+        }
+    }
+    for (shadow, _) in back {
+        shadows.push(Arc::as_ptr(shadow) as usize);
+    }
+    for (copy, _, from) in closed {
+        shadows.push(Arc::as_ptr(copy) as usize);
+        shadows.push(Arc::as_ptr(from) as usize);
+    }
+    for c in card_copies {
+        shadows.push(Arc::as_ptr(&c.src) as usize);
+        shadows.push(Arc::as_ptr(&c.dst) as usize);
+    }
+    for op in emit_ops {
+        if let EmitOp::Prelude { fills, .. } = op {
+            for (_, _, shadow, _, _) in fills {
+                shadows.push(Arc::as_ptr(shadow) as usize);
+            }
+        }
+    }
+    shadows.extend(noted.read.iter().copied());
+    shadows.sort_unstable();
+    shadows.dedup();
+    (shadows, heap_batches)
+}
+
+/// Whether `runs` (or any planned fill/copy/refresh in `PLANNED`) will refresh
+/// a carded shadow that overlaps an in-flight `EmitSubmit` queued in `larp-emit`,
+/// so `larp-emit` should drain first and never consume newer dirty staging
+/// updates ahead of earlier draws. Non-overlapping carded shadows skip the drain.
+fn runs_refresh_overlapping_carded(
     runs: &[&HostList],
     summaries: &[Option<std::sync::Arc<ClosedSummary>>],
 ) -> bool {
+    let mut carded: Vec<usize> = Vec::new();
     for (&list, summary) in runs.iter().zip(summaries) {
         let bits = list.summary_bits.load(Ordering::Acquire);
         if bits & SUMMARY_CLOSED != 0 {
             if bits & SUMMARY_HAS_REFRESH_OR_EXACT != 0
                 && let Some(s) = summary
-                && s.refresh_or_exact_spans.iter().any(|(_, shadow, _, _)| shadow.carded())
             {
-                return true;
+                for (_, shadow, _, _) in &s.refresh_or_exact_spans {
+                    if shadow.carded() {
+                        carded.push(std::sync::Arc::as_ptr(shadow) as usize);
+                    }
+                }
             }
         } else {
             for step in &list.deferred().copies {
                 match step {
                     Step::Refresh(shadow, ..) | Step::Exact(shadow, ..) if shadow.carded() => {
-                        return true;
+                        carded.push(std::sync::Arc::as_ptr(shadow) as usize);
                     }
                     _ => {}
                 }
@@ -15198,17 +15327,41 @@ fn runs_refresh_any_carded(
         }
     }
     PLANNED.with(|p| {
-        p.borrow().values().any(|v| match v {
-            Planned::Fill(shadow, ..) => shadow.carded(),
-            Planned::Copy(source, dest, _, _, extra) => {
-                source.carded()
-                    || dest.carded()
-                    || extra.iter().any(|(other, ..)| other.carded())
+        for v in p.borrow().values() {
+            match v {
+                Planned::Fill(shadow, ..) if shadow.carded() => {
+                    carded.push(std::sync::Arc::as_ptr(shadow) as usize);
+                }
+                Planned::Copy(source, dest, _, _, extra) => {
+                    if source.carded() {
+                        carded.push(std::sync::Arc::as_ptr(source) as usize);
+                    }
+                    if dest.carded() {
+                        carded.push(std::sync::Arc::as_ptr(dest) as usize);
+                    }
+                    for (other, ..) in extra {
+                        if other.carded() {
+                            carded.push(std::sync::Arc::as_ptr(other) as usize);
+                        }
+                    }
+                }
+                Planned::Refresh(pieces) => {
+                    for (w, ..) in pieces {
+                        if w.carded() {
+                            carded.push(std::sync::Arc::as_ptr(w) as usize);
+                        }
+                    }
+                }
+                _ => {}
             }
-            Planned::Refresh(pieces) => pieces.iter().any(|(w, ..)| w.carded()),
-            Planned::Wait(..) => false,
-        })
-    })
+        }
+    });
+    if carded.is_empty() {
+        return false;
+    }
+    carded.sort_unstable();
+    carded.dedup();
+    pending_emit_touches_any(&carded)
 }
 
 /// Wrapper sending pre-captured [`crate::barriers::Texture`] slices from the
@@ -15223,7 +15376,7 @@ unsafe impl Send for SendBarriers {}
 
 /// Pre-captured title-texture-object uploads (`texevents::take_objects`) whose
 /// layout brackets were captured before `HostList::layouts_submitted()`.
-struct CapturedObjects {
+pub(crate) struct CapturedObjects {
     uploads: Vec<crate::texevents::TakenObjectUpload>,
     named: Vec<(usize, [bool; 2])>,
     to_copy: SendBarriers,
@@ -15386,12 +15539,44 @@ struct EmitPresent {
 // SAFETY: D3D12 resources and `Arc<HostTexture>` are free-threaded.
 unsafe impl Send for EmitPresent {}
 
+/// Immutable captured DLSS/manual frame-generation present packet enqueued onto
+/// `larp-emit` so `dlssfg::present_async` runs strictly in FIFO order behind
+/// frame N's submissions and ahead of frame N+1's without draining `larp-emit`
+/// on the title thread.
+struct EmitDlssfgPresent {
+    number: Option<u64>,
+    shown: std::sync::Arc<crate::resource::HostTexture>,
+    over: Vec<(std::sync::Arc<crate::resource::HostTexture>, DXGI_FORMAT, u32, u32)>,
+    frame: u64,
+    own: [u32; 2],
+    width: u32,
+    height: u32,
+    format: DXGI_FORMAT,
+    whole: bool,
+    hudless: Option<ID3D12Resource>,
+    inputs: Option<crate::dlssfg::SubmittedInputs>,
+    read_barriers: SendBarriers,
+    unread_barriers: SendBarriers,
+    /// `ACCESS_SHADER_RESOURCE` barriers for fallback to `emit_present` when
+    /// `!whole || !over.is_empty()`; `None` when `read_barriers`/`unread_barriers`
+    /// already match `emit_present`.
+    fallback_barriers: Option<(SendBarriers, SendBarriers)>,
+    copyback: Option<crate::copyback::Prepared>,
+    objects: Option<CapturedObjects>,
+    reflex: SendPresentation,
+    slot_guard: PresentSlotGuard,
+}
+
+// SAFETY: D3D12 resources, `Arc<HostTexture>`, and `SubmittedInputs` are free-threaded.
+unsafe impl Send for EmitDlssfgPresent {}
+
 #[allow(clippy::large_enum_variant)]
 enum EmitItem {
     Submit(EmitSubmit),
     Signal(crate::fence::FenceRef, u64),
     FlushCopyback(u64, crate::copyback::Prepared),
     Present(EmitPresent),
+    DlssfgPresent(EmitDlssfgPresent),
 }
 
 struct EmitState {
@@ -15572,6 +15757,7 @@ fn emit_worker() {
             }
             EmitItem::FlushCopyback(number, prepared) => host.emit_flush_copyback(number, prepared),
             EmitItem::Present(packet) => host.emit_present(packet),
+            EmitItem::DlssfgPresent(packet) => host.emit_dlssfg_present(packet),
         }
         {
             let mut state = EMIT_STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -20463,11 +20649,11 @@ impl Host {
                     }
                     // Before `stale_under_flights` (`merge_under_writes`) and
                     // `run_deferred` (`batch.title_written` / `batch.flush`),
-                    // drain `larp-emit` if this submission refreshes any carded
-                    // shadow so no queued submission's `card_dirty()` can ever
-                    // consume this submission's newer staging updates ahead of
-                    // earlier draws (protecting both readers and writers).
-                    if emit_pending() && runs_refresh_any_carded(&runs, &summaries) {
+                    // drain `larp-emit` only if this submission refreshes a
+                    // carded shadow that actually overlaps an in-flight
+                    // `EmitSubmit` so no queued submission's `card_dirty()` can
+                    // consume newer staging updates ahead of earlier draws.
+                    if emit_pending() && runs_refresh_overlapping_carded(&runs, &summaries) {
                         drain_emit();
                     }
                     if behind && stale_under_flights(&runs, &summaries) {
@@ -20578,9 +20764,21 @@ impl Host {
             }
             crate::submitzones::to(crate::submitzones::Place::Flush);
             // Defensive check: drain `larp-emit` before `batch.flush()` mutates
-            // any carded shadow's staging/dirty state.
-            if emit_pending() && batch.refreshes.iter().any(|g| g.shadow.carded()) {
-                drain_emit();
+            // any carded shadow that overlaps an in-flight `EmitSubmit`.
+            if emit_pending() {
+                let mut carded: Vec<usize> = batch
+                    .refreshes
+                    .iter()
+                    .filter(|g| g.shadow.carded())
+                    .map(|g| std::sync::Arc::as_ptr(&g.shadow) as usize)
+                    .collect();
+                if !carded.is_empty() {
+                    carded.sort_unstable();
+                    carded.dedup();
+                    if pending_emit_touches_any(&carded) {
+                        drain_emit();
+                    }
+                }
             }
             batch.flush();
             batch.refreshes.reuse();
@@ -20692,6 +20890,15 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock_us, before_us);
 
+            let (carded_shadows, heap_batches) = collect_pending_emit_shadows(
+                &runs,
+                &summaries,
+                &back,
+                &closed,
+                &card_copies,
+                &emit_ops,
+                &noted,
+            );
             let most = {
                 let mut line = line();
                 let Line { pending_emit, written, by_copy, lists: flying, .. } = &mut *line;
@@ -20722,6 +20929,8 @@ impl Host {
                     back: back.clone(),
                     backs: backs.clone(),
                     closed: closed.clone(),
+                    carded_shadows,
+                    heap_batches,
                 });
                 *flying >= LATE_MOST
             };
@@ -21440,6 +21649,128 @@ impl Host {
         PRESENT_WORK.notify_one();
     }
 
+    /// Executes an offloaded frame-generation present (`EmitItem::DlssfgPresent`)
+    /// on `larp-emit` strictly in FIFO order behind frame N's submissions and
+    /// ahead of frame N+1's. Falls back cleanly to [`Self::emit_present`] if
+    /// `dlssfg::present_async` declines or the swap chain changed, preserving
+    /// contiguous `FinishedTracker` numbering and `PresentSlotGuard` ownership.
+    fn emit_dlssfg_present(&self, mut packet: EmitDlssfgPresent) {
+        let _zone = larp_tracy::zone!("larp-emit: dlssfg present");
+        wait_present_worker_idle();
+        self.sweep(true);
+        let target = {
+            let presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+            presenter.as_ref().and_then(|p| {
+                if window_alive(p.hwnd)
+                    && !p.fsr_proxy.as_ref().is_some_and(|proxy| proxy.is_armed())
+                    && (p.width, p.height, p.format) == (packet.width, packet.height, packet.format)
+                {
+                    Some((p.swap_chain.clone(), p.hwnd, p.meter.clone()))
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some((swap_chain, hwnd, meter)) = target {
+            let laid: Vec<crate::dlssfg::Over> = packet
+                .over
+                .iter()
+                .map(|plane| (&*plane.0, plane.1))
+                .collect();
+            let handled = crate::dlssfg::present_async(
+                self,
+                &swap_chain,
+                &packet.shown,
+                &laid,
+                packet.own,
+                [packet.width, packet.height],
+                packet.format,
+                packet.hudless.take(),
+                packet.inputs.take(),
+                &packet.read_barriers.0,
+                &packet.unread_barriers.0,
+                &mut packet.copyback,
+                &mut packet.number,
+                &mut packet.objects,
+                &mut packet.reflex.0,
+            );
+            if handled {
+                // Defensive: ensure pre-allocated `number`, `objects`, and
+                // `copyback` are never leaked even if a future path declines
+                // mid-way after returning `true`.
+                if let Some(cb) = packet.copyback.take() {
+                    let cb_num = packet
+                        .number
+                        .take()
+                        .unwrap_or_else(|| enter_submit_guard().advance_started());
+                    self.emit_flush_copyback(cb_num, cb);
+                }
+                if let Some(number) = packet.number.take() {
+                    if let Some(objects) = packet.objects.take() {
+                        let mut submitted = lock_submitted(&self.submitted);
+                        let mut pre = PreSend::default();
+                        self.object_send_captured(number, objects, &mut pre);
+                        self.pre_send(number, &mut pre);
+                        self.flush_ahead();
+                        let layers = crate::cardzones::layers_sent(0, crate::queues::GRAPHICS);
+                        match self.signal(&mut submitted, crate::queues::GRAPHICS) {
+                            Ok(fence) => {
+                                self.track_graphics(number, fence, None, layers, Vec::new(), Vec::new());
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, "emit_dlssfg_present: could not signal fence behind texture uploads");
+                                let mut line = line();
+                                line.line.push(Late::Finish(number));
+                                drop(line);
+                                RELAY_MOVED.notify_one();
+                                LINE_MOVED.notify_one();
+                            }
+                        }
+                    } else {
+                        let mut line = line();
+                        line.line.push(Late::Finish(number));
+                        drop(line);
+                        RELAY_MOVED.notify_one();
+                        LINE_MOVED.notify_one();
+                    }
+                }
+                // Keep presented title textures alive until the fused FG flight finishes.
+                retire_release(0, (packet.shown, packet.over));
+                drop(packet.reflex);
+                meter.lock().unwrap_or_else(|e| e.into_inner()).frame(hwnd, None);
+                packet.slot_guard.finish();
+                return;
+            }
+        }
+        // `dlssfg::present_async` declined before running List 1 (or the window/
+        // swap chain changed): fall back cleanly to plain `emit_present`, reusing
+        // the exact pre-allocated submission number, captured objects, copyback,
+        // reflex token, and `PresentSlotGuard`.
+        let number = packet
+            .number
+            .take()
+            .unwrap_or_else(|| enter_submit_guard().advance_started());
+        let (read_barriers, unread_barriers) = packet
+            .fallback_barriers
+            .unwrap_or((packet.read_barriers, packet.unread_barriers));
+        self.emit_present(EmitPresent {
+            number,
+            shown: packet.shown,
+            over: packet.over,
+            frame: packet.frame,
+            width: packet.width,
+            height: packet.height,
+            format: packet.format,
+            whole: packet.whole,
+            read_barriers,
+            unread_barriers,
+            copyback: packet.copyback,
+            objects: packet.objects,
+            reflex: packet.reflex,
+            slot_guard: packet.slot_guard,
+        });
+    }
+
     /// Runs `f` with the graphics turn reserved
     /// when `queue == crate::queues::GRAPHICS` so concurrent frame-generation
     /// `Present` / `run_own` calls on the pacer thread cannot race against
@@ -21506,6 +21837,7 @@ impl Host {
     /// return to the allocator pool. The caller tracks reuse with its own fence.
     /// Pacer lists pass `None`; preparation passes `Start` and the presented
     /// display list passes `Finish`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn run_own(
         &self,
         list: &ID3D12GraphicsCommandList,
@@ -21513,14 +21845,56 @@ impl Host {
         value: u64,
         reflex: Option<crate::reflex::FrameWork<'_, '_>>,
     ) -> windows::core::Result<()> {
+        let mut no_number = None;
+        let mut no_objects = None;
+        self.run_own_with_submission(
+            list,
+            fence,
+            value,
+            reflex,
+            &mut no_number,
+            &mut no_objects,
+            &[],
+            None,
+        )
+    }
+
+    /// Executes a frame-generation list, optionally consuming a pre-allocated
+    /// submission `number` + `CapturedObjects` from `EmitDlssfgPresent`,
+    /// ordering behind active compute flights touching `textures` / `backs.moved`,
+    /// and attaching `copyback::RecordedBacks` so `larp-relay` lands them on
+    /// GPU fence completion without an extra command list.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_own_with_submission(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        fence: &ID3D12Fence,
+        value: u64,
+        reflex: Option<crate::reflex::FrameWork<'_, '_>>,
+        preallocated: &mut Option<u64>,
+        objects: &mut Option<CapturedObjects>,
+        textures: &[(usize, bool)],
+        backs: Option<crate::copyback::RecordedBacks>,
+    ) -> windows::core::Result<()> {
         let cmd = list.cast()?;
         let ahead = late();
         if ahead {
             late_threads();
         }
-        self.send_frame(cmd, fence, value, ahead, reflex)
+        self.send_frame_with_submission(
+            cmd,
+            fence,
+            value,
+            ahead,
+            reflex,
+            preallocated.take(),
+            objects.take(),
+            textures,
+            backs,
+        )
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn send_frame(
         &self,
         cmd: ID3D12CommandList,
@@ -21529,16 +21903,38 @@ impl Host {
         ahead: bool,
         reflex: Option<crate::reflex::FrameWork<'_, '_>>,
     ) -> windows::core::Result<()> {
+        self.send_frame_with_submission(cmd, fence, value, ahead, reflex, None, None, &[], None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn send_frame_with_submission(
+        &self,
+        cmd: ID3D12CommandList,
+        fence: &ID3D12Fence,
+        value: u64,
+        ahead: bool,
+        reflex: Option<crate::reflex::FrameWork<'_, '_>>,
+        preallocated: Option<u64>,
+        objects: Option<CapturedObjects>,
+        textures: &[(usize, bool)],
+        backs: Option<crate::copyback::RecordedBacks>,
+    ) -> windows::core::Result<()> {
         let graphics = crate::queues::GRAPHICS;
-        let active = enter_submit_guard();
         // Timing mode has no relay. Keep registration through completion, using
         // a private event because the submission thread owns self.event.
         if !ahead {
+            let _active = preallocated.is_none().then(enter_submit_guard);
             // SAFETY: private auto-reset event, closed after the wait.
             let event = unsafe { CreateEventW(None, false, false, None) }?;
             // Drain any early feed that began before this ActiveGuard. Later
             // feeds see REGISTERING until the caller fence has completed.
             let submitted = lock_submitted(&self.submitted);
+            if let Some(objects) = objects {
+                let mut pre = PreSend::default();
+                self.object_send_captured(preallocated.unwrap_or(0), objects, &mut pre);
+                self.pre_send(preallocated.unwrap_or(0), &mut pre);
+                self.flush_ahead();
+            }
             self.behind_copies(graphics);
             // Match the async path: reserve the turn under the submission lock, then
             // release it before work.start, which may wait on another submitter.
@@ -21569,6 +21965,12 @@ impl Host {
             if let Err(error) = completion {
                 fail(format_args!("frame generation: caller fence failed after execution ({error})"));
             }
+            if let Some(backs) = backs {
+                backs.land_now();
+            }
+            if let Some(number) = preallocated {
+                let _ = finish_submissions([number]);
+            }
             self.card_sent_own(graphics, fence, value);
             return Ok(());
         }
@@ -21576,17 +21978,56 @@ impl Host {
         // Order: submitted, graphics turn, line. Publish a real flight before
         // another submit can pass us. The relay cannot land it until the mark
         // below, even when an earlier flight or later compute finishes first.
+        let active = preallocated.is_none().then(enter_submit_guard);
         let mut submitted = lock_submitted(&self.submitted);
-        let number = active.advance_started();
-        // As in `execute_own`; before the turn, which `behind_copies` takes.
+        let number = match (preallocated, active) {
+            (Some(n), _) => n,
+            (None, Some(active)) => active.advance_started(),
+            (None, None) => unreachable!(),
+        };
+        if let Some(objects) = objects {
+            let mut pre = PreSend::default();
+            self.object_send_captured(number, objects, &mut pre);
+            self.pre_send(number, &mut pre);
+            self.flush_ahead();
+        }
+        // As in `execute_own`; before the turn, which `behind_copies` and
+        // `graphics_lists` take.
         self.behind_copies(graphics);
+        if self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0
+            && (!textures.is_empty() || backs.as_ref().is_some_and(|b| !b.moved.is_empty()))
+        {
+            let from = submitted[graphics];
+            let mut touch = Touch { from, ..Touch::default() };
+            for &(key, bracket) in textures {
+                touch
+                    .textures
+                    .entry(key)
+                    .and_modify(|u| u.bracket |= bracket)
+                    .or_insert(TexUse { write: false, bracket });
+            }
+            if let Some(b) = &backs {
+                for &key in &b.moved {
+                    touch
+                        .textures
+                        .entry(key)
+                        .and_modify(|u| u.bracket = true)
+                        .or_insert(TexUse { write: false, bracket: true });
+                }
+            }
+            self.graphics_lists(&touch, 0);
+        }
         submitted[graphics] += 1;
         let mark = submitted[graphics];
         let turn = self.graphics_turn.reserve();
-        self.track_graphics(number, mark, None, Vec::new(), Vec::new(), Vec::new());
+        let (texture_backs, readback_backs) = match backs {
+            Some(b) => (b.texture_backs, b.readback_backs),
+            None => (Vec::new(), Vec::new()),
+        };
+        self.track_graphics(number, mark, None, Vec::new(), texture_backs, readback_backs);
         // Publish `signalled[graphics]` before dropping `submitted` so concurrent
         // `COMPUTE` checks (`has_flights`/`flights`) never see the flight absent or
-        // newer than `latest`; `send_frame` takes no submission/order lock below.
+        // newer than `latest`; `send_frame_with_submission` takes no submission/order lock below.
         self.signalled[graphics].store(mark, Ordering::Release);
         drop(submitted);
         if let Some(work) = reflex.as_ref() {
@@ -27534,10 +27975,17 @@ fn generation_wanted(running: u32, asked: u32) -> bool {
 
 /// The back buffers for a swap chain larp owns: the count `LARP_SWAP_BUFFERS`
 /// asked for, else 3 on a Wine UMA host with frame generation
-/// ([`frame_generation_wanted`]), which avoids waits to acquire a back buffer
-/// there, else [`BUFFERS`].
+/// ([`frame_generation_wanted`]), else 4 when frame generation is active so 2x
+/// `Present()` per title frame never stalls the DXGI flip queue while holding
+/// `graphics_turn`, else [`BUFFERS`] (3).
 fn swap_buffers(asked: Option<u32>, wine_uma: bool, generating: bool) -> u32 {
-    asked.unwrap_or(if wine_uma && generating { 3 } else { BUFFERS })
+    asked.unwrap_or(if wine_uma && generating {
+        3
+    } else if generating {
+        4
+    } else {
+        BUFFERS
+    })
 }
 
 /// The back buffers `LARP_SWAP_BUFFERS` can ask for.
@@ -31789,6 +32237,75 @@ mod execute_own_retirement_tests {
         assert_eq!(release_com(f), 0);
     }
 
+    #[test]
+    fn carded_selective_drain_skips_disjoint_and_triggers_on_overlapping_shadow() {
+        let shadow_a = 0x1000_1000usize;
+        let shadow_b = 0x1000_2000usize;
+        let shadow_c = 0x1000_3000usize;
+        let shadow_heap = 0x2000_4000usize;
+        let batch = Arc::new(crate::draw::HeapSpanBatch {
+            held: Box::new([]),
+            held_keys: Box::new([shadow_heap]),
+            held_objects: Box::new([]),
+            refresh: Box::new([]),
+        });
+        let pending = vec![PendingEmitInfo {
+            number: 100,
+            lists_count: 1,
+            back: Vec::new(),
+            backs: Vec::new(),
+            closed: Vec::new(),
+            carded_shadows: vec![shadow_a, shadow_b],
+            heap_batches: vec![batch],
+        }];
+
+        // Disjoint carded shadow must NOT trigger a global `drain_emit()`.
+        assert!(!pending_emit_overlaps_carded(&pending, &[shadow_c]));
+        assert!(!pending_emit_overlaps_carded(&pending, &[]));
+        assert!(!pending_emit_overlaps_carded(&[], &[shadow_a]));
+
+        // Overlapping direct carded shadow MUST trigger drain.
+        assert!(pending_emit_overlaps_carded(&pending, &[shadow_a]));
+        assert!(pending_emit_overlaps_carded(&pending, &[shadow_c, shadow_b]));
+
+        // Overlapping carded shadow referenced via a queued `HeapSpanBatch` MUST trigger drain.
+        assert!(pending_emit_overlaps_carded(&pending, &[shadow_heap]));
+    }
+
+    #[test]
+    fn finished_tracker_stays_contiguous_across_async_dlssfg_present_and_pacer_submissions() {
+        let _state = StateGuard::enter(4000, 4000);
+
+        // Frame N submit takes 4001 on title thread (queued in `larp-emit`).
+        let n_submit = enter_submit_guard().advance_started();
+        assert_eq!(n_submit, 4001);
+
+        // Frame N async `EmitItem::DlssfgPresent` pre-allocates 4002 on title thread.
+        let n_fg_present = enter_submit_guard().advance_started();
+        assert_eq!(n_fg_present, 4002);
+
+        // Pacer thread runs `Kept` mid-frame via `run_own` (no pre-allocated number), taking 4003.
+        let n_pacer = enter_submit_guard().advance_started();
+        assert_eq!(n_pacer, 4003);
+
+        // Frame N+1 submit takes 4004 on title thread.
+        let n_next_submit = enter_submit_guard().advance_started();
+        assert_eq!(n_next_submit, 4004);
+
+        // Even if pacer 4003 and Frame N+1 4004 complete ahead of 4002,
+        // `FINISHED` cannot skip past 4001 -> 4002.
+        assert_eq!(finish_submissions([4001]), Some(4001));
+        assert_eq!(finish_submissions([4003]), None);
+        assert_eq!(finish_submissions([4004]), None);
+        assert_eq!(FINISHED.load(Ordering::SeqCst), 4001);
+
+        // Once fused `EmitItem::DlssfgPresent` (4002) lands (either via fused
+        // `run_own_with_submission` or fallback `emit_present`/`Late::Finish`),
+        // `FINISHED` jumps contiguously across 4002..=4004 with zero leaked numbers.
+        assert_eq!(finish_submissions([4002]), Some(4004));
+        assert_eq!(FINISHED.load(Ordering::SeqCst), 4004);
+    }
+
     fn wait_for_reaper_drained() {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
@@ -33050,13 +33567,13 @@ impl Host {
     /// a submission if they are not. `None` if nothing was shown; else, in
     /// diagnostics builds, whether the frame was black.
     /// Presents `shown` (with `over` laid over it) as frame `frame`. On
-    /// steady-state frames (`late() && !read_now && !streamline && !dlssfg_active
-    /// && !pix::capturing()` with an existing matching swap chain on a live
-    /// window), offloads present-copy recording + `execute_own_with_number` onto
-    /// `larp-emit` and `IDXGISwapChain::Present` onto `larp-present` (max 1
-    /// in-flight present) so the title thread returns immediately; falls back to
-    /// drained synchronous presentation for swap chain creation, dead-window
-    /// recreation, resize, captures, Streamline, and frame generation.
+    /// steady-state frames (`late() && !read_now && !streamline && !pix::capturing()`
+    /// with an existing matching swap chain on a live window and no AMD FSR proxy),
+    /// offloads plain presents (`EmitItem::Present`) and DLSS/manual frame-generation
+    /// presents (`EmitItem::DlssfgPresent`) onto `larp-emit` (max 1 in-flight present)
+    /// so the title thread returns immediately without synchronously draining
+    /// `larp-emit`; falls back to drained synchronous presentation for swap chain
+    /// creation, dead-window recreation, resize, captures, Streamline, and FSR proxy.
     pub(crate) fn present_frame(
         &self,
         shown: std::sync::Arc<crate::resource::HostTexture>,
@@ -33067,7 +33584,7 @@ impl Host {
         let streamline = crate::slfg::live();
         let dlssfg_active =
             crate::dlssfg::asked_count() > 0 || crate::dlssfg::generated_each() > 0;
-        if late() && !read_now && !streamline && !dlssfg_active && !crate::pix::capturing() {
+        if late() && !read_now && !streamline && !crate::pix::capturing() {
             late_threads();
             let texture = &shown.texture;
             // SAFETY: a live resource.
@@ -33128,6 +33645,7 @@ impl Host {
                     SHOWN_IN.load(Ordering::Acquire) == p.hwnd.0 as usize
                         && window_alive(p.hwnd)
                         && adoptable_title_window(p.fallback, p.hwnd).is_none()
+                        && !(dlssfg_active && p.fsr_proxy.is_some())
                         && !p.fsr_proxy.as_ref().is_some_and(|proxy| proxy.is_armed())
                         && (p.width, p.height, p.format) == (width, height, format)
                         && !MONITOR_CHANGED.load(Ordering::Relaxed)
@@ -33135,6 +33653,58 @@ impl Host {
                 })
             };
             if ready {
+                if dlssfg_active {
+                    let (mut read, mut unread) =
+                        crate::barriers::bracket(&shown, crate::barriers::ACCESS_COPY_SOURCE);
+                    for plane in &over_meta {
+                        let (there, from) =
+                            crate::barriers::bracket(&plane.0, crate::barriers::ACCESS_COPY_SOURCE);
+                        read.extend(there);
+                        unread.extend(from);
+                    }
+                    let fallback_barriers = if !whole || !over_meta.is_empty() {
+                        let (mut fb_read, mut fb_unread) =
+                            crate::barriers::bracket(&shown, crate::barriers::ACCESS_SHADER_RESOURCE);
+                        for plane in &over_meta {
+                            let (there, from) = crate::barriers::bracket(
+                                &plane.0,
+                                crate::barriers::ACCESS_SHADER_RESOURCE,
+                            );
+                            fb_read.extend(there);
+                            fb_unread.extend(from);
+                        }
+                        Some((SendBarriers(fb_read), SendBarriers(fb_unread)))
+                    } else {
+                        None
+                    };
+                    let hudless = crate::hudless::presented(&shown.texture);
+                    let inputs = crate::dlssfg::take_submitted();
+                    let copyback = crate::copyback::prepare_pending();
+                    let number = enter_submit_guard().advance_started();
+                    let objects = self.capture_objects(number);
+                    emit_enqueue(EmitItem::DlssfgPresent(EmitDlssfgPresent {
+                        number: Some(number),
+                        shown,
+                        over: over_meta,
+                        frame,
+                        own: [own.0, own.1],
+                        width,
+                        height,
+                        format,
+                        whole,
+                        hudless,
+                        inputs,
+                        read_barriers: SendBarriers(read),
+                        unread_barriers: SendBarriers(unread),
+                        fallback_barriers,
+                        copyback,
+                        objects,
+                        reflex: SendPresentation(crate::reflex::presentation()),
+                        slot_guard,
+                    }));
+                    drop(capture);
+                    return Some(false);
+                }
                 let fuse = !over_meta.is_empty();
                 let reads = if whole && !fuse {
                     crate::barriers::ACCESS_COPY_SOURCE
@@ -35616,6 +36186,12 @@ impl Host {
     #[allow(dead_code)]
     pub(crate) fn is_cache_coherent_uma(&self) -> bool {
         self.cache_coherent_uma
+    }
+
+    /// Whether the host uses NVIDIA's proprietary driver (native Windows NVIDIA
+    /// adapter, or proprietary Vulkan NVIDIA driver under Wine).
+    pub(crate) fn is_nvidia(&self) -> bool {
+        self.nvidia_driver
     }
 
     /// Whether the host uses NVIDIA's proprietary driver and reports dedicated video memory.
@@ -39310,16 +39886,18 @@ fn desc_amd(desc: &DXGI_ADAPTER_DESC1) -> bool {
 }
 
 #[cfg(test)]
+static FG_ASK_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
 mod swap_buffer_tests {
-    use super::{asked_buffers, frame_generation_wanted, generation_wanted, swap_buffers};
+    use super::{FG_ASK_TEST_LOCK, asked_buffers, frame_generation_wanted, generation_wanted, swap_buffers};
 
     /// Frame generation turned on in the settings (`settings.ini` or the
     /// menu), with no `LARP_FRAME_GENERATION` in the environment, counts
-    /// before its first generated picture; turned off, it does not. No
-    /// other test in this crate asks for frame generation or reads what was
-    /// asked; this one puts back what it found.
+    /// before its first generated picture; turned off, it does not.
     #[test]
     fn frame_generation_counts_as_the_settings_ask_for_it() {
+        let _guard = FG_ASK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(crate::dlssfg::generated_each(), 0);
         let before = crate::dlssfg::asked_count();
         crate::dlssfg::ask(1);
@@ -39340,12 +39918,31 @@ mod swap_buffer_tests {
     }
 
     #[test]
-    fn three_back_buffers_on_a_wine_uma_host_with_frame_generation() {
+    fn four_back_buffers_when_frame_generation_active_and_three_when_off() {
         assert_eq!(swap_buffers(None, true, true), 3);
         assert_eq!(swap_buffers(None, true, false), super::BUFFERS);
-        assert_eq!(swap_buffers(None, false, true), super::BUFFERS);
+        assert_eq!(swap_buffers(None, false, false), 3);
+        assert_eq!(swap_buffers(None, false, true), 4);
         assert_eq!(swap_buffers(Some(4), false, false), 4);
         assert_eq!(swap_buffers(Some(2), true, true), 2);
+        assert_eq!(swap_buffers(Some(3), false, true), 3);
+    }
+
+    #[test]
+    fn buffers_returns_three_when_fg_off_and_four_when_fg_asked() {
+        let _guard = FG_ASK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if crate::slfg::ready() || std::env::var_os("LARP_SWAP_BUFFERS").is_some() {
+            return;
+        }
+        let before = crate::dlssfg::asked_count();
+        crate::dlssfg::ask(0);
+        let when_off = super::buffers();
+        crate::dlssfg::ask(1);
+        let when_asked = super::buffers();
+        crate::dlssfg::ask(before);
+        assert_eq!(when_off, 3);
+        let expected_on = if super::on_wine() && super::is_uma_if_ready() { 3 } else { 4 };
+        assert_eq!(when_asked, expected_on);
     }
 
     #[test]
@@ -40409,6 +41006,7 @@ mod recording_overhead_tests {
 
     #[test]
     fn swapchain_triple_buffering_invariants() {
+        let _guard = super::FG_ASK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(super::BUFFERS, 3);
         if !crate::slfg::ready() {
             assert_eq!(super::buffers(), 3);

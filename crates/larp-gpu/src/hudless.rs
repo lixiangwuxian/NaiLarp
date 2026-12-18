@@ -113,6 +113,77 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) const CARD_COPY: &str =
     "layer: frame generation's copy of the colour without the interface";
 
+/// Lock-free fast-path cache classifying `HostPipeline` pointers seen drawing
+/// into a presented texture so hot-path draws skip shader-hash slice scanning
+/// and `SEEN` mutex acquisition.
+struct PipelineCache {
+    /// Pointer of the matched [`INTERFACE_COMPOSITE`] pipeline (`0` until seen).
+    composite: AtomicUsize,
+    /// Direct-mapped cache of non-composite pipeline pointers already checked
+    /// against `SEEN` (`0` = empty slot).
+    non_composite: [AtomicUsize; 64],
+    /// True once `SEEN` has logged its cap of 24 unique non-composite pipelines.
+    seen_full: AtomicBool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PipelineKind {
+    Composite,
+    CachedNonComposite,
+    UncachedNonComposite,
+}
+
+impl PipelineCache {
+    const fn new() -> Self {
+        Self {
+            composite: AtomicUsize::new(0),
+            non_composite: [const { AtomicUsize::new(0) }; 64],
+            seen_full: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    const fn slot(key: usize) -> usize {
+        key.wrapping_mul(0x9E37_79B9_7F4A_7C15usize) >> (usize::BITS - 6)
+    }
+
+    #[inline]
+    fn classify(&self, key: usize, is_composite: impl FnOnce() -> bool) -> PipelineKind {
+        if key != 0 && self.composite.load(Ordering::Relaxed) == key {
+            return PipelineKind::Composite;
+        }
+        let slot = Self::slot(key);
+        if key != 0 && self.non_composite[slot].load(Ordering::Relaxed) == key {
+            return PipelineKind::CachedNonComposite;
+        }
+        if is_composite() {
+            if key != 0 {
+                self.composite.store(key, Ordering::Relaxed);
+            }
+            PipelineKind::Composite
+        } else {
+            PipelineKind::UncachedNonComposite
+        }
+    }
+
+    #[inline]
+    fn mark_non_composite(&self, key: usize) {
+        if key != 0 {
+            self.non_composite[Self::slot(key)].store(key, Ordering::Relaxed);
+        }
+    }
+}
+
+static PIPELINE_CACHE: PipelineCache = PipelineCache::new();
+
+#[inline]
+fn matches_interface_composite(pipeline: &HostPipeline) -> bool {
+    pipeline.stages.len() >= INTERFACE_COMPOSITE.len()
+        && INTERFACE_COMPOSITE
+            .iter()
+            .all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash))
+}
+
 /// Before a draw of `pipeline` into `target` alone (no depth), with frame
 /// generation: if `target` is a texture the title presents and the draw is
 /// the title's interface composite ([`INTERFACE_COMPOSITE`]; `triangle`:
@@ -130,26 +201,39 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     if !SHOWN.iter().any(|s| s.load(Ordering::Relaxed) == shown) {
         return;
     }
-    let composite =
-        triangle && INTERFACE_COMPOSITE.iter().all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash));
+    let key = std::ptr::from_ref(pipeline) as usize;
+    let kind = PIPELINE_CACHE.classify(key, || matches_interface_composite(pipeline));
+    let composite = triangle && kind == PipelineKind::Composite;
     if !composite {
         HUD_COUNTS[HUD_OTHERS].fetch_add(1, Ordering::Relaxed);
-        static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
-        let key = std::ptr::from_ref(pipeline) as usize;
-        let mut seen = lock(&SEEN);
-        if !seen.contains(&key) && seen.len() < 24 {
-            seen.push(key);
-            let hashes: Vec<&str> = pipeline.stages.iter().map(|s| s.shader.hash.as_str()).collect();
-            tracing::info!(
-                pipeline = %pipeline.name,
-                state = %pipeline.state,
-                triangle,
-                hashes = ?hashes,
-                after_the_copy_in_its_list = list.hudless() != 0,
-                "frame generation: this pipeline draws into the texture the title presents (the scene's \
-                 composite does; an interface drawn here before the interface composite would be in the \
-                 colour without the interface)"
-            );
+        if kind == PipelineKind::CachedNonComposite {
+            return;
+        }
+        if !PIPELINE_CACHE.seen_full.load(Ordering::Relaxed) {
+            static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+            let mut seen = lock(&SEEN);
+            if !seen.contains(&key) && seen.len() < 24 {
+                seen.push(key);
+                if seen.len() >= 24 {
+                    PIPELINE_CACHE.seen_full.store(true, Ordering::Relaxed);
+                }
+                let hashes: Vec<&str> = pipeline.stages.iter().map(|s| s.shader.hash.as_str()).collect();
+                tracing::info!(
+                    pipeline = %pipeline.name,
+                    state = %pipeline.state,
+                    triangle,
+                    hashes = ?hashes,
+                    after_the_copy_in_its_list = list.hudless() != 0,
+                    "frame generation: this pipeline draws into the texture the title presents (the scene's \
+                     composite does; an interface drawn here before the interface composite would be in the \
+                     colour without the interface)"
+                );
+            } else if seen.len() >= 24 {
+                PIPELINE_CACHE.seen_full.store(true, Ordering::Relaxed);
+            }
+        }
+        if kind == PipelineKind::UncachedNonComposite {
+            PIPELINE_CACHE.mark_non_composite(key);
         }
         return;
     }
@@ -459,5 +543,50 @@ mod tests {
                 "{value:?} should leave the capture on"
             );
         }
+    }
+
+    #[test]
+    fn pipeline_cache_skips_stage_scan_for_known_composite_and_non_composite_keys() {
+        let cache = PipelineCache::new();
+        let composite_key = 0x1000_0040usize;
+        let other_key = 0x1000_0080usize;
+        let mut scans = 0usize;
+
+        // First lookup of non-composite scans once, then caches after `mark_non_composite`.
+        assert_eq!(
+            cache.classify(other_key, || {
+                scans += 1;
+                false
+            }),
+            PipelineKind::UncachedNonComposite
+        );
+        assert_eq!(scans, 1);
+        cache.mark_non_composite(other_key);
+        assert_eq!(
+            cache.classify(other_key, || {
+                scans += 1;
+                panic!("cached non-composite pipeline must not rescan stages");
+            }),
+            PipelineKind::CachedNonComposite
+        );
+        assert_eq!(scans, 1);
+
+        // First lookup of composite scans once, then hits lock-free fast path.
+        assert_eq!(
+            cache.classify(composite_key, || {
+                scans += 1;
+                true
+            }),
+            PipelineKind::Composite
+        );
+        assert_eq!(scans, 2);
+        assert_eq!(
+            cache.classify(composite_key, || {
+                scans += 1;
+                panic!("cached composite pipeline must not rescan stages");
+            }),
+            PipelineKind::Composite
+        );
+        assert_eq!(scans, 2);
     }
 }
