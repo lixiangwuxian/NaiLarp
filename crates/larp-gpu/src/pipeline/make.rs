@@ -4068,16 +4068,19 @@ fn total_ram_gib() -> Option<u64> {
     crate::host::physical_memory().map(|m| m.total_bytes >> 30)
 }
 
-/// Default pipeline compiler worker count: scaled to CPU threads AND capped by
-/// physical RAM so concurrent D3D12 driver compiles (~400–600 MB working set each)
-/// do not exhaust system memory or thrash the pagefile on 16–32 GiB PCs.
-///
-/// Measured on 12 threads with 32 GiB, the whole set made anew (83,961
-/// pipelines, the driver's own cache empty): 8 workers 2,104 s and 9.9 GB
-/// private at most, 9 workers 1,854 s and 9.5 GB, 12 workers 1,723 s and
-/// 11.5 GB with 13 GB of the PC's memory still free.
+/// Default steady-gameplay pipeline compiler worker count: kept lean across
+/// CPU tiers (while [`hold_workers_for`] uses up to `logical - 2` during the
+/// menu warmup hold and retires the extras on world entry) AND capped by
+/// physical RAM so background shader compiles do not saturate CPU cores or
+/// exhaust memory during gameplay.
 fn default_workers_for(logical: usize, ram_gib: Option<u64>) -> usize {
-    let cpu_target = (logical * 3 / 4).clamp(2, 24);
+    let cpu_target = match logical {
+        0..=8 => 2,
+        9..=12 => 3,
+        13..=16 => 4,
+        17..=24 => 6,
+        _ => 8,
+    };
     cpu_target.min(memory_cap(ram_gib)).max(2)
 }
 
@@ -6301,21 +6304,27 @@ mod tests {
 
     #[test]
     fn default_workers_are_capped_by_memory_and_never_exceed_the_processors_share() {
-        // 12 threads: 9 by the processors, 8 with 32 GiB (reported as 31).
-        assert_eq!(default_workers_for(12, Some(31)), 9);
-        assert_eq!(default_workers_for(12, Some(32)), 9);
-        assert_eq!(default_workers_for(24, Some(31)), 12);
-        assert_eq!(default_workers_for(12, Some(15)), 4);
-        assert_eq!(default_workers_for(12, Some(23)), 6);
-        assert_eq!(default_workers_for(12, Some(63)), 9);
-        assert_eq!(default_workers_for(12, None), 8);
-        // A large PC keeps steady background workers lean while gameplay runs.
-        assert_eq!(default_workers_for(32, Some(63)), 12);
-        assert_eq!(default_workers_for(32, Some(127)), 16);
-        assert_eq!(default_workers_for(64, Some(255)), 16);
+        // Steady gameplay stays lean across CPU tiers while hold_workers_for
+        // handles fast menu warmup.
+        assert_eq!(default_workers_for(8, Some(31)), 2);
+        assert_eq!(default_workers_for(12, Some(31)), 3);
+        assert_eq!(default_workers_for(12, Some(32)), 3);
+        assert_eq!(default_workers_for(12, Some(15)), 3);
+        assert_eq!(default_workers_for(12, Some(23)), 3);
+        assert_eq!(default_workers_for(12, Some(63)), 3);
+        assert_eq!(default_workers_for(12, None), 3);
+        assert_eq!(default_workers_for(16, Some(31)), 4);
+        assert_eq!(default_workers_for(24, Some(31)), 6);
+        assert_eq!(default_workers_for(24, Some(15)), 4);
+        // Large PCs keep steady background workers bounded (8 fits CCD1 physical cores).
+        assert_eq!(default_workers_for(32, Some(15)), 4);
+        assert_eq!(default_workers_for(32, Some(23)), 6);
+        assert_eq!(default_workers_for(32, Some(63)), 8);
+        assert_eq!(default_workers_for(32, Some(127)), 8);
+        assert_eq!(default_workers_for(64, Some(255)), 8);
         // Never fewer than 2, and memory never raises the count.
         assert_eq!(default_workers_for(1, Some(7)), 2);
-        assert_eq!(default_workers_for(4, Some(127)), 3);
+        assert_eq!(default_workers_for(4, Some(127)), 2);
     }
 
     fn pending(stage: &'static str, name: &str) -> Arc<Pending> {

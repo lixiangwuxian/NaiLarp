@@ -947,11 +947,27 @@ fn tag_stub(s: &Subrender) -> Vec<u8> {
     stub
 }
 
-/// The recording threads to run, if more than the build's: what
-/// `LARP_SUBRENDER_WORKERS` asks for, else `most`.
-fn asked(most: usize) -> Option<usize> {
-    let Ok(text) = std::env::var("LARP_SUBRENDER_WORKERS") else {
-        return (most > BUILT).then_some(most);
+/// Default recording-thread count scaled by logical CPU count so `<= 8`-thread
+/// hosts (e.g. 4C/8T, 6C/6T, 8C/8T) keep the title's native 5 workers instead
+/// of adding 3 extra `ABOVE_NORMAL` subrender threads that saturate every core
+/// and starve GPU submission / streaming. `>= 16`-thread hosts keep all 8.
+fn default_workers_for(logical: usize, most: usize) -> usize {
+    let target = match logical {
+        0..=8 => BUILT,
+        9..=12 => 6,
+        13..=15 => 7,
+        _ => 8,
+    };
+    target.min(most).max(BUILT)
+}
+
+/// Resolves the recording-thread count (> `BUILT`, or `None` to keep the
+/// title's native 5) from an optional `LARP_SUBRENDER_WORKERS` value and the
+/// host's logical CPU count.
+fn asked_for(most: usize, logical: usize, env: Option<&str>) -> Option<usize> {
+    let Some(text) = env else {
+        let default = default_workers_for(logical, most);
+        return (default > BUILT).then_some(default);
     };
     match text.trim().parse::<usize>() {
         Ok(n) if n == BUILT => None,
@@ -961,6 +977,15 @@ fn asked(most: usize) -> Option<usize> {
             None
         }
     }
+}
+
+/// The recording threads to run, if more than the build's: what
+/// `LARP_SUBRENDER_WORKERS` asks for, else scaled by logical CPU count up to
+/// `most`.
+fn asked(most: usize) -> Option<usize> {
+    let logical = std::thread::available_parallelism().map_or(8, std::num::NonZeroUsize::get);
+    let env = std::env::var("LARP_SUBRENDER_WORKERS").ok();
+    asked_for(most, logical, env.as_deref())
 }
 
 /// Gives the title in the image at `base` the recording threads
@@ -974,7 +999,21 @@ pub fn recording_threads(blake3_hex: &str, base: usize) -> Result<(), String> {
         return Ok(());
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else { return Ok(()) };
+    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else {
+        // Keep the title's native 5 recording threads without moving arrays or
+        // adding workers, while still installing the lightweight render-thread
+        // priority/topology detours so MainRender and the native workers stay
+        // ABOVE_NORMAL (matching `larp-emit`) and protected against offload.
+        match place_render_thread_hooks(base, s) {
+            Ok(()) => tracing::info!(
+                "recording threads: {BUILT} (native; render-thread priority hooks active)"
+            ),
+            Err(e) => tracing::warn!(
+                "recording threads: native {BUILT} priority hooks skipped: {e}"
+            ),
+        }
+        return Ok(());
+    };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = larp_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");
@@ -1048,6 +1087,36 @@ fn place_viewports(
     Ok(())
 }
 
+/// Resolves `[start, end)` addresses for `rva` in the image at `base` and
+/// installs a detour into `hook`, storing the original trampoline in `original`.
+fn detour_rva(
+    base: usize,
+    what: &str,
+    rva: usize,
+    hook: usize,
+    original: &AtomicUsize,
+) -> Result<(), String> {
+    let rvas = [rva as u32];
+    // SAFETY: `base` is the mapped title image; `rva` is from the build table.
+    let end = unsafe { larp_loader::function_ends(base, &rvas) }[0]
+        .ok_or_else(|| format!("title+{rva:#x} is no function of the image"))?;
+    // SAFETY: no title code runs yet; `detour_found` decodes and validates the prologue.
+    unsafe { larp_loader::detour_found(base + rva, base + end as usize, hook, original) }
+        .map_err(|e| format!("{what} at title+{rva:#x} not placed: {e}"))
+}
+
+/// Installs only the `frame_subrender_worker_main` and `frame_run_render_phases`
+/// detours when running with the title's native 5 recording threads so
+/// `MainRender` and native subrender workers still run
+/// [`configure_main_render_thread`] / [`configure_render_thread`] (`ABOVE_NORMAL`
+/// priority + `mark_render_thread` guard) without moving arrays or patching
+/// the worker count.
+fn place_render_thread_hooks(base: usize, s: &Subrender) -> Result<(), String> {
+    detour_rva(base, "frame_subrender_worker_main", s.worker_main, worker_main as *const () as usize, &WORKER_MAIN)?;
+    detour_rva(base, "frame_run_render_phases", s.run_phases, run_phases as *const () as usize, &RUN_PHASES)?;
+    Ok(())
+}
+
 /// Steps 3 to 5, the count last. Individual patches cannot undo earlier ones.
 fn place(live: &Live, tls: u32, scheduled: bool) -> Result<(), String> {
     let s = live.table;
@@ -1069,8 +1138,7 @@ fn place(live: &Live, tls: u32, scheduled: bool) -> Result<(), String> {
             .collect()
     };
     let detour = |what: &str, rva: usize, hook: usize, original: &AtomicUsize| -> Result<(), String> {
-        let (start, end) = ends(&[rva])?[0];
-        unsafe { larp_loader::detour_found(start, end, hook, original) }.map_err(|e| format!("{what} at title+{rva:#x} not placed: {e}"))
+        detour_rva(base, what, rva, hook, original)
     };
     let with_last = |site: &Site, last: &[u8]| -> Vec<u8> {
         let mut new = site.old.to_vec();
@@ -1471,5 +1539,26 @@ mod tests {
         .join()
         .expect("render config worker");
         assert!(protected, "configured render thread must never offload to secondary CCD");
+    }
+
+    #[test]
+    fn subrender_default_workers_scale_by_logical_cpus_and_respect_env_override() {
+        // <= 8T (e.g. 4C/8T, 8C/8T i7-9700F): keep the title's native 5 workers.
+        assert_eq!(asked_for(8, 4, None), None);
+        assert_eq!(asked_for(8, 6, None), None);
+        assert_eq!(asked_for(8, 8, None), None);
+        // 9..=12T (e.g. 6C/12T): 6 workers; 13..=15T: 7 workers; >= 16T: full 8.
+        assert_eq!(asked_for(8, 12, None), Some(6));
+        assert_eq!(asked_for(8, 14, None), Some(7));
+        assert_eq!(asked_for(8, 16, None), Some(8));
+        assert_eq!(asked_for(8, 32, None), Some(8));
+        // Clamps to `most`.
+        assert_eq!(asked_for(6, 32, None), Some(6));
+        assert_eq!(asked_for(5, 32, None), None);
+        // Explicit env var overrides CPU-based defaults on any machine.
+        assert_eq!(asked_for(8, 8, Some("8")), Some(8));
+        assert_eq!(asked_for(8, 32, Some("5")), None);
+        assert_eq!(asked_for(8, 32, Some(" 6 ")), Some(6));
+        assert_eq!(asked_for(8, 32, Some("invalid")), None);
     }
 }

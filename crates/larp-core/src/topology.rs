@@ -631,16 +631,47 @@ fn background_role_priority(role: BackgroundRole) -> Option<i32> {
     }
 }
 
+/// Returns the Win32 relative thread priority to apply on single-CCD hosts
+/// (where `masks().background` is `None`), or `None` to leave the thread's
+/// priority untouched.
+///
+/// - `larp-emit` / `larp-present`: `THREAD_PRIORITY_ABOVE_NORMAL` (+1) so
+///   GPU command submission and presentation never starve behind `ABOVE_NORMAL`
+///   subrender threads or `NORMAL` streaming workers on saturated CPUs.
+/// - `larp-textures*` / `larp-mips-ahead*` / `dstorage store`:
+///   `THREAD_PRIORITY_BELOW_NORMAL` (-1) so bulk texture detiling, speculative
+///   mip creation, and disk-cache persistence yield to frame rendering.
+/// - `dstorage <n>` is intentionally left at `NORMAL` on single-CCD hosts
+///   (low-core CPUs can starve `BELOW_NORMAL` reads and mistime dialogue or
+///   scripts; contention is bounded by halving single-CCD worker count).
+/// - `larp-pipelines-*` manages its own dynamic priority in `make.rs`, and
+///   latency-sensitive helpers (`larp-wide-*`, `larp-land`, `larp-relay`,
+///   audio) keep their existing priority.
+fn single_ccd_thread_priority(name: Option<&str>) -> Option<i32> {
+    let name = name?;
+    if matches!(name, "larp-emit" | "larp-present") {
+        Some(THREAD_PRIORITY_ABOVE_NORMAL)
+    } else if name.starts_with("larp-textures")
+        || name.starts_with("larp-mips-ahead")
+        || name == "dstorage store"
+    {
+        Some(THREAD_PRIORITY_BELOW_NORMAL)
+    } else {
+        None
+    }
+}
+
 /// Binds the calling background, audio, or GPU-runtime thread on multi-CCD
-/// hosts:
-/// - GPU runtime (`larp-emit`/`larp-present` at `ABOVE_NORMAL` +1, `larp-land`,
-///   `larp-relay`, `larp-late-wait`, `larp XMA decoder`) and unnamed Pool 3
-///   Audio (`apu.rs`) -> primary CCD (`masks().primary`, 96 MB V-Cache) on
-///   dedicated odd SMT slots `[3, 5, 7, 9, 11, 13]`, leaving CCD1 exclusively
-///   to RAGE Pool 0 (Sim) + Pool 1 (DrawPacket) with zero `+1` preemption.
-/// - Bulk workers (`dstorage`, detiling, `larp-mips-ahead`, pipeline compile) ->
-///   secondary CCD (`masks().background`) at `THREAD_PRIORITY_BELOW_NORMAL` (-1)
-///   with round-robin odd SMT ideal CPUs `[17..=31]`.
+/// hosts, and applies safe relative thread priorities on single-CCD hosts:
+/// - Multi-CCD: GPU runtime (`larp-emit`/`larp-present` at `ABOVE_NORMAL` +1,
+///   `larp-land`, `larp-relay`, `larp-late-wait`, `larp XMA decoder`) and
+///   unnamed Pool 3 Audio (`apu.rs`) -> primary CCD (`masks().primary`, 96 MB
+///   V-Cache) on dedicated odd SMT slots `[3, 5, 7, 9, 11, 13]`; bulk workers
+///   (`dstorage`, detiling, `larp-mips-ahead`, pipeline compile) -> secondary
+///   CCD (`masks().background`) at `THREAD_PRIORITY_BELOW_NORMAL` (-1).
+/// - Single-CCD: applies [`single_ccd_thread_priority`] (`ABOVE_NORMAL` for
+///   `larp-emit`/`larp-present`, `BELOW_NORMAL` for `larp-textures*`,
+///   `larp-mips-ahead*`, and `dstorage store`) without setting an affinity mask.
 ///
 /// Returns `true` only when a multi-CCD placement mask was actually applied to
 /// the calling thread, and `false` otherwise (single-CCD hosts, `LARP_CORES`
@@ -648,6 +679,9 @@ fn background_role_priority(role: BackgroundRole) -> Option<i32> {
 pub fn bind_background_thread() -> bool {
     let m = masks();
     let Some(secondary_mask) = m.background else {
+        if let Some(priority) = single_ccd_thread_priority(std::thread::current().name()) {
+            let _ = os::set_current_thread_priority(priority);
+        }
         return false;
     };
     let role = classify_background_thread(std::thread::current().name());
@@ -1650,6 +1684,47 @@ mod tests {
         );
         assert_eq!(super::background_role_priority(BackgroundRole::RuntimeLand), None);
         assert_eq!(super::background_role_priority(BackgroundRole::AudioOrUnnamed), None);
+    }
+
+    #[test]
+    fn single_ccd_thread_priority_promotes_submit_and_demotes_bulk_only() {
+        assert_eq!(
+            super::single_ccd_thread_priority(Some("larp-emit")),
+            Some(super::THREAD_PRIORITY_ABOVE_NORMAL)
+        );
+        assert_eq!(
+            super::single_ccd_thread_priority(Some("larp-present")),
+            Some(super::THREAD_PRIORITY_ABOVE_NORMAL)
+        );
+        assert_eq!(
+            super::single_ccd_thread_priority(Some("larp-textures")),
+            Some(super::THREAD_PRIORITY_BELOW_NORMAL)
+        );
+        assert_eq!(
+            super::single_ccd_thread_priority(Some("larp-textures-0")),
+            Some(super::THREAD_PRIORITY_BELOW_NORMAL)
+        );
+        assert_eq!(
+            super::single_ccd_thread_priority(Some("larp-mips-ahead")),
+            Some(super::THREAD_PRIORITY_BELOW_NORMAL)
+        );
+        assert_eq!(
+            super::single_ccd_thread_priority(Some("larp-mips-ahead-1")),
+            Some(super::THREAD_PRIORITY_BELOW_NORMAL)
+        );
+        assert_eq!(
+            super::single_ccd_thread_priority(Some("dstorage store")),
+            Some(super::THREAD_PRIORITY_BELOW_NORMAL)
+        );
+        // dstorage decompression workers keep NORMAL on single-CCD (script/dialogue safety).
+        assert_eq!(super::single_ccd_thread_priority(Some("dstorage 0")), None);
+        // Pipeline workers manage their own priority dynamically in make.rs.
+        assert_eq!(super::single_ccd_thread_priority(Some("larp-pipelines-0")), None);
+        // Synchronous helpers and unnamed audio threads stay untouched.
+        assert_eq!(super::single_ccd_thread_priority(Some("larp-wide-0")), None);
+        assert_eq!(super::single_ccd_thread_priority(Some("larp-land")), None);
+        assert_eq!(super::single_ccd_thread_priority(Some("larp-relay")), None);
+        assert_eq!(super::single_ccd_thread_priority(None), None);
     }
 
     #[test]

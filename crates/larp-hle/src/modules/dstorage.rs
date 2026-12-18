@@ -645,11 +645,13 @@ fn dstorage_workers_for(ram_gib: Option<u64>, parallelism: usize) -> usize {
     parallelism.max(1).min(memory_cap(ram_gib))
 }
 
-/// Default worker count combining RAM cap, UMA cap, and dual-CCD background
-/// domain cap (`background_logical / 2` clamped `6..=8` so `dstorage` stays
-/// within the secondary CCD's physical core count and avoids oversubscribing
-/// CCD1 alongside RAGE Pool 0 Sim workers). Explicit `LARP_DSTORAGE_WORKERS`
-/// overrides this unconditionally.
+/// Default worker count combining RAM cap, UMA cap, and CPU-domain cap:
+/// - Dual-CCD (`Some(bg_logical)`): `(bg_logical / 2).clamp(6, 8)` so `dstorage`
+///   stays within the secondary CCD's physical core count alongside RAGE Pool 0.
+/// - Single-CCD (`None`): `(parallelism / 2).clamp(2, 8)` (for `parallelism > 1`)
+///   so `NORMAL`-priority decompression workers never saturate all logical CPUs
+///   on 4–16T hosts while preserving dialogue/script responsiveness.
+/// Explicit `LARP_DSTORAGE_WORKERS` overrides this unconditionally.
 fn default_dstorage_workers(
     ram_gib: Option<u64>,
     parallelism: usize,
@@ -663,6 +665,9 @@ fn default_dstorage_workers(
     if let Some(bg_logical) = background_logical {
         let ccd_cap = (bg_logical / 2).clamp(6, 8);
         workers = workers.min(ccd_cap);
+    } else if parallelism > 1 {
+        let single_ccd_cap = (parallelism / 2).clamp(2, 8);
+        workers = workers.min(single_ccd_cap);
     }
     workers
 }
@@ -2742,8 +2747,18 @@ mod queue_tests {
         assert_eq!(default_dstorage_workers(Some(15), 32, false, Some(16)), 4);
         // UMA cap still wins over dual-CCD cap.
         assert_eq!(default_dstorage_workers(Some(63), 32, true, Some(16)), 4);
-        // Single-CCD host (`None`): unchanged RAM/parallelism behavior.
-        assert_eq!(default_dstorage_workers(Some(63), 32, false, None), 16);
+        // Single-CCD host (`None`): capped at half logical CPUs clamped 2..=8
+        // so 8C/8T (i7-9700F) runs 4 workers instead of saturating all 8 cores.
+        assert_eq!(default_dstorage_workers(Some(31), 1, false, None), 1);
+        assert_eq!(default_dstorage_workers(Some(15), 4, false, None), 2);
+        assert_eq!(default_dstorage_workers(Some(31), 8, false, None), 4);
+        assert_eq!(default_dstorage_workers(Some(31), 12, false, None), 6);
+        assert_eq!(default_dstorage_workers(Some(31), 16, false, None), 8);
+        assert_eq!(default_dstorage_workers(Some(63), 32, false, None), 8);
+        // Single-CCD RAM and UMA caps still bound the result.
+        assert_eq!(default_dstorage_workers(Some(15), 16, false, None), 4);
+        assert_eq!(default_dstorage_workers(Some(31), 16, true, None), 4);
+        assert_eq!(default_dstorage_workers(Some(31), 4, true, None), 2);
     }
 
     #[test]
