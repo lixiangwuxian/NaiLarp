@@ -10,7 +10,7 @@ permissions:
 jobs:
   issue-triage:
     name: Auto-label Channel & Request Missing Logs
-    runs-on: [self-hosted, larp-ops]
+    runs-on: ubuntu-latest
     steps:
       - name: Auto-label and check for attached logs
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7.1.0

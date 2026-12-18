@@ -20,7 +20,7 @@ permissions:
 jobs:
   hygiene:
     name: Hygiene, LF Scripts & Binary Guard
-    runs-on: [self-hosted, larp-linux-fast]
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -122,7 +122,7 @@ jobs:
     name: Linux Scripts (shellcheck & tests)
     # Not on a push to main: the merge queue has run this on the same commit.
     if: github.event_name != 'push' || github.ref != 'refs/heads/main'
-    runs-on: [self-hosted, larp-linux-fast]
+    runs-on: ubuntu-latest
     env:
       SHELLCHECK_VERSION: v0.11.0
       SHELLCHECK_SHA256: 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
@@ -210,7 +210,7 @@ jobs:
   windows-build-test:
     name: Windows Build & Tests
     needs: hygiene
-    runs-on: [self-hosted, "${{ github.event_name == 'merge_group' && 'larp-win-mq' || 'larp-win' }}"]
+    runs-on: windows-latest
     # A cold build on a busy runner has taken 45 minutes; 60 leaves room and
     # still stops a hung job well inside the merge queue's own timeout.
     timeout-minutes: 60
@@ -269,31 +269,11 @@ jobs:
         if: steps.filter.outputs.code_changed == 'true'
         run: rustup toolchain install
 
-      # Self-hosted runners keep this folder between jobs (one per runner, so two
-      # runners on one machine never share it): builds are incremental instead of
-      # cold, which keeps merge-queue runs inside the queue's check timeout.
-      # actions/checkout cleans the workspace, so the folder sits outside it.
-      # bash, as the step above: the runners have Git's bash but not pwsh, and
-      # Windows PowerShell 5.1 would write a byte-order mark into GITHUB_ENV.
-      - name: Use a per-runner build folder outside the workspace
-        if: steps.filter.outputs.code_changed == 'true'
-        shell: bash
-        run: |
-          dir="C:/cargo-target/${RUNNER_NAME:?}"
-          mkdir -p "$dir"
-          echo "CARGO_TARGET_DIR=$dir" >> "$GITHUB_ENV"
-
       - name: Cache Cargo dependencies
         if: steps.filter.outputs.code_changed == 'true'
         uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.event_name == 'push' }}
-          cache-targets: false
-          # Leave CARGO_HOME\bin alone. On a self-hosted runner it holds
-          # rustup itself, shared by the runners on that machine: when the
-          # cache was saved, its clean-up deleted rustup.exe from there and
-          # every later job on that machine failed to start cargo.
-          cache-bin: false
 
       - name: Run workspace unit tests (includes PSO blob scoping regression)
         if: steps.filter.outputs.code_changed == 'true' && steps.filter.outputs.tests == 'true'
@@ -318,7 +298,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.filter.outputs.artifact }}
-          path: ${{ env.CARGO_TARGET_DIR }}/release/larp.exe
+          path: target/release/larp.exe
           retention-days: 7
           if-no-files-found: error
 
@@ -330,9 +310,7 @@ jobs:
   # runs them).
   wine-tests:
     name: Wine Tests (Linux)
-    # Merge-queue runs get their own runners, as the Windows job does, so a
-    # backlog of pull-request runs cannot hold up the queue.
-    runs-on: [self-hosted, "${{ github.event_name == 'merge_group' && 'larp-linux-mq' || 'larp-linux' }}"]
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: always

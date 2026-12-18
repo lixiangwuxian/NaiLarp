@@ -4,49 +4,60 @@
 [![Latest Release](https://img.shields.io/github/v/release/lixiangwuxian/NaiLarp?label=latest%20stable)](https://github.com/lixiangwuxian/NaiLarp/releases/latest)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-> **NaiLarp** 是基于 `larp-amd` 的性能优化分支。从 [Releases](https://github.com/lixiangwuxian/NaiLarp/releases/latest) 下载便携包解压到任意目录，双击 [`NaiLarpLauncher.cmd`](launcher/NaiLarpLauncher.cmd) 即可打开图形启动器——支持**一键从微软 / NVIDIA / AMD 官方源自动补全 DirectX 12 Agility SDK 1.620.2、DLSS / Streamline (DLSS-G)、AMD FSR 3.1/4 与 SDL3 运行库**，无需覆盖旧包即可满血运行。
+NaiLarp 是 `larp-amd` 的一个分支，主要做性能优化。
 
 由氖基米负责调优，防御龙负责质量控制。
 
-**实机演示视频（Bilibili）：**
-- [实机演示 1 — 原生 70 帧演示 (BV1QCUwzhEKh)](https://www.bilibili.com/video/BV1QCUwzhEKh/)
-- [实机演示 2 — 原生 60 帧演示 (BV1trCkz4ENB)](https://www.bilibili.com/video/BV1trCkz4ENB/)
+## 怎么用
 
-以下是基于实机基准测试整理的性能表现汇总。
+1. 从 [Releases](https://github.com/lixiangwuxian/NaiLarp/releases/latest) 下载便携包，解压到任意目录。
+2. 双击 [`NaiLarpLauncher.cmd`](launcher/NaiLarpLauncher.cmd) 打开启动器。
+3. 缺少的运行库可以在启动器里一键补齐，都从微软、NVIDIA、AMD 的官方地址下载：DirectX 12 Agility SDK 1.620.2、DLSS / Streamline（含 DLSS 帧生成）、AMD FSR 3.1/4、SDL3。已经装过旧包的不用整包覆盖。
 
-**测试平台与口径：** AMD Ryzen 9 7950X3D + NVIDIA RTX 5090 D (32 GB, Driver `32.0.16.1074`) + 64 GB RAM，Windows 11，Xbox Series X Profile，`2560×1440` 输出，**零画质/玩法妥协**（无删减渲染、无降精度 hack）。
+游戏本体需要自备，本仓库不包含任何游戏文件。其余安装和排错说明见下方英文部分。
 
----
+## 演示视频（Bilibili）
 
-### 1. 当前优化分支分场景实机性能
+- [原生分辨率 70 帧 (BV1QCUwzhEKh)](https://www.bilibili.com/video/BV1QCUwzhEKh/)
+- [原生分辨率 60 帧 (BV1trCkz4ENB)](https://www.bilibili.com/video/BV1trCkz4ENB/)
 
-| 场景 | 渲染模式 | Draw Calls / 帧 | 中位帧率 (均值) | p50 / p99 帧时间 | `prep` CPU | GPU 占用 | 备注 |
-|---|---|---:|---:|---|---:|---:|---|
-| **郊区 / 常规大世界** (`sweep_spawn`) | `2/3` (`1712×960`, `off`) | ~5,000 | **75.1 FPS** (74.69) | 13.3 / 15.6 ms | ~1.0 ms | 99% | 静默环境；`0% < 60 FPS`（`min1s 66.9`） |
-| **郊区 / 常规大世界** (`sweep_spawn`) | **原生 2K 直出** (`2560×1440` `1.0×`, DLAA Preset F) | ~5,000–5,800 | **62.0 FPS** (63.82) | ~15.8 / ~18.0 ms | ~1.0 ms | 98–99% | 静默环境；Preset F 比 Preset M 省 ~0.7 ms |
-| **高负载存档** (`sweep_spawn`, `855c8444`) | **原生 2K 直出** (`1.0×`, DLAA Preset F) | **7,282** 中位 (最高 8,460) | **59.0 FPS** (57.03)\* | 16.75 / 23.65 ms | 1.1 ms | 98% | 0 报错 / 0 丢绘制 |
-| **城区高速开车**（高密主干道） | `2/3` (`1712×960`, `off`) | 4,000–6,700 | **63.7 FPS** (63.7) | 15.45 / 19.50 ms | ~1.0 ms | — | 静默环境；**全程 0 窗口低于 60 FPS**（`min_win 61.3`） |
-| **城区高速开车**（高密主干道） | `2/3` (`dlss` Quality) | ~6,475 | **60.1 FPS** | 16.40 / 19.90 ms | ~1.1 ms | 79% | `min_win 50.8` |
-| **城区高速开车**（高密主干道） | **原生 2K 直出** (`1.0×`, DLAA Preset F/M) | 5,800–7,629 | **55.4–57.9 FPS**（静默）<br>**53.6–54.4 FPS**\*（稳态） | 17.20–18.40 / 21.80 ms | 0.9–1.2 ms | 94–96% | 清晰原生 2K，无画面瑕疵 |
-| **热启动加载** (Warm Cache) | `89,864` PSOs 缓存 | — | **`worldAt = 46.4–46.5 s`** | Preload ~8–9 s | — | — | `created_without_blob = 0`，`shader_cache_misses = 0` |
+## 性能数据
 
-> 注：标 `*` 的最终回归数据是在桌面存在约 ~7%（~80 W）后台 GPU 负载时测得，纯静默环境下帧率会略高 1–3 FPS。
+测试机：AMD Ryzen 9 7950X3D，NVIDIA RTX 5090 D（32 GB，驱动 `32.0.16.1074`），64 GB 内存，Windows 11。使用 Xbox Series X 配置，输出分辨率 `2560×1440`。
 
----
+画质和玩法没有任何改动：没有砍掉渲染内容，也没有降低计算精度。
 
-### 2. 相对优化前基线（Upstream `05efaac9`）核心指标对比
+### 各场景帧率
 
-| 指标维度 | 基线 (`05efaac9`) | 当前优化分支 (`855c8444`) | 提升幅度 | 主要优化来源 |
+| 场景 | 渲染方式 | 每帧 draw call | 帧率：中位数（平均值） | 帧时间 p50 / p99 | 备注 |
+|---|---|---:|---:|---|---|
+| 郊区 | 2/3 分辨率（`1712×960`），不开超分 | 约 5,000 | **75.1**（74.69） | 13.3 / 15.6 ms | 没有一秒低于 60 帧，最差的一秒 66.9 帧 |
+| 郊区 | 原生 `2560×1440`，DLAA Preset F | 5,000–5,800 | **62.0**（63.82） | 约 15.8 / 18.0 ms | Preset F 比 Preset M 每帧快约 0.7 ms |
+| 高负载存档 | 原生 `2560×1440`，DLAA Preset F | 中位 7,282，最高 8,460 | **59.0**（57.03）\* | 16.75 / 23.65 ms | 无报错，无丢失绘制 |
+| 城区主干道高速开车 | 2/3 分辨率（`1712×960`），不开超分 | 4,000–6,700 | **63.7**（63.7） | 15.45 / 19.50 ms | 全程没有一个统计窗口低于 60 帧，最低 61.3 帧 |
+| 城区主干道高速开车 | 2/3 分辨率 + DLSS Quality | 约 6,475 | **60.1** | 16.40 / 19.90 ms | 最低窗口 50.8 帧 |
+| 城区主干道高速开车 | 原生 `2560×1440`，DLAA Preset F/M | 5,800–7,629 | **55.4–57.9**（无后台负载）<br>**53.6–54.4**\*（有后台负载） | 17.20–18.40 / 21.80 ms | 画面无瑕疵 |
+
+- 所有场景里，每帧准备渲染命令的 CPU 时间都在 1 ms 左右，GPU 占用基本在 94%–99%（DLSS Quality 那一行是 79%）。
+- 标 `*` 的数据测量时桌面上有约 7%（约 80 W）的其他 GPU 负载，没有这部分负载时帧率会高 1–3 帧。
+- 表中原生分辨率的数据是用 DLAA Preset F 测的；当前版本默认已改为 Preset K。
+- 有缓存时（约 9 万个 PSO）从启动到进入世界需要 46.4–46.5 秒，其中预加载约 8–9 秒。全程没有一个管线需要现场编译，着色器缓存零未命中。
+
+### 和优化前的对比
+
+对比基线是上游 `05efaac9`，当前数据来自 `855c8444`。
+
+| 指标 | 优化前 | 现在 | 变化 | 主要做了什么 |
 |---|---:|---:|---:|---|
-| **热启动进世界时间 (`worldAt`)** | 71.3 s | **46.4–46.5 s** | **-24.8 s (-34.8%)** | 并行/增量缓存预热、manifest 跳过、PSO 复用 |
-| **常规大世界帧率 (`2/3`, ~5k draws)** | 60.10 FPS (p99 19.9 ms) | **75.1 FPS** (p99 15.6 ms) | **+15.0 FPS (+25.0%)** | 全链路 CPU/GPU/Shader 联合优化 |
-| **高密城区开车 (`2/3`, ~6.5k–7.1k draws)** | 42.5 FPS (`min1s 35.8`) | **55.2–63.7 FPS** (`min1s 51.2–61.3`) | **+12.7 ~ +21.2 FPS**，p99 `-9.55 ms` | AVX-512 `safecopy`、Layout 2B + SoA、Lock-Free Pager、Futex |
-| **同场景纯 GPU 着色耗时** | 15.91 ms | **12.93–13.34 ms** | **-2.6 ~ -3.0 ms (-16% ~ -19%)** | HW `f16_bits`（-74%~-92%）、RootSig 表 `-35.4%`、Barrier `-98.1%`、Early-Z / DCC |
-| **Title `ECL + Present` CPU** | 4.53 ms (`Present` max 18.3 ms) | **1.305 ms** (`Present` max **0.04 ms**) | **-71.2%** | 三缓冲 + 异步 `larp-present` / `larp-emit` |
-| **命令准备 CPU (`prep`)** | 2.20–2.60 ms | **0.9–1.1 ms** | **~ -55%** | 命令录制 / COM 瘦身、Canonical RootSig、Lazy HostList |
-| **主模拟线程 (`Title Sim`) 中转译层 CPU 开销** | 显著争抢主线程 | **0.0%** | 转译层主线程开销归零 | Wave 8A 零锁分页 + CCD0/CCD1 亲和隔离（音频分流至 CCD1） |
-| **系统内核开销 & 缺页中断** | Kernel 2.20 核 / 28.8k PF/s | **Kernel 0.93 核 / 3.8k PF/s** | **Kernel -58%，PF/s -87%** | Futex（减 >63k CtxSw/s）、`UavPool` 阻塞 `-> 0%`、Lock-Free Pager |
-| **进程提交内存 (Commit)** | 23.79 GB | **19.60 GB** | **-4.19 GB (-17.6%)** | 内存池与资源分配瘦身 |
+| 有缓存时进入世界的时间 | 71.3 s | **46.4–46.5 s** | −24.8 s（−35%） | 缓存预热改为并行、增量进行；跳过不必要的 manifest 检查；复用 PSO |
+| 郊区帧率（2/3 分辨率，约 5,000 draw call） | 60.1 帧（p99 19.9 ms） | **75.1 帧**（p99 15.6 ms） | +15.0 帧（+25%） | CPU、GPU、着色器三方面一起优化 |
+| 城区开车帧率（2/3 分辨率，约 6,500–7,100 draw call） | 42.5 帧（最差一秒 35.8） | **55.2–63.7 帧**（最差一秒 51.2–61.3） | +12.7 至 +21.2 帧，p99 少 9.55 ms | 用 AVX-512 做内存拷贝；数据结构改成 SoA 布局；分页器去锁；用 futex 替换原来的锁 |
+| 同场景 GPU 渲染耗时 | 15.91 ms | **12.93–13.34 ms** | −2.6 至 −3.0 ms（−16% 至 −19%） | f16 转换改用硬件指令（这一项耗时减少 74%–92%）；根签名表缩小 35%；资源屏障减少 98%；启用 Early-Z 和 DCC |
+| 游戏线程提交命令 + Present 的 CPU 时间 | 4.53 ms（Present 最长 18.3 ms） | **1.305 ms**（Present 最长 0.04 ms） | −71% | 三缓冲；Present 和命令提交挪到单独的线程 |
+| 每帧准备渲染命令的 CPU 时间 | 2.2–2.6 ms | **0.9–1.1 ms** | 约 −55% | 精简命令录制和 COM 调用；统一根签名；HostList 改为按需构建 |
+| 转译层占用游戏主模拟线程的时间 | 明显，和游戏抢主线程 | **0** | 降为零 | 分页去锁；按 CCD 绑核，把音频放到 CCD1 |
+| 内核态 CPU / 缺页中断 | 2.20 核 / 每秒 2.88 万次 | **0.93 核 / 每秒 3,800 次** | 内核 −58%，缺页 −87% | futex（每秒少 6.3 万次以上上下文切换）；UavPool 不再阻塞；分页去锁 |
+| 进程提交内存 | 23.79 GB | **19.60 GB** | −4.19 GB（−17.6%） | 精简内存池和资源分配 |
 
 ---
 
