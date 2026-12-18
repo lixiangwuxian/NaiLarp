@@ -876,8 +876,8 @@ $xamlText = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="NaiLarp 启动器"
-        Width="810" Height="790"
-        MinWidth="760" MinHeight="690"
+        Width="790" Height="790"
+        MinWidth="740" MinHeight="640"
         WindowStartupLocation="CenterScreen"
         Background="#0F141C"
         Foreground="#E5E7EB"
@@ -902,15 +902,15 @@ $xamlText = @'
             <Setter Property="BorderBrush" Value="{StaticResource BorderSubtle}"/>
             <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="CornerRadius" Value="8"/>
-            <Setter Property="Padding" Value="14,12"/>
-            <Setter Property="Margin" Value="0,0,0,10"/>
+            <Setter Property="Padding" Value="14,10"/>
+            <Setter Property="Margin" Value="0,0,0,8"/>
         </Style>
 
         <Style x:Key="SectionTitle" TargetType="TextBlock">
             <Setter Property="FontSize" Value="13.5"/>
             <Setter Property="FontWeight" Value="SemiBold"/>
             <Setter Property="Foreground" Value="#93C5FD"/>
-            <Setter Property="Margin" Value="0,0,0,10"/>
+            <Setter Property="Margin" Value="0,0,0,7"/>
         </Style>
 
         <Style x:Key="FieldLabel" TargetType="TextBlock">
@@ -924,8 +924,8 @@ $xamlText = @'
             <Setter Property="BorderBrush" Value="#263347"/>
             <Setter Property="BorderThickness" Value="1"/>
             <Setter Property="CornerRadius" Value="5"/>
-            <Setter Property="Padding" Value="8,5"/>
-            <Setter Property="Margin" Value="0,0,8,6"/>
+            <Setter Property="Padding" Value="7,4"/>
+            <Setter Property="Margin" Value="0,0,6,4"/>
         </Style>
 
         <Style TargetType="TextBox">
@@ -1091,6 +1091,74 @@ $xamlText = @'
             <Setter Property="Cursor" Value="Hand"/>
         </Style>
 
+        <Style x:Key="DarkExpander" TargetType="Expander">
+            <Setter Property="Foreground" Value="#93C5FD"/>
+            <Setter Property="Background" Value="{StaticResource BgCard}"/>
+            <Setter Property="BorderBrush" Value="{StaticResource BorderSubtle}"/>
+            <Setter Property="BorderThickness" Value="1"/>
+            <Setter Property="Margin" Value="0,0,0,10"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="Expander">
+                        <Border Background="{TemplateBinding Background}"
+                                BorderBrush="{TemplateBinding BorderBrush}"
+                                BorderThickness="{TemplateBinding BorderThickness}"
+                                CornerRadius="8">
+                            <StackPanel>
+                                <ToggleButton x:Name="HeaderSite"
+                                              IsChecked="{Binding IsExpanded, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}"
+                                              Background="Transparent"
+                                              BorderThickness="0"
+                                              Cursor="Hand"
+                                              Padding="14,11">
+                                    <ToggleButton.Template>
+                                        <ControlTemplate TargetType="ToggleButton">
+                                            <Border x:Name="HdrBd" Background="{TemplateBinding Background}" CornerRadius="8" Padding="{TemplateBinding Padding}">
+                                                <DockPanel LastChildFill="True">
+                                                    <Path x:Name="Arrow"
+                                                          DockPanel.Dock="Right"
+                                                          VerticalAlignment="Center"
+                                                          Data="M 0 0 L 5 5 L 10 0 Z"
+                                                          Fill="#94A3B8"
+                                                          Margin="8,0,0,0"/>
+                                                    <ContentPresenter ContentSource="Content" VerticalAlignment="Center"/>
+                                                </DockPanel>
+                                            </Border>
+                                            <ControlTemplate.Triggers>
+                                                <Trigger Property="IsMouseOver" Value="True">
+                                                    <Setter TargetName="HdrBd" Property="Background" Value="#1D283A"/>
+                                                </Trigger>
+                                                <Trigger Property="IsChecked" Value="True">
+                                                    <Setter TargetName="Arrow" Property="Data" Value="M 0 5 L 5 0 L 10 5 Z"/>
+                                                    <Setter TargetName="Arrow" Property="Fill" Value="#60A5FA"/>
+                                                </Trigger>
+                                            </ControlTemplate.Triggers>
+                                        </ControlTemplate>
+                                    </ToggleButton.Template>
+                                    <ContentPresenter ContentSource="Header"
+                                                      TextElement.FontSize="13.5"
+                                                      TextElement.FontWeight="SemiBold"
+                                                      TextElement.Foreground="#93C5FD"/>
+                                </ToggleButton>
+                                <Border x:Name="ExpandSite"
+                                        Visibility="Collapsed"
+                                        BorderBrush="#263347"
+                                        BorderThickness="0,1,0,0"
+                                        Padding="14,12">
+                                    <ContentPresenter/>
+                                </Border>
+                            </StackPanel>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsExpanded" Value="True">
+                                <Setter TargetName="ExpandSite" Property="Visibility" Value="Visible"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+
         <Style x:Key="SecButton" TargetType="Button">
             <Setter Property="Background" Value="#1F2937"/>
             <Setter Property="Foreground" Value="#E5E7EB"/>
@@ -1197,27 +1265,31 @@ $xamlText = @'
         </Grid.RowDefinitions>
 
         <!-- Header -->
-        <DockPanel Grid.Row="0" Margin="0,0,0,12">
-            <StackPanel>
+        <Grid Grid.Row="0" Margin="0,0,0,10">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+            <StackPanel Grid.Column="0">
                 <TextBlock Text="NaiLarp 启动器" FontSize="20" FontWeight="Bold" Foreground="#F8FAFC"/>
                 <TextBlock x:Name="TxtHardware" Text="正在检测硬件信息..." FontSize="12" Foreground="#94A3B8" Margin="0,2,0,0"/>
             </StackPanel>
-            <Border DockPanel.Dock="Right" VerticalAlignment="Center"
+            <Border Grid.Column="1" VerticalAlignment="Center" HorizontalAlignment="Right"
                     Background="#161E2B" BorderBrush="#263347" BorderThickness="1"
                     CornerRadius="12" Padding="10,4">
                 <TextBlock x:Name="TxtModeBadge" Text="就绪" FontSize="11.5" Foreground="#60A5FA"/>
             </Border>
-        </DockPanel>
+        </Grid>
 
         <!-- Scrollable Main Body -->
         <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" Padding="0,0,4,0">
             <StackPanel>
-                <!-- Card 1: Paths -->
+                <!-- Card 1: Game Directory -->
                 <Border Style="{StaticResource CardBorder}">
                     <StackPanel>
-                        <TextBlock Text="路径配置" Style="{StaticResource SectionTitle}"/>
-                        <TextBlock Text="游戏目录（包含 game_scarlett_master.exe）" Style="{StaticResource FieldLabel}"/>
-                        <Grid Margin="0,0,0,8">
+                        <TextBlock Text="游戏目录" Style="{StaticResource SectionTitle}"/>
+                        <TextBlock Text="选择游戏主程序所在文件夹（包含 game_scarlett_master.exe）" Style="{StaticResource FieldLabel}"/>
+                        <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
@@ -1225,59 +1297,53 @@ $xamlText = @'
                             <TextBox x:Name="TxtGameDir" Grid.Column="0" Height="32"/>
                             <Button x:Name="BtnBrowseGame" Grid.Column="1" Content="浏览..." Style="{StaticResource SecButton}" Margin="8,0,0,0" Height="32" Padding="14,0"/>
                         </Grid>
-
-                        <TextBlock Text="larp.exe 路径" Style="{StaticResource FieldLabel}"/>
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="Auto"/>
-                            </Grid.ColumnDefinitions>
-                            <TextBox x:Name="TxtLarpExe" Grid.Column="0" Height="32"/>
-                            <Button x:Name="BtnBrowseExe" Grid.Column="1" Content="选择..." Style="{StaticResource SecButton}" Margin="8,0,0,0" Height="32" Padding="14,0"/>
-                        </Grid>
                     </StackPanel>
                 </Border>
 
                 <!-- Card 2: Runtime Third-Party DLLs -->
                 <Border Style="{StaticResource CardBorder}">
                     <StackPanel>
-                        <DockPanel Margin="0,0,0,8">
-                            <TextBlock Text="运行库与第三方 DLL（官方源一键补全）" Style="{StaticResource SectionTitle}" Margin="0"/>
-                            <TextBlock x:Name="TxtDllSummary" DockPanel.Dock="Right" Text="检测中..." FontSize="12" Foreground="#94A3B8" VerticalAlignment="Center"/>
-                        </DockPanel>
+                        <Grid Margin="0,0,0,7">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBlock Grid.Column="0" Text="必备运行库" Style="{StaticResource SectionTitle}" Margin="0"/>
+                            <TextBlock x:Name="TxtDllSummary" Grid.Column="1" Text="检测中..." FontSize="12" Foreground="#94A3B8" VerticalAlignment="Center" HorizontalAlignment="Right"/>
+                        </Grid>
 
                         <WrapPanel Margin="0,0,0,6">
-                            <Border Style="{StaticResource DllPill}">
+                            <Border Style="{StaticResource DllPill}" ToolTip="DirectX 12 Agility SDK 1.620.2">
                                 <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="D3D12 Agility 1.620.2: " FontSize="12" Foreground="#94A3B8"/>
+                                    <TextBlock Text="D3D12 核心: " FontSize="12" Foreground="#94A3B8"/>
                                     <TextBlock x:Name="TxtDllAgility" Text="检测中" FontSize="12" FontWeight="SemiBold"/>
                                 </StackPanel>
                             </Border>
-                            <Border Style="{StaticResource DllPill}">
+                            <Border Style="{StaticResource DllPill}" ToolTip="NVIDIA DLSS 超分辨率 (nvngx_dlss.dll)">
                                 <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="NVIDIA DLSS: " FontSize="12" Foreground="#94A3B8"/>
+                                    <TextBlock Text="DLSS: " FontSize="12" Foreground="#94A3B8"/>
                                     <TextBlock x:Name="TxtDllDlss" Text="检测中" FontSize="12" FontWeight="SemiBold"/>
                                 </StackPanel>
                             </Border>
-                            <Border Style="{StaticResource DllPill}">
+                            <Border Style="{StaticResource DllPill}" ToolTip="NVIDIA Streamline / DLSS 帧生成">
                                 <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="Streamline / DLSS-G: " FontSize="12" Foreground="#94A3B8"/>
+                                    <TextBlock Text="DLSS 帧生成: " FontSize="12" Foreground="#94A3B8"/>
                                     <TextBlock x:Name="TxtDllStreamline" Text="检测中" FontSize="12" FontWeight="SemiBold"/>
                                 </StackPanel>
                             </Border>
-                            <Border Style="{StaticResource DllPill}">
+                            <Border Style="{StaticResource DllPill}" ToolTip="AMD FSR 3.1 / 4 超分与帧生成">
                                 <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="AMD FSR 3.1/4: " FontSize="12" Foreground="#94A3B8"/>
+                                    <TextBlock Text="AMD FSR: " FontSize="12" Foreground="#94A3B8"/>
                                     <TextBlock x:Name="TxtDllFsr" Text="检测中" FontSize="12" FontWeight="SemiBold"/>
                                 </StackPanel>
                             </Border>
-                            <Border Style="{StaticResource DllPill}">
+                            <Border Style="{StaticResource DllPill}" ToolTip="可选：用于支持 Switch Pro / 8BitDo 等通用手柄">
                                 <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="SDL3 手柄(可选): " FontSize="12" Foreground="#94A3B8"/>
+                                    <TextBlock Text="手柄扩展: " FontSize="12" Foreground="#94A3B8"/>
                                     <TextBlock x:Name="TxtDllSdl3" Text="检测中" FontSize="12" FontWeight="SemiBold"/>
                                 </StackPanel>
                             </Border>
-                            <Border Style="{StaticResource DllPill}">
+                            <Border Style="{StaticResource DllPill}" ToolTip="Microsoft Visual C++ 2015-2022 x64 运行库">
                                 <StackPanel Orientation="Horizontal">
                                     <TextBlock Text="VC++ 运行库: " FontSize="12" Foreground="#94A3B8"/>
                                     <TextBlock x:Name="TxtDllVc" Text="检测中" FontSize="12" FontWeight="SemiBold"/>
@@ -1285,34 +1351,31 @@ $xamlText = @'
                             </Border>
                         </WrapPanel>
 
-                        <Grid Margin="0,2,0,8">
+                        <Grid Margin="0,2,0,0">
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="Auto"/>
                             </Grid.ColumnDefinitions>
                             <StackPanel Grid.Column="0" Orientation="Horizontal">
-                                <Button x:Name="BtnFetchCore"   Content="一键补全缺失核心 DLL" Style="{StaticResource PrimaryBlueButton}" Margin="0,0,8,0" Padding="14,6" ToolTip="从微软 NuGet、NVIDIA 与 AMD 官方仓库下载缺失的 Agility SDK、DLSS、Streamline/DLSS-G、FSR DLL"/>
-                                <Button x:Name="BtnFetchSdl3"   Content="补全 SDL3"           Style="{StaticResource SecButton}" Margin="0,0,8,0" Padding="10,6" ToolTip="从 libsdl-org 官方下载 SDL3.dll（Switch Pro / 8BitDo 等通用手柄支持）"/>
-                                <Button x:Name="BtnInstallVc"   Content="下载 VC++ 运行库"     Style="{StaticResource SecButton}" Margin="0,0,8,0" Padding="10,6" ToolTip="打开微软官方 Visual C++ 2015-2022 x64 运行库下载"/>
-                                <Button x:Name="BtnRefreshDlls" Content="重新检测"             Style="{StaticResource SecButton}" Padding="10,6"/>
+                                <Button x:Name="BtnFetchCore"   Content="一键补全缺失组件" Style="{StaticResource PrimaryBlueButton}" Margin="0,0,8,0" Padding="14,6" ToolTip="从微软、NVIDIA 与 AMD 官方源自动下载缺失的 D3D12 / DLSS / FSR 组件"/>
+                                <Button x:Name="BtnFetchSdl3"   Content="补全手柄扩展"     Style="{StaticResource SecButton}" Margin="0,0,8,0" Padding="10,6" ToolTip="下载官方 SDL3.dll，支持 Switch Pro / 8BitDo 等第三方手柄"/>
+                                <Button x:Name="BtnInstallVc"   Content="安装 VC++"         Style="{StaticResource SecButton}" Margin="0,0,8,0" Padding="10,6" ToolTip="打开微软官方 Visual C++ 2015-2022 x64 运行库下载页面"/>
+                                <Button x:Name="BtnRefreshDlls" Content="重新检测"          Style="{StaticResource SecButton}" Padding="10,6"/>
                             </StackPanel>
                             <Button x:Name="BtnCancelFetch" Grid.Column="1" Content="取消下载" Style="{StaticResource SecButton}" Padding="10,6" Visibility="Collapsed"/>
                         </Grid>
 
-                        <StackPanel x:Name="PnlDownloadProgress" Visibility="Collapsed" Margin="0,0,0,8">
+                        <StackPanel x:Name="PnlDownloadProgress" Visibility="Collapsed" Margin="0,8,0,0">
                             <ProgressBar x:Name="PrgDownload" Height="8" Minimum="0" Maximum="100" Value="0" Background="#0D121A" Foreground="#3B82F6" BorderThickness="0"/>
                             <TextBlock x:Name="TxtDownloadStatus" Text="" FontSize="11.5" Foreground="#93C5FD" Margin="0,4,0,0" TextTrimming="CharacterEllipsis"/>
                         </StackPanel>
-
-                        <TextBlock Text="GitHub 下载加速前缀（可选，留空则直连微软 / NVIDIA / AMD 官方源，支持系统代理）" Style="{StaticResource FieldLabel}"/>
-                        <TextBox x:Name="TxtGitHubProxy" Height="28"/>
                     </StackPanel>
                 </Border>
 
-                <!-- Card 3: Core Graphics & Console -->
+                <!-- Card 3: Simple Everyday Graphics & Controls -->
                 <Border Style="{StaticResource CardBorder}">
                     <StackPanel>
-                        <TextBlock Text="画质与运行配置" Style="{StaticResource SectionTitle}"/>
+                        <TextBlock Text="基础画面与操控" Style="{StaticResource SectionTitle}"/>
                         <Grid>
                             <Grid.ColumnDefinitions>
                                 <ColumnDefinition Width="*"/>
@@ -1327,106 +1390,129 @@ $xamlText = @'
                             </Grid.RowDefinitions>
 
                             <!-- Row 0 -->
-                            <StackPanel Grid.Row="0" Grid.Column="0" Margin="0,0,0,8">
-                                <TextBlock Text="主机模式 (--console)" Style="{StaticResource FieldLabel}"/>
-                                <ComboBox x:Name="CmbConsole"/>
-                            </StackPanel>
-                            <StackPanel Grid.Row="0" Grid.Column="2" Margin="0,0,0,8">
-                                <TextBlock Text="帧率上限 (LARP_FRAME_RATE，可手动输入)" Style="{StaticResource FieldLabel}"/>
-                                <ComboBox x:Name="CmbFrameRate" IsEditable="True"/>
-                            </StackPanel>
-
-                            <!-- Row 1 -->
-                            <StackPanel Grid.Row="1" Grid.Column="0" Margin="0,0,0,8">
-                                <TextBlock Text="显示模式 (LARP_DISPLAY_MODE)" Style="{StaticResource FieldLabel}"/>
+                            <StackPanel Grid.Row="0" Grid.Column="0" Margin="0,0,0,7">
+                                <TextBlock Text="显示模式" Style="{StaticResource FieldLabel}" ToolTip="对应 LARP_DISPLAY_MODE"/>
                                 <ComboBox x:Name="CmbDisplayMode"/>
                             </StackPanel>
-                            <StackPanel Grid.Row="1" Grid.Column="2" Margin="0,0,0,8">
-                                <TextBlock Text="输出分辨率 (LARP_RESOLUTION)" Style="{StaticResource FieldLabel}"/>
+                            <StackPanel Grid.Row="0" Grid.Column="2" Margin="0,0,0,7">
+                                <TextBlock Text="输出分辨率" Style="{StaticResource FieldLabel}" ToolTip="对应 LARP_RESOLUTION"/>
                                 <ComboBox x:Name="CmbResolution"/>
                             </StackPanel>
 
-                            <!-- Row 2 -->
-                            <StackPanel Grid.Row="2" Grid.Column="0" Margin="0,0,0,8">
-                                <TextBlock Text="超分技术 (LARP_UPSCALER)" Style="{StaticResource FieldLabel}"/>
+                            <!-- Row 1 -->
+                            <StackPanel Grid.Row="1" Grid.Column="0" Margin="0,0,0,7">
+                                <TextBlock Text="超分技术" Style="{StaticResource FieldLabel}" ToolTip="对应 LARP_UPSCALER（N 卡选 DLSS，A 卡选 FSR，留自动即可）"/>
                                 <ComboBox x:Name="CmbUpscaler"/>
                             </StackPanel>
-                            <StackPanel Grid.Row="2" Grid.Column="2" Margin="0,0,0,8">
-                                <TextBlock Text="超分渲染档位 (LARP_UPSCALER_SCALE)" Style="{StaticResource FieldLabel}"/>
+                            <StackPanel Grid.Row="1" Grid.Column="2" Margin="0,0,0,7">
+                                <TextBlock Text="渲染画质档位" Style="{StaticResource FieldLabel}" ToolTip="对应 LARP_UPSCALER_SCALE（也可在游戏内按 F10 随时切换）"/>
                                 <ComboBox x:Name="CmbUpscalerScale"/>
                             </StackPanel>
 
-                            <!-- Row 3 -->
-                            <StackPanel Grid.Row="3" Grid.Column="0">
-                                <TextBlock Text="帧生成倍率 (LARP_FRAME_GENERATION)" Style="{StaticResource FieldLabel}"/>
+                            <!-- Row 2 -->
+                            <StackPanel Grid.Row="2" Grid.Column="0" Margin="0,0,0,7">
+                                <TextBlock Text="帧生成" Style="{StaticResource FieldLabel}" ToolTip="对应 LARP_FRAME_GENERATION（也可在游戏内按 F10 切换）"/>
                                 <ComboBox x:Name="CmbFrameGen"/>
                             </StackPanel>
-                            <StackPanel Grid.Row="3" Grid.Column="2">
-                                <TextBlock Text="帧生成后端 (LARP_FRAME_GENERATOR)" Style="{StaticResource FieldLabel}"/>
-                                <ComboBox x:Name="CmbFrameGenBackend"/>
+                            <StackPanel Grid.Row="2" Grid.Column="2" Margin="0,0,0,7">
+                                <TextBlock Text="帧率上限（可手动输入数字）" Style="{StaticResource FieldLabel}" ToolTip="对应 LARP_FRAME_RATE，填写 default 表示不覆盖游戏默认"/>
+                                <ComboBox x:Name="CmbFrameRate" IsEditable="True"/>
                             </StackPanel>
-                        </Grid>
-                    </StackPanel>
-                </Border>
 
-                <!-- Card 4: Controls, Perf & Advanced -->
-                <Border Style="{StaticResource CardBorder}">
-                    <StackPanel>
-                        <TextBlock Text="输入、性能与高级选项" Style="{StaticResource SectionTitle}"/>
-                        <Grid>
-                            <Grid.ColumnDefinitions>
-                                <ColumnDefinition Width="*"/>
-                                <ColumnDefinition Width="14"/>
-                                <ColumnDefinition Width="*"/>
-                            </Grid.ColumnDefinitions>
-                            <Grid.RowDefinitions>
-                                <RowDefinition Height="Auto"/>
-                                <RowDefinition Height="Auto"/>
-                                <RowDefinition Height="Auto"/>
-                            </Grid.RowDefinitions>
-
-                            <!-- Row 0 -->
-                            <StackPanel Grid.Row="0" Grid.Column="0" Margin="0,0,0,8">
-                                <TextBlock Text="输入设备模式 (LARP_CONTROLS)" Style="{StaticResource FieldLabel}"/>
+                            <!-- Row 3 -->
+                            <StackPanel Grid.Row="3" Grid.Column="0" Margin="0,0,0,4">
+                                <TextBlock Text="操控方式" Style="{StaticResource FieldLabel}" ToolTip="对应 LARP_CONTROLS"/>
                                 <ComboBox x:Name="CmbControls"/>
                             </StackPanel>
-                            <StackPanel Grid.Row="0" Grid.Column="2" Margin="0,0,0,8">
-                                <TextBlock Text="DLSS 渲染预设 (LARP_DLSS_PRESET)" Style="{StaticResource FieldLabel}"/>
-                                <ComboBox x:Name="CmbDlssPreset"/>
-                            </StackPanel>
-
-                            <!-- Row 1 -->
-                            <StackPanel Grid.Row="1" Grid.Column="0" Margin="0,0,0,8">
-                                <TextBlock Text="流式显存预算 MB (--stream-budget，可填 default)" Style="{StaticResource FieldLabel}"/>
-                                <ComboBox x:Name="CmbStreamBudget" IsEditable="True"/>
-                            </StackPanel>
-                            <StackPanel Grid.Row="1" Grid.Column="2" Margin="0,0,0,8">
-                                <TextBlock Text="管线等待上限 ms (LARP_PIPELINE_WAIT_MS)" Style="{StaticResource FieldLabel}"/>
-                                <ComboBox x:Name="CmbPipelineWait" IsEditable="True"/>
-                            </StackPanel>
-
-                            <!-- Row 2 -->
-                            <StackPanel Grid.Row="2" Grid.Column="0" Margin="0,0,0,8">
-                                <TextBlock Text="覆盖层语言 (LARP_LANGUAGE)" Style="{StaticResource FieldLabel}"/>
-                                <ComboBox x:Name="CmbLanguage"/>
-                            </StackPanel>
-                            <StackPanel Grid.Row="2" Grid.Column="2" Margin="0,0,0,8">
-                                <TextBlock Text="启动性能面板 (LARP_PERF_OVERLAY / F9)" Style="{StaticResource FieldLabel}"/>
+                            <StackPanel Grid.Row="3" Grid.Column="2" Margin="0,0,0,4">
+                                <TextBlock Text="帧率与性能浮窗（游戏内按 F9 开关）" Style="{StaticResource FieldLabel}" ToolTip="对应 LARP_PERF_OVERLAY"/>
                                 <ComboBox x:Name="CmbPerfOverlay"/>
                             </StackPanel>
                         </Grid>
 
-                        <WrapPanel Margin="0,4,0,8">
-                            <CheckBox x:Name="ChkSkipIntro" Content="跳过开场动画 (-skipToIIS)"/>
-                            <CheckBox x:Name="ChkHdr"       Content="开启 HDR10 输出"/>
-                            <CheckBox x:Name="ChkNoTearing" Content="禁用 Tearing 防撕裂"/>
-                            <CheckBox x:Name="ChkGpuDebug"  Content="GPU 崩溃诊断 (DRED)"/>
+                        <WrapPanel Margin="0,6,0,0">
+                            <CheckBox x:Name="ChkSkipIntro" Content="跳过开场动画" ToolTip="传递 -skipToIIS 参数，直达主菜单"/>
+                            <CheckBox x:Name="ChkHdr"       Content="开启 HDR 画面" ToolTip="对应 LARP_HDR=1（需要显示器开启 Windows HDR）"/>
                         </WrapPanel>
-
-                        <TextBlock Text="附加环境变量（可选，多项用英文分号 ; 分隔，如 LARP_REFLEX=boost; LARP_EXPOSURE=0.1）" Style="{StaticResource FieldLabel}"/>
-                        <TextBox x:Name="TxtExtraEnv" Height="30"/>
                     </StackPanel>
                 </Border>
+
+                <!-- Card 4: Collapsed Advanced Settings -->
+                <Expander x:Name="ExpAdvanced"
+                          Style="{StaticResource DarkExpander}"
+                          Header="高级设置（仅进阶调优或排查崩溃时展开，一般保持默认即可）"
+                          IsExpanded="False">
+                    <StackPanel>
+                        <Grid>
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="14"/>
+                                <ColumnDefinition Width="*"/>
+                            </Grid.ColumnDefinitions>
+                            <Grid.RowDefinitions>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                                <RowDefinition Height="Auto"/>
+                            </Grid.RowDefinitions>
+
+                            <!-- Row 0 -->
+                            <StackPanel Grid.Row="0" Grid.Column="0" Margin="0,0,0,10">
+                                <TextBlock Text="主机画质规格" Style="{StaticResource FieldLabel}" ToolTip="对应 --console（Series X 画质更高，显存吃紧时可选 Series S）"/>
+                                <ComboBox x:Name="CmbConsole"/>
+                            </StackPanel>
+                            <StackPanel Grid.Row="0" Grid.Column="2" Margin="0,0,0,10">
+                                <TextBlock Text="帧生成后端方案" Style="{StaticResource FieldLabel}" ToolTip="对应 LARP_FRAME_GENERATOR（默认自动根据显卡选择）"/>
+                                <ComboBox x:Name="CmbFrameGenBackend"/>
+                            </StackPanel>
+
+                            <!-- Row 1 -->
+                            <StackPanel Grid.Row="1" Grid.Column="0" Margin="0,0,0,10">
+                                <TextBlock Text="DLSS 模型预设（仅 N 卡）" Style="{StaticResource FieldLabel}" ToolTip="对应 LARP_DLSS_PRESET（默认原生直出用 K，超分用 M）"/>
+                                <ComboBox x:Name="CmbDlssPreset"/>
+                            </StackPanel>
+                            <StackPanel Grid.Row="1" Grid.Column="2" Margin="0,0,0,10">
+                                <TextBlock Text="内置菜单语言" Style="{StaticResource FieldLabel}" ToolTip="对应 LARP_LANGUAGE（影响 F10 / F9 界面语言）"/>
+                                <ComboBox x:Name="CmbLanguage"/>
+                            </StackPanel>
+
+                            <!-- Row 2 -->
+                            <StackPanel Grid.Row="2" Grid.Column="0" Margin="0,0,0,10">
+                                <TextBlock Text="流式显存预算 MB（默认填 default）" Style="{StaticResource FieldLabel}" ToolTip="对应 --stream-budget，一般保持 default 自动分配即可"/>
+                                <ComboBox x:Name="CmbStreamBudget" IsEditable="True"/>
+                            </StackPanel>
+                            <StackPanel Grid.Row="2" Grid.Column="2" Margin="0,0,0,10">
+                                <TextBlock Text="着色器等待上限 ms" Style="{StaticResource FieldLabel}" ToolTip="对应 LARP_PIPELINE_WAIT_MS，推荐 8；设为 off 可关闭限制"/>
+                                <ComboBox x:Name="CmbPipelineWait" IsEditable="True"/>
+                            </StackPanel>
+                        </Grid>
+
+                        <WrapPanel Margin="0,2,0,10">
+                            <CheckBox x:Name="ChkNoTearing" Content="关闭低延迟防撕裂（禁用 Tearing）" ToolTip="对应 LARP_NO_TEARING=1，仅在画面撕裂或驱动异常时勾选"/>
+                            <CheckBox x:Name="ChkGpuDebug"  Content="开启 GPU 崩溃诊断日志（DRED）" ToolTip="对应 LARP_D3D12_DRED=1，仅在排查 0x887A0005 / 0x887A0006 闪退时勾选"/>
+                        </WrapPanel>
+
+                        <TextBlock Text="主程序路径（larp.exe，通常已自动识别）" Style="{StaticResource FieldLabel}"/>
+                        <Grid Margin="0,0,0,10">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <TextBox x:Name="TxtLarpExe" Grid.Column="0" Height="30"/>
+                            <Button x:Name="BtnBrowseExe" Grid.Column="1" Content="选择..." Style="{StaticResource SecButton}" Margin="8,0,0,0" Height="30" Padding="14,0"/>
+                        </Grid>
+
+                        <TextBlock Text="GitHub 下载加速镜像前缀（直连超时时可选填，留空则直连官方源）" Style="{StaticResource FieldLabel}"/>
+                        <TextBox x:Name="TxtGitHubProxy" Height="30" Margin="0,0,0,10"/>
+
+                        <TextBlock Text="自定义附加环境变量（可选，多项用英文分号 ; 分隔）" Style="{StaticResource FieldLabel}" ToolTip="例如：LARP_REFLEX=boost; LARP_PRELOAD_THREADS=12"/>
+                        <TextBox x:Name="TxtExtraEnv" Height="30" Margin="0,0,0,10"/>
+
+                        <StackPanel Orientation="Horizontal">
+                            <Button x:Name="BtnNvProfile"  Content="配置 NVIDIA 2GB 显存堆" Style="{StaticResource SecButton}" Margin="0,0,8,0" ToolTip="以管理员权限运行 larp.exe nv-profile --mb 2048，减少 NVIDIA 设备丢失崩溃"/>
+                            <Button x:Name="BtnClearCache" Content="清理着色器缓存"         Style="{StaticResource SecButton}" ToolTip="删除 cache 下的 shaders 与 pipelines 目录，升级版本或排查画面异常时可用"/>
+                        </StackPanel>
+                    </StackPanel>
+                </Expander>
             </StackPanel>
         </ScrollViewer>
 
@@ -1436,14 +1522,13 @@ $xamlText = @'
                 <RowDefinition Height="Auto"/>
                 <RowDefinition Height="Auto"/>
             </Grid.RowDefinitions>
-            <TextBlock x:Name="TxtStatus" Grid.Row="0" Text="提示：首次使用请先点击「一键补全缺失核心 DLL」；游戏内按 F10 打开实时设置菜单。"
+            <TextBlock x:Name="TxtStatus" Grid.Row="0" Text="提示：首次使用请先补全缺失组件；进入游戏后随时按 F10 打开实时画质菜单。"
                        FontSize="12" Foreground="#94A3B8" Margin="0,0,0,8" TextTrimming="CharacterEllipsis"/>
             <DockPanel Grid.Row="1" LastChildFill="False">
                 <StackPanel Orientation="Horizontal" DockPanel.Dock="Left">
-                    <Button x:Name="BtnSave"      Content="保存配置"     Style="{StaticResource SecButton}" Margin="0,0,8,0"/>
-                    <Button x:Name="BtnNvProfile" Content="NV 2GB 显存堆" Style="{StaticResource SecButton}" Margin="0,0,8,0" ToolTip="以管理员权限运行 larp.exe nv-profile --mb 2048，减少 NVIDIA 设备丢失崩溃"/>
-                    <Button x:Name="BtnZipLogs"   Content="打包日志"     Style="{StaticResource SecButton}" Margin="0,0,8,0" ToolTip="运行 larp.exe zip-logs 生成日志压缩包"/>
-                    <Button x:Name="BtnOpenDir"   Content="打开数据目录" Style="{StaticResource SecButton}"/>
+                    <Button x:Name="BtnSave"    Content="保存配置" Style="{StaticResource SecButton}" Margin="0,0,8,0"/>
+                    <Button x:Name="BtnZipLogs" Content="打包日志" Style="{StaticResource SecButton}" Margin="0,0,8,0" ToolTip="生成故障排查日志压缩包"/>
+                    <Button x:Name="BtnOpenDir" Content="打开目录" Style="{StaticResource SecButton}" ToolTip="打开数据与日志所在文件夹"/>
                 </StackPanel>
                 <Button x:Name="BtnLaunch" DockPanel.Dock="Right" Content="启动游戏" Style="{StaticResource LaunchButton}"/>
             </DockPanel>
@@ -1453,85 +1538,101 @@ $xamlText = @'
 '@
 
 # ---------------------------------------------------------------------------
-# Option Binding Definitions
+# Option Binding Definitions (Real CLR type so WPF DisplayMemberPath & ToString never show @{Value=...})
 # ---------------------------------------------------------------------------
+if (-not ([System.Management.Automation.PSTypeName]'NaiLarpOptionItem').Type) {
+    Add-Type -TypeDefinition @'
+public sealed class NaiLarpOptionItem {
+    public string Value { get; set; }
+    public string Label { get; set; }
+    public NaiLarpOptionItem(string value, string label) {
+        Value = value ?? "";
+        Label = label ?? "";
+    }
+    public override string ToString() {
+        return Label;
+    }
+}
+'@
+}
+
 function New-OptionItem {
     param([string]$Value, [string]$Label)
-    return [pscustomobject]@{ Value = $Value; Label = $Label }
+    return New-Object NaiLarpOptionItem ($Value, $Label)
 }
 
 $optionLists = @{
     Console = @(
-        (New-OptionItem 'series-x' 'Xbox Series X（默认，高画质）'),
-        (New-OptionItem 'series-s' 'Xbox Series S（低显存推荐）')
+        (New-OptionItem 'series-x' 'Xbox Series X（高画质，推荐）'),
+        (New-OptionItem 'series-s' 'Xbox Series S（低显存省资源）')
     )
     DisplayMode = @(
-        (New-OptionItem 'borderless' '无边框全屏 (borderless)'),
-        (New-OptionItem 'windowed'   '窗口模式 (windowed)'),
-        (New-OptionItem 'default'    '跟随程序默认')
+        (New-OptionItem 'borderless' '无边框全屏'),
+        (New-OptionItem 'windowed'   '窗口模式'),
+        (New-OptionItem 'default'    '跟随游戏默认')
     )
     Resolution = @(
-        (New-OptionItem 'default'   '默认（跟随主机配置）'),
-        (New-OptionItem '3840x2160' '3840x2160 (4K)'),
-        (New-OptionItem '2560x1440' '2560x1440 (2K)'),
-        (New-OptionItem '1920x1080' '1920x1080 (1080p)'),
-        (New-OptionItem '1664x936'  '1664x936 (936p)'),
-        (New-OptionItem '1280x720'  '1280x720 (720p)'),
-        (New-OptionItem '3440x1440' '3440x1440 (21:9 带鱼屏)')
+        (New-OptionItem 'default'   '跟随游戏默认'),
+        (New-OptionItem '3840x2160' '4K (3840 × 2160)'),
+        (New-OptionItem '2560x1440' '2K (2560 × 1440)'),
+        (New-OptionItem '1920x1080' '1080p (1920 × 1080)'),
+        (New-OptionItem '3440x1440' '2K 带鱼屏 (3440 × 1440)'),
+        (New-OptionItem '1664x936'  '936p (1664 × 936)'),
+        (New-OptionItem '1280x720'  '720p (1280 × 720)')
     )
     Upscaler = @(
-        (New-OptionItem 'default' '自动选择（默认）'),
+        (New-OptionItem 'default' '自动选择（推荐）'),
         (New-OptionItem 'dlss'    'NVIDIA DLSS'),
         (New-OptionItem 'fsr'     'AMD FSR'),
         (New-OptionItem 'dittosr' 'DittoSR'),
-        (New-OptionItem 'off'     '关闭（游戏原生 TAA/超分）')
+        (New-OptionItem 'off'     '关闭（游戏原生抗锯齿）')
     )
     UpscalerScale = @(
-        (New-OptionItem 'default'           '默认（遵循 F10 设置）'),
-        (New-OptionItem 'native'            'Native / DLAA（100% 原生直出）'),
-        (New-OptionItem 'ultra quality'     'Ultra Quality（77%）'),
-        (New-OptionItem 'quality'           'Quality（67%）'),
-        (New-OptionItem 'balanced'          'Balanced（58%）'),
-        (New-OptionItem 'performance'       'Performance（50%）'),
-        (New-OptionItem 'ultra performance' 'Ultra Performance（33%）')
+        (New-OptionItem 'default'           '跟随游戏内 F10 设置'),
+        (New-OptionItem 'native'            '原生直出 / DLAA（100%，最清晰）'),
+        (New-OptionItem 'ultra quality'     '极致质量（77%）'),
+        (New-OptionItem 'quality'           '质量（67%，均衡推荐）'),
+        (New-OptionItem 'balanced'          '平衡（58%）'),
+        (New-OptionItem 'performance'       '性能（50%）'),
+        (New-OptionItem 'ultra performance' '超性能（33%）')
     )
     FrameGen = @(
-        (New-OptionItem 'default' '默认（遵循 F10 设置）'),
-        (New-OptionItem 'off'     '关闭 (off)'),
-        (New-OptionItem '2x'      '2x 帧生成'),
-        (New-OptionItem '3x'      '3x 多帧生成'),
-        (New-OptionItem '4x'      '4x 多帧生成')
+        (New-OptionItem 'default' '跟随游戏内 F10 设置'),
+        (New-OptionItem 'off'     '关闭'),
+        (New-OptionItem '2x'      '开启 2 倍帧生成'),
+        (New-OptionItem '3x'      '开启 3 倍多帧生成'),
+        (New-OptionItem '4x'      '开启 4 倍多帧生成')
     )
     FrameGenBackend = @(
-        (New-OptionItem 'default' '自动（默认）'),
-        (New-OptionItem 'dlss'    'DLSS-G'),
-        (New-OptionItem 'fsr'     'AMD FSR FG'),
-        (New-OptionItem 'mvfg'    '内置 MVFG（全卡通用）'),
-        (New-OptionItem 'ditto'   'DittoSR FG')
+        (New-OptionItem 'default' '自动选择（推荐）'),
+        (New-OptionItem 'dlss'    'NVIDIA DLSS 帧生成'),
+        (New-OptionItem 'fsr'     'AMD FSR 帧生成'),
+        (New-OptionItem 'mvfg'    '通用内置帧生成 (MVFG)'),
+        (New-OptionItem 'ditto'   'DittoSR 帧生成')
     )
     Controls = @(
-        (New-OptionItem 'auto' '自动切换（默认）'),
-        (New-OptionItem 'mnk'  '强制键鼠 (mnk)'),
-        (New-OptionItem 'pad'  '强制手柄 (pad)')
+        (New-OptionItem 'auto' '自动切换（键鼠 / 手柄通用）'),
+        (New-OptionItem 'mnk'  '仅键鼠模式'),
+        (New-OptionItem 'pad'  '仅手柄模式')
     )
     DlssPreset = @(
-        (New-OptionItem 'default' '默认 (M)'),
-        (New-OptionItem 'M'       'Preset M (Transformer)'),
-        (New-OptionItem 'L'       'Preset L (Transformer)'),
-        (New-OptionItem 'K'       'Preset K (Transformer)'),
+        (New-OptionItem 'default' '自动推荐（原生 K / 超分 M）'),
+        (New-OptionItem 'K'       'Preset K（Transformer，清晰稳）'),
+        (New-OptionItem 'M'       'Preset M（Transformer）'),
+        (New-OptionItem 'L'       'Preset L（Transformer）'),
         (New-OptionItem 'J'       'Preset J'),
         (New-OptionItem 'F'       'Preset F')
     )
     Language = @(
-        (New-OptionItem 'auto'  '跟随系统 (auto)'),
-        (New-OptionItem 'zh-CN' '简体中文 (zh-CN)'),
-        (New-OptionItem 'zh-TW' '繁體中文 (zh-TW)'),
-        (New-OptionItem 'en'    'English (en)')
+        (New-OptionItem 'auto'  '跟随系统'),
+        (New-OptionItem 'zh-CN' '简体中文'),
+        (New-OptionItem 'zh-TW' '繁體中文'),
+        (New-OptionItem 'en'    'English')
     )
     PerfOverlay = @(
-        (New-OptionItem 'off'    '关闭（默认）'),
-        (New-OptionItem 'mini'   '精简面板 (mini)'),
-        (New-OptionItem 'medium' '标准面板 (medium)')
+        (New-OptionItem 'off'    '关闭'),
+        (New-OptionItem 'mini'   '精简帧率显示'),
+        (New-OptionItem 'medium' '详细性能监控')
     )
 }
 
@@ -1558,8 +1659,10 @@ function Select-ComboValue {
 
 function Get-ComboValue {
     param([System.Windows.Controls.ComboBox]$Combo, [string]$Fallback = 'default')
-    if ($null -ne $Combo.SelectedItem -and ($Combo.SelectedItem -is [pscustomobject])) {
-        return [string]$Combo.SelectedItem.Value
+    if ($null -ne $Combo.SelectedItem) {
+        if ($Combo.SelectedItem -is [NaiLarpOptionItem] -or $Combo.SelectedItem -is [pscustomobject]) {
+            return [string]$Combo.SelectedItem.Value
+        }
     }
     return $Fallback
 }
@@ -1573,10 +1676,10 @@ function Initialize-LauncherWindow {
         'TxtDllSummary', 'TxtDllAgility', 'TxtDllDlss', 'TxtDllStreamline', 'TxtDllFsr', 'TxtDllSdl3', 'TxtDllVc',
         'BtnFetchCore', 'BtnFetchSdl3', 'BtnInstallVc', 'BtnRefreshDlls', 'BtnCancelFetch',
         'PnlDownloadProgress', 'PrgDownload', 'TxtDownloadStatus', 'TxtGitHubProxy',
-        'CmbConsole', 'CmbFrameRate', 'CmbDisplayMode', 'CmbResolution', 'CmbUpscaler', 'CmbUpscalerScale',
+        'ExpAdvanced', 'CmbConsole', 'CmbFrameRate', 'CmbDisplayMode', 'CmbResolution', 'CmbUpscaler', 'CmbUpscalerScale',
         'CmbFrameGen', 'CmbFrameGenBackend', 'CmbControls', 'CmbDlssPreset', 'CmbStreamBudget', 'CmbPipelineWait',
         'CmbLanguage', 'CmbPerfOverlay', 'ChkSkipIntro', 'ChkHdr', 'ChkNoTearing', 'ChkGpuDebug', 'TxtExtraEnv',
-        'TxtStatus', 'BtnSave', 'BtnNvProfile', 'BtnZipLogs', 'BtnOpenDir', 'BtnLaunch'
+        'TxtStatus', 'BtnSave', 'BtnNvProfile', 'BtnClearCache', 'BtnZipLogs', 'BtnOpenDir', 'BtnLaunch'
     )
     $ui = @{}
     foreach ($name in $ctrlNames) {
@@ -1697,15 +1800,15 @@ function Update-DllStatusUI {
     & $setPill $UI['TxtDllVc']         $st.VcRuntime  '缺失'   $cRed
 
     if ($st.MissingCore.Count -eq 0) {
-        $UI['TxtDllSummary'].Text = '核心运行库已全部就绪'
+        $UI['TxtDllSummary'].Text = '核心组件已齐全'
         $UI['TxtDllSummary'].Foreground = $cGreen
-        $UI['BtnFetchCore'].Content = '核心 DLL 已齐全'
+        $UI['BtnFetchCore'].Content = '组件已齐全'
     } else {
         $UI['TxtDllSummary'].Text = "缺失 $($st.MissingCore.Count) 项核心组件"
         $UI['TxtDllSummary'].Foreground = $cAmber
-        $UI['BtnFetchCore'].Content = "一键补全缺失核心 DLL ($($st.MissingCore.Count))"
+        $UI['BtnFetchCore'].Content = "一键补全缺失组件 ($($st.MissingCore.Count))"
     }
-    $UI['BtnFetchSdl3'].Content = if ($st.Sdl3) { 'SDL3 已就绪' } else { '补全 SDL3 (可选)' }
+    $UI['BtnFetchSdl3'].Content = if ($st.Sdl3) { '手柄扩展已就绪' } else { '补全手柄扩展 (可选)' }
     return $st
 }
 
@@ -1746,7 +1849,7 @@ function Invoke-SelfTest {
         $winObj.Window.Top  = -10000
         $winObj.Window.Show()
         $winObj.Window.UpdateLayout()
-        if ($winObj.Window.ActualWidth -lt 700 -or $winObj.Window.ActualHeight -lt 600) {
+        if ($winObj.Window.ActualWidth -lt 680 -or $winObj.Window.ActualHeight -lt 580) {
             throw "Unexpected window layout size: $($winObj.Window.ActualWidth)x$($winObj.Window.ActualHeight)"
         }
 
@@ -1790,6 +1893,15 @@ function Invoke-SelfTest {
             throw "Expected pre-seeded frame_rate=40, got $($cfg['frame_rate'])"
         }
         Apply-ConfigToUI -UI $ui -Cfg $cfg
+        foreach ($cmbName in @('CmbConsole', 'CmbDisplayMode', 'CmbResolution', 'CmbUpscaler', 'CmbUpscalerScale', 'CmbFrameGen', 'CmbFrameGenBackend', 'CmbControls', 'CmbDlssPreset', 'CmbLanguage', 'CmbPerfOverlay')) {
+            $selText = [string]$ui[$cmbName].SelectedItem
+            if (-not $selText -or $selText -match '@\{') {
+                throw "ComboBox $cmbName rendered raw PowerShell object text: '$selText'"
+            }
+        }
+        if ($ui['ExpAdvanced'].IsExpanded) {
+            throw "Advanced Expander must start collapsed by default"
+        }
 
         # 4. Mutate UI controls, read back, validate, save, and reload
         $ui['TxtGameDir'].Text = $fakeGame
@@ -2029,7 +2141,7 @@ $dlTimer.Add_Tick({
             Set-Status "补全未完成：$err" '#F87171'
             if ($err -and $err -ne '已取消下载。') {
                 [System.Windows.MessageBox]::Show(
-                    "下载或解压过程中发生错误：`n$err`n`n提示：如果国内直连 GitHub 较慢或超时，可在「GitHub 下载加速前缀」中填写可用代理前缀，或开启系统代理后重试。",
+                    "下载或解压过程中发生错误：`n$err`n`n提示：如果国内直连 GitHub 较慢或超时，可展开下方「高级设置」填写「GitHub 下载加速镜像前缀」，或开启系统代理后重试。",
                     '补全运行库失败', 'OK', 'Warning'
                 ) | Out-Null
             }
@@ -2162,6 +2274,30 @@ $ui['BtnNvProfile'].Add_Click({
         }
     } catch {
         Set-Status "已取消或执行失败：$($_.Exception.Message)" '#FBBF24'
+    }
+})
+
+# Clear Shader & Pipeline Cache
+$ui['BtnClearCache'].Add_Click({
+    if ($null -ne $state.RunningProcess -and -not $state.RunningProcess.HasExited) {
+        [System.Windows.MessageBox]::Show('请先退出正在运行的游戏，再清理着色器缓存。', '无法清理', 'OK', 'Warning') | Out-Null
+        return
+    }
+    $confirm = [System.Windows.MessageBox]::Show(
+        "将删除以下着色器与管线缓存目录：`n• $(Join-Path $ctx.CacheDir 'shaders')`n• $(Join-Path $ctx.CacheDir 'pipelines')`n`n下次启动会重新预热（不会影响存档）。是否继续？",
+        '清理着色器缓存', 'YesNo', 'Question'
+    )
+    if ($confirm -ne 'Yes') { return }
+    try {
+        foreach ($sub in @('shaders', 'pipelines')) {
+            $p = Join-Path $ctx.CacheDir $sub
+            if (Test-Path -LiteralPath $p) {
+                Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction Stop
+            }
+        }
+        Set-Status '着色器与管线缓存已清理完成，下次启动将自动重建。' '#34D399'
+    } catch {
+        [System.Windows.MessageBox]::Show("清理失败：$($_.Exception.Message)", '清理缓存失败', 'OK', 'Warning') | Out-Null
     }
 })
 
