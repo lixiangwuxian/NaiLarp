@@ -234,6 +234,7 @@ pub(crate) fn prepare_conflicting_readbacks(sends: &[crate::shadow::OwnedSend]) 
         to: Vec::new(),
         from: Vec::new(),
         moved: Vec::new(),
+        sources: Vec::new(),
         frame: crate::frame::current(),
     })
 }
@@ -252,6 +253,7 @@ pub(crate) struct Prepared {
     to: Vec<crate::barriers::Texture>,
     from: Vec<crate::barriers::Texture>,
     moved: Vec<usize>,
+    pub(crate) sources: Vec<(usize, bool, bool)>,
     frame: u64,
 }
 
@@ -282,10 +284,16 @@ impl RecordedBacks {
 
 fn build_brackets(
     kept: &[(Arc<buffers::Kept>, Arc<HostTexture>)],
-) -> (Vec<crate::barriers::Texture>, Vec<crate::barriers::Texture>, Vec<usize>) {
+) -> (
+    Vec<crate::barriers::Texture>,
+    Vec<crate::barriers::Texture>,
+    Vec<usize>,
+    Vec<(usize, bool, bool)>,
+) {
     let mut to = Vec::new();
     let mut from = Vec::new();
     let mut moved = Vec::new();
+    let mut sources = Vec::new();
     for (i, (_, copy)) in kept.iter().enumerate() {
         if !first_pointer(kept, i, |(_, copy)| Arc::as_ptr(copy) as usize) {
             continue;
@@ -294,10 +302,14 @@ fn build_brackets(
         if !there.is_empty() {
             moved.push(Arc::as_ptr(copy) as usize);
         }
+        // A source already in a readable layout is accessed without a bracket.
+        let before_none = there.iter().any(|b| b.sync[0] == crate::barriers::SYNC_NONE);
+        let after_none = back.iter().any(|b| b.sync[1] == crate::barriers::SYNC_NONE);
+        sources.push((Arc::as_ptr(copy) as usize, before_none, after_none));
         to.extend(there);
         from.extend(back);
     }
-    (to, from, moved)
+    (to, from, moved, sources)
 }
 
 /// Drains all deferred copyback work and computes its texture layout brackets
@@ -319,13 +331,14 @@ pub(crate) fn prepare_pending() -> Option<Prepared> {
     if kept.is_empty() && buffer_copies.is_empty() {
         return None;
     }
-    let (to, from, moved) = build_brackets(&kept);
+    let (to, from, moved, sources) = build_brackets(&kept);
     Some(Prepared {
         kept,
         buffer_copies,
         to,
         from,
         moved,
+        sources,
         frame: crate::frame::current(),
     })
 }
@@ -507,6 +520,13 @@ pub(crate) fn mapped(
 
 // ----- The copies -----
 
+/// A recorded copyback list and the host textures it reads, with the NONE
+/// sides of the barriers around each read (neither if no bracket is needed).
+pub(crate) struct Behind {
+    pub(crate) list: ID3D12CommandList,
+    pub(crate) sources: Vec<(usize, bool, bool)>,
+}
+
 /// The list behind submission `number` of `runs` that copies each texture
 /// read through a readback buffer that their lists wrote (and each asked
 /// for since the last submission) into its buffer (`buffers`), and the
@@ -580,7 +600,7 @@ pub(crate) fn prepare_behind(
         return None;
     }
     let frame = crate::frame::current();
-    let (to, from, bracket_moved) = build_brackets(&kept);
+    let (to, from, bracket_moved, sources) = build_brackets(&kept);
     moved.extend(bracket_moved.iter().copied());
     Some(Prepared {
         kept,
@@ -588,17 +608,17 @@ pub(crate) fn prepare_behind(
         to,
         from,
         moved: bracket_moved,
+        sources,
         frame,
     })
 }
 
-#[cfg(test)]
 pub(crate) fn behind(
     host: &Host,
     runs: &[&HostList],
     number: u64,
     moved: &mut Vec<usize>,
-) -> Option<ID3D12CommandList> {
+) -> Option<Behind> {
     behind_or_defer(host, runs, number, moved, false)
 }
 
@@ -608,7 +628,7 @@ pub(crate) fn behind_or_defer(
     number: u64,
     moved: &mut Vec<usize>,
     defer_ok: bool,
-) -> Option<ID3D12CommandList> {
+) -> Option<Behind> {
     let last = runs.last()?;
     // The textures read through a buffer that the runs' lists wrote.
     let kept = buffers::written(runs);
@@ -637,7 +657,7 @@ pub(crate) fn behind_or_defer(
         return None;
     }
     let frame = crate::frame::current();
-    let (to, from, bracket_moved) = build_brackets(&kept);
+    let (to, from, bracket_moved, scope) = build_brackets(&kept);
     moved.extend(bracket_moved);
     let list = last.record_behind(|list| {
         // The textures are live (the runs and the work hold them).
@@ -658,7 +678,7 @@ pub(crate) fn behind_or_defer(
             kept.into_iter().map(|(k, copy)| Back(k, frame, Some(copy))).collect(),
         );
     }
-    Some(list)
+    Some(Behind { list, sources: scope })
 }
 
 /// The copies into textures' readback buffers of a submission that has

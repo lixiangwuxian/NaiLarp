@@ -462,7 +462,11 @@ ShadowRaysHit shadow_rays_trace_at(RaytracingAccelerationStructure scene, float3
             break;
         }
     }
+#ifndef LARP_COMMITTED_GUARD
     if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#else /* LARP_COMMITTED_GUARD */
+    [branch] if (q.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
+#endif /* LARP_COMMITTED_GUARD */
     {
         h.hit = true;
         h.t = q.CommittedRayT();

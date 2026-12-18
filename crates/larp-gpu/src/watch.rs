@@ -18,7 +18,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
@@ -567,32 +567,134 @@ struct Guards {
     hot: BTreeMap<usize, std::time::Instant>,
 }
 
+/// Smoothed time between the title's presents in microseconds (`note_frame_us`), for
+/// `LARP_GUARD_HOT=adaptive`.
+static RECENT_FRAME_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(16_667);
+
+/// Takes the time in microseconds between two of the title's presents, for
+/// `LARP_GUARD_HOT=adaptive`.
+pub(crate) fn note_frame_us(us: u64) {
+    let sample = us.clamp(1_000, 250_000);
+    let _ = RECENT_FRAME_US.fetch_update(
+        std::sync::atomic::Ordering::Relaxed,
+        std::sync::atomic::Ordering::Relaxed,
+        |old| Some((old * 3 + sample) / 4),
+    );
+}
+
+/// `LARP_GUARD_HOT=adaptive`: the rest is this many times the time between
+/// the title's presents, from [`ADAPTIVE_MIN_MS`] to [`ADAPTIVE_MAX_MS`].
+const ADAPTIVE_FRAMES: f64 = 1.75;
+const ADAPTIVE_MIN_MS: f64 = 20.0;
+const ADAPTIVE_MAX_MS: f64 = 200.0;
+
+/// The adaptive rest in milliseconds for `frame_ms` between presents.
+fn adaptive_hot_ms(frame_ms: f64) -> f64 {
+    (frame_ms * ADAPTIVE_FRAMES).clamp(ADAPTIVE_MIN_MS, ADAPTIVE_MAX_MS)
+}
+
+#[derive(Debug, PartialEq)]
+enum HotPolicy {
+    Off,
+    /// Never zero and at most 10 s ([`given_hot`] makes it).
+    Fixed(std::time::Duration),
+    Adaptive,
+}
+
+/// The rest under Wine when `LARP_GUARD_HOT` is unset: 20 ms.
+const WINE_HOT: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// The policy `LARP_GUARD_HOT=<text>` asks for: `0` (or a time that rounds
+/// to no nanoseconds) is off, a positive number of milliseconds is that
+/// fixed time, capped at 10 s, and `adaptive` follows the time between the
+/// title's presents. `None` for any other text, negative, infinite and
+/// not-a-number values included, so that it keeps the default.
+fn given_hot(text: &str) -> Option<HotPolicy> {
+    let text = text.trim();
+    if text.eq_ignore_ascii_case("adaptive") {
+        return Some(HotPolicy::Adaptive);
+    }
+    let ms = text
+        .parse::<f64>()
+        .ok()
+        .filter(|ms| ms.is_finite() && *ms >= 0.0)?;
+    let keep = std::time::Duration::from_secs_f64(ms.min(10_000.0) / 1000.0);
+    Some(if keep.is_zero() {
+        HotPolicy::Off
+    } else {
+        HotPolicy::Fixed(keep)
+    })
+}
+
+/// The policy for `LARP_GUARD_HOT`'s value `text`: [`given_hot`]'s, else
+/// [`WINE_HOT`] under Wine and off elsewhere.
+fn hot_policy_for(text: Option<&str>, wine: bool) -> HotPolicy {
+    match text.and_then(given_hot) {
+        Some(policy) => policy,
+        None if wine => HotPolicy::Fixed(WINE_HOT),
+        None => HotPolicy::Off,
+    }
+}
+
+fn hot_policy() -> &'static HotPolicy {
+    static POLICY: OnceLock<HotPolicy> = OnceLock::new();
+    POLICY.get_or_init(|| {
+        let text = std::env::var("LARP_GUARD_HOT").ok();
+        let policy = hot_policy_for(text.as_deref(), crate::host::on_wine());
+        if let Some(text) = text
+            .as_deref()
+            .filter(|t| !t.trim().is_empty() && given_hot(t).is_none())
+        {
+            tracing::warn!(
+                "LARP_GUARD_HOT: {text:?} is not 0, a positive number of milliseconds or adaptive, \
+                 its default is kept"
+            );
+        }
+        match &policy {
+            HotPolicy::Off => tracing::info!(ms = 0.0, "guards: hot blocks rest unguarded"),
+            HotPolicy::Fixed(keep) => {
+                tracing::info!(
+                    ms = keep.as_secs_f64() * 1000.0,
+                    "guards: hot blocks rest unguarded"
+                )
+            }
+            HotPolicy::Adaptive => tracing::info!(
+                frames = ADAPTIVE_FRAMES,
+                min_ms = ADAPTIVE_MIN_MS,
+                max_ms = ADAPTIVE_MAX_MS,
+                "guards: hot blocks rest unguarded, frames times the time between presents (adaptive)"
+            ),
+        }
+        policy
+    })
+}
+
 /// How long a block the title writes again soon after it was guarded is
 /// left open (`LARP_GUARD_HOT=<ms>`; 20 under Wine unless set, off
-/// elsewhere; `0`: off). Ported from the Darner fork (`DARNER_GUARD_HOT`,
-/// commit de5c6f678): a write fault that opens a block within that time of
-/// its guarding makes it rest that long unguarded. Meanwhile every
-/// guarding of a range holding it reports it written (it is not clean), so
-/// its copy takes it at every refresh: no write is missed, with no fault and
-/// no change of protection. Under Wine both cost far more than on Windows
-/// (a fault is a signal, and each protection change waits for Wine's one
-/// lock over the address space); the prologue's streaming makes thousands a
-/// second. Measured there (RTX 5070 Ti, Proton): frames over 70 ms 331 ->
-/// 286 with 20 ms, the frame rate after it unchanged; 50 ms cut as many
-/// but cost 1.4 fps.
+/// elsewhere; `0`: off; `adaptive`: 1.75 times the time between the
+/// title's presents, from 20 to 200 ms). Ported from the Darner fork
+/// (`DARNER_GUARD_HOT`, commit de5c6f678): a write fault that opens a block
+/// within that time of its guarding makes it rest that long unguarded.
+/// Meanwhile every guarding of a range holding it reports it written (it is
+/// not clean), so its copy takes it at every refresh: no write is missed,
+/// with no fault and no change of protection. Under Wine both cost far more
+/// than on Windows (a fault is a signal, and each protection change waits
+/// for Wine's one lock over the address space); the prologue's streaming
+/// makes thousands a second. Measured there (RTX 5070 Ti, Proton): frames
+/// over 70 ms 331 -> 286 with 20 ms, the frame rate after it unchanged;
+/// 50 ms cut as many but cost 1.4 fps.
 fn hot() -> Option<std::time::Duration> {
-    static HOT: std::sync::OnceLock<Option<std::time::Duration>> = std::sync::OnceLock::new();
-    *HOT.get_or_init(|| {
-        let given = std::env::var("LARP_GUARD_HOT").ok().and_then(|v| v.trim().parse::<f64>().ok());
-        let ms = match given {
-            Some(ms) => ms,
-            None if crate::host::on_wine() => 20.0,
-            None => 0.0,
-        };
-        let keep = (ms > 0.0 && ms.is_finite()).then(|| std::time::Duration::from_secs_f64(ms.min(10_000.0) / 1000.0));
-        tracing::info!(ms = keep.map_or(0.0, |d| d.as_secs_f64() * 1000.0), "guards: hot blocks rest unguarded");
-        keep
-    })
+    match hot_policy() {
+        HotPolicy::Off => None,
+        HotPolicy::Fixed(d) => Some(*d),
+        HotPolicy::Adaptive => {
+            let frame_ms =
+                RECENT_FRAME_US.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1000.0;
+            Some(std::time::Duration::from_secs_f64(
+                adaptive_hot_ms(frame_ms) / 1000.0,
+            ))
+        }
+    }
 }
 
 static GUARDS: Mutex<Guards> = Mutex::new(Guards {
@@ -1434,6 +1536,8 @@ fn write_told(at: usize, len: usize) {
     // Textures of the title's events (`crate::texevents`) there: counted, and
     // uploaded again.
     crate::texevents::ours(at, len);
+    // In the heap fed in the card's memory: the bytes go up to it too.
+    crate::heapfeed::layer_wrote(at, len);
 }
 
 /// [`writing`] and then our own write `write` into title memory `[at, at +
@@ -2191,6 +2295,87 @@ pub(crate) mod calls {
 }
 
 #[cfg(test)]
+mod adaptive_hot_tests {
+    #[test]
+    fn adaptive_hot_window_scales_and_clamps_by_frame_time() {
+        assert!((super::adaptive_hot_ms(5.0) - 20.0).abs() < 1e-6);
+        assert!((super::adaptive_hot_ms(16.0) - 28.0).abs() < 1e-6);
+        assert!((super::adaptive_hot_ms(33.3) - 58.275).abs() < 1e-6);
+        assert!((super::adaptive_hot_ms(65.0) - 113.75).abs() < 1e-6);
+        assert!((super::adaptive_hot_ms(150.0) - 200.0).abs() < 1e-6);
+    }
+
+    /// Unset under Wine, a block rests a fixed 20 ms; adaptive only
+    /// when asked for.
+    #[test]
+    fn wine_rests_a_fixed_20_ms_unless_asked() {
+        use super::{HotPolicy, hot_policy_for};
+        use std::time::Duration;
+        assert_eq!(
+            hot_policy_for(None, true),
+            HotPolicy::Fixed(Duration::from_millis(20))
+        );
+        assert_eq!(
+            hot_policy_for(Some(" Adaptive "), true),
+            HotPolicy::Adaptive
+        );
+        assert_eq!(hot_policy_for(Some("adaptive"), false), HotPolicy::Adaptive);
+        assert_eq!(
+            hot_policy_for(Some("adapt"), true),
+            HotPolicy::Fixed(Duration::from_millis(20))
+        );
+    }
+
+    /// Negative, infinite and not-a-number values keep the default, as any
+    /// other text that is not a number does; `0` and a positive value apply.
+    #[test]
+    fn invalid_hot_values_keep_the_default() {
+        use super::{HotPolicy, hot_policy_for};
+        use std::time::Duration;
+        let mut wrong = Vec::new();
+        for text in [
+            "NaN", "nan", "NAN", "inf", "-inf", "infinity", "1e400", "-1e400", "-1", "-0.5",
+            "fast", "",
+        ] {
+            for (wine, default) in [
+                (true, HotPolicy::Fixed(super::WINE_HOT)),
+                (false, HotPolicy::Off),
+            ] {
+                let policy = hot_policy_for(Some(text), wine);
+                if policy != default {
+                    wrong.push((text, wine, policy));
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "not the default (text, wine, policy): {wrong:?}"
+        );
+        assert_eq!(hot_policy_for(None, false), HotPolicy::Off);
+        assert_eq!(hot_policy_for(Some("0"), true), HotPolicy::Off);
+        assert_eq!(hot_policy_for(Some("-0"), true), HotPolicy::Off);
+        assert_eq!(hot_policy_for(Some("0.0"), true), HotPolicy::Off);
+        assert_eq!(hot_policy_for(Some("1e-7"), true), HotPolicy::Off);
+        assert_eq!(
+            hot_policy_for(Some("+500"), true),
+            HotPolicy::Fixed(Duration::from_millis(500))
+        );
+        assert_eq!(
+            hot_policy_for(Some(" 500 "), true),
+            HotPolicy::Fixed(Duration::from_millis(500))
+        );
+        assert_eq!(
+            hot_policy_for(Some("250"), false),
+            HotPolicy::Fixed(Duration::from_millis(250))
+        );
+        assert_eq!(
+            hot_policy_for(Some("1e9"), true),
+            HotPolicy::Fixed(Duration::from_secs(10))
+        );
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2817,5 +3002,83 @@ mod tests {
             "watch writes_into vs allocating writes (32 entries/range x {QUERIES}): old={old_writes_ms:.2} ms -> new={new_writes_ms:.2} ms ({:.2}x)",
             old_writes_ms / new_writes_ms
         );
+    }
+
+    /// The bytes the queued copies `sent` carry up to the fed heap's
+    /// offsets `[from, to)`, read back from their upload memory; `None`
+    /// when no one copy covers the range.
+    fn uploaded(sent: &[crate::heapfeed::Queued], from: u64, to: u64) -> Option<Vec<u8>> {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RANGE;
+        let q = sent.iter().find(|q| q.at <= from && q.at + q.len >= to)?;
+        let begin = (q.offset + (from - q.at)) as usize;
+        let read = D3D12_RANGE { Begin: begin, End: begin + (to - from) as usize };
+        let mut data = std::ptr::null_mut();
+        // SAFETY: an upload buffer the queued copy keeps alive, mapped for
+        // this read and unmapped before it returns, writing nothing.
+        unsafe {
+            q.buffer.Map(0, Some(&read as *const D3D12_RANGE), Some(&mut data)).expect("the upload memory mapped");
+            let bytes = std::slice::from_raw_parts((data as *const u8).add(begin), (to - from) as usize).to_vec();
+            let none = D3D12_RANGE { Begin: 0, End: 0 };
+            q.buffer.Unmap(0, Some(&none as *const D3D12_RANGE));
+            Some(bytes)
+        }
+    }
+
+    /// The runtime's writes into title memory (a file or storage read:
+    /// [`kernel_wrote`]) and a title copy carried out in memory
+    /// ([`writing`]) reach the fed graphics heap's card buffer, as
+    /// [`our_write`]'s do: what lies in the heap is queued to go up with the
+    /// bytes written, and a write outside it queues nothing.
+    #[test]
+    #[ignore = "requires a D3D12 adapter and a fresh process for the global fed heap"]
+    fn title_writes_of_ours_go_up_to_the_fed_heap() {
+        crate::host::alone_in_process::alone(
+            module_path!(),
+            "title_writes_of_ours_go_up_to_the_fed_heap",
+            &[],
+            title_writes_of_ours_go_up_to_the_fed_heap_body,
+        );
+    }
+
+    fn title_writes_of_ours_go_up_to_the_fed_heap_body() {
+        use crate::heapfeed;
+        if crate::host::host().is_none() {
+            eprintln!("skipped: no host GPU here");
+            return;
+        }
+        // The global fed heap keeps its address for the rest of the process.
+        let heap = vec![0u8; 64 << 10].leak();
+        let decoy = vec![0u8; 4 << 10].leak();
+        let start = heap.as_ptr() as usize;
+        heapfeed::hooked();
+        assert!(heapfeed::fill(&crate::shadow::Shadow::test_fed(heap)));
+        // The first fill is not what is tested.
+        drop(heapfeed::take_for_send(1).expect("the first fill queued"));
+
+        // Outside the heap: nothing goes up.
+        let at = decoy.as_ptr() as usize;
+        kernel_write_begins(at, decoy.len());
+        // SAFETY: the leaked decoy, written by this thread alone.
+        unsafe { std::ptr::write_bytes(at as *mut u8, 0xEE, 4 << 10) };
+        kernel_wrote(at, 4 << 10);
+        assert!(heapfeed::take_for_send(2).is_none(), "a write outside the fed heap queued a copy");
+
+        // A runtime write into the heap (`kernel_wrote`).
+        kernel_write_begins(start + 0x100, 0x80);
+        // SAFETY: inside the leaked heap, written by this thread alone.
+        unsafe { std::ptr::write_bytes((start + 0x100) as *mut u8, 0xA5, 0x80) };
+        kernel_wrote(start + 0x100, 0x80);
+        let (sent, _) = heapfeed::take_for_send(3).expect("a runtime write into the fed heap queued no copy");
+        assert_eq!(uploaded(&sent, 0x100, 0x180), Some(vec![0xA5; 0x80]), "the runtime's write went up as written");
+        drop(sent);
+
+        // A title copy carried out in memory (`writing`'s guard dropped).
+        {
+            let _w = writing(start + 0x400, 0x40);
+            // SAFETY: inside the leaked heap, written by this thread alone.
+            unsafe { std::ptr::write_bytes((start + 0x400) as *mut u8, 0x5C, 0x40) };
+        }
+        let (sent, _) = heapfeed::take_for_send(4).expect("a title copy into the fed heap queued no copy");
+        assert_eq!(uploaded(&sent, 0x400, 0x440), Some(vec![0x5C; 0x40]), "the title copy went up as written");
     }
 }

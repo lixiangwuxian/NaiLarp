@@ -88,7 +88,9 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
     }
-    replacements();
+    let built = replacements();
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+    std::fs::write(out.join("shader-replacements.txt"), built.join("\n")).expect("write replacement filenames");
 }
 
 /// A replacement's stage names and dxc's target profiles.
@@ -176,7 +178,7 @@ fn compile(
     profile: &str,
     heap_size: Option<u32>,
     opt_flag: &str,
-    rt_counts: bool,
+    define: Option<&str>,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
@@ -198,8 +200,8 @@ fn compile(
         // 1.9, and the DXIL it emits is what every existing replacement uses.
         command.arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u"));
     }
-    if rt_counts {
-        command.arg("-DLARP_RT_COUNTS=1");
+    if let Some(define) = define {
+        command.arg(format!("-D{define}"));
     }
     let run = command
         .arg(from)
@@ -226,7 +228,13 @@ fn parallel_jobs() -> usize {
     std::thread::available_parallelism().map_or(2, |n| n.get().min(4))
 }
 
-fn replacements() {
+/// The define of a replacement's build for an Intel card under Windows (`intel/`).
+const INTEL_DEFINE: &str = "LARP_COMMITTED_GUARD";
+
+/// The define of a replacement's build with the diagnostic RT counters (`rt-counts/`).
+const RT_COUNTS_DEFINE: &str = "LARP_RT_COUNTS=1";
+
+fn replacements() -> Vec<String> {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("..").join("..");
     let shaders = repo.join("shaders");
     let sources = shaders.join("replace");
@@ -277,7 +285,8 @@ fn replacements() {
     }
     include = include.max(modified(&Path::new(env!("CARGO_MANIFEST_DIR")).join("build.rs")));
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, bool)> = Vec::new();
+    let mut built = Vec::new();
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, Option<&'static str>)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -312,6 +321,7 @@ fn replacements() {
             }
             continue;
         }
+        built.push(format!("{name}.dxil"));
         let source = std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
         let uses_layout = source.lines().any(|line| {
             line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
@@ -328,25 +338,40 @@ fn replacements() {
         });
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
         let counted = out.join("rt-counts");
-        let variants: Vec<(PathBuf, Option<u32>, &str, bool)> = [
-            (out.clone(), uses_layout.then_some(1_000_000), "-O3", false),
+        // A source that reads a ray query's committed hit has those reads behind a branch
+        // under `LARP_COMMITTED_GUARD` (its own, or `trace_shadow_rays.hlsli`'s): compiled
+        // with it into `intel/`, the builds an Intel card under Windows takes
+        // (`larp-gpu` `shader_replace::host_build`). Without the define the source is what
+        // it was, and so are the other folders' files.
+        let needs_intel = source.contains(INTEL_DEFINE)
+            || source.lines().any(|line| {
+                line.trim_start().starts_with("#include") && line.contains("trace_shadow_rays.hlsli")
+            });
+        let variants: Vec<(PathBuf, Option<u32>, &str, Option<&str>)> = [
+            (out.clone(), uses_layout.then_some(1_000_000), "-O3", None),
         ]
         .into_iter()
-        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", false)))
-        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", false)))
+        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", None)))
+        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", None)))
         .chain((needs_nvidia_od && uses_layout).then(|| {
-            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", false)
+            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", None)
         }))
-        .chain(uses_rt_counts.then(|| (counted.clone(), uses_layout.then_some(1_000_000), "-O3", true)))
-        .chain((uses_rt_counts && uses_layout).then(|| (counted.join("heap-2097152"), Some(2_097_152), "-O3", true)))
+        .chain(needs_intel.then(|| {
+            (out.join("intel"), uses_layout.then_some(1_000_000), "-O3", Some(INTEL_DEFINE))
+        }))
+        .chain((needs_intel && uses_layout).then(|| {
+            (out.join("intel").join("heap-2097152"), Some(2_097_152), "-O3", Some(INTEL_DEFINE))
+        }))
+        .chain(uses_rt_counts.then(|| (counted.clone(), uses_layout.then_some(1_000_000), "-O3", Some(RT_COUNTS_DEFINE))))
+        .chain((uses_rt_counts && uses_layout).then(|| (counted.join("heap-2097152"), Some(2_097_152), "-O3", Some(RT_COUNTS_DEFINE))))
         .collect();
-        for (dir, heap_size, opt_flag, rt_counts) in variants {
+        for (dir, heap_size, opt_flag, define) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, rt_counts));
+            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, define));
         }
     }
     if !jobs.is_empty() {
@@ -361,10 +386,10 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag, rt_counts)) = jobs.get(index) else {
+                        let Some(&(from, ref to, profile, heap_size, opt_flag, define)) = jobs.get(index) else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, rt_counts) {
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, define) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }
@@ -376,4 +401,5 @@ fn replacements() {
         failed.extend(compile_failed.into_iter().map(|(_, e)| e));
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
+    built
 }

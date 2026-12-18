@@ -9,6 +9,18 @@ import frame_report
 
 
 class FrameTests(unittest.TestCase):
+    def test_p99_is_optional_and_summarized_across_windows(self):
+        lines = [
+            "2026-01-01T00:00:00Z times between presents over 10 frames: median 12, 95th percentile 18, 99th 21, longest 25",
+            "2026-01-01T00:00:05Z times between presents over 10 frames: median 12, 95th percentile 18, longest 25",
+            "2026-01-01T00:00:10Z times between presents over 10 frames: median 12, 95th percentile 18, 99th 29, longest 35",
+        ]
+        stats = "50 fps, 20 ms/frame, 100 draws/frame; dropped per frame: 0"
+        rows = list(frame_report.windows(line for window in lines for line in (window, stats)))
+        self.assertEqual(rows[0]["p99"], 21)
+        self.assertIsNone(rows[1]["p99"])
+        self.assertEqual(frame_report.summarize(rows)["median_window_p99"], 25)
+
     def test_weight_time_by_frames_and_keep_missing_zones_unknown(self):
         lines = [
             "2026-01-01T00:00:00Z times between presents over 10 frames: median 90, 95th percentile 120, longest 150",
@@ -28,6 +40,46 @@ class FrameTests(unittest.TestCase):
         self.assertEqual(result["coverage"]["gpu"], 1)
         self.assertIsNone(result["bvh"])
         self.assertEqual(result["dropped"], 0)
+
+    def test_present_rate_uses_interval_totals_and_tracks_legacy_coverage(self):
+        header = "2026-01-01T00:00:01Z times between presents over {} frames: "
+        stats = "median 50, 95th percentile 75, longest 100"
+        host = "100 fps, 10 ms/frame, 8 draws/frame; dropped per frame: 0"
+        lines = []
+        for count, suffix in [(50, "; total interval 5000000 us"),
+                              (150, "; total interval 5000000 us"), (400, "")]:
+            lines.extend([header.format(count) + stats + suffix, host])
+        rows = list(frame_report.windows(lines))
+        result = frame_report.summarize(rows)
+        self.assertEqual(result["present_fps"], 20)
+        self.assertEqual(result["present_frames"], 200)
+        self.assertEqual(result["fps"], 100)
+        self.assertEqual(result["frames"], 600)
+        legacy = frame_report.summarize(rows[-1:])
+        self.assertIsNone(legacy["present_fps"])
+        self.assertEqual(legacy["present_frames"], 0)
+        zero = dict(rows[0], present_us=0)
+        unusable = frame_report.summarize([zero])
+        self.assertIsNone(unusable["present_fps"])
+        self.assertEqual(unusable["present_frames"], 0)
+
+        mixed = frame_report.summarize([zero, *rows])
+        self.assertEqual(mixed["present_fps"], 20)
+        self.assertEqual(mixed["present_frames"], 200)
+        self.assertEqual(mixed["frames"], 650)
+
+    def test_present_rate_keeps_precision_lost_in_the_logged_window_average(self):
+        lines = [
+            "2026-01-01T00:00:01Z times between presents over 60 frames: "
+            "median 16.7, 95th percentile 16.7, longest 16.7; "
+            "change from one to the next: median 0.0 ms, 95th percentile 0.0, largest 0.0; "
+            "total interval 1000000 us",
+            "60 fps, 16.7 ms/frame, 8 draws/frame; dropped per frame: 0",
+        ]
+        result = frame_report.summarize(list(frame_report.windows(lines)))
+        self.assertEqual(result["fps"], 59.88)
+        self.assertEqual(result["present_fps"], 60.0)
+        self.assertEqual(result["present_frames"], 60)
 
     def test_color_missing_and_mismatched_windows(self):
         header = "times between presents over 3 frames: median 22, 95th percentile 23, longest 24"

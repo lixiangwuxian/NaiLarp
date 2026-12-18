@@ -94,6 +94,43 @@ mod tests {
         data
     }
 
+    /// One short-format COFF import member. `flags` packs type and name type.
+    fn import_object(symbol: &str, dll: &str, ordinal: u16, flags: u16) -> Vec<u8> {
+        let mut data = Vec::new();
+        let payload_size = symbol.len() + dll.len() + 2;
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&0xffffu16.to_le_bytes());
+        data.extend_from_slice(&0u16.to_le_bytes());
+        data.extend_from_slice(&0x8664u16.to_le_bytes());
+        data.extend_from_slice(&0u32.to_le_bytes());
+        data.extend_from_slice(&(payload_size as u32).to_le_bytes());
+        data.extend_from_slice(&ordinal.to_le_bytes());
+        data.extend_from_slice(&flags.to_le_bytes());
+        data.extend_from_slice(symbol.as_bytes());
+        data.push(0);
+        data.extend_from_slice(dll.as_bytes());
+        data.push(0);
+        data
+    }
+
+    fn archive(members: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut data = b"!<arch>\n".to_vec();
+        for (name, body) in members {
+            let header = data.len();
+            data.extend_from_slice(&[b' '; 60]);
+            data[header..header + name.len()].copy_from_slice(name.as_bytes());
+            data[header + name.len()] = b'/';
+            let size = format!("{:<10}", body.len());
+            data[header + 48..header + 58].copy_from_slice(size.as_bytes());
+            data[header + 58..header + 60].copy_from_slice(b"`\n");
+            data.extend_from_slice(body);
+            if body.len() % 2 == 1 {
+                data.push(b'\n');
+            }
+        }
+        data
+    }
+
     #[test]
     fn oversized_member_is_counted_not_fatal() {
         let mut data = junk_archive();
@@ -111,6 +148,55 @@ mod tests {
         let lib = ImportLibrary::parse(&junk_archive()).expect("junk member is parseable");
         assert!(lib.imports.is_empty());
         assert_eq!(lib.other_members, 1);
+    }
+
+    #[test]
+    fn parses_named_and_ordinal_short_import_members() {
+        let named = import_object("CreateFileW", "kernel32.dll", 7, 1 << 2);
+        let ordinal = import_object("ExitProcess", "user32.dll", 42, 1);
+        let data = archive(&[("named.obj", &named), ("ordinal.obj", &ordinal)]);
+
+        let library = ImportLibrary::parse(&data).unwrap();
+        assert_eq!(library.other_members, 0);
+        assert_eq!(
+            library.imports,
+            vec![
+                LibImport {
+                    dll: "kernel32.dll".to_owned(),
+                    export: ImportSymbol::Name { hint: 0, name: "CreateFileW".to_owned() },
+                    kind: LibImportKind::Code,
+                },
+                LibImport {
+                    dll: "user32.dll".to_owned(),
+                    export: ImportSymbol::Ordinal(42),
+                    kind: LibImportKind::Data,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_archives_and_counts_truncated_members() {
+        assert!(matches!(
+            ImportLibrary::parse(b"not an archive"),
+            Err(PeError::Malformed(_))
+        ));
+        assert!(matches!(
+            ImportLibrary::parse(b"!<arch>\nshort"),
+            Err(PeError::Malformed(_))
+        ));
+
+        let member = import_object("CreateFileW", "kernel32.dll", 0, 1 << 2);
+        let mut truncated = archive(&[("named.obj", &member)]);
+        truncated.truncate(truncated.len() - 10);
+        let library =
+            ImportLibrary::parse(&truncated).expect("a truncated member is counted, not fatal");
+        assert!(library.imports.is_empty());
+        assert_eq!(library.other_members, 1);
+
+        let library = ImportLibrary::parse(&archive(&[("junk.obj", b"\x01\x02")])).unwrap();
+        assert!(library.imports.is_empty());
+        assert_eq!(library.other_members, 1);
     }
 
     #[test]

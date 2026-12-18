@@ -147,20 +147,33 @@ impl<'a> Lower<'a> {
         // (COMMITTED_TRIANGLE_HIT)
         let one = self.s.m.i32(1);
         let hit = self.s.m.cmp(done, pred::EQ, status, one);
-        // (CommittedRayT)
-        let t = site.needs_t().then(|| self.s.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
-        self.s.m.terminate(done, Term::Br(join));
+        // (CommittedRayT) With [`super::committed_guard`] (an Intel card under
+        // Windows): read in a block of its own that only a committed triangle hit enters,
+        // so a lane that missed never calls a `Committed*` getter.
+        let (hit_in, t_in) = if site.needs_t() && super::committed_guard() {
+            let tru = self.s.m.bool(true);
+            let on_hit = self.s.m.new_block();
+            self.s.m.terminate(done, Term::CondBr(hit, on_hit, join));
+            let t = self.s.op(on_hit, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
+            self.s.m.terminate(on_hit, Term::Br(join));
+            (vec![(tru, on_hit), (fls, done), (fls, c)], Some(vec![(t, on_hit), (no_t, done), (no_t, c)]))
+        } else {
+            let t =
+                site.needs_t().then(|| self.s.op(done, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]));
+            self.s.m.terminate(done, Term::Br(join));
+            (vec![(hit, done), (fls, c)], t.map(|t| vec![(t, done), (no_t, c)]))
+        };
         self.cur = join;
         let phi = self.s.m.phi(join, i1);
-        self.s.m.set_phi(phi, vec![(hit, done), (fls, c)]);
+        self.s.m.set_phi(phi, hit_in);
         let mut values = vec![(phi, fls)];
-        if let Some(t) = t {
+        if let Some(t_in) = t_in {
             let phi_t = self.s.m.phi(join, f32t);
-            self.s.m.set_phi(phi_t, vec![(t, done), (no_t, c)]);
+            self.s.m.set_phi(phi_t, t_in);
             values.push((phi_t, no_t));
         }
         let out = self.end_guarded(gate, &values);
-        Ok(Traced { hit: out[0], t: t.map(|_| out[1]) })
+        Ok(Traced { hit: out[0], t: site.needs_t().then(|| out[1]) })
     }
 
     /// The structure site `s` traces against and its ray, as `inst` (at E) reads them.
@@ -419,14 +432,43 @@ impl<'a> Lower<'a> {
         // (COMMITTED_TRIANGLE_HIT)
         let one = self.s.m.i32(1);
         let hit = self.s.m.cmp(d, pred::EQ, status, one);
-        let t = self.s.op(d, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
-        let front = self.s.op(d, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
+        // With [`super::committed_guard`] (an Intel card under Windows) the committed
+        // hit's getters are in a block of their own that only a committed triangle hit
+        // enters, and a miss takes its values at the join; elsewhere they are read in `d`
+        // whatever the status, and the fields are selected after.
+        let guarded = super::committed_guard();
         let needs_bary = site.outputs.iter().any(|o| matches!(o.1, Meaning::BaryI | Meaning::BaryJ));
-        let bary = needs_bary.then(|| self.query_barycentrics(d, rq, true));
-        let fields = self.query_fields(d, rq, true);
+        let hit_blocks = guarded.then(|| {
+            let (on_hit, after_hit) = (self.s.m.new_block(), self.s.m.new_block());
+            self.s.m.terminate(d, Term::CondBr(hit, on_hit, after_hit));
+            (on_hit, after_hit)
+        });
+        let at = hit_blocks.map_or(d, |(on_hit, _)| on_hit);
+        let t = self.s.op(at, "rayQuery_StateScalar.f32", Attr::ReadOnly, f32t, 200, &[rq]);
+        let front = self.s.op(at, "rayQuery_StateScalar.i1", Attr::ReadOnly, i1, 192, &[rq]);
+        let bary = needs_bary.then(|| self.query_barycentrics(at, rq, true));
+        let fields = self.query_fields(at, rq, true);
         // (for the samples: the geometry index itself)
-        let geometry = self.s.op(d, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
+        let geometry = self.s.op(at, "rayQuery_StateScalar.i32", Attr::ReadOnly, i32t, 209, &[rq]);
         let (fls, zero, no_t) = (self.s.m.bool(false), self.s.m.i32(0), self.s.m.f32(0));
+        let (t, front, geometry, bary, fields) = if let Some((_, after_hit)) = hit_blocks {
+            self.s.m.terminate(at, Term::Br(after_hit));
+            self.cur = after_hit;
+            let m = &mut self.s.m;
+            let mut join_phi = |ty, hv, mv| {
+                let p = m.phi(after_hit, ty);
+                m.set_phi(p, vec![(hv, at), (mv, d)]);
+                p
+            };
+            let t = join_phi(f32t, t, no_t);
+            let front = join_phi(i1, front, fls);
+            let geometry = join_phi(i32t, geometry, zero);
+            let bary = bary.map(|[bi, bj]| [join_phi(f32t, bi, no_t), join_phi(f32t, bj, no_t)]);
+            let fields: Vec<V> = fields.into_iter().map(|v| join_phi(i32t, v, zero)).collect();
+            (t, front, geometry, bary, fields)
+        } else {
+            (t, front, geometry, bary, fields)
+        };
         let mut values = vec![(hit, fls), (t, no_t), (front, fls), (geometry, zero)];
         values.extend(bary.iter().flatten().map(|&v| (v, no_t)));
         values.extend(fields.iter().map(|&v| (v, zero)));
@@ -434,7 +476,11 @@ impl<'a> Lower<'a> {
         let j = self.cur;
         let (hit, t, front, geometry) = (out[0], self.as_int(out[1]), out[2], out[3]);
         let bary: Vec<V> = out[4..4 + 2 * usize::from(needs_bary)].iter().map(|&v| self.as_int(v)).collect();
-        let fields: Vec<V> = out[4 + 2 * usize::from(needs_bary)..].iter().map(|&v| self.s.m.select(j, hit, v, zero)).collect();
+        let fields: Vec<V> = if guarded {
+            out[4 + 2 * usize::from(needs_bary)..].to_vec()
+        } else {
+            out[4 + 2 * usize::from(needs_bary)..].iter().map(|&v| self.s.m.select(j, hit, v, zero)).collect()
+        };
         let kind = self.hit_kind(j, front);
         let (mut regs, mut vals) = (Vec::new(), Vec::new());
         for &(reg, meaning) in site.outputs {
@@ -565,9 +611,9 @@ fn emit_trace_ray_inline(
     s.op(block, "rayQuery_TraceRayInline", Attr::NoUnwind, s.t.void, 179, &args);
 }
 
-/// Emits DXIL ray-validity checks (`origin`, `direction` ordered, and when `clamp_tmin`
-/// is set `tmin` ordered and `select(tmin > 0.0, tmin, 0.0) <= tmax`; otherwise
-/// `tmin <= tmax` directly) in block `c`, returning `(valid, non_negative_tmin)`.
+/// Checks that the ray is ordered and its non-negative lower bound fits inside TMax.
+/// Compares the endpoint bits so the guard agrees with the range passed to TraceRayInline
+/// even when floating-point comparisons flush subnormals.
 fn emit_ray_valid(
     s: &mut crate::emit::shader::Shader,
     c: usize,
@@ -577,18 +623,29 @@ fn emit_ray_valid(
     origin: [V; 3],
     direction: [V; 3],
 ) -> (V, V) {
-    let (mut valid, clamped_tmin) = if clamp_tmin {
-        let tmin_ord = s.m.cmp(c, pred::ORD, tmin, tmin);
-        let zero_f = s.m.f32(0);
-        // `fcmp ogt(tmin, +0.0)` with `select` guarantees `-0.0`, negative subnormals,
-        // and NaN produce canonical `+0.0` (`0x0000_0000`) across all drivers (some
-        // drivers implement DXIL `FMax(0.0, -0.0)` using `maxss` and return `-0.0`).
-        let tmin_pos = s.m.cmp(c, pred::OGT, tmin, zero_f);
-        let clamped_tmin = s.m.select(c, tmin_pos, tmin, zero_f);
-        let in_order = s.m.cmp(c, pred::OLE, clamped_tmin, tmax);
-        (s.m.bin(c, Bin::And, tmin_ord, in_order), clamped_tmin)
+    let inf = s.m.i32(f32::INFINITY.to_bits());
+    let max_bits = s.m.cast(c, Cast::Bitcast, tmax, s.t.i32);
+    let neg_zero = s.m.i32((-0.0_f32).to_bits());
+    let max_is_neg_zero = s.m.cmp(c, pred::EQ, max_bits, neg_zero);
+    let (mut valid, clamped_tmin) = if !clamp_tmin && s.m.float_k(tmin).is_some_and(|v| v.to_bits() == 0) {
+        // Most sites start at literal +0. The allowed TMax encodings are +0 through +inf, plus -0.
+        let non_negative = s.m.cmp(c, pred::IULE, max_bits, inf);
+        (s.m.bin(c, Bin::Or, non_negative, max_is_neg_zero), tmin)
     } else {
-        (s.m.cmp(c, pred::OLE, tmin, tmax), tmin)
+        let zero = s.m.i32(0);
+        let min_bits = s.m.cast(c, Cast::Bitcast, tmin, s.t.i32);
+        let (bits, clamped) = if clamp_tmin {
+            let non_negative = s.m.cmp(c, pred::IULE, min_bits, inf);
+            let bits = s.m.select(c, non_negative, min_bits, zero);
+            (bits, s.m.cast(c, Cast::Bitcast, bits, s.t.f32))
+        } else {
+            (min_bits, tmin)
+        };
+        // A signed comparison rejects negative TMax, except that -0 is the same endpoint as +0.
+        let max_key = s.m.select(c, max_is_neg_zero, zero, max_bits);
+        let in_order = s.m.cmp(c, pred::SLE, bits, max_key);
+        let ordered = s.m.cmp(c, pred::ORD, tmin, tmax);
+        (s.m.bin(c, Bin::And, ordered, in_order), clamped)
     };
     for &v in origin.iter().chain(&direction) {
         let ordered = s.m.cmp(c, pred::ORD, v, v);
@@ -639,8 +696,9 @@ mod tests {
                 let v = s.m.extract(b, row1, c);
                 f.push(s.m.cast(b, Cast::Bitcast, v, f32t));
             }
+            let tmin = if clamp_tmin { f[0] } else { s.m.f32(0) };
             let (valid, clamped_tmin) =
-                emit_ray_valid(&mut s, b, f[0], clamp_tmin, f[1], [f[2], f[3], f[4]], [f[5], f[6], f[7]]);
+                emit_ray_valid(&mut s, b, tmin, clamp_tmin, f[1], [f[2], f[3], f[4]], [f[5], f[6], f[7]]);
             let valid_i32 = s.m.select(b, valid, one, zero);
             let clamped_i32 = s.m.cast(b, Cast::Bitcast, clamped_tmin, i32t);
             let (undef, four, mask) = (s.m.undef(i32t), s.m.i32(4), s.m.i8(0xF));
@@ -680,7 +738,7 @@ mod tests {
     #[test]
     fn ray_valid_emits_select_clamp_and_validates() {
         let (mut shader, ops) = build_ray_valid_shader(true);
-        assert!(!ops.iter().any(|op| op == "binary.f32"), "must use ogt+select instead of FMax");
+        assert!(!ops.iter().any(|op| op == "binary.f32"), "the range check must not use FMax");
         #[cfg(windows)]
         {
             let explicit = validator::Validator::default_path();
@@ -773,6 +831,17 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn ray_valid_clamps_negative_tmin_and_rejects_nan_or_negative_tmax_on_gpu() {
+        check_ray_valid_on_gpu(true);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ray_valid_with_constant_zero_tmin_on_gpu() {
+        check_ray_valid_on_gpu(false);
+    }
+
+    #[cfg(windows)]
+    fn check_ray_valid_on_gpu(clamp_tmin: bool) {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::*;
@@ -789,7 +858,7 @@ mod tests {
                     CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).map_err(err)?;
                 let mut device: Option<ID3D12Device> = None;
                 if warp {
-                    let adapter: IDXGIAdapter = factory.EnumWarpAdapter().map_err(err)?;
+                    let adapter = Host::warp_adapter(&factory)?;
                     D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
                 } else {
                     D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).map_err(err)?;
@@ -878,7 +947,7 @@ mod tests {
             }
         }
 
-        let (shader, _) = build_ray_valid_shader(true);
+        let (shader, _) = build_ray_valid_shader(clamp_tmin);
         let ray_case = |tmin: f32, tmax: f32, origin: [f32; 3], dir: [f32; 3]| -> [u32; 8] {
             [
                 tmin.to_bits(),
@@ -989,6 +1058,24 @@ mod tests {
                 ExpectTmin::IfValidZero { raw_tmax: 0 },
             ),
             (
+                "positive_denorm_interval_preserved",
+                ray_case(f32::from_bits(1), f32::from_bits(1), [0.0; 3], [0.0, 0.0, 1.0]),
+                Some(1),
+                ExpectTmin::Exact(1),
+            ),
+            (
+                "reversed_positive_denorm_interval_rejected",
+                ray_case(f32::from_bits(2), f32::from_bits(1), [0.0; 3], [0.0, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Exact(2),
+            ),
+            (
+                "negative_denorm_tmax_rejected",
+                ray_case(0.0, f32::from_bits(0x8000_0001), [0.0; 3], [0.0, 0.0, 1.0]),
+                Some(0),
+                ExpectTmin::Exact(0),
+            ),
+            (
                 "neg_inf_tmin_clamps",
                 ray_case(f32::NEG_INFINITY, 1.0, [0.0; 3], [0.0, 0.0, 1.0]),
                 Some(1),
@@ -1047,16 +1134,8 @@ mod tests {
         ];
 
         let _lock = GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let mut ran = 0;
-        for (label, warp) in [("hardware", false), ("warp", true)] {
-            let host = match open_device(warp) {
-                Ok(h) => h,
-                Err(e) => {
-                    eprintln!("no SM 6.6 {label} device ({e}); skipped");
-                    continue;
-                }
-            };
-            let (root, pso) = host.compute_pipeline(&shader).expect("compute_pipeline");
+        crate::emit::buffer_tests::run_on_capable_backends(open_device, |label, host| {
+            let (root, pso) = host.compute_pipeline(&shader)?;
             let device = &host.device;
             let got: Vec<[u32; 2]> = unsafe {
                 let queue: ID3D12CommandQueue = device
@@ -1120,7 +1199,13 @@ mod tests {
                 back.Unmap(0, None);
                 slice
             };
-            for ((name, _, want_valid, want_tmin), [got_valid, got_tmin]) in cases.iter().zip(got) {
+            for ((name, input, want_valid, want_tmin), [got_valid, got_tmin]) in cases.iter().zip(got) {
+                if !clamp_tmin {
+                    let tmax = f64::from(f32::from_bits(input[1]));
+                    let ordered = input[2..].iter().all(|&bits| !f32::from_bits(bits).is_nan());
+                    assert_eq!([got_valid, got_tmin], [u32::from(ordered && tmax >= 0.0), 0], "{label}/{name}");
+                    continue;
+                }
                 if let Some(want_valid) = want_valid {
                     assert_eq!(got_valid, *want_valid, "{label}/{name}: valid mismatch");
                 }
@@ -1140,8 +1225,8 @@ mod tests {
                     }
                 }
             }
-            ran += 1;
-        }
-        assert!(ran > 0, "no SM 6.6 device");
+            Ok(())
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
     }
 }

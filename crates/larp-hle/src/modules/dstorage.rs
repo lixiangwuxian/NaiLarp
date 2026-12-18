@@ -52,10 +52,18 @@ const FACTORY: Guid = Guid::new(
 );
 const E_NOINTERFACE: HRESULT = 0x8000_4002_u32 as i32;
 const E_OUTOFMEMORY: HRESULT = 0x8007_000E_u32 as i32;
+const E_FAIL: HRESULT = 0x8000_4005_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)`: the source ends early.
 const END_OF_FILE: HRESULT = 0x8007_0026_u32 as i32;
 /// `HRESULT_FROM_WIN32(ERROR_INVALID_DATA)`: a bad compressed stream.
 const INVALID_DATA: HRESULT = 0x8007_000D_u32 as i32;
+/// What a request reports when running it panicked on a worker
+/// (`execute_guarded`, `landed_guarded`): the worker fails it with this
+/// rather than dying and leaving its lane's staging held, its status
+/// unwritten and `close_lane` waiting on its `running` set forever.
+/// `E_FAIL`: the panic is a fault on our side, not something wrong with
+/// the title's request, so it is not reported as `E_INVALIDARG`.
+const WORKER_PANICKED: HRESULT = E_FAIL;
 
 type Out = *mut *mut c_void;
 
@@ -303,13 +311,33 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    /// The file's length, asked of the host once ([`File::len`]).
+    len: std::sync::OnceLock<u64>,
 }
 
 impl File {
     /// `seeks`: whether the drive under `file` pays for seeks (`None`: the
     /// host can't tell). Reads go side by side only where it's known not to.
     fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
-        File { file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(seeks != Some(false)), id }
+        File {
+            file,
+            readers: Mutex::new(Vec::new()),
+            no_readers: AtomicBool::new(seeks != Some(false)),
+            id,
+            len: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// The file's length: asked of the host at the first read and kept. The
+    /// title's files are read-only archives, the same length while open;
+    /// under Wine each ask is a wineserver round trip that the workers'
+    /// reads queue on (about 1.7 ms a read with ten workers).
+    fn len(&self) -> std::io::Result<u64> {
+        if let Some(&len) = self.len.get() {
+            return Ok(len);
+        }
+        let len = self.file.metadata()?.len();
+        Ok(*self.len.get_or_init(|| len))
     }
 
     /// A handle of its own for one read: a returned one, else `file`
@@ -626,7 +654,12 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
+        let ram_capped = dstorage_workers_for(total_ram_gib(), parallelism);
+        let default_workers = if larp_gpu::host_is_uma() {
+            ram_capped.min(4)
+        } else {
+            ram_capped
+        };
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
@@ -693,48 +726,140 @@ fn work(scheduler: &'static Scheduler) {
     }
     let mut lanes = scheduler.lock();
     loop {
-        let Some(mut job) = lanes.start() else {
+        let Some(job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
         drop(lanes);
-        stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref());
-        // Release source staging budget before synchronous mip landing so another
-        // queued read can enter staging without waiting on GPU upload scheduling.
-        if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
-            let wake = {
-                let mut lanes = scheduler.lock();
-                lanes.release_staging(&mut job);
-                std::mem::take(&mut lanes.starved)
-            };
-            if wake {
-                scheduler.work.notify_all();
-            }
-        }
-        // A read into a mip handle's transient buffer: its bytes are in
-        // (or failed), and the buffer it completes is detiled and its copy
-        // queued here, before the status entry after it is written
-        // (`Lanes::finish`): a view the title writes after the status never
-        // names a level whose copy is not queued. Its hold on the buffer's
-        // memory goes with it.
-        if let Some(into) = job.into.take() {
-            larp_gpu::mips::landed(into, result.is_ok());
-        }
-        stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
-        // Release the file handle before taking the scheduler lock and before
-        // `Lanes::finish` publishes status completion.
-        job.request.release_file();
-        let wake_work = {
+        lanes = run_job(scheduler, job, execute, larp_gpu::mips::landed);
+    }
+}
+
+/// Runs one started job to its finish: the request, the early staging
+/// release for a buffer destination, the mip landing, then `finish`.
+/// A panic in the request or the landing fails the request
+/// ([`WORKER_PANICKED`]) instead of killing this worker, after whose
+/// death no job of its running ones would finish: their staging would
+/// never be freed, their status never written, and their lane never
+/// closed. So `finish` runs on every path, and the job's staging is
+/// released exactly once on each of them: either the early
+/// [`Lanes::release_staging`] takes it (zeroing `job.staging`, so
+/// `finish` subtracts nothing), or `finish` subtracts it; `finish`
+/// also removes the job from its lane's `running` set, once.
+///
+/// Returns the lock `finish` left held, which `work` takes its next
+/// job under.
+fn run_job<'a>(
+    scheduler: &'a Scheduler,
+    mut job: Job,
+    execute: fn(&Request, Option<&Destination>) -> Result<Served, HRESULT>,
+    landed: fn(Destination, bool),
+) -> MutexGuard<'a, Lanes> {
+    stats::started(job.queued);
+    let mut result = execute_guarded(&job, execute);
+    // Release source staging budget before synchronous mip landing so another
+    // queued read can enter staging without waiting on GPU upload scheduling.
+    if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
+        let wake = {
             let mut lanes = scheduler.lock();
-            lanes.finish(&job, result.map(drop));
+            lanes.release_staging(&mut job);
             std::mem::take(&mut lanes.starved)
         };
-        if wake_work {
+        if wake {
             scheduler.work.notify_all();
         }
-        scheduler.finished.notify_all();
-        lanes = scheduler.lock();
+    }
+    // A read into a mip handle's transient buffer: its bytes are in
+    // (or failed), and the buffer it completes is detiled and its copy
+    // queued here, before the status entry after it is written
+    // (`Lanes::finish`): a view the title writes after the status never
+    // names a level whose copy is not queued. Its hold on the buffer's
+    // memory goes with it.
+    let landed_panicked = match job.into.take() {
+        Some(into) => landed_guarded(&job, into, result.is_ok(), landed),
+        None => false,
+    };
+    if landed_panicked && result.is_ok() {
+        result = Err(WORKER_PANICKED);
+    }
+    stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+    // Release the file handle before taking the scheduler lock and before
+    // `Lanes::finish` publishes status completion.
+    job.request.release_file();
+    let wake_work = {
+        let mut lanes = scheduler.lock();
+        lanes.finish(&job, result.map(drop));
+        std::mem::take(&mut lanes.starved)
+    };
+    if wake_work {
+        scheduler.work.notify_all();
+    }
+    scheduler.finished.notify_all();
+    scheduler.lock()
+}
+
+/// `execute` with its panic caught: the request fails
+/// ([`WORKER_PANICKED`], said here) and this worker lives to its
+/// `finish` in [`run_job`]. The request runs without the scheduler
+/// lock held and the job is only read, so unwinding out of it leaves
+/// nothing of the scheduler's locked or borrowed. It costs nothing
+/// when the request returns: `catch_unwind` consults the unwind
+/// table only on a panic.
+fn execute_guarded(
+    job: &Job,
+    execute: fn(&Request, Option<&Destination>) -> Result<Served, HRESULT>,
+) -> Result<Served, HRESULT> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute(&job.request, job.into.as_ref()))) {
+        Ok(result) => result,
+        Err(payload) => {
+            tracing::error!(
+                lane = job.lane,
+                seq = job.seq,
+                options = format_args!("{:#x}", job.request.options),
+                offset = job.request.offset,
+                source_size = job.request.source_size,
+                destination_size = job.request.destination_size,
+                intermediate_size = job.request.intermediate_size,
+                tag = job.request.tag,
+                name = text(job.request.name),
+                panic = panic_text(&*payload),
+                hr = format_args!("{:#010x}", WORKER_PANICKED as u32),
+                "dstorage: request panicked; failing it and keeping the worker"
+            );
+            Err(WORKER_PANICKED)
+        }
+    }
+}
+
+/// `larp_gpu::mips::landed` with its panic caught (and said): whether
+/// it panicked. As in [`execute_guarded`], no scheduler lock is held.
+fn landed_guarded(job: &Job, into: Destination, ok: bool, landed: fn(Destination, bool)) -> bool {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| landed(into, ok))) {
+        Ok(()) => false,
+        Err(payload) => {
+            tracing::error!(
+                lane = job.lane,
+                seq = job.seq,
+                ok,
+                destination_size = job.request.destination_size,
+                name = text(job.request.name),
+                panic = panic_text(&*payload),
+                hr = format_args!("{:#010x}", WORKER_PANICKED as u32),
+                "dstorage: landing a read panicked; failing the request and keeping the worker"
+            );
+            true
+        }
+    }
+}
+
+/// A caught panic's message, for the log.
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown".to_owned()
     }
 }
 
@@ -1263,20 +1388,61 @@ fn failure_hint(hr: HRESULT) -> Option<&'static str> {
     }
 }
 
-/// Says why a request failed; its result.
-fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
-    tracing::warn!(
-        options = format_args!("{:#x}", request.options),
-        offset = request.offset,
-        source_size = request.source_size,
-        destination_size = request.destination_size,
-        intermediate_size = request.intermediate_size,
-        tag = request.tag,
-        name = text(request.name),
-        hr = format_args!("{:#010x}", hr as u32),
-        hint = ?failure_hint(hr),
-        "dstorage: request failed: {why}"
-    );
+/// A file's name for a log line: its last path component, with both `/` and
+/// `\` taken as separators, trailing separators dropped and a drive-relative
+/// `X:` prefix removed. Only a directory prefix is dropped: the component
+/// itself is title-supplied data and may be anything. It is logged with `?`,
+/// which escapes control characters instead of letting them break the line.
+fn file_name(path: &str) -> &str {
+    // A drive-relative `X:name` has no separator before its colon, and the
+    // drive is not part of the name. Strip it before the last component is
+    // taken: a colon later in the path can belong to that component
+    // (`C:\dir\a:stream`).
+    let path = match path.split_once(':') {
+        Some((drive, rest)) if drive.len() == 1 && drive.as_bytes()[0].is_ascii_alphabetic() => {
+            rest
+        }
+        _ => path,
+    };
+    let path = path.trim_end_matches(['\\', '/']);
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
+}
+
+/// Says why a request failed; its result. `file` is the identity of the file
+/// the request reads, when its source is one of ours and has already been
+/// used as a file (the title keeps it open until the request completes): the
+/// line then names the file and its size, never a directory. A memory source,
+/// a plain copy and an early validation error have no identity and get no
+/// such fields.
+fn fail(request: &Request, file: Option<&store::FileId>, hr: HRESULT, why: &str) -> HRESULT {
+    match file {
+        Some(file) => tracing::warn!(
+            options = format_args!("{:#x}", request.options),
+            offset = request.offset,
+            source_size = request.source_size,
+            destination_size = request.destination_size,
+            intermediate_size = request.intermediate_size,
+            tag = request.tag,
+            name = text(request.name),
+            file = ?file_name(file.path()),
+            file_size = file.size(),
+            hr = format_args!("{:#010x}", hr as u32),
+            hint = ?failure_hint(hr),
+            "dstorage: request failed: {why}"
+        ),
+        None => tracing::warn!(
+            options = format_args!("{:#x}", request.options),
+            offset = request.offset,
+            source_size = request.source_size,
+            destination_size = request.destination_size,
+            intermediate_size = request.intermediate_size,
+            tag = request.tag,
+            name = text(request.name),
+            hr = format_args!("{:#010x}", hr as u32),
+            hint = ?failure_hint(hr),
+            "dstorage: request failed: {why}"
+        ),
+    }
     hr
 }
 
@@ -1285,7 +1451,7 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
 fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
-    let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
+    let fail = |hr: HRESULT, why: &str| fail(request, None, hr, why);
     if options & PAGE_DESTINATION != 0 {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -1326,17 +1492,20 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
         if options & MEMORY_SOURCE == 0 {
-            return with_scratch(&SCRATCH_READ, size, |data| {
-                read_into(request, data).map_err(|hr| fail(hr, "reading the plain source"))?;
-                stats::timed(Phase::Write, || {
-                    into_destination(request, into, size, |out| {
-                        out.copy_from_slice(data);
-                        Ok(size)
+            return with_file_bytes(
+                request,
+                |hr| fail(hr, "reading the plain source"),
+                |data| {
+                    stats::timed(Phase::Write, || {
+                        into_destination(request, into, size, |out| {
+                            out.copy_from_slice(data);
+                            Ok(size)
+                        })
                     })
-                })
-                .map(|()| Served::Plain)
-                .map_err(|hr| fail(hr, "copying"))
-            });
+                    .map(|()| Served::Plain)
+                    .map_err(|hr| fail(hr, "copying"))
+                },
+            );
         }
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
@@ -1350,14 +1519,15 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
-    let wanted = store::wanted(request, file_id(request));
+    let file = file_id(request);
+    let wanted = store::wanted(request, file);
     let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
         let bytes = stored.bytes();
         if store::check() {
             let mut decoded = vec![0; size];
-            let n = with_unpacked_source(request, bc, |source| {
-                unpack(request, bc, tables, source, &mut decoded)
+            let n = with_unpacked_source(request, bc, file, |source| {
+                unpack(request, bc, tables, source, &mut decoded, file)
             })
             .ok();
             wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
@@ -1372,10 +1542,10 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         return Ok(Served::Stored);
     }
     let mut kept = None;
-    with_unpacked_source(request, bc, |source| {
+    with_unpacked_source(request, bc, file, |source| {
         stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
-                let n = unpack(request, bc, tables, source, out)?;
+                let n = unpack(request, bc, tables, source, out, file)?;
                 if let Some(wanted) = &wanted {
                     kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
                 }
@@ -1441,13 +1611,14 @@ fn with_scratch<R>(
 fn with_unpacked_source<R>(
     request: &Request,
     bc: u8,
+    file: Option<&store::FileId>,
     f: impl FnOnce(&[u8]) -> Result<R, HRESULT>,
 ) -> Result<R, HRESULT> {
-    with_read_source(request, |source| {
+    with_read_source(request, file, |source| {
         if bc != 0 && request.options & ZLIB != 0 {
             let inter = request.intermediate_size as usize;
             return with_scratch(&SCRATCH_INFLATE, inter, |packed| {
-                let n = inflate(source, packed).map_err(|hr| fail(request, hr, "zlib"))?;
+                let n = inflate(source, packed).map_err(|hr| fail(request, file, hr, "zlib"))?;
                 f(&packed[..n])
             });
         }
@@ -1457,12 +1628,19 @@ fn with_unpacked_source<R>(
 
 /// The last stage into `out` (the destination's size): BCPack with
 /// `tables`, else zlib. Returns the bytes it produced.
-fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+fn unpack(
+    request: &Request,
+    bc: u8,
+    tables: Option<&Tables>,
+    source: &[u8],
+    out: &mut [u8],
+    file: Option<&store::FileId>,
+) -> Result<usize, HRESULT> {
     match tables {
         Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
             .map(|()| out.len())
-            .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
-        None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
+            .map_err(|e| fail(request, file, INVALID_DATA, &e.to_string())),
+        None => inflate(source, out).map_err(|hr| fail(request, file, hr, "zlib")),
     }
 }
 
@@ -1541,10 +1719,67 @@ fn load_bcpack_tables() -> Result<Tables, String> {
     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
 }
 
+/// Checks that `request`'s `[offset, offset + source_size)` fits within the
+/// file's length before any scratch buffer is sized for it (a title ask can be
+/// `u32::MAX`, 4 GiB).
+fn check_file_range(request: &Request) -> Result<usize, HRESULT> {
+    let size = request.source_size as usize;
+    if size == 0 {
+        return Ok(0);
+    }
+    // SAFETY: a file object we created; the title keeps it open.
+    let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let file_len = state.len().map_err(|error| from_win32(&error))?;
+    if request
+        .offset
+        .checked_add(u64::from(request.source_size))
+        .is_none_or(|end| end > file_len)
+    {
+        return Err(END_OF_FILE);
+    }
+    Ok(size)
+}
+
+/// Reads `request.source`'s file for `source_size` bytes at `offset` into the
+/// worker's reusable TLS scratch buffer and passes the slice to `f`.
+///
+/// The range is checked against the file's length first: a request past the
+/// end fails with [`END_OF_FILE`] instead of sizing the scratch buffer to what
+/// the title asked for on the way to failing.
+fn with_file_bytes<R>(
+    request: &Request,
+    mut on_read_err: impl FnMut(HRESULT) -> HRESULT,
+    f: impl FnOnce(&[u8]) -> Result<R, HRESULT>,
+) -> Result<R, HRESULT> {
+    let size = check_file_range(request).map_err(&mut on_read_err)?;
+    if size == 0 {
+        return f(&[]);
+    }
+    with_scratch(&SCRATCH_READ, size, |bytes| {
+        // Test-only pause after sizing the bounce buffer; the probe retains its
+        // lifetime guard in worker TLS until the enclosing execute call has finished.
+        #[cfg(test)]
+        queue_tests::observe_plain_payload(bytes.len());
+        read_into(request, bytes).map_err(&mut on_read_err)?;
+        f(bytes)
+    })
+}
+
+#[cfg(test)]
+fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
+    with_file_bytes(request, |hr| hr, |bytes| Ok(bytes.to_vec()))
+}
+
+#[cfg(test)]
+fn read_source(request: &Request) -> Result<Vec<u8>, HRESULT> {
+    with_read_source(request, None, |bytes| Ok(bytes.to_vec()))
+}
+
 /// A compressed request's source: borrowed from memory, or read from the
 /// file into the worker's TLS scratch buffer.
 fn with_read_source<R>(
     request: &Request,
+    file: Option<&store::FileId>,
     f: impl FnOnce(&[u8]) -> Result<R, HRESULT>,
 ) -> Result<R, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
@@ -1554,10 +1789,7 @@ fn with_read_source<R>(
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return f(bytes);
     }
-    with_scratch(&SCRATCH_READ, size, |bytes| {
-        read_into(request, bytes).map_err(|hr| fail(request, hr, "reading the source"))?;
-        f(bytes)
-    })
+    with_file_bytes(request, |hr| fail(request, file, hr, "reading the source"), f)
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -1745,6 +1977,7 @@ mod queue_tests {
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id: None,
+            len: std::sync::OnceLock::new(),
         };
         let (mut a, mut b) = (state.reader().unwrap(), state.reader().unwrap());
         let handles = [state.file.as_raw_handle(), a.as_raw_handle(), b.as_raw_handle()];
@@ -1825,6 +2058,7 @@ mod queue_tests {
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id: None,
+            len: std::sync::OnceLock::new(),
         };
         assert!(state.reader().is_none());
         assert!(state.no_readers.load(Ordering::Relaxed));
@@ -2050,6 +2284,78 @@ mod queue_tests {
         assert_eq!(status_result(array, 0), E_PENDING);
         assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), 1);
         release(queue);
+        release(array);
+    }
+
+    fn panicking_execute(_request: &Request, _into: Option<&Destination>) -> Result<Served, HRESULT> {
+        panic!("injected execute panic");
+    }
+
+    fn succeeding_execute(_request: &Request, _into: Option<&Destination>) -> Result<Served, HRESULT> {
+        Ok(Served::Plain)
+    }
+
+    fn panicking_landed(_into: Destination, _ok: bool) {
+        panic!("injected landed panic");
+    }
+
+    fn quiet_landed(_into: Destination, _ok: bool) {}
+
+    /// A scheduler of one lane, its one plain read started (16 staging
+    /// bytes held, the job in `running`), for `run_job`.
+    fn scheduler_with_started_read(into: Option<Destination>) -> (Scheduler, Job, Array) {
+        let array = status_array_for_test(1);
+        let mut lanes = test_lanes(32 << 20);
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(Command::Read(QueuedRequest::new(test_req(16, 0)), into));
+        lanes.lanes.get_mut(&1).unwrap().unsubmitted.push(test_status(array, 0));
+        lanes.submit(1);
+        let scheduler = Scheduler {
+            lanes: Mutex::new(lanes),
+            work: Condvar::new(),
+            finished: Condvar::new(),
+            workers_started: AtomicUsize::new(1),
+        };
+        let mut lanes = scheduler.lock();
+        let job = lanes.start().expect("the submitted read");
+        assert_eq!(lanes.staged, 16);
+        assert_eq!(lanes.lanes[&1].running.len(), 1);
+        drop(lanes);
+        (scheduler, job, array)
+    }
+
+    /// What `run_job` must leave behind on every path: no staging held,
+    /// nothing running (the set `close_lane` waits on), the status
+    /// written.
+    fn assert_lane_freed(scheduler: &Scheduler, array: Array, hr: HRESULT) {
+        let lanes = scheduler.lock();
+        assert_eq!(lanes.staged, 0, "the job's staging is released exactly once");
+        assert!(lanes.lanes[&1].running.is_empty(), "close_lane would not wait");
+        assert!(lanes.lanes[&1].statuses.is_empty(), "the status entry was written");
+        assert_eq!(status_result(array, 0), hr);
+    }
+
+    #[test]
+    fn a_panicking_execute_fails_the_request_and_frees_its_lane() {
+        let (scheduler, job, array) = scheduler_with_started_read(None);
+        drop(run_job(&scheduler, job, panicking_execute, quiet_landed));
+        assert_lane_freed(&scheduler, array, WORKER_PANICKED);
+        release(array);
+    }
+
+    #[test]
+    fn a_panicking_landing_fails_the_request_and_frees_its_lane() {
+        let (scheduler, job, array) = scheduler_with_started_read(Some(Destination::Title));
+        drop(run_job(&scheduler, job, succeeding_execute, panicking_landed));
+        assert_lane_freed(&scheduler, array, WORKER_PANICKED);
+        release(array);
+    }
+
+    #[test]
+    fn a_job_that_runs_and_lands_reports_success() {
+        let (scheduler, job, array) = scheduler_with_started_read(Some(Destination::Title));
+        drop(run_job(&scheduler, job, succeeding_execute, quiet_landed));
+        assert_lane_freed(&scheduler, array, S_OK);
         release(array);
     }
 
@@ -2540,5 +2846,699 @@ mod queue_tests {
 
         assert_eq!(release::<File>(file), 0);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A file read whose range runs past the file's end fails with
+    /// `END_OF_FILE` before the request's size is allocated.
+    #[test]
+    fn a_past_eof_file_read_fails_without_allocating_source_size() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-eof-{}.bin", std::process::id()));
+        std::fs::write(&path, b"hello").unwrap();
+        let state = File::new(std::fs::File::open(&path).unwrap(), None, None);
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        let request = Request {
+            options: 0,
+            destination: std::ptr::null_mut(),
+            _page_offset: 0,
+            destination_size: u32::MAX,
+            source: file.cast_const(),
+            offset: 2,
+            source_size: u32::MAX,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        };
+        assert_eq!(read_file_bytes(&request), Err(END_OF_FILE));
+        assert_eq!(read_source(&request).unwrap_err(), END_OF_FILE);
+        // A range that fits is still read, and its bytes still come back.
+        let in_range = Request { offset: 1, source_size: 4, ..request };
+        assert_eq!(read_file_bytes(&in_range).unwrap(), b"ello");
+        // The length was asked once and kept for the reads after.
+        // SAFETY: the file object made above, still alive.
+        assert_eq!(unsafe { &*file.cast_const().cast::<Instance<File>>() }.state.len.get(), Some(&5));
+        release::<File>(file.cast());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    // --- #6477: scheduler-level staging-budget coverage. ---
+    // The probe pauses a plain read after `read_file_bytes` has cached the
+    // file length and allocated its bounce buffer, so a test can inspect
+    // the scheduler (and, for the truncation case, cut the file) while the
+    // payload is genuinely live.
+    use std::cell::Cell;
+    use std::sync::{Arc, mpsc};
+
+    struct PayloadProbe {
+        live: Arc<AtomicUsize>,
+        hold: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    }
+
+    thread_local! {
+        static PAYLOAD_PROBE: Cell<Option<PayloadProbe>> = const { Cell::new(None) };
+        // Keep the accounting guard alive until execute has finished using
+        // the returned bounce-buffer Vec, not merely until read_file_bytes returns.
+        static LIVE_PAYLOAD: Cell<Option<LivePayload>> = const { Cell::new(None) };
+    }
+
+    struct LivePayload {
+        live: Arc<AtomicUsize>,
+        len: usize,
+    }
+
+    impl Drop for LivePayload {
+        fn drop(&mut self) {
+            self.live.fetch_sub(self.len, Ordering::Relaxed);
+        }
+    }
+
+    pub(super) fn observe_plain_payload(len: usize) {
+        let Some(probe) = PAYLOAD_PROBE.take() else { return; };
+        let payload = LivePayload { live: Arc::clone(&probe.live), len };
+        payload.live.fetch_add(len, Ordering::Relaxed);
+        if let Some((allocated, resume)) = probe.hold {
+            // Dropping the controller on a failed assertion also releases
+            // the worker: `resume.recv()` then errs instead of blocking.
+            let _ = allocated.send(());
+            let _ = resume.recv();
+        }
+        LIVE_PAYLOAD.set(Some(payload));
+    }
+
+    fn run_with_probe(job: Job, probe: PayloadProbe) -> (Job, Result<(), HRESULT>) {
+        LIVE_PAYLOAD.set(None);
+        PAYLOAD_PROBE.set(Some(probe));
+        let result = execute(&job.request, job.into.as_ref()).map(drop);
+        PAYLOAD_PROBE.set(None);
+        LIVE_PAYLOAD.set(None);
+        (job, result)
+    }
+
+    fn patterned_file(sizes: &[usize], patterns: &[u8]) -> (*mut Instance<File>, std::path::PathBuf) {
+        static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
+        let id = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("larp-dstorage-6477-{}-{id}", std::process::id()));
+        let mut content = Vec::new();
+        for (&size, &pattern) in sizes.iter().zip(patterns) {
+            content.extend(std::iter::repeat_n(pattern, size));
+        }
+        std::fs::write(&path, &content).unwrap();
+        let handle = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        // `Some(true)`: this drive is taken to seek, so reads go through the
+        // one handle (no reopened readers) -- the truncation test relies on it.
+        let state = File::new(handle, Some(true), None);
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        (file.cast::<Instance<File>>(), path)
+    }
+
+    fn staging_request(source: *const c_void, offset: u64, destination: &mut [u8], options: u64) -> Request {
+        let size = u32::try_from(destination.len()).unwrap();
+        Request {
+            options,
+            destination: destination.as_mut_ptr().cast(),
+            _page_offset: 0,
+            destination_size: size,
+            source,
+            offset,
+            source_size: size,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        }
+    }
+
+    fn submit_staging_read(lanes: &mut Lanes, id: u64, array: Array, index: u32, request: Request) {
+        lanes.lanes.insert(id, Lane::new(0, 8));
+        let lane = lanes.lanes.get_mut(&id).unwrap();
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(request), Some(Destination::Title)));
+        lane.unsubmitted.push(test_status(array, index));
+        lanes.submit(id);
+    }
+
+    fn check_file_batch(sizes: &[usize], scenario: &str) {
+        let patterns = [0x13u8, 0xa9, 0x53];
+        let (file, path) = patterned_file(sizes, &patterns);
+        let source = file.cast_const().cast::<c_void>();
+        let mut destinations: Vec<Vec<u8>> = sizes.iter().map(|&size| vec![0xcc; size]).collect();
+        let array = status_array_for_test(sizes.len() as u32);
+        let mut lanes = test_lanes(8 << 20);
+        let mut offset = 0u64;
+        for (index, bytes) in destinations.iter_mut().enumerate() {
+            let request = staging_request(source, offset, bytes, 0);
+            offset += u64::from(request.source_size);
+            submit_staging_read(&mut lanes, index as u64 + 1, array, index as u32, request);
+        }
+
+        let live = Arc::new(AtomicUsize::new(0));
+        let (job, result) = std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for _ in sizes {
+                let Some(job) = lanes.start() else { break };
+                let (allocated, observed) = mpsc::channel();
+                let (release, resume) = mpsc::channel();
+                let probe = PayloadProbe { live: Arc::clone(&live), hold: Some((allocated, resume)) };
+                let worker = scope.spawn(move || run_with_probe(job, probe));
+                observed
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap_or_else(|e| panic!("{scenario}: the worker allocated its file bounce buffer: {e}"));
+                workers.push((release, worker));
+            }
+            let running: usize = lanes.lanes.values().map(|lane| lane.running.len()).sum();
+            let waiting: usize = lanes.lanes.values().map(|lane| lane.reads.len()).sum();
+            assert_eq!(
+                (running, waiting, lanes.staged, live.load(Ordering::Relaxed)),
+                (1, sizes.len() - 1, sizes[0] as u64, sizes[0]),
+                "{scenario}: one plain read holds its live bounce buffer and staging reservation while later reads wait"
+            );
+            for index in 0..sizes.len() as u32 {
+                assert_eq!(status_result(array, index), E_PENDING, "{scenario}: status {index} still pending");
+            }
+            let (release, worker) = workers.pop().expect("the first worker");
+            release.send(()).expect("resume the first worker");
+            let (job, result) = worker.join().expect("the first worker panicked");
+            (job, result)
+        });
+        assert_eq!(result, Ok(()), "{scenario}: the first plain read succeeds");
+        assert_eq!(live.load(Ordering::Relaxed), 0, "{scenario}: live payload released");
+        assert_eq!(lanes.staged, sizes[0] as u64, "{scenario}: reservation held until finish");
+        lanes.finish(&job, result);
+        drop(job);
+        assert_eq!(lanes.staged, 0, "{scenario}: reservation returned by finish");
+
+        for index in 1..sizes.len() {
+            let job = lanes
+                .start()
+                .unwrap_or_else(|| panic!("{scenario}: read {index} starts once staging is returned"));
+            assert_eq!(job.staging, sizes[index] as u64, "{scenario}: read {index} staging charge");
+            let (job, result) = run_with_probe(job, PayloadProbe { live: Arc::clone(&live), hold: None });
+            assert_eq!(result, Ok(()), "{scenario}: read {index} succeeds");
+            assert_eq!(live.load(Ordering::Relaxed), 0, "{scenario}: read {index} payload released");
+            lanes.finish(&job, result);
+            drop(job);
+            assert_eq!(lanes.staged, 0, "{scenario}: read {index} reservation returned");
+        }
+        for (index, bytes) in destinations.iter().enumerate() {
+            assert_eq!(status_result(array, index as u32), S_OK, "{scenario}: status {index}");
+            assert!(bytes.iter().all(|&b| b == patterns[index]), "{scenario}: destination {index} pattern");
+        }
+        release(array);
+        release::<File>(file);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn plain_file_bounce_buffer_holds_staging_while_later_reads_wait() {
+        check_file_batch(&[6 << 20, 6 << 20, 6 << 20], "plain-file-bounce-buffer");
+    }
+
+    #[test]
+    fn one_oversized_plain_file_read_is_admitted_from_idle_and_blocks_later_reads() {
+        check_file_batch(&[9 << 20, 6 << 20], "oversized-plain-file");
+    }
+
+    #[test]
+    fn a_plain_read_truncated_after_its_bounce_buffer_is_allocated_releases_payload_and_staging() {
+        let scenario = "truncated-after-bounce-allocation";
+        let (file, path) = patterned_file(&[6 << 20, 6 << 20], &[0x13, 0xa9]);
+        let source = file.cast_const().cast::<c_void>();
+        let mut destinations = vec![vec![0xcc; 6 << 20], vec![0xcc; 6 << 20]];
+        let array = status_array_for_test(2);
+        let mut lanes = test_lanes(8 << 20);
+        // Read 0 takes the second half; read 1 takes the first half, which
+        // survives the truncation below and so can still succeed afterwards.
+        let first = staging_request(source, 6 << 20, &mut destinations[0], 0);
+        let second = staging_request(source, 0, &mut destinations[1], 0);
+        submit_staging_read(&mut lanes, 1, array, 0, first);
+        submit_staging_read(&mut lanes, 2, array, 1, second);
+
+        let live = Arc::new(AtomicUsize::new(0));
+        let (job, result) = std::thread::scope(|scope| {
+            let job = lanes.start().expect("{scenario}: the first read starts");
+            let (allocated, observed) = mpsc::channel();
+            let (release, resume) = mpsc::channel();
+            let probe = PayloadProbe { live: Arc::clone(&live), hold: Some((allocated, resume)) };
+            let worker = scope.spawn(move || run_with_probe(job, probe));
+            observed
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap_or_else(|e| panic!("{scenario}: the worker allocated its bounce buffer: {e}"));
+            // Length already cached (that is what let the 6 MiB range past
+            // the coming truncation pass the up-front check) and bounce
+            // buffer already allocated (the payload is live).
+            // SAFETY: the file created above, still held by this test.
+            let state = &unsafe { &*file }.state;
+            assert_eq!(state.len.get(), Some(&(12u64 << 20)), "{scenario}: length cached");
+            assert_eq!(
+                (lanes.lanes.values().map(|l| l.running.len()).sum::<usize>(),
+                 lanes.lanes.values().map(|l| l.reads.len()).sum::<usize>(),
+                 lanes.staged,
+                 live.load(Ordering::Relaxed)),
+                (1, 1, 6u64 << 20, 6 << 20),
+                "{scenario}: running, waiting, staged, live payload"
+            );
+            state.file.set_len(6u64 << 20).expect("truncate the second half away");
+            release.send(()).expect("resume the worker");
+            worker.join().expect("the worker panicked")
+        });
+        assert_eq!(result, Err(END_OF_FILE), "{scenario}: the truncated read fails with END_OF_FILE");
+        assert_eq!(live.load(Ordering::Relaxed), 0, "{scenario}: live payload released on the error path");
+        assert_eq!(lanes.staged, 6u64 << 20, "{scenario}: reservation held until finish");
+        lanes.finish(&job, result);
+        drop(job);
+        assert_eq!(lanes.staged, 0, "{scenario}: staged reservation released");
+        assert_eq!(status_result(array, 0), END_OF_FILE, "{scenario}: status reports END_OF_FILE");
+        assert!(destinations[0].iter().all(|&b| b == 0xcc), "{scenario}: destination unchanged");
+
+        let job = lanes.start().expect("{scenario}: the surviving read starts after the release");
+        let (job, result) = run_with_probe(job, PayloadProbe { live: Arc::clone(&live), hold: None });
+        assert_eq!(result, Ok(()), "{scenario}: the surviving read succeeds");
+        lanes.finish(&job, result);
+        drop(job);
+        assert_eq!(lanes.staged, 0, "{scenario}: no staging held at the end");
+        assert_eq!(status_result(array, 1), S_OK, "{scenario}: surviving status");
+        assert!(destinations[1].iter().all(|&b| b == 0x13), "{scenario}: surviving destination pattern");
+        release(array);
+        release::<File>(file);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_memory_source_read_is_not_charged_against_file_staging() {
+        let scenario = "memory-source-uncharged";
+        let (file, path) = patterned_file(&[6 << 20, 6 << 20], &[0x13, 0xa9]);
+        let source = file.cast_const().cast::<c_void>();
+        let mut destinations = vec![vec![0xcc; 6 << 20], vec![0xcc; 6 << 20]];
+        let memory_source = vec![0x5au8; 6 << 20];
+        let mut memory_destination = vec![0u8; 6 << 20];
+        let array = status_array_for_test(3);
+        let mut lanes = test_lanes(8 << 20);
+        let first = staging_request(source, 0, &mut destinations[0], 0);
+        let second = staging_request(source, 6 << 20, &mut destinations[1], 0);
+        let memory = staging_request(memory_source.as_ptr().cast(), 0, &mut memory_destination, MEMORY_SOURCE);
+        submit_staging_read(&mut lanes, 1, array, 0, first);
+        submit_staging_read(&mut lanes, 2, array, 1, second);
+        submit_staging_read(&mut lanes, 3, array, 2, memory);
+
+        let live = Arc::new(AtomicUsize::new(0));
+        let (job, result) = std::thread::scope(|scope| {
+            let job = lanes.start().expect("{scenario}: the first file read starts");
+            let (allocated, observed) = mpsc::channel();
+            let (release, resume) = mpsc::channel();
+            let probe = PayloadProbe { live: Arc::clone(&live), hold: Some((allocated, resume)) };
+            let worker = scope.spawn(move || run_with_probe(job, probe));
+            observed
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap_or_else(|e| panic!("{scenario}: the worker allocated its bounce buffer: {e}"));
+            assert_eq!(lanes.staged, 6u64 << 20, "{scenario}: file read holds staging");
+
+            // The waiting second file read (6 MiB into a 2 MiB remainder)
+            // cannot start, but the memory read is charged nothing for file
+            // staging, so it starts ahead of it.
+            let memory_job = lanes.start().expect("{scenario}: the memory read starts while the file read waits");
+            assert_eq!(memory_job.lane, 3, "{scenario}: the memory lane bypasses the waiting file lane");
+            assert_eq!(memory_job.staging, 0, "{scenario}: memory source charged no staging");
+            assert_eq!(lanes.staged, 6u64 << 20, "{scenario}: starting it charges nothing");
+            let memory_result = execute(&memory_job.request, memory_job.into.as_ref()).map(drop);
+            assert_eq!(memory_result, Ok(()), "{scenario}: the memory copy succeeds");
+            lanes.finish(&memory_job, memory_result);
+            drop(memory_job);
+            assert_eq!(lanes.staged, 6u64 << 20, "{scenario}: the file reservation is untouched");
+            assert_eq!(status_result(array, 2), S_OK, "{scenario}: memory status");
+            assert_eq!(status_result(array, 0), E_PENDING, "{scenario}: first file status pending");
+            assert_eq!(status_result(array, 1), E_PENDING, "{scenario}: second file status pending");
+            assert!(memory_destination.iter().all(|&b| b == 0x5a), "{scenario}: memory destination copied");
+
+            release.send(()).expect("resume the file worker");
+            worker.join().expect("the file worker panicked")
+        });
+        assert_eq!(result, Ok(()), "{scenario}: the first file read succeeds");
+        assert_eq!(live.load(Ordering::Relaxed), 0, "{scenario}: file payload released");
+        lanes.finish(&job, result);
+        drop(job);
+        assert_eq!(lanes.staged, 0, "{scenario}: staging returned");
+        assert_eq!(status_result(array, 0), S_OK, "{scenario}: first file status");
+        assert!(destinations[0].iter().all(|&b| b == 0x13), "{scenario}: first file destination");
+
+        let job = lanes.start().expect("{scenario}: the second file read starts afterwards");
+        let (job, result) = run_with_probe(job, PayloadProbe { live: Arc::clone(&live), hold: None });
+        assert_eq!(result, Ok(()), "{scenario}: the second file read succeeds");
+        lanes.finish(&job, result);
+        drop(job);
+        assert_eq!(lanes.staged, 0, "{scenario}: no staging held at the end");
+        assert_eq!(status_result(array, 1), S_OK, "{scenario}: second file status");
+        assert!(destinations[1].iter().all(|&b| b == 0xa9), "{scenario}: second file destination");
+        release(array);
+        release::<File>(file);
+        std::fs::remove_file(&path).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use std::sync::{Arc, Mutex};
+
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Metadata, Subscriber};
+
+    use super::*;
+
+    /// Every WARN (and above) event, with its fields formatted.
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<(tracing::Level, Vec<(String, String)>)>>>);
+
+    impl Subscriber for Lines {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::WARN
+        }
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+        fn record(&self, _: &Id, _: &Record<'_>) {}
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+        fn event(&self, event: &Event<'_>) {
+            struct Fields(Vec<(String, String)>);
+            impl Visit for Fields {
+                fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                    self.0.push((field.name().to_owned(), format!("{value:?}")));
+                }
+            }
+            let mut fields = Fields(Vec::new());
+            event.record(&mut fields);
+            self.0
+                .lock()
+                .unwrap()
+                .push((*event.metadata().level(), fields.0));
+        }
+        fn enter(&self, _: &Id) {}
+        fn exit(&self, _: &Id) {}
+    }
+
+    impl Lines {
+        fn events(&self) -> Vec<(tracing::Level, Vec<(String, String)>)> {
+            self.0.lock().unwrap().clone()
+        }
+
+        fn field(&self, event: usize, name: &str) -> Option<String> {
+            self.events()[event]
+                .1
+                .iter()
+                .find(|(field, _)| field == name)
+                .map(|(_, value)| value.clone())
+        }
+    }
+
+    /// Runs one request with `lines` as the subscriber.
+    fn run(lines: &Lines, request: &Request) -> Result<Served, HRESULT> {
+        tracing::subscriber::with_default(lines.clone(), || {
+            execute(request, Some(&Destination::Title))
+        })
+    }
+
+    /// A dstorage file over a temp file of `bytes`, known as `path`.
+    fn file_at(bytes: &[u8], path: &str) -> (*mut c_void, std::path::PathBuf) {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let at = std::env::temp_dir().join(format!(
+            "larp-dstorage-diag-{}-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed),
+            bytes.len()
+        ));
+        std::fs::write(&at, bytes).unwrap();
+        let file = std::fs::File::open(&at).unwrap();
+        let id = store::FileId::of(path, &file);
+        let state = File::new(file, Some(false), id);
+        (
+            Instance::create(Object::new("dstorage file", &FILE_VTABLE), state),
+            at,
+        )
+    }
+
+    fn read_request(
+        source: *const c_void,
+        options: u64,
+        offset: u64,
+        source_size: u32,
+        destination: *mut c_void,
+        destination_size: u32,
+    ) -> Request {
+        Request {
+            options,
+            destination,
+            _page_offset: 0,
+            destination_size,
+            source,
+            offset,
+            source_size,
+            intermediate_size: 0,
+            tag: 0,
+            name: std::ptr::null(),
+        }
+    }
+
+    /// A zlib stream of `b"hello world "` x20, from CPython's zlib (zlib-ng),
+    /// not from zlib-rs.
+    const HELLO: &[u8] = &[
+        0x78, 0xda, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x57, 0x28, 0xcf, 0x2f, 0xca, 0x49, 0x51, 0xc8,
+        0x18, 0x01, 0x6c, 0x00, 0x55, 0x76, 0x59, 0xb1,
+    ];
+    /// A valid empty stream.
+    const EMPTY: &[u8] = &[0x78, 0xda, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01];
+
+    #[test]
+    fn reference_streams_still_decode() {
+        let hello = b"hello world ".repeat(20);
+        let mut out = vec![0u8; hello.len()];
+        assert_eq!(inflate_into(HELLO, &mut out), Ok(hello.len()));
+        assert_eq!(out, hello);
+        let mut none = [];
+        assert_eq!(inflate_into(EMPTY, &mut none), Ok(0));
+        // A destination one byte short is refused, as before.
+        let mut short = vec![0u8; hello.len() - 1];
+        assert_eq!(inflate_into(HELLO, &mut short), Err(INVALID_DATA));
+    }
+
+    #[test]
+    fn a_failed_inflate_names_the_file_and_its_size_without_directories() {
+        let (file, at) = file_at(&[0u8; 4096], r"C:\Users\alice\games\anim.rpf");
+        let mut out = [0u8; 64];
+        let r = read_request(
+            file.cast_const(),
+            ZLIB,
+            1234,
+            64,
+            out.as_mut_ptr().cast(),
+            64,
+        );
+        let lines = Lines::default();
+        let result = run(&lines, &r);
+        assert!(matches!(result, Err(hr) if hr == INVALID_DATA));
+        let events = lines.events();
+        assert_eq!(events.len(), 1, "{events:?}");
+        assert_eq!(events[0].0, tracing::Level::WARN);
+        assert_eq!(lines.field(0, "file").as_deref(), Some("\"anim.rpf\""));
+        assert_eq!(lines.field(0, "file_size").as_deref(), Some("4096"));
+        assert_eq!(lines.field(0, "offset").as_deref(), Some("1234"));
+        assert_eq!(lines.field(0, "source_size").as_deref(), Some("64"));
+        assert_eq!(lines.field(0, "destination_size").as_deref(), Some("64"));
+        assert_eq!(lines.field(0, "options").as_deref(), Some("0x1"));
+        assert_eq!(lines.field(0, "hr").as_deref(), Some("0x8007000d"));
+        assert!(
+            lines
+                .field(0, "hint")
+                .unwrap()
+                .contains("verify its game files")
+        );
+        for (_, value) in &events[0].1 {
+            assert!(!value.contains("alice"), "{value}");
+            assert!(!value.contains("Users"), "{value}");
+            assert!(!value.contains('\\') && !value.contains('/'), "{value}");
+        }
+        release::<File>(file.cast());
+        std::fs::remove_file(&at).unwrap();
+    }
+
+    #[test]
+    fn a_failure_names_the_requests_file_not_another_open_one() {
+        let (first, at_first) = file_at(&[0u8; 4096], "g:\\data\\anim.rpf");
+        let (second, at_second) = file_at(&[0u8; 2048], "g:\\data\\levels.rpf");
+        let mut out = [0u8; 64];
+        let r = read_request(
+            second.cast_const(),
+            ZLIB,
+            0,
+            64,
+            out.as_mut_ptr().cast(),
+            64,
+        );
+        let lines = Lines::default();
+        let result = run(&lines, &r);
+        assert!(matches!(result, Err(hr) if hr == INVALID_DATA));
+        assert_eq!(lines.field(0, "file").as_deref(), Some("\"levels.rpf\""));
+        assert_eq!(lines.field(0, "file_size").as_deref(), Some("2048"));
+        release::<File>(first.cast());
+        release::<File>(second.cast());
+        std::fs::remove_file(&at_first).unwrap();
+        std::fs::remove_file(&at_second).unwrap();
+    }
+
+    #[test]
+    fn a_memory_source_failure_has_no_file_fields() {
+        let source = [0u8; 64];
+        let mut out = [0u8; 64];
+        let r = read_request(
+            source.as_ptr().cast(),
+            ZLIB | MEMORY_SOURCE,
+            0,
+            64,
+            out.as_mut_ptr().cast(),
+            64,
+        );
+        let lines = Lines::default();
+        let result = run(&lines, &r);
+        assert!(matches!(result, Err(hr) if hr == INVALID_DATA));
+        let events = lines.events();
+        assert_eq!(events.len(), 1);
+        let fields: Vec<&str> = events[0].1.iter().map(|(name, _)| name.as_str()).collect();
+        assert!(!fields.contains(&"file"), "{fields:?}");
+        assert!(!fields.contains(&"file_size"), "{fields:?}");
+        // #4668's hint stays on a line that has no file identity.
+        assert!(
+            lines
+                .field(0, "hint")
+                .unwrap()
+                .contains("verify its game files")
+        );
+    }
+
+    #[test]
+    fn each_failed_request_logs_exactly_once() {
+        let (file, at) = file_at(&[0u8; 4096], "g:\\data\\anim.rpf");
+        let lines = Lines::default();
+        for _ in 0..3 {
+            let mut out = [0u8; 64];
+            let r = read_request(file.cast_const(), ZLIB, 0, 64, out.as_mut_ptr().cast(), 64);
+            let result = run(&lines, &r);
+            assert!(matches!(result, Err(hr) if hr == INVALID_DATA));
+        }
+        assert_eq!(lines.events().len(), 3);
+        release::<File>(file.cast());
+        std::fs::remove_file(&at).unwrap();
+    }
+
+    #[test]
+    fn a_successful_request_logs_nothing() {
+        let hello = b"hello world ".repeat(20);
+        let mut out = vec![0u8; hello.len()];
+        let r = read_request(
+            HELLO.as_ptr().cast(),
+            ZLIB | MEMORY_SOURCE,
+            0,
+            HELLO.len() as u32,
+            out.as_mut_ptr().cast(),
+            out.len() as u32,
+        );
+        let lines = Lines::default();
+        let result = run(&lines, &r);
+        assert!(result.is_ok());
+        assert_eq!(out, hello);
+        assert!(lines.events().is_empty());
+    }
+
+    #[test]
+    fn a_failed_inflate_fails_its_status_entry_with_invalid_data() {
+        let mut raw = std::ptr::null_mut();
+        assert_eq!(
+            create_status_array(
+                std::ptr::null(),
+                1,
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut raw
+            ),
+            S_OK
+        );
+        let array: Array = raw.cast();
+        let source = [0u8; 64]; // not a zlib stream
+        let mut dest = [0u8; 64];
+        let r = read_request(
+            source.as_ptr().cast(),
+            ZLIB | MEMORY_SOURCE,
+            0,
+            64,
+            dest.as_mut_ptr().cast(),
+            64,
+        );
+        let mut lanes = Lanes {
+            lanes: HashMap::new(),
+            destinations: Default::default(),
+            next_id: 0,
+            next_seq: 0,
+            staged: 0,
+            staging: 32 << 20,
+            starved: false,
+            blocked: None,
+            clock: [0; PRIORITY_CLASSES],
+            now: 0,
+            lane_now: [0; PRIORITY_CLASSES],
+        };
+        lanes.lanes.insert(1, Lane::new(0, 8));
+        add_ref_instance(array);
+        // SAFETY: an array created above, held by this test and the status.
+        unsafe { &*array }.state.entries[0].store(E_PENDING, Ordering::Release);
+        let lane = lanes.lanes.get_mut(&1).unwrap();
+        lane.unsubmitted.push(Command::Read(QueuedRequest::new(r), None));
+        lane.unsubmitted.push(Command::Status(Status {
+            array,
+            index: 0,
+            submitted: Stamp::now(),
+        }));
+        lanes.submit(1);
+        let job = lanes.start().expect("the submitted read");
+        // Under a subscriber like the tests that read the line: `tracing` can
+        // otherwise cache the line as disabled while one of them sets its own.
+        let result = run(&Lines::default(), &job.request);
+        assert!(matches!(result, Err(hr) if hr == INVALID_DATA));
+        lanes.finish(&job, result.map(drop));
+        assert_eq!(status_result(array, 0), INVALID_DATA);
+        release(array);
+    }
+
+    #[test]
+    fn a_file_name_drops_every_directory_form() {
+        for (path, name) in [
+            ("anim.rpf", "anim.rpf"),
+            (r"C:\Users\alice\anim.rpf", "anim.rpf"),
+            ("C:/Users/alice/anim.rpf", "anim.rpf"),
+            (r"C:\Users\alice/sub\anim.rpf", "anim.rpf"),
+            (r"C:\Users\alice\", "alice"),
+            ("X:name.rpf", "name.rpf"),
+            ("C:anim.rpf", "anim.rpf"),
+            ("x:", ""),
+            // A colon in the last component is not a drive prefix.
+            (r"C:\dir\a:stream", "a:stream"),
+            (r"C:\dir\a:b\c.rpf", "c.rpf"),
+            (r"\\?\C:\dir\file.rpf", "file.rpf"),
+            // Only a one-letter drive prefix is a drive: this keeps its text.
+            ("data:file.rpf", "data:file.rpf"),
+            ("", ""),
+            ("动画.rpf", "动画.rpf"),
+        ] {
+            assert_eq!(file_name(path), name, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_control_character_in_a_name_cannot_add_a_log_line() {
+        let (file, at) = file_at(&[0u8; 4096], "g:\\tmp\\bad\nna\"me.rpf");
+        let mut out = [0u8; 64];
+        let r = read_request(file.cast_const(), ZLIB, 0, 64, out.as_mut_ptr().cast(), 64);
+        let lines = Lines::default();
+        let result = run(&lines, &r);
+        assert!(matches!(result, Err(hr) if hr == INVALID_DATA));
+        let value = lines.field(0, "file").unwrap();
+        assert!(!value.contains('\n'), "{value}");
+        assert!(value.contains("\\n"), "{value}");
+        assert!(value.contains("\\\""), "{value}");
+        release::<File>(file.cast());
+        std::fs::remove_file(&at).unwrap();
     }
 }

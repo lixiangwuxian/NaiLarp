@@ -19,7 +19,7 @@ usage() {
   cat <<'EOF'
 Usage: linux/setup.sh [options]
 
-Prepare runtime directories, Proton prefix, native d3dcompiler_47.dll (for ray tracing),
+Prepare runtime directories, Proton prefix, optional native d3dcompiler_47.dll override,
 and optional NVIDIA DLSS symlinks outside the larp repository.
 
 Options:
@@ -94,7 +94,7 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
   elif larp_has_native_d3dcompiler; then
     printf '  d3dcompiler: native d3dcompiler_47.dll present (version not checked)\n'
   else
-    printf '  d3dcompiler: missing or Wine builtin (host ray tracing disabled)\n'
+    printf '  d3dcompiler: Wine builtin (native Microsoft override not installed)\n'
   fi
   if [[ "$GPU_VENDOR" == "nvidia" ]]; then
     for dll in nvngx_dlss.dll nvngx_dlssg.dll nvngx_dlssd.dll; do
@@ -102,6 +102,16 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
         printf '  %s: present (%s)\n' "$dll" "$LARP_LINUX_DLSS_DIR/$dll"
       else
         printf '  %s: missing in %s\n' "$dll" "$LARP_LINUX_DLSS_DIR"
+      fi
+    done
+  elif [[ "$GPU_VENDOR" == "amd" ]]; then
+    for dll in amd_fidelityfx_loader_dx12.dll amd_fidelityfx_upscaler_dx12.dll amd_fidelityfx_framegeneration_dx12.dll; do
+      if [[ -e "$LARP_LINUX_FSR_DIR/$dll" ]]; then
+        printf '  %s: present (%s)\n' "$dll" "$LARP_LINUX_FSR_DIR/$dll"
+      elif [[ -e "$REPO_ROOT/bin/fsr/$dll" ]]; then
+        printf '  %s: present (%s)\n' "$dll" "$REPO_ROOT/bin/fsr/$dll"
+      else
+        printf '  %s: missing in %s\n' "$dll" "$LARP_LINUX_FSR_DIR"
       fi
     done
   fi
@@ -160,7 +170,41 @@ fi
 if [[ "$SKIP_D3DCOMPILER" -eq 0 ]]; then
   if [[ "$FORCE_D3DCOMPILER" -eq 1 ]] || ! larp_has_native_d3dcompiler; then
     printf 'Installing native Microsoft d3dcompiler_47.dll into %s/pfx (for host ray tracing)...\n' "$WINEPREFIX"
-    WINEPREFIX="$WINEPREFIX/pfx" winetricks -q d3dcompiler_47
+    # A recorded verb can make winetricks skip a repair in an existing prefix.
+    # The log is copied first: a failed repair leaves the DLL in place, so a
+    # later setup would skip the install and the record would stay lost.
+    wt_log="$WINEPREFIX/pfx/winetricks.log"
+    wt_log_saved=""
+    # Moves the copy back over the log, if it is still there.
+    wt_log_restore() {
+      [[ ! -e "$wt_log_saved" ]] || mv -f "$wt_log_saved" "$wt_log"
+    }
+    if grep -Fxq d3dcompiler_47 "$wt_log" 2>/dev/null; then
+      wt_log_saved="$(mktemp "$wt_log.XXXXXX")"
+      cp -p "$wt_log" "$wt_log_saved"
+      # A closed terminal or a dropped SSH session would otherwise end setup
+      # with the verb taken out and the copy left beside the log. On a signal
+      # the copy goes back, then setup exits with 128 + the signal's number.
+      trap 'wt_log_restore; exit 129' HUP
+      trap 'wt_log_restore; exit 130' INT
+      trap 'wt_log_restore; exit 143' TERM
+      sed -i '/^d3dcompiler_47$/d' "$wt_log"
+    fi
+    # Unattended mode can accept a checksum mismatch. Decline prompts via EOF.
+    wt_status=0
+    WINEPREFIX="$WINEPREFIX/pfx" winetricks d3dcompiler_47 </dev/null || wt_status=$?
+    if [[ -n "$wt_log_saved" ]]; then
+      if [[ "$wt_status" -ne 0 ]]; then
+        wt_log_restore
+      else
+        rm -f "$wt_log_saved"
+      fi
+      trap - HUP INT TERM
+    fi
+    if [[ "$wt_status" -ne 0 ]]; then
+      printf 'error: winetricks d3dcompiler_47 failed (exit %s).\n' "$wt_status" >&2
+      exit "$wt_status"
+    fi
   else
     printf 'Native d3dcompiler_47.dll already present in %s/pfx.\n' "$WINEPREFIX"
   fi
@@ -180,8 +224,8 @@ if [[ "$SKIP_D3DCOMPILER" -eq 0 ]]; then
       cabextract -q -L -F fil3585cb2ea5db13cc0838f8d06b5c9679 -d "$tmp" "$tmp/compiler.cab"
       printf '%s  %s\n' '3e56c1a0867aa04cbca948b3664fcac5d51275865cd044a45a3fd6ce636ee914' "$tmp/fil3585cb2ea5db13cc0838f8d06b5c9679" | sha256sum -c -
       dll="$(larp_wine_system32_dir)/d3dcompiler_47.dll"
-      cp -n "$dll" "$dll.old-2013"
-      cp "$tmp/fil3585cb2ea5db13cc0838f8d06b5c9679" "$dll"
+      [[ -e "$dll.old-2013" || -L "$dll.old-2013" ]] || cp "$dll" "$dll.old-2013"
+      cp --remove-destination "$tmp/fil3585cb2ea5db13cc0838f8d06b5c9679" "$dll"
     )
   fi
 fi

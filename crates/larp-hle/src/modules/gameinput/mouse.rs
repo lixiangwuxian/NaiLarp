@@ -15,6 +15,9 @@
 //!   click = waypoint, drag = pan, wheel = zoom); it is taken back when the map closes.
 //!   With `LARP_MAP_MOUSE=wheel` it stays captured there (no cursor): the wheel
 //!   zooms and the buttons press what they press in play
+//! - `F11`: analog trigger keys for minigames that want a trigger held part of the
+//!   way (the safe drill): the move right / left keys raise and lower the left
+//!   trigger, the D-pad up / down keys the right one, and each stays where it is left
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -28,6 +31,7 @@ use super::{
     A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER, RIGHT_STICK,
     UP, VIEW, X, Y, KeyState,
 };
+use crate::vehicle::Seat;
 
 #[cfg(windows)]
 mod pad_cursor;
@@ -79,8 +83,48 @@ fn deliberate_motion(dx: i32, dy: i32) -> bool {
     dx.saturating_abs().saturating_add(dy.saturating_abs()) >= DELIBERATE_MOTION_COUNTS
 }
 
-static RAW_DX: AtomicI32 = AtomicI32::new(0);
-static RAW_DY: AtomicI32 = AtomicI32::new(0);
+/// Raw mouse motion pending one poll: dx in the low half, dy in the high
+/// half, one word so a packet's axes are added and taken together -- a
+/// poll between the two updates cannot split one diagonal packet across
+/// two samples (#5954). Same one-word pattern as `MOUSE_BUTTONS` below.
+static RAW_MOTION: AtomicU64 = AtomicU64::new(0);
+
+/// Packs one packet's axes: dx low, dy high (two's complement each).
+fn pack_motion(dx: i32, dy: i32) -> u64 {
+    (u64::from(dy as u32) << 32) | u64::from(dx as u32)
+}
+
+fn unpack_motion(v: u64) -> (i32, i32) {
+    (v as u32 as i32, (v >> 32) as u32 as i32)
+}
+
+/// Adds one raw packet's axes to the pending motion. The CAS loop
+/// recomputes both lanes per retry, so a carry out of the low half can
+/// never leak into dy, as a plain packed `fetch_add` could.
+fn add_raw_motion(dx: i32, dy: i32) {
+    loop {
+        let cur = RAW_MOTION.load(Ordering::Relaxed);
+        let (x, y) = unpack_motion(cur);
+        let next = pack_motion(x.wrapping_add(dx), y.wrapping_add(dy));
+        if RAW_MOTION
+            .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            break;
+        }
+    }
+}
+
+/// Takes the pending motion, both axes in one swap.
+fn take_raw_motion() -> (i32, i32) {
+    unpack_motion(RAW_MOTION.swap(0, Ordering::Relaxed))
+}
+
+/// The pending motion, without taking it.
+#[cfg(test)]
+fn pending_motion() -> (i32, i32) {
+    unpack_motion(RAW_MOTION.load(Ordering::Relaxed))
+}
 static WHEEL_ACCUM: AtomicI32 = AtomicI32::new(0);
 /// The poll after a wheel notch's press shows none ([`wheel_press`]).
 static WHEEL_GAP: AtomicBool = AtomicBool::new(false);
@@ -123,6 +167,10 @@ const DEFAULT_WALK_SCALE: f32 = 0.4;
 /// the mouse wheel while the radial wheel is open steps panels (LB / RB)
 /// instead of sending D-pad Left / Right (#5304).
 static WHEEL_RADIAL_PANELS: AtomicBool = AtomicBool::new(false);
+/// `soft_trigger_scale` in `controls.ini`: trigger strength while the
+/// `soft_trigger` modifier key is held (e.g. for partial-trigger minigames like #5553).
+static SOFT_TRIGGER_SCALE_BITS: AtomicU32 = AtomicU32::new(0);
+const DEFAULT_SOFT_TRIGGER_SCALE: f32 = 0.45;
 /// Vehicle camera auto-center mode (`vehicle_auto_center` / `LARP_VEHICLE_AUTO_CENTER`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
@@ -174,8 +222,65 @@ impl AutoCenterMode {
 static VEHICLE_AUTO_CENTER_MODE: AtomicU8 = AtomicU8::new(AutoCenterMode::On as u8);
 /// `keyboard_driving` / `LARP_KEYBOARD_DRIVING` (on by default in Classic PC; `crate::vehicle`).
 static KEYBOARD_DRIVING: AtomicBool = AtomicBool::new(false);
+/// `smooth_steering` / `LARP_SMOOTH_STEERING` (off by default): progressive
+/// exponential steering ramp on `left_x` while driving (`Seat::Driver`),
+/// lifted past the title's stick dead zone (`DRAG_DEAD_ZONE`).
+/// Stores `0` when disabled, or `f32::to_bits(ramp_ms)` when enabled.
+static SMOOTH_STEERING_MS_BITS: AtomicU32 = AtomicU32::new(0);
+const DEFAULT_STEERING_RAMP_MS: f32 = 120.0;
+const MIN_STEERING_RAMP_MS: f32 = 30.0;
+const MAX_STEERING_RAMP_MS: f32 = 500.0;
+/// Faster release factor relative to attack tau so releasing A/D centers crisply.
+const STEER_RELEASE_SCALE: f32 = 0.55;
+const STEER_REST: f32 = 0.01;
+const STEER_GAP_RESET_US: u64 = 250_000;
+const STEER_FIRST_TICK_S: f32 = 1.0 / 60.0;
 /// The capture was let go because the world map opened; taken back when it closes.
 static MAP_RELEASED: AtomicBool = AtomicBool::new(false);
+/// The capture was let go because the window lost focus; taken back once it is
+/// in front again (instead of waiting for a click, which a pad player never makes).
+static FOCUS_RELEASED: AtomicBool = AtomicBool::new(false);
+/// Remembers the last active device so a resting gamepad keeps map ownership.
+static PAD_LAST_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Last uncaptured client position used to ignore stationary `WM_MOUSEMOVE` messages.
+static UNCAPTURED_MOUSE_XY: AtomicU32 = AtomicU32::new(0);
+static UNCAPTURED_MOUSE_XY_VALID: AtomicBool = AtomicBool::new(false);
+
+fn uncaptured_mouse_moved(lparam: isize) -> bool {
+    let x = (lparam as u16) as i16;
+    let y = ((lparam >> 16) as u16) as i16;
+    let packed = u32::from(x as u16) | (u32::from(y as u16) << 16);
+    if !UNCAPTURED_MOUSE_XY_VALID.swap(true, Ordering::Relaxed) {
+        UNCAPTURED_MOUSE_XY.store(packed, Ordering::Relaxed);
+        return false;
+    }
+    let previous = UNCAPTURED_MOUSE_XY.load(Ordering::Relaxed);
+    let previous_x = (previous as u16) as i16;
+    let previous_y = ((previous >> 16) as u16) as i16;
+    let dx = i32::from(x) - i32::from(previous_x);
+    let dy = i32::from(y) - i32::from(previous_y);
+    if dx.unsigned_abs().saturating_add(dy.unsigned_abs()) >= 4 {
+        UNCAPTURED_MOUSE_XY.store(packed, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
+pub(super) fn pad_last_active() -> bool {
+    controls_mode() != ControlsMode::Mnk && PAD_LAST_ACTIVE.load(Ordering::Relaxed)
+}
+
+pub(super) fn note_kbm_activity() {
+    PAD_LAST_ACTIVE.store(false, Ordering::Relaxed);
+}
+
+pub(super) fn note_pad_activity() {
+    if controls_mode() != ControlsMode::Mnk {
+        PAD_LAST_ACTIVE.store(true, Ordering::Relaxed);
+        crate::mapmouse::on_pad_activity();
+    }
+}
 /// Capture handoff across the F10 settings menu open/close lifecycle (matching
 /// `MAP_RELEASED`): 0 = idle, 1 = F10 released capture before the 8 ms poll
 /// thread opened the menu, 2 = menu observed open (re-capture once it closes).
@@ -197,6 +302,123 @@ pub fn right_stick_mouse_active() -> bool {
     RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed)
 }
 
+/// Analog trigger keys, `F11` (off at each start), for minigames that want
+/// a trigger held part of the way, such as the safe drill, which wants both
+/// triggers held at different pressures. While on, each trigger is a level
+/// that stays where it is left: the move right / move left keys (every key or
+/// mouse button bound to them) raise and lower the left trigger, the D-pad
+/// up / down keys the right one. Those keys then move no stick and press no
+/// D-pad, and the mouse buttons press no trigger. `F11` again: off, both
+/// levels back to zero.
+static ANALOG_TRIGGERS: AtomicBool = AtomicBool::new(false);
+/// How long a held key takes to move a trigger all the way, from released to
+/// fully pressed or back.
+const ANALOG_TRIGGER_SWING_MS: f32 = 800.0;
+
+/// The two levels of the analog trigger keys, and when they were last moved.
+struct TriggerLevels {
+    left: f32,
+    right: f32,
+    last: Option<Instant>,
+}
+
+const TRIGGERS_RELEASED: TriggerLevels = TriggerLevels { left: 0.0, right: 0.0, last: None };
+static TRIGGER_LEVELS: Mutex<TriggerLevels> = Mutex::new(TRIGGERS_RELEASED);
+
+/// `level` moved for `dt` seconds towards fully pressed (`dir` 1) or released
+/// (-1), a whole way taking `swing_ms`; `dir` 0 leaves it where it is.
+fn move_trigger_level(level: f32, dir: i32, dt: f32, swing_ms: f32) -> f32 {
+    (level + dir.signum() as f32 * dt * 1000.0 / swing_ms).clamp(0.0, 1.0)
+}
+
+/// Which way the held keys move the (left, right) trigger levels: 1 up,
+/// -1 down, 0 neither (no key, or both of a pair).
+fn analog_trigger_dirs(cfg: &Bindings, keys: &[KeyState], mb: u32) -> (i32, i32) {
+    let dpad = |bit: u32| {
+        cfg.buttons.iter().any(|&(vk, b)| b == bit && bound_vk_held(keys, mb, vk))
+    };
+    let pair = |up: bool, down: bool| i32::from(up) - i32::from(down);
+    let left = pair(
+        any_bound_vk_held(keys, mb, &cfg.move_right),
+        any_bound_vk_held(keys, mb, &cfg.move_left),
+    );
+    (left, pair(dpad(UP), dpad(DOWN)))
+}
+
+/// The (left, right) levels after a poll at `now` whose keys move them
+/// `dirs` ([`analog_trigger_dirs`]).
+fn step_trigger_levels(s: &mut TriggerLevels, dirs: (i32, i32), now: Instant, swing_ms: f32) -> (f32, f32) {
+    // After a long gap (focus lost, a stall) a level moves at most 0.1 s worth.
+    let dt = s.last.map_or(0.0, |t| now.saturating_duration_since(t).as_secs_f32()).min(0.1);
+    s.last = Some(now);
+    s.left = move_trigger_level(s.left, dirs.0, dt, swing_ms);
+    s.right = move_trigger_level(s.right, dirs.1, dt, swing_ms);
+    (s.left, s.right)
+}
+
+/// Clear both levels and the poll clock without changing whether F11 is on.
+fn reset_trigger_levels(s: &mut TriggerLevels) {
+    s.left = 0.0;
+    s.right = 0.0;
+    s.last = None;
+}
+
+/// Reset levels after focus loss, deactivation or window destruction.
+fn reset_analog_trigger_levels() {
+    let mut s = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+    reset_trigger_levels(&mut s);
+}
+
+/// Toggle F11 and reset both levels. Production callers hold `TRIGGER_LEVELS`
+/// so the mode change and a poll's output override are serialized together.
+fn toggle_analog_trigger_state(s: &mut TriggerLevels, enabled: &AtomicBool) -> bool {
+    let on = !enabled.load(Ordering::Relaxed);
+    enabled.store(on, Ordering::Relaxed);
+    reset_trigger_levels(s);
+    on
+}
+
+/// Apply one analog-trigger poll after rechecking whether F11 is enabled.
+///
+/// Production callers hold `TRIGGER_LEVELS` across the check and this call,
+/// so a poll that waited behind a disable cannot override normal input.
+fn apply_analog_trigger_override(
+    s: &mut TriggerLevels,
+    enabled: bool,
+    dirs: (i32, i32),
+    now: Instant,
+    buttons: &mut u32,
+    left_x: &mut f32,
+    left_trigger: &mut f32,
+    right_trigger: &mut f32,
+) {
+    if !enabled {
+        return;
+    }
+    let (left, right) = step_trigger_levels(s, dirs, now, ANALOG_TRIGGER_SWING_MS);
+    *buttons &= !(UP | DOWN);
+    *left_x = 0.0;
+    *left_trigger = left;
+    *right_trigger = right;
+}
+
+/// `F11`: the analog trigger keys on or off; both levels start again from zero.
+fn toggle_analog_triggers() -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::MessageBeep;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONASTERISK, MB_OK};
+    let on = {
+        let mut s = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+        toggle_analog_trigger_state(&mut s, &ANALOG_TRIGGERS)
+    };
+    // A sound tells on from off: nothing on screen does.
+    // SAFETY: plays a system sound asynchronously; no pointers.
+    unsafe {
+        MessageBeep(if on { MB_ICONASTERISK } else { MB_OK });
+    }
+    tracing::info!(on, "mouse: analog trigger keys toggled (F11)");
+    on
+}
+
 pub(crate) const MIN_SENS: f32 = 0.05;
 pub(crate) const MAX_SENS: f32 = 10.0;
 
@@ -207,6 +429,20 @@ pub(crate) struct ControlMeta {
     pub(crate) label: &'static str,
     pub(crate) about: &'static str,
     pub(crate) default_text: &'static str,
+}
+
+impl ControlMeta {
+    /// Names in the order shared by input configuration and F10.
+    fn binding_names(&self) -> impl Iterator<Item = &'static str> {
+        let canonical_first =
+            matches!(self.key, "menu" | "view") || self.key.starts_with("flight_");
+        let first = canonical_first.then_some(self.key);
+        let last = (!canonical_first).then_some(self.key);
+        first
+            .into_iter()
+            .chain(self.aliases.iter().copied())
+            .chain(last)
+    }
 }
 
 /// Ordered list of controls editable live in `F10 -> Controls`.
@@ -369,7 +605,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "handbrake",
         aliases: &[],
         label: "Driving handbrake (A)",
-        about: "Vehicle handbrake when keyboard_driving=1 (yields to X in Cinematic Camera for Auto Drive).",
+        about: "Land-vehicle handbrake when keyboard_driving=1 (boats keep Space=X to jump; Cinematic Camera yields to X for Auto Drive).",
         default_text: "Space",
     },
     ControlMeta {
@@ -415,6 +651,13 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         default_text: "none",
     },
     ControlMeta {
+        key: "soft_trigger",
+        aliases: &["softtrigger"],
+        label: "Soft Trigger (hold)",
+        about: "Hold to scale LT/RT to soft_trigger_scale (0.45 by default) for partial-trigger minigames. Unbound unless set here or in controls.ini.",
+        default_text: "none",
+    },
+    ControlMeta {
         key: "horn",
         aliases: &[],
         label: "Horn (in vehicle)",
@@ -432,7 +675,7 @@ pub(crate) const CONTROLS: &[ControlMeta] = &[
         key: "headlights",
         aliases: &[],
         label: "Headlights (in vehicle)",
-        about: "While driving (keyboard_driving): toggles headlights (presses X; also duck if held). Replaces that key's on-foot action in a vehicle. Unbound by default.",
+        about: "While driving (keyboard_driving): toggles headlights (presses B on Classic PC / Default game layout, or X on Modern PC / Classic game layout; hold to duck). Replaces that key's on-foot action in a vehicle. Unbound by default.",
         default_text: "none",
     },
     ControlMeta {
@@ -585,8 +828,9 @@ struct Bindings {
     move_down: Vec<u8>,
     move_left: Vec<u8>,
     move_right: Vec<u8>,
-    /// Vehicle handbrake key when `keyboard_driving = 1` (default Space -> Xbox A,
-    /// yielding back to Xbox X in Cinematic Camera so holding Space enables Auto Drive).
+    /// Land-vehicle handbrake key when `keyboard_driving = 1` (default Space -> Xbox A,
+    /// yielding back to Xbox X on boats for boat-to-boat jump and in Cinematic Camera
+    /// so holding Space enables Auto Drive).
     handbrake_vk: u8,
     /// Modifier held under `LARP_MOUSE_CAMERA=direct` to steer the analog Right Stick
     /// with the mouse (carjacking, lockpicking, fishing; default Alt).
@@ -599,12 +843,20 @@ struct Bindings {
     /// Held: walk (the left stick shortened to `walk_scale`). None unless
     /// `walk` in controls.ini or `LARP_WALK_KEY` names keys.
     walk_vks: Vec<u8>,
+    /// Held: scales active LT/RT to `soft_trigger_scale` for partial-trigger
+    /// minigames (#5553). None unless `soft_trigger` in `controls.ini` names keys.
+    soft_trigger_vks: Vec<u8>,
     /// Held while driving (`keyboard_driving`): sounds the horn (presses LS). None by default.
     horn_vks: Vec<u8>,
     /// Held while driving: radio / vehicle menu (presses D-pad Left). None by default.
     radio_vks: Vec<u8>,
-    /// Held while driving: headlights (presses X). None by default.
+    /// Held while driving: headlights / duck (`pad_layout.headlights_button()`:
+    /// `B` on Classic PC / Default game layout, `X` on Modern PC / Classic game layout).
+    /// None by default.
     headlights_vks: Vec<u8>,
+    /// Title controller layout targeted by the active bindings (`Default` -> `B`,
+    /// `Classic` -> `X` for `headlights_vks` while driving).
+    pad_layout: PadLayout,
     /// Held: the mouse places the left / right stick (puzzle drag). None by default.
     left_drag_vks: Vec<u8>,
     right_drag_vks: Vec<u8>,
@@ -753,6 +1005,103 @@ fn vk_name(vk: u8) -> String {
         0xDE => "Quote".to_owned(),
         other => format!("0x{other:02X}"),
     }
+}
+
+/// The character a US layout prints on each punctuation key [`vk_name`]
+/// names: its names describe these characters.
+const US_KEY_CHARS: &[(u8, char)] = &[
+    (0xBA, ';'),
+    (0xBB, '='),
+    (0xBC, ','),
+    (0xBD, '-'),
+    (0xBE, '.'),
+    (0xBF, '/'),
+    (0xC0, '`'),
+    (0xDB, '['),
+    (0xDC, '\\'),
+    (0xDD, ']'),
+    (0xDE, '\''),
+];
+
+/// The extra key beside left Shift on ISO keyboards (`<` on a German one).
+const VK_OEM_102: u8 = 0xE2;
+
+/// A key's name as the F10 menu shows it: [`vk_name`], except for a
+/// punctuation key whose character on the active layout (`layout_char`) is
+/// not the one the name describes (`ö` for `Grave` on a German layout).
+/// The files keep [`vk_name`]'s name, whatever the layout.
+fn key_label(vk: u8, layout_char: Option<char>) -> String {
+    let us_char = US_KEY_CHARS
+        .iter()
+        .find(|&&(k, _)| k == vk)
+        .map(|&(_, c)| c);
+    match layout_char {
+        Some(c)
+            if (us_char.is_some() || vk == VK_OEM_102)
+                && Some(c) != us_char
+                && !c.is_whitespace()
+                && !c.is_control() =>
+        {
+            // As key caps print letters (`Ö`); `ß` has no one-letter capital.
+            let mut upper = c.to_uppercase();
+            match (upper.next(), upper.next()) {
+                (Some(u), None) => u.to_string(),
+                _ => c.to_string(),
+            }
+        }
+        _ => vk_name(vk),
+    }
+}
+
+/// The character the foreground window's keyboard layout puts on a
+/// punctuation key, if it has one. Layouts are per thread, and the one the
+/// player switches is the game window's, not this thread's.
+#[cfg(windows)]
+fn layout_char(vk: u8) -> Option<char> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyboardLayout, MAPVK_VK_TO_CHAR, MapVirtualKeyExW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+    if vk != VK_OEM_102 && !US_KEY_CHARS.iter().any(|&(k, _)| k == vk) {
+        return None;
+    }
+    // SAFETY: plain queries. No foreground window gives thread 0, which
+    // GetKeyboardLayout reads as this thread. The top bit of the result
+    // marks a dead key (`´`, `^`); the character is in the low word.
+    let mapped = unsafe {
+        let thread = GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
+        MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_CHAR, GetKeyboardLayout(thread))
+    };
+    char::from_u32(mapped & 0xFFFF).filter(|&c| c != '\0')
+}
+
+#[cfg(not(windows))]
+fn layout_char(_vk: u8) -> Option<char> {
+    None
+}
+
+/// [`key_label`] on this machine's layout.
+fn shown_name(vk: u8) -> String {
+    #[cfg(test)]
+    if let Some(layout) = TEST_LAYOUT.with(std::cell::Cell::get) {
+        return key_label(vk, layout(vk));
+    }
+    key_label(vk, layout_char(vk))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A keyboard layout for tests, in place of this machine's.
+    static TEST_LAYOUT: std::cell::Cell<Option<fn(u8) -> Option<char>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// A key name from `controls.ini` (`Grave`) as the F10 menu shows it on
+/// this machine's layout (`Ö`).
+pub(crate) fn shown_key(name: &str) -> String {
+    parse_vk(name).map_or_else(|| name.to_owned(), shown_name)
 }
 
 fn normalize_rebind_vk(vk: u8) -> u8 {
@@ -913,67 +1262,75 @@ fn walk_keys(custom: &HashMap<String, String>) -> Vec<u8> {
     out
 }
 
-fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
-    let key_for = |names: &[&str], default: u8| -> Vec<u8> {
-        for &name in names {
-            if let Some(raw) = custom.get(name) {
-                let trimmed = raw.trim();
-                if trimmed.eq_ignore_ascii_case("none")
-                    || trimmed.eq_ignore_ascii_case("unbound")
-                {
-                    return Vec::new();
-                }
-                // A key named twice counts once.
-                let mut parsed = Vec::new();
-                for vk in trimmed.split(',').filter_map(|part| parse_vk(part.trim())) {
-                    if !parsed.contains(&vk) {
-                        parsed.push(vk);
-                    }
-                }
-                if !parsed.is_empty() {
-                    return parsed;
+/// `Some([])` is explicitly unbound; `None` uses the built-in binding.
+fn configured_keys<'a>(
+    custom: &HashMap<String, String>,
+    names: impl IntoIterator<Item = &'a str>,
+) -> Option<Vec<u8>> {
+    for name in names {
+        if let Some(raw) = custom.get(name) {
+            let trimmed = raw.trim();
+            if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("unbound") {
+                return Some(Vec::new());
+            }
+            // A key named twice counts once.
+            let mut parsed = Vec::new();
+            for vk in trimmed.split(',').filter_map(|part| parse_vk(part.trim())) {
+                if !parsed.contains(&vk) {
+                    parsed.push(vk);
                 }
             }
+            if !parsed.is_empty() {
+                return Some(parsed);
+            }
         }
-        vec![default]
+    }
+    None
+}
+
+fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
+    let configured = |key: &str| match CONTROLS.iter().find(|meta| meta.key == key) {
+        Some(meta) => configured_keys(custom, meta.binding_names()),
+        None => configured_keys(custom, [key]),
     };
+    let key_for = |key: &str, default: u8| configured(key).unwrap_or_else(|| vec![default]);
 
     // Supports both larp controls.ini names (sprint, jump, enter_vehicle, ...)
     // and Darner bindings.ini names (A, X, Y, B, LB, RB, LS, RS, Menu, View, DpadUp, MoveUp, ...),
     // including comma-separated multi-key binds (e.g. `A = Shift, Enter`).
     let mut buttons: Vec<(u8, u32)> = Vec::new();
-    let mut push_bind = |names: &[&str], default: u8, bit: u32| {
-        for vk in key_for(names, default) {
+    let mut push_bind = |key: &str, default: u8, bit: u32| {
+        for vk in key_for(key, default) {
             buttons.push((vk, bit));
         }
     };
-    push_bind(&["menu", "start"], 0x1B, MENU);
-    push_bind(&["pause"], b'P', MENU);
-    push_bind(&["view", "back", "select"], b'V', VIEW);
+    push_bind("menu", 0x1B, MENU);
+    push_bind("pause", b'P', MENU);
+    push_bind("view", b'V', VIEW);
     // Keep Modern's built-in M -> Menu default. Only an explicitly bound
     // `map` key is routed to View; `none` / `unbound` emit no key.
     let map_has_explicit_keys = custom
         .get("map")
         .is_some_and(|raw| raw.split(',').any(|part| parse_vk(part.trim()).is_some()));
     let map_bit = if map_has_explicit_keys { VIEW } else { MENU };
-    push_bind(&["map"], b'M', map_bit);
-    push_bind(&["a", "sprint"], 0x10, A);
-    push_bind(&["confirm"], 0x0D, A);
-    push_bind(&["x", "jump"], 0x20, X);
-    push_bind(&["b", "reload"], b'R', B);
-    push_bind(&["cancel"], 0x08, B);
-    push_bind(&["y", "enter_vehicle"], b'F', Y);
-    push_bind(&["interact"], b'E', RIGHT);
-    push_bind(&["lb", "weapon_wheel"], 0x09, LEFT_SHOULDER);
-    push_bind(&["rb", "cover"], b'Q', RIGHT_SHOULDER);
-    push_bind(&["ls", "crouch"], 0x11, LEFT_STICK);
-    push_bind(&["rs", "look_behind"], b'C', RIGHT_STICK);
-    push_bind(&["dpadup", "dpad_up"], 0x26, UP);
-    push_bind(&["dpaddown", "dpad_down"], 0x28, DOWN);
-    push_bind(&["dpadleft", "dpad_left"], 0x25, LEFT);
-    push_bind(&["dpadright", "dpad_right"], 0x27, RIGHT);
+    push_bind("map", b'M', map_bit);
+    push_bind("sprint", 0x10, A);
+    push_bind("confirm", 0x0D, A);
+    push_bind("jump", 0x20, X);
+    push_bind("reload", b'R', B);
+    push_bind("cancel", 0x08, B);
+    push_bind("enter_vehicle", b'F', Y);
+    push_bind("interact", b'E', RIGHT);
+    push_bind("weapon_wheel", 0x09, LEFT_SHOULDER);
+    push_bind("cover", b'Q', RIGHT_SHOULDER);
+    push_bind("crouch", 0x11, LEFT_STICK);
+    push_bind("look_behind", b'C', RIGHT_STICK);
+    push_bind("dpad_up", 0x26, UP);
+    push_bind("dpad_down", 0x28, DOWN);
+    push_bind("dpad_left", 0x25, LEFT);
+    push_bind("dpad_right", 0x27, RIGHT);
     // `melee`: more keys for X beside jump's, none by default.
-    for vk in key_for(&["melee"], 0) {
+    for vk in key_for("melee", 0) {
         if vk != 0 {
             buttons.push((vk, X));
         }
@@ -983,61 +1340,107 @@ fn build_bindings(custom: &HashMap<String, String>) -> Bindings {
     buttons.push((b'3', LEFT));
     buttons.push((b'4', RIGHT));
 
-    let single_key = |names: &[&str], default: u8| -> u8 {
-        for &name in names {
-            if let Some(raw) = custom.get(name) {
-                let trimmed = raw.trim();
-                if trimmed.eq_ignore_ascii_case("none")
-                    || trimmed.eq_ignore_ascii_case("unbound")
-                {
-                    return 0;
-                }
-                if let Some(vk) = trimmed.split(',').find_map(|part| parse_vk(part.trim())) {
-                    return vk;
-                }
-            }
-        }
-        default
+    let single_key = |key: &str, default: u8| {
+        configured(key).map_or(default, |keys| keys.first().copied().unwrap_or(0))
     };
 
     // Keys that are unbound unless the file names them.
-    let optional_keys = |names: &[&str]| -> Vec<u8> {
-        key_for(names, 0).into_iter().filter(|&vk| vk != 0).collect()
+    let optional_keys = |key: &str| -> Vec<u8> {
+        configured(key)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|&vk| vk != 0)
+            .collect()
     };
+
+    let pad_layout = resolve_pad_layout(custom, &buttons);
 
     Bindings {
         buttons,
-        focus_vks: key_for(&["focus"], 0x14),
-        left_trigger_vk: single_key(&["lt", "aim_key"], b'Z'),
-        right_trigger_vk: single_key(&["rt", "shoot_key"], b'X'),
-        move_up: key_for(&["moveup", "move_up"], b'W'),
-        move_down: key_for(&["movedown", "move_down"], b'S'),
-        move_left: key_for(&["moveleft", "move_left"], b'A'),
-        move_right: key_for(&["moveright", "move_right"], b'D'),
-        handbrake_vk: single_key(&["handbrake"], 0x20),
-        right_stick_mouse_vk: single_key(&["rightstickmouse", "right_stick_mouse"], 0x12),
-        right_stick_up: key_for(&["rightstickup", "right_stick_up"], b'I'),
-        right_stick_down: key_for(&["rightstickdown", "right_stick_down"], b'K'),
-        right_stick_left: key_for(&["rightstickleft", "right_stick_left"], b'J'),
-        right_stick_right: key_for(&["rightstickright", "right_stick_right"], b'L'),
+        focus_vks: key_for("focus", 0x14),
+        left_trigger_vk: single_key("aim_key", b'Z'),
+        right_trigger_vk: single_key("shoot_key", b'X'),
+        move_up: key_for("move_up", b'W'),
+        move_down: key_for("move_down", b'S'),
+        move_left: key_for("move_left", b'A'),
+        move_right: key_for("move_right", b'D'),
+        handbrake_vk: single_key("handbrake", 0x20),
+        right_stick_mouse_vk: single_key("right_stick_mouse", 0x12),
+        right_stick_up: key_for("right_stick_up", b'I'),
+        right_stick_down: key_for("right_stick_down", b'K'),
+        right_stick_left: key_for("right_stick_left", b'J'),
+        right_stick_right: key_for("right_stick_right", b'L'),
         walk_vks: walk_keys(custom),
-        horn_vks: optional_keys(&["horn"]),
-        radio_vks: optional_keys(&["radio_wheel"]),
-        headlights_vks: optional_keys(&["headlights"]),
-        left_drag_vks: optional_keys(&["left_stick_drag"]),
-        right_drag_vks: optional_keys(&["right_stick_drag"]),
+        soft_trigger_vks: optional_keys("soft_trigger"),
+        horn_vks: optional_keys("horn"),
+        radio_vks: optional_keys("radio_wheel"),
+        headlights_vks: optional_keys("headlights"),
+        pad_layout,
+        left_drag_vks: optional_keys("left_stick_drag"),
+        right_drag_vks: optional_keys("right_stick_drag"),
         flight: FlightBinds {
-            throttle_up: optional_keys(&["flight_throttle_up", "flightthrottleup"]),
-            throttle_down: optional_keys(&["flight_throttle_down", "flightthrottledown"]),
-            yaw_left: optional_keys(&["flight_yaw_left", "flightyawleft"]),
-            yaw_right: optional_keys(&["flight_yaw_right", "flightyawright"]),
-            pitch_down: optional_keys(&["flight_pitch_down", "flightpitchdown"]),
-            pitch_up: optional_keys(&["flight_pitch_up", "flightpitchup"]),
-            roll_left: optional_keys(&["flight_roll_left", "flightrollleft"]),
-            roll_right: optional_keys(&["flight_roll_right", "flightrollright"]),
-            fire: optional_keys(&["flight_fire", "flightfire"]),
-            gear: optional_keys(&["flight_gear", "flightgear"]),
+            throttle_up: optional_keys("flight_throttle_up"),
+            throttle_down: optional_keys("flight_throttle_down"),
+            yaw_left: optional_keys("flight_yaw_left"),
+            yaw_right: optional_keys("flight_yaw_right"),
+            pitch_down: optional_keys("flight_pitch_down"),
+            pitch_up: optional_keys("flight_pitch_up"),
+            roll_left: optional_keys("flight_roll_left"),
+            roll_right: optional_keys("flight_roll_right"),
+            fire: optional_keys("flight_fire"),
+            gear: optional_keys("flight_gear"),
         },
+    }
+}
+
+/// Resolves which title controller layout (`Default` vs `Classic`) the active
+/// bindings target, so vehicle `headlights` emits the matching pad button
+/// (`B` on Default, `X` on Classic):
+/// 1. Explicit `pad_layout` key (`default` / `classic`).
+/// 2. Explicit preset `profile` (`classic` -> Default, `modern` -> Classic),
+///    preserving layout identity even if all sentinel keys are rebound.
+/// 3. Key-binding heuristics for bare or `profile = custom` configs without
+///    `pad_layout`: `Space`, `Shift` (generic / `VK_LSHIFT` / `VK_RSHIFT`),
+///    `Ctrl`, and `R` / `E` / `B`, defaulting to `PadLayout::Classic` (Modern PC).
+fn resolve_pad_layout(custom: &HashMap<String, String>, buttons: &[(u8, u32)]) -> PadLayout {
+    if let Some(layout) = custom.get("pad_layout").and_then(|v| PadLayout::parse(v)) {
+        return layout;
+    }
+    if let Some(layout) = custom
+        .get("profile")
+        .and_then(|v| Profile::parse(v))
+        .and_then(Profile::pad_layout)
+    {
+        return layout;
+    }
+    let has = |vk: u8, bit: u32| buttons.iter().any(|&(k, b)| k == vk && b == bit);
+    let any_shift = |bit: u32| has(0x10, bit) || has(0xA0, bit) || has(0xA1, bit);
+    let any_ctrl = |bit: u32| has(0x11, bit) || has(0xA2, bit) || has(0xA3, bit);
+
+    let space_a = has(0x20, A);
+    let space_x = has(0x20, X);
+    if space_a != space_x {
+        return if space_a { PadLayout::Default } else { PadLayout::Classic };
+    }
+
+    let shift_ls = any_shift(LEFT_STICK);
+    let shift_a = any_shift(A);
+    if shift_ls != shift_a {
+        return if shift_ls { PadLayout::Default } else { PadLayout::Classic };
+    }
+
+    let ctrl_b = any_ctrl(B);
+    let ctrl_ls = any_ctrl(LEFT_STICK);
+    if ctrl_b != ctrl_ls {
+        return if ctrl_b { PadLayout::Default } else { PadLayout::Classic };
+    }
+
+    if has(b'R', B) || has(b'E', RIGHT) {
+        PadLayout::Classic
+    } else if has(b'B', X) || has(b'E', Y) {
+        PadLayout::Default
+    } else {
+        PadLayout::Classic
     }
 }
 
@@ -1130,6 +1533,15 @@ fn save_atomic(path: &Path, text: &str, can_replace: bool) -> std::io::Result<()
     result
 }
 
+fn parse_soft_trigger_scale(entries: &HashMap<String, String>) -> f32 {
+    entries
+        .get("soft_trigger_scale")
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(DEFAULT_SOFT_TRIGGER_SCALE)
+        .clamp(0.05, 0.95)
+}
+
 fn sync_atomics(s: &LiveStore) {
     SENS_BITS.store(s.sens.to_bits(), Ordering::Relaxed);
     INVERT_Y.store(s.invert_y, Ordering::Relaxed);
@@ -1139,8 +1551,47 @@ fn sync_atomics(s: &LiveStore) {
     KEYBOARD_DRIVING.store(s.keyboard_driving, Ordering::Relaxed);
     crate::vehicle::set_keyboard_driving(s.keyboard_driving);
     MNK_LIVE_ENABLED.store(s.enabled, Ordering::Relaxed);
+    SOFT_TRIGGER_SCALE_BITS.store(parse_soft_trigger_scale(&s.entries).to_bits(), Ordering::Relaxed);
     CONFIG_REV.fetch_add(1, Ordering::Release);
     STORE_INIT.store(true, Ordering::Release);
+}
+
+/// Whether an already-read switch value (`controls.ini`) is on, under the
+/// shared [`larp_core::switch`] policy: `1`/`on`/`true`/`yes` are on,
+/// `0`/`off`/`false`/`no`/empty are off, and any other value is on with a
+/// warning (never silently off), so a typo fails visibly like every other
+/// `LARP_*` switch. `name` identifies the controls.ini key in the
+/// warning.
+fn switch_on(name: &str, v: &str) -> bool {
+    larp_core::switch::value_on(name, Some(std::ffi::OsStr::new(v)))
+}
+
+/// Whether a switch is on from the environment, trying `darner` only when
+/// `larp` is not set at all (an explicitly set `LARP_*`, even off or
+/// non-text, wins). Each variable is read once and the value already read
+/// decides, through the shared [`larp_core::switch::value_on`], so unknown
+/// words warn and read as on.
+fn env_switch_on(larp: &str, darner: &str) -> bool {
+    let larp_value = std::env::var_os(larp);
+    let darner_value = std::env::var_os(darner);
+    env_switch_on_values(larp, larp_value.as_deref(), darner, darner_value.as_deref())
+}
+
+/// [`env_switch_on`] of values already read: a set `larp` value decides on
+/// its own, and `darner` is consulted only when `larp` is unset.
+fn env_switch_on_values(
+    larp: &str,
+    larp_value: Option<&std::ffi::OsStr>,
+    darner: &str,
+    darner_value: Option<&std::ffi::OsStr>,
+) -> bool {
+    if let Some(value) = larp_value {
+        larp_core::switch::value_on(larp, Some(value))
+    } else if let Some(value) = darner_value {
+        larp_core::switch::value_on(darner, Some(value))
+    } else {
+        false
+    }
 }
 
 fn store() -> &'static Mutex<LiveStore> {
@@ -1152,12 +1603,8 @@ fn store() -> &'static Mutex<LiveStore> {
             .and_then(|s| s.trim().parse::<f32>().ok())
             .filter(|v| v.is_finite() && *v > 0.05)
             .unwrap_or(1.0);
-        let mut invert_y = std::env::var("LARP_MOUSE_INVERT_Y")
-            .or_else(|_| std::env::var("DARNER_MOUSE_INVERT_Y"))
-            .is_ok_and(|v| v.trim() == "1");
-        let mut wheel_inv = std::env::var("LARP_WHEEL_SCROLL_INVERT")
-            .or_else(|_| std::env::var("DARNER_WHEEL_SCROLL_INVERT"))
-            .is_ok_and(|v| v.trim() == "1");
+        let mut invert_y = env_switch_on("LARP_MOUSE_INVERT_Y", "DARNER_MOUSE_INVERT_Y");
+        let mut wheel_inv = env_switch_on("LARP_WHEEL_SCROLL_INVERT", "DARNER_WHEEL_SCROLL_INVERT");
         let mut auto_center = default_vehicle_auto_center();
         let mut enabled = controls_mode() != ControlsMode::Pad;
 
@@ -1209,10 +1656,10 @@ fn store() -> &'static Mutex<LiveStore> {
             }
         }
         if let Some(v) = custom.get("invert_y") {
-            invert_y = v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
+            invert_y = switch_on("controls.ini (invert_y)", v);
         }
         if let Some(v) = custom.get("wheel_invert") {
-            wheel_inv = v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
+            wheel_inv = switch_on("controls.ini (wheel_invert)", v);
         }
         if let Some(v) = custom.get("vehicle_auto_center")
             && let Some(mode) = AutoCenterMode::parse(v)
@@ -1225,11 +1672,10 @@ fn store() -> &'static Mutex<LiveStore> {
             enabled = !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"));
         }
         let profile = load_profile(&mut raw_text, &mut custom);
-        let on_off = |v: &str| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
         let keyboard_driving = if let Some(v) = custom.get("keyboard_driving") {
-            on_off(v)
-        } else if let Ok(v) = std::env::var("LARP_KEYBOARD_DRIVING") {
-            v.trim() == "1"
+            switch_on("controls.ini (keyboard_driving)", v)
+        } else if let Some(value) = std::env::var_os("LARP_KEYBOARD_DRIVING") {
+            larp_core::switch::value_on("LARP_KEYBOARD_DRIVING", Some(&value))
         } else {
             // Preserve the resolved option if the user later changes profile or rebinds a key.
             let on = profile == Profile::Classic;
@@ -1246,8 +1692,8 @@ fn store() -> &'static Mutex<LiveStore> {
         };
         let lmb_melee = custom
             .get("lmb_melee")
-            .map(|v| on_off(v))
-            .unwrap_or_else(|| std::env::var("LARP_LMB_MELEE").is_ok_and(|v| on_off(v.trim())));
+            .map(|v| switch_on("controls.ini (lmb_melee)", v))
+            .unwrap_or_else(|| larp_core::switch::on("LARP_LMB_MELEE"));
         let ads_sens = custom
             .get("ads_sensitivity")
             .and_then(|v| v.parse::<f32>().ok())
@@ -1264,14 +1710,12 @@ fn store() -> &'static Mutex<LiveStore> {
             .clamp(0.1, 0.95);
         let flight_mouse = custom
             .get("flight_mouse")
-            .map(|v| on_off(v))
-            .unwrap_or_else(|| std::env::var("LARP_FLIGHT_MOUSE").is_ok_and(|v| on_off(v.trim())));
+            .map(|v| switch_on("controls.ini (flight_mouse)", v))
+            .unwrap_or_else(|| larp_core::switch::on("LARP_FLIGHT_MOUSE"));
         let wheel_radial_panels = custom
             .get("wheel_radial_panels")
-            .map(|v| on_off(v))
-            .unwrap_or_else(|| {
-                std::env::var("LARP_WHEEL_RADIAL_PANELS").is_ok_and(|v| on_off(v.trim()))
-            });
+            .map(|v| switch_on("controls.ini (wheel_radial_panels)", v))
+            .unwrap_or_else(|| larp_core::switch::on("LARP_WHEEL_RADIAL_PANELS"));
         let drag_range = custom
             .get("stick_drag_range")
             .and_then(|v| v.parse::<f32>().ok())
@@ -1279,20 +1723,40 @@ fn store() -> &'static Mutex<LiveStore> {
             .or_else(|| env_f32("LARP_STICK_DRAG_RANGE"))
             .unwrap_or(DEFAULT_DRAG_RANGE)
             .clamp(50.0, 5000.0);
+        // #4559: on by default; `wheel_phone_back = 0` keeps Ctrl a lean key at the wheel.
+        // Ini words here are `1`/`true`/`on` only, no trimming; the shared
+        // switch reader above is for env vars.
+        let on_off = |v: &str| v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("on");
+        let wheel_phone_back = custom.get("wheel_phone_back").is_none_or(|v| on_off(v));
+        let smooth_steering_ms = custom
+            .get("smooth_steering")
+            .and_then(|v| parse_smooth_steering_ms(v))
+            .or_else(|| {
+                if custom.contains_key("smooth_steering") {
+                    None
+                } else {
+                    std::env::var("LARP_SMOOTH_STEERING")
+                        .ok()
+                        .and_then(|v| parse_smooth_steering_ms(&v))
+                }
+            });
         FLIGHT_MOUSE.store(flight_mouse, Ordering::Relaxed);
         WHEEL_RADIAL_PANELS.store(wheel_radial_panels, Ordering::Relaxed);
+        WHEEL_PHONE_BACK.store(wheel_phone_back, Ordering::Relaxed);
         DRAG_RANGE_BITS.store(drag_range.to_bits(), Ordering::Relaxed);
         LMB_MELEE.store(lmb_melee, Ordering::Relaxed);
         ADS_SENS_BITS.store(ads_sens.to_bits(), Ordering::Relaxed);
         WALK_SCALE_BITS.store(walk_scale.to_bits(), Ordering::Relaxed);
+        set_smooth_steering_ms(smooth_steering_ms);
 
         let bindings = Arc::new(build_bindings(&custom));
-        if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() {
+        if lmb_melee || ads_sens != 1.0 || !bindings.walk_vks.is_empty() || smooth_steering_ms.is_some() {
             tracing::info!(
                 lmb_melee,
                 ads_sensitivity = ads_sens,
                 walk_keys = ?bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect::<Vec<_>>(),
                 walk_scale,
+                smooth_steering_ms,
                 "mouse & keyboard extras on"
             );
         }
@@ -1470,33 +1934,23 @@ pub(crate) fn set_keyboard_driving(on: bool) -> Result<PathBuf, String> {
     })
 }
 
+/// A control's keys as the F10 Controls tab shows them, on this machine's
+/// keyboard layout.
 pub(crate) fn format_binding(control_key: &str) -> String {
+    binding_names(control_key, shown_name)
+}
+
+/// A control's keys named by `name`, joined by `, `.
+fn binding_names(control_key: &str, name: fn(u8) -> String) -> String {
     let guard = store().lock().unwrap_or_else(|e| e.into_inner());
     let Some(meta) = CONTROLS.iter().find(|m| m.key == control_key) else {
         return "(unknown)".to_owned();
     };
-    let lookup = std::iter::once(meta.key)
-        .chain(meta.aliases.iter().copied())
-        .find_map(|k| guard.entries.get(k));
-    match lookup {
-        Some(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.eq_ignore_ascii_case("none") || trimmed.eq_ignore_ascii_case("unbound") {
-                "(unbound)".to_owned()
-            } else {
-                let names: Vec<String> = trimmed
-                    .split(',')
-                    .filter_map(|p| parse_vk(p.trim()).map(vk_name))
-                    .collect();
-                if names.is_empty() {
-                    meta.default_text.to_owned()
-                } else {
-                    names.join(", ")
-                }
-            }
-        }
+    match configured_keys(&guard.entries, meta.binding_names()) {
+        Some(keys) if keys.is_empty() => "(unbound)".to_owned(),
+        Some(keys) => keys.into_iter().map(name).collect::<Vec<_>>().join(", "),
         None if meta.key == "walk" => {
-            let names: Vec<String> = guard.bindings.walk_vks.iter().map(|&vk| vk_name(vk)).collect();
+            let names: Vec<String> = guard.bindings.walk_vks.iter().map(|&vk| name(vk)).collect();
             if names.is_empty() { "(unbound)".to_owned() } else { names.join(", ") }
         }
         None if meta.default_text == "none" => "(unbound)".to_owned(),
@@ -1537,15 +1991,56 @@ pub(crate) fn clear_control(control_key: &str) -> Result<PathBuf, String> {
     })
 }
 
-/// The key text of a control as the F10 Controls tab has it now, for the
-/// settings export: key names joined by `, `, or `none` when unbound.
+/// Bindings that `controls.ini` supports without a row in F10.
+pub(crate) const INI_ONLY_BINDINGS: &[&str] = &["melee", "confirm", "cancel", "pause", "map"];
+
+/// The canonical name and aliases of a binding accepted by settings import.
+pub(crate) fn binding_spec(key: &str) -> Option<(&'static str, &'static [&'static str])> {
+    CONTROLS
+        .iter()
+        .find(|m| m.key == key)
+        .map(|m| (m.key, m.aliases))
+        .or_else(|| {
+            INI_ONLY_BINDINGS
+                .iter()
+                .copied()
+                .find(|&name| name == key)
+                .map(|name| (name, &[][..]))
+        })
+}
+
+/// The key text for settings export. For bindings without a menu row,
+/// keep `default` distinct from an explicit binding or `none`.
 pub(crate) fn binding_text(control_key: &str) -> Option<String> {
-    let shown = format_binding(control_key);
+    if INI_ONLY_BINDINGS.contains(&control_key) {
+        let guard = store().lock().unwrap_or_else(|e| e.into_inner());
+        return Some(ini_only_binding_text(&guard.entries, control_key));
+    }
+    // The file's names, not the layout's: an export is read on other machines.
+    let shown = binding_names(control_key, vk_name);
     match shown.as_str() {
         "(unknown)" => None,
         "(unbound)" => Some("none".to_owned()),
         _ => Some(shown),
     }
+}
+
+fn ini_only_binding_text(entries: &HashMap<String, String>, key: &str) -> String {
+    match configured_keys(entries, [key]) {
+        None => "default".to_owned(),
+        Some(keys) if keys.is_empty() => "none".to_owned(),
+        Some(keys) => keys.into_iter().map(vk_name).collect::<Vec<_>>().join(", "),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn auxiliary_binding_export_keeps_defaults_distinct_from_unbound_keys() {
+    let entries = parse_ini_text("map = none\nconfirm = F8\nmelee = Mouse3, B, Mouse3\n");
+    assert_eq!(ini_only_binding_text(&entries, "map"), "none");
+    assert_eq!(ini_only_binding_text(&entries, "confirm"), "F8");
+    assert_eq!(ini_only_binding_text(&entries, "melee"), "Mouse3, B");
+    assert_eq!(ini_only_binding_text(&entries, "cancel"), "default");
 }
 
 /// A key text from a settings file checked and written the way the file
@@ -1564,14 +2059,15 @@ pub(crate) fn clean_binding(text: &str) -> Option<String> {
 #[derive(Default)]
 pub(crate) struct ControlsImport {
     pub(crate) profile: Option<Profile>,
+    pub(crate) pad_layout: Option<PadLayout>,
     pub(crate) enabled: Option<bool>,
     pub(crate) sensitivity: Option<f32>,
     pub(crate) invert_y: Option<bool>,
     pub(crate) wheel_invert: Option<bool>,
     pub(crate) vehicle_auto_center: Option<AutoCenterMode>,
     pub(crate) keyboard_driving: Option<bool>,
-    /// Control key (`CONTROLS`) and its key text (`clean_binding`'s).
-    pub(crate) binds: Vec<(&'static str, String)>,
+    /// Control key and its checked key text, or `None` to restore the default.
+    pub(crate) binds: Vec<(&'static str, Option<String>)>,
 }
 
 impl ControlsImport {
@@ -1579,6 +2075,7 @@ impl ControlsImport {
     pub(crate) fn count(&self) -> usize {
         [
             self.profile.is_some(),
+            self.pad_layout.is_some(),
             self.enabled.is_some(),
             self.sensitivity.is_some(),
             self.invert_y.is_some(),
@@ -1601,6 +2098,14 @@ pub(crate) fn import_controls(c: &ControlsImport) -> Result<PathBuf, String> {
         if let Some(p) = c.profile {
             apply_profile_to(&mut s.raw_text, &mut s.entries, p);
             s.profile = p;
+        }
+        if let Some(layout) = c.pad_layout {
+            let val = layout.as_str();
+            s.entries.insert("pad_layout".to_owned(), val.to_owned());
+            s.raw_text = upsert_ini_key(&s.raw_text, "pad_layout", &[], val);
+            if s.profile.pad_layout().is_some_and(|preset| preset != layout) {
+                set_profile_entry(s, Profile::Custom);
+            }
         }
         if let Some(on) = c.enabled
             && controls_mode() != ControlsMode::Pad
@@ -1643,17 +2148,56 @@ pub(crate) fn import_controls(c: &ControlsImport) -> Result<PathBuf, String> {
             s.raw_text = upsert_ini_key(&s.raw_text, "keyboard_driving", &[], val);
         }
         for (key, value) in &c.binds {
-            let Some(meta) = CONTROLS.iter().find(|m| m.key == *key) else { continue };
-            for &alias in meta.aliases {
+            let Some((key, aliases)) = binding_spec(key) else { continue };
+            for &alias in aliases {
                 s.entries.remove(alias);
             }
-            s.entries.insert(meta.key.to_owned(), value.clone());
-            s.raw_text = upsert_ini_key(&s.raw_text, meta.key, meta.aliases, value);
+            if let Some(value) = value {
+                s.entries.insert(key.to_owned(), value.clone());
+                s.raw_text = upsert_ini_key(&s.raw_text, key, aliases, value);
+            } else {
+                s.entries.remove(key);
+                let names: Vec<_> = std::iter::once(key).chain(aliases.iter().copied()).collect();
+                s.raw_text = remove_ini_keys(&s.raw_text, &names);
+            }
         }
         if !c.binds.is_empty() {
             mark_custom(s);
         }
     })
+}
+
+/// The title's in-game controller layout that a `controls.ini` profile targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PadLayout {
+    /// Title's Default layout (`Classic PC` preset): `B` toggles headlights (`X` is door shove).
+    Default,
+    /// Title's Classic layout (`Modern PC` preset): `X` toggles headlights (`B` is door shove).
+    Classic,
+}
+
+impl PadLayout {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::Classic => "classic",
+        }
+    }
+
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "default" => Some(Self::Default),
+            "classic" => Some(Self::Classic),
+            _ => None,
+        }
+    }
+
+    const fn headlights_button(self) -> u32 {
+        match self {
+            Self::Default => B,
+            Self::Classic => X,
+        }
+    }
 }
 
 /// A set of key & mouse bindings the F10 Controls tab can switch between.
@@ -1702,6 +2246,15 @@ impl Profile {
         match self {
             Profile::Classic => CLASSIC_PRESET,
             Profile::Modern | Profile::Custom => &[],
+        }
+    }
+
+    /// Target in-game controller layout for a preset profile, if fixed by it.
+    fn pad_layout(self) -> Option<PadLayout> {
+        match self {
+            Profile::Classic => Some(PadLayout::Default),
+            Profile::Modern => Some(PadLayout::Classic),
+            Profile::Custom => None,
         }
     }
 }
@@ -1764,7 +2317,7 @@ const CLASSIC_PRESET: &[(&str, &str)] = &[
     // Q in a vehicle -> D-pad Left (radio on foot; indicator / vehicle menu at the wheel).
     ("radio_wheel", "Q"),
     ("headlights", "H"),
-    // Added after the profile shipped (see `PRESET_ADDITIONS`): puzzle drag
+    // Added after the profile shipped (see `PRESET_ADDITIONS`): vehicle radio/headlights, puzzle drag
     // on the mouse's side buttons, and classic PC flight keys (pilot seat only).
     ("left_stick_drag", "MOUSE4"),
     ("right_stick_drag", "R, MOUSE5"),
@@ -1787,6 +2340,8 @@ const CLASSIC_PRESET: &[(&str, &str)] = &[
 /// the missing keys take the preset's value (filled in at load, so the
 /// Classic PC profile picks up new bindings without turning Custom).
 const PRESET_ADDITIONS: &[&str] = &[
+    "radio_wheel",
+    "headlights",
     "left_stick_drag",
     "right_stick_drag",
     "flight_throttle_up",
@@ -1824,7 +2379,7 @@ fn binding_key_names() -> Vec<&'static str> {
         names.push(m.key);
         names.extend(m.aliases.iter().copied());
     }
-    names.extend(["melee", "confirm", "cancel", "pause", "map"]);
+    names.extend_from_slice(INI_ONLY_BINDINGS);
     names
 }
 
@@ -1939,7 +2494,7 @@ fn load_profile(raw_text: &mut String, entries: &mut HashMap<String, String>) ->
     let profile = infer_profile(entries);
     if profile == Profile::Classic {
         if matches_preset(entries, profile) {
-            // Older Classic files may omit the puzzle and flight keys.
+            // Older Classic files may omit vehicle, puzzle and flight keys.
             for &(key, value) in profile.preset() {
                 if PRESET_ADDITIONS.contains(&key) && !has_binding(entries, key) {
                     entries.insert(key.to_owned(), value.to_owned());
@@ -1959,16 +2514,35 @@ fn set_profile_entry(s: &mut LiveStore, p: Profile) {
     s.raw_text = upsert_ini_key(&s.raw_text, "profile", &[], p.as_str());
 }
 
-/// Any edit of a single binding makes the profile Custom.
+fn preserve_pad_layout(raw_text: &mut String, entries: &mut HashMap<String, String>, layout: PadLayout) {
+    if !entries.get("pad_layout").is_some_and(|v| PadLayout::parse(v).is_some()) {
+        let val = layout.as_str();
+        entries.insert("pad_layout".to_owned(), val.to_owned());
+        *raw_text = upsert_ini_key(raw_text, "pad_layout", &[], val);
+    }
+}
+
+/// Any edit of a single binding makes the profile Custom while keeping its
+/// target in-game pad layout in `controls.ini`.
 fn mark_custom(s: &mut LiveStore) {
+    let layout = s.profile.pad_layout().unwrap_or(s.bindings.pad_layout);
+    preserve_pad_layout(&mut s.raw_text, &mut s.entries, layout);
     set_profile_entry(s, Profile::Custom);
 }
 
 /// Makes `p` the active profile in the file's text and entries: a preset
 /// replaces every binding (options such as sensitivity stay), Custom only
-/// names the bindings as they are.
+/// names the bindings as they are while preserving any preset pad layout.
 fn apply_profile_to(raw_text: &mut String, entries: &mut HashMap<String, String>, p: Profile) {
-    if p != Profile::Custom {
+    if p == Profile::Custom {
+        if let Some(layout) = entries
+            .get("profile")
+            .and_then(|v| Profile::parse(v))
+            .and_then(Profile::pad_layout)
+        {
+            preserve_pad_layout(raw_text, entries, layout);
+        }
+    } else {
         let names = binding_key_names();
         *raw_text = remove_ini_keys(raw_text, &names);
         entries.retain(|k, _| !names.contains(&k.as_str()));
@@ -1976,6 +2550,8 @@ fn apply_profile_to(raw_text: &mut String, entries: &mut HashMap<String, String>
             entries.insert(k.to_owned(), v.to_owned());
             *raw_text = upsert_ini_key(raw_text, k, &[], v);
         }
+        entries.remove("pad_layout");
+        *raw_text = remove_ini_keys(raw_text, &["pad_layout"]);
     }
     entries.insert("profile".to_owned(), p.as_str().to_owned());
     *raw_text = upsert_ini_key(raw_text, "profile", &[], p.as_str());
@@ -1986,9 +2562,18 @@ pub(crate) fn profile() -> Profile {
     store().lock().unwrap_or_else(|e| e.into_inner()).profile
 }
 
+/// The active target in-game controller layout.
+pub(crate) fn pad_layout() -> PadLayout {
+    store().lock().unwrap_or_else(|e| e.into_inner()).bindings.pad_layout
+}
+
 /// Switches to profile `p` and saves `controls.ini`.
 pub(crate) fn set_profile(p: Profile) -> Result<PathBuf, String> {
     mutate_and_save(|s| {
+        if p == Profile::Custom {
+            let layout = s.profile.pad_layout().unwrap_or(s.bindings.pad_layout);
+            preserve_pad_layout(&mut s.raw_text, &mut s.entries, layout);
+        }
         apply_profile_to(&mut s.raw_text, &mut s.entries, p);
         s.profile = p;
     })
@@ -2077,6 +2662,7 @@ fn bound_keys_of(cfg: &Bindings) -> Vec<(larp_core::pad::PadControl, Vec<u8>)> {
         cfg.buttons.iter().any(|&(k, _)| k == vk)
             || cfg.focus_vks.contains(&vk)
             || cfg.walk_vks.contains(&vk)
+            || cfg.soft_trigger_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
             || cfg.right_drag_vks.contains(&vk)
             || cfg.left_trigger_vk == vk
@@ -2140,8 +2726,7 @@ fn reset_look_filter() {
 }
 
 pub(super) fn discard_motion() {
-    RAW_DX.store(0, Ordering::Relaxed);
-    RAW_DY.store(0, Ordering::Relaxed);
+    RAW_MOTION.store(0, Ordering::Relaxed);
     WHEEL_ACCUM.store(0, Ordering::Relaxed);
     WHEEL_GAP.store(false, Ordering::Relaxed);
     MOUSE_BUTTONS.fetch_and(HELD, Ordering::Relaxed);
@@ -2151,7 +2736,9 @@ pub(super) fn discard_motion() {
     ARMED_AIMING.store(false, Ordering::Relaxed);
     RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
     *DRAG.lock().unwrap_or_else(|e| e.into_inner()) = DragSticks::default();
+    *STEER.lock().unwrap_or_else(|e| e.into_inner()) = SteerState::default();
     crate::mousehook::clear_motion();
+    clear_radial_wheel();
     reset_look_filter();
 }
 
@@ -2351,6 +2938,7 @@ struct MockOsState {
     raw_mouse_delta: Option<(i32, i32)>,
     ops: Vec<MockOsOp>,
     thread_cursor_counts: HashMap<std::thread::ThreadId, (usize, usize)>,
+    foreground: usize,
 }
 
 #[cfg(all(windows, test))]
@@ -2708,6 +3296,7 @@ pub fn set_capture(hwnd: windows_sys::Win32::Foundation::HWND, capture: bool) ->
         } else {
             hide_cursor_on_this_thread(target);
         }
+        FOCUS_RELEASED.store(false, Ordering::Relaxed);
         true
     } else {
         let _state_guard = CAPTURE_STATE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2774,7 +3363,69 @@ fn map_route(wheel_only: bool, message: u32) -> MapRoute {
             | wm::WM_XBUTTONDOWN
             | wm::WM_MOUSEWHEEL
     );
-    MapRoute { let_go: true, to_map }
+    // Only physical mouse activity lets go of the capture: any other window
+    // message leaves a pad-driven map alone, so opening the map with a
+    // controller never pops the OS cursor. Touching the mouse still takes
+    // over at once (raw input releases it; the next move or click drives).
+    MapRoute {
+        let_go: to_map || message == wm::WM_INPUT,
+        to_map,
+    }
+}
+
+/// A let-go for the map, the F10 menu or a focus loss was taken back only on a
+/// mouse move (or click), which a pad player never makes: the pointer stayed on
+/// screen. Called from each input poll; once the map / menu is shut or the
+/// window is in front again it nudges the window (`WM_NULL`), whose handling
+/// takes the mouse back.
+#[cfg(windows)]
+pub(super) fn retake_after_release() {
+    let hwnd = raw_input_hwnd();
+    if hwnd == 0 || !mnk_enabled() {
+        return;
+    }
+    if crate::settings::is_open() {
+        // Promote an F10 press observed before the poll thread opened the menu
+        // even when no window message arrives while the menu is open.
+        let _ = MENU_CAPTURE.compare_exchange(
+            MENU_CAP_F10_PENDING,
+            MENU_CAP_OPEN,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+        return;
+    }
+    let pending = MAP_RELEASED.load(Ordering::Relaxed)
+        || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN
+        || FOCUS_RELEASED.load(Ordering::Relaxed);
+    // Only while the window is in front: the handler's take-back needs it, so a
+    // window behind another is not nudged once a poll until it comes back.
+    if pending && os_is_foreground(hwnd) && !crate::mapmouse::is_map_active() {
+        os_post_cursor_sync(hwnd);
+    }
+}
+
+/// Before a focus loss lets the mouse go: whether it was held (or only let go
+/// for the map / menu), so it is taken back once the window is in front again.
+#[cfg(windows)]
+fn note_focus_release(target: usize) {
+    if owns_capture(target)
+        || MAP_RELEASED.load(Ordering::Relaxed)
+        || MENU_CAPTURE.load(Ordering::Relaxed) != MENU_CAP_IDLE
+    {
+        FOCUS_RELEASED.store(true, Ordering::Relaxed);
+    }
+}
+
+#[cfg(windows)]
+fn os_is_foreground(hwnd: usize) -> bool {
+    #[cfg(test)]
+    if let Some(fg) = with_mock_os(|mock| mock.foreground) {
+        return fg == hwnd;
+    }
+    // SAFETY: `GetForegroundWindow` takes no arguments and the returned HWND is
+    // compared solely as an address without dereferencing.
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() as usize == hwnd }
 }
 
 #[cfg(windows)]
@@ -2803,8 +3454,32 @@ pub fn handle_window_message(
     if pad_cursor::handle(hwnd, message, wparam, lparam) {
         return true;
     }
+
+    // Clear analog levels for the owning window even when KB+M was disabled
+    // before its focus or teardown message arrived.
+    let loses_owning_focus = match message {
+        wm::WM_KILLFOCUS => owns_window_focus(capture_hwnd(), raw_input_hwnd(), target),
+        wm::WM_ACTIVATE if (wparam & 0xFFFF) == 0 => {
+            owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
+        }
+        wm::WM_DESTROY | wm::WM_NCDESTROY => {
+            let cap = capture_hwnd();
+            target != 0
+                && if cap != 0 {
+                    cap == target
+                } else {
+                    cleared_raw_target || owns_window_focus(0, raw_input_hwnd(), target)
+                }
+        }
+        _ => false,
+    };
+    if loses_owning_focus {
+        reset_analog_trigger_levels();
+    }
+
     if !mnk_enabled() {
         if owns_capture(target) {
+            FOCUS_RELEASED.store(false, Ordering::Relaxed);
             MAP_RELEASED.store(false, Ordering::Relaxed);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             set_capture(hwnd, false);
@@ -2855,13 +3530,48 @@ pub fn handle_window_message(
     }
 
     if on_map {
+        let pad_active = pad_last_active();
         let route = map_route(crate::mapmouse::wheel_only(), message);
-        if route.let_go && owns_capture(target) {
+        if route.let_go && owns_capture(target) && !pad_active {
             set_capture(hwnd, false);
             MAP_RELEASED.store(true, Ordering::Relaxed);
         }
+        if pad_active && owns_capture(target) {
+            if message == wm::WM_INPUT {
+                if os_raw_mouse_delta(lparam).is_some_and(|(dx, dy)| {
+                    dx.unsigned_abs().saturating_add(dy.unsigned_abs()) >= 4
+                }) {
+                    note_kbm_activity();
+                    set_capture(hwnd, false);
+                    MAP_RELEASED.store(true, Ordering::Relaxed);
+                }
+                return false;
+            }
+            if matches!(message, wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN) {
+                // Reveal the cursor before forwarding a click whose position was hidden.
+                note_kbm_activity();
+                set_capture(hwnd, false);
+                MAP_RELEASED.store(true, Ordering::Relaxed);
+                return false;
+            }
+            if matches!(message, wm::WM_XBUTTONDOWN | wm::WM_MOUSEWHEEL) {
+                note_kbm_activity();
+                set_capture(hwnd, false);
+                MAP_RELEASED.store(true, Ordering::Relaxed);
+                if route.to_map {
+                    let _ = crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+                }
+                return false;
+            }
+        }
         if route.to_map && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
-            crate::mapmouse::on_message(hwnd, message, wparam, lparam);
+            if crate::mapmouse::on_message(hwnd, message, wparam, lparam) {
+                note_kbm_activity();
+                if pad_active && owns_capture(target) {
+                    set_capture(hwnd, false);
+                    MAP_RELEASED.store(true, Ordering::Relaxed);
+                }
+            }
             return false;
         }
         // One pointer on the map: its ring, not the Windows arrow with it.
@@ -2875,14 +3585,22 @@ pub fn handle_window_message(
             return true;
         }
     } else if (MAP_RELEASED.load(Ordering::Relaxed)
-        || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN)
-        && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT)
+        || MENU_CAPTURE.load(Ordering::Relaxed) == MENU_CAP_OPEN
+        || (FOCUS_RELEASED.load(Ordering::Relaxed) && os_is_foreground(target)))
+        && matches!(message, wm::WM_MOUSEMOVE | wm::WM_INPUT | wm::WM_NULL)
         && !menu_open
+        && (message == wm::WM_NULL
+            || !pad_last_active()
+            || (message == wm::WM_MOUSEMOVE && uncaptured_mouse_moved(lparam) && {
+                note_kbm_activity();
+                true
+            }))
         && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target)
         && set_capture(hwnd, true)
     {
         MAP_RELEASED.store(false, Ordering::Relaxed);
         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+        FOCUS_RELEASED.store(false, Ordering::Relaxed);
     }
 
     if !menu_open
@@ -2916,6 +3634,7 @@ pub fn handle_window_message(
         }
         wm::WM_KILLFOCUS => {
             if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
+                note_focus_release(target);
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
@@ -2926,6 +3645,7 @@ pub fn handle_window_message(
         wm::WM_ACTIVATE => {
             if (wparam & 0xFFFF) == 0 {
                 if owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
+                    note_focus_release(target);
                     MAP_RELEASED.store(false, Ordering::Relaxed);
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                     crate::mapmouse::on_focus_lost();
@@ -2949,6 +3669,7 @@ pub fn handle_window_message(
                 cleared_raw_target || owns_window_focus(0, raw_input_hwnd(), target)
             };
             if target != 0 && owns_focus {
+                FOCUS_RELEASED.store(false, Ordering::Relaxed);
                 MAP_RELEASED.store(false, Ordering::Relaxed);
                 MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                 crate::mapmouse::on_focus_lost();
@@ -3016,6 +3737,7 @@ pub fn handle_window_message(
                 }
             }
             if owns_capture(target) {
+                note_kbm_activity();
                 if hi == 1 {
                     mouse_down(MB_X1);
                 } else if hi == 2 {
@@ -3037,6 +3759,7 @@ pub fn handle_window_message(
         }
         wm::WM_MOUSEWHEEL => {
             if owns_capture(target) {
+                note_kbm_activity();
                 let delta = ((wparam >> 16) as u16) as i16;
                 let signed = if WHEEL_INVERT.load(Ordering::Relaxed) {
                     -i32::from(delta)
@@ -3059,7 +3782,7 @@ pub fn handle_window_message(
         wm::WM_KEYDOWN => {
             // F10 releases mouse capture cleanly (and re-captures on close); F5 toggles force on-foot mode,
             // F6 toggles cursor capture, F8 cycles vehicle camera auto-center when hooked,
-            // and '[' / ']' adjust look sensitivity live.
+            // F11 toggles the analog trigger keys, and '[' / ']' adjust look sensitivity live.
             let is_repeat = (lparam & (1 << 30)) != 0;
             if wparam == 0x79 /* VK_F10 */ {
                 if owns_capture(target) && !menu_open {
@@ -3085,6 +3808,9 @@ pub fn handle_window_message(
                         MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                         return true;
                     }
+                } else if wparam == 0x7A /* VK_F11 */ {
+                    toggle_analog_triggers();
+                    return true;
                 } else if wparam == 0x77 /* VK_F8 */
                     && crate::vehicle::auto_center_hook_active()
                 {
@@ -3112,8 +3838,10 @@ pub fn handle_window_message(
             keep_clipped(hwnd, false);
             if let Some((dx, dy)) = os_raw_mouse_delta(lparam) {
                 // Relative motion
-                RAW_DX.fetch_add(dx, Ordering::Relaxed);
-                RAW_DY.fetch_add(dy, Ordering::Relaxed);
+                if dx.unsigned_abs().saturating_add(dy.unsigned_abs()) >= 4 {
+                    note_kbm_activity();
+                }
+                add_raw_motion(dx, dy);
                 if dx != 0 || dy != 0 {
                     crate::vehicle::note_mouse_motion();
                 }
@@ -3275,10 +4003,13 @@ fn eval_buttons(
     cfg: &Bindings,
     keys: &[KeyState],
     mb: u32,
-    driving: bool,
-    cinematic: bool,
+    seat: Seat,
+    lean_keys_yield: bool,
     direct_active: bool,
 ) -> u32 {
+    // Land vehicles (`Seat::Driver`) and boats (`Seat::BoatDriver`) both drive
+    // with the keyboard (Shift / Ctrl lean or trim, horn / radio / headlights).
+    let driving = matches!(seat, Seat::Driver | Seat::BoatDriver);
     // Horn / radio / headlights keys act only at the wheel; their on-foot action stays on foot.
     // While the weapon / item wheel key (LB, Tab) is held they keep their on-foot action
     // there too: the wheel's "next panel" prompt is RB (Q), which the radio key would
@@ -3291,9 +4022,13 @@ fn eval_buttons(
     // In Cinematic Camera and the title's other non-gameplay vehicle cameras
     // (body / mod shop menus) Shift / Ctrl keep their on-foot bindings too, so
     // Classic PC Ctrl is B (back / exit) there (#3227, #3449; from #3247 by guhttps).
+    // An open weapon / item / radio wheel is the same (`lean_keys_yield`, from
+    // `seat_buttons`): its prompts name the profile's keys, e.g. Modern PC's
+    // Shift (A) to put on an item.
     let lean_key = is_lean_key;
-    let lean_active = driving && !cinematic;
-    let handbrake_active = lean_active && cfg.handbrake_vk != 0;
+    let lean_active = driving && !lean_keys_yield;
+    // Boats keep Space bound to jump even while steering.
+    let handbrake_active = seat == Seat::Driver && lean_active && cfg.handbrake_vk != 0;
     let mut buttons = cfg
         .buttons
         .iter()
@@ -3317,7 +4052,7 @@ fn eval_buttons(
             buttons |= LEFT;
         }
         if any_bound_vk_held(keys, mb, &cfg.headlights_vks) {
-            buttons |= X;
+            buttons |= cfg.pad_layout.headlights_button();
         }
     }
     if handbrake_active && bound_vk_held(keys, mb, cfg.handbrake_vk) {
@@ -3336,6 +4071,7 @@ fn eval_buttons(
             || cfg.left_trigger_vk == vk
             || cfg.right_trigger_vk == vk
             || cfg.walk_vks.contains(&vk)
+            || cfg.soft_trigger_vks.contains(&vk)
             || cfg.left_drag_vks.contains(&vk)
             || cfg.right_drag_vks.contains(&vk)
             || [
@@ -3401,15 +4137,17 @@ fn apply_driving_overrides(
             }
         }
     }
-    // Lean only with the gameplay camera; in a non-gameplay one the move keys
-    // keep the left stick (menu up / down) and Shift / Ctrl their bindings.
+    // With the gameplay camera Shift / Ctrl lean, and W / S, being gas / brake,
+    // leave the stick; with the wheel open neither moves it, as Shift / Ctrl press
+    // their bindings there (`eval_buttons`). In a non-gameplay camera the move
+    // keys keep the left stick (menu up / down).
     if !cinematic {
-        *left_y = on(0x10) - on(0x11);
+        *left_y = if radial_wheel_active {
+            0.0
+        } else {
+            on(0x10) - on(0x11)
+        };
     }
-}
-
-fn keyboard_driving_active(keyboard_driving: bool, seat: crate::vehicle::Seat) -> bool {
-    keyboard_driving && seat == crate::vehicle::Seat::Driver
 }
 
 /// The game's stick dead zone, cleared radially for the puzzle drag (as the
@@ -3427,8 +4165,141 @@ static DRAG_RANGE_BITS: AtomicU32 = AtomicU32::new(0);
 /// instead of turning the camera, like the classic PC "mouse control for flying".
 static FLIGHT_MOUSE: AtomicBool = AtomicBool::new(false);
 
-/// Where the puzzle drag has put each stick (raw, before the dead-zone clear),
-/// and whether the right drag is the one pressed last.
+/// `wheel_phone_back` (on by default; no environment variable): at the wheel,
+/// after the phone key (D-pad Up), a lean key that is also bound to B (Classic
+/// PC: Ctrl) sends B, the phone's back / put-away prompt, instead of leaning (#4559).
+static WHEEL_PHONE_BACK: AtomicBool = AtomicBool::new(true);
+
+/// How long after the last phone input (D-pad, A or B) the phone counts as open
+/// at the wheel. Past it a lean key leans again, as before.
+const WHEEL_PHONE_IDLE: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Keep the phone's B/back binding active briefly after a back press. This
+/// lets a second press navigate out of a nested phone screen before Ctrl/Shift
+/// returns to its normal lean action.
+const WHEEL_PHONE_BACK_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Whether the phone is likely open at the wheel. Nothing in the title is
+/// read: the phone key (D-pad Up) pressed at the wheel opens it, phone input
+/// (D-pad, A, B) keeps it open, and [`WHEEL_PHONE_IDLE`] without any, or leaving
+/// the wheel, closes it. A back press gets the shorter [`WHEEL_PHONE_BACK_GRACE`].
+#[derive(Clone, Copy, Debug, Default)]
+struct WheelPhone {
+    up_was_held: bool,
+    last_input: Option<Instant>,
+    last_back: Option<Instant>,
+}
+
+impl WheelPhone {
+    fn step(
+        &mut self,
+        now: Instant,
+        at_wheel: bool,
+        up_held: bool,
+        phone_input: bool,
+        back_held: bool,
+    ) -> bool {
+        if !at_wheel {
+            *self = Self::default();
+            return false;
+        }
+        let mut open = self
+            .last_input
+            .is_some_and(|t| now.duration_since(t) < WHEEL_PHONE_IDLE)
+            || self
+                .last_back
+                .is_some_and(|t| now.duration_since(t) < WHEEL_PHONE_BACK_GRACE);
+        if up_held && !self.up_was_held {
+            self.last_input = Some(now);
+            self.last_back = None;
+            open = true;
+        }
+        self.up_was_held = up_held;
+        if open {
+            if back_held {
+                // B may be held across several polls. Keep it latched as B
+                // until release, then allow a short window for another back.
+                self.last_input = None;
+                self.last_back = Some(now);
+            } else if phone_input {
+                self.last_back = None;
+                self.last_input = Some(now);
+            }
+        }
+        let open = self
+            .last_input
+            .is_some_and(|t| now.duration_since(t) < WHEEL_PHONE_IDLE)
+            || self
+                .last_back
+                .is_some_and(|t| now.duration_since(t) < WHEEL_PHONE_BACK_GRACE);
+        if !open {
+            self.last_input = None;
+            self.last_back = None;
+        }
+        open
+    }
+}
+
+static WHEEL_PHONE: Mutex<WheelPhone> = Mutex::new(WheelPhone {
+    up_was_held: false,
+    last_input: None,
+    last_back: None,
+});
+
+/// At the wheel the lean keys (Shift / Ctrl) only lean (`eval_buttons`), so the
+/// phone's B prompt, shown as Ctrl in Classic PC, did nothing (#4559). While
+/// the phone is open (`phone_open`), a held lean key bound to B presses B and
+/// no longer leans.
+fn wheel_phone_back_held(cfg: &Bindings, keys: &[KeyState]) -> bool {
+    let is_b = |side: u8| {
+        cfg.buttons
+            .iter()
+            .any(|&(vk, bit)| bit == B && is_lean_key(vk) && lean_side(vk) == side)
+    };
+    (is_b(0x10) && key_held(keys, 0x10)) || (is_b(0x11) && key_held(keys, 0x11))
+}
+
+fn apply_wheel_phone_back(
+    cfg: &Bindings,
+    keys: &[KeyState],
+    phone_open: bool,
+    buttons: &mut u32,
+    left_y: &mut f32,
+) {
+    if !phone_open {
+        return;
+    }
+    let is_b = |side: u8| cfg.buttons.iter().any(|&(vk, bit)| bit == B && is_lean_key(vk) && lean_side(vk) == side);
+    let (shift_b, ctrl_b) = (is_b(0x10), is_b(0x11));
+    let (shift, ctrl) = (key_held(keys, 0x10), key_held(keys, 0x11));
+    if (shift_b && shift) || (ctrl_b && ctrl) {
+        *buttons |= B;
+    }
+    // Shift leans forward, Ctrl back (`apply_driving_overrides`), unless it is B now.
+    let lean = |held: bool, is_b: bool| if held && !is_b { 1.0 } else { 0.0 };
+    *left_y = lean(shift, shift_b) - lean(ctrl, ctrl_b);
+}
+
+/// The generic key (Shift 0x10 / Ctrl 0x11) of a lean key, either side.
+fn lean_side(vk: u8) -> u8 {
+    match vk {
+        0x10 | 0xA0 | 0xA1 => 0x10,
+        _ => 0x11,
+    }
+}
+
+/// The phone inputs that keep [`WheelPhone`] open: keys bound to the D-pad,
+/// A or B, not counting the handbrake (A) or radio (D-pad Left) keys.
+fn phone_input_held(cfg: &Bindings, keys: &[KeyState], mb: u32) -> bool {
+    cfg.buttons.iter().any(|&(vk, bit)| {
+        bit & (UP | DOWN | LEFT | RIGHT | A | B) != 0
+            && vk != cfg.handbrake_vk
+            && !cfg.radio_vks.contains(&vk)
+            && bound_vk_held(keys, mb, vk)
+    })
+}
+
+/// Where the puzzle drag has put each stick (raw, before the dead-zone clear).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct DragSticks {
     left: Option<(f32, f32)>,
@@ -3437,6 +4308,124 @@ struct DragSticks {
 }
 
 static DRAG: Mutex<DragSticks> = Mutex::new(DragSticks { left: None, right: None, right_newest: false });
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct SteerState {
+    raw: f32,
+    last_us: u64,
+}
+
+static STEER: Mutex<SteerState> = Mutex::new(SteerState { raw: 0.0, last_us: 0 });
+
+/// Parses `smooth_steering` / `LARP_SMOOTH_STEERING`:
+/// blank values explicitly disable (`None`), switch words reuse `larp_core::switch::on_off`
+/// (`0`/`off`/`false`/`no` -> `None`; `1`/`on`/`true`/`yes` -> default `120 ms`), and any
+/// other finite number `> 0.0` clamps to `30..=500 ms`. Quoted values are not unquoted.
+fn parse_smooth_steering_ms(raw: &str) -> Option<f32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match larp_core::switch::on_off(trimmed) {
+        Some(false) => None,
+        Some(true) => Some(DEFAULT_STEERING_RAMP_MS),
+        None => trimmed
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .map(|v| v.clamp(MIN_STEERING_RAMP_MS, MAX_STEERING_RAMP_MS)),
+    }
+}
+
+fn smooth_steering_ms() -> Option<f32> {
+    match SMOOTH_STEERING_MS_BITS.load(Ordering::Acquire) {
+        0 => None,
+        bits => Some(f32::from_bits(bits)),
+    }
+}
+
+fn set_smooth_steering_ms(ms: Option<f32>) {
+    let mut s = STEER.lock().unwrap_or_else(|e| e.into_inner());
+    SMOOTH_STEERING_MS_BITS.store(ms.map_or(0, f32::to_bits), Ordering::Release);
+    if ms.is_none() {
+        *s = SteerState::default();
+    }
+}
+
+fn poll_smooth_steering_with_hook(
+    left_x: f32,
+    now_us: impl FnOnce() -> u64,
+    driving: bool,
+    wheel_open: bool,
+    map_open: bool,
+    left_drag_active: bool,
+    after_outer_read: impl FnOnce(),
+) -> f32 {
+    if smooth_steering_ms().is_none() {
+        return left_x;
+    }
+    after_outer_read();
+    let mut s = STEER.lock().unwrap_or_else(|e| e.into_inner());
+    // Re-check under STEER so a concurrent disable cannot be repopulated by an in-flight poll.
+    let Some(ramp_ms) = smooth_steering_ms() else {
+        *s = SteerState::default();
+        return left_x;
+    };
+    apply_smooth_steering_gate(&mut s, left_x, now_us(), ramp_ms, driving, wheel_open, map_open, left_drag_active)
+}
+
+fn apply_smooth_steering_gate(
+    state: &mut SteerState,
+    left_x: f32,
+    now_us: u64,
+    ramp_ms: f32,
+    driving: bool,
+    wheel_open: bool,
+    map_open: bool,
+    left_drag_active: bool,
+) -> f32 {
+    if driving && !wheel_open && !map_open && !left_drag_active {
+        step_smooth_steering(state, left_x, now_us, ramp_ms)
+    } else {
+        *state = SteerState::default();
+        left_x
+    }
+}
+
+/// First-order exponential steering filter for keyboard driving (`Seat::Driver`):
+/// smooth attack ramp (tau = `ramp_ms`), faster self-centering on release,
+/// natural fast zero-cross on counter-steer, and dead-zone lift (`DRAG_DEAD_ZONE`).
+fn step_smooth_steering(state: &mut SteerState, target: f32, now_us: u64, ramp_ms: f32) -> f32 {
+    let target = target.clamp(-1.0, 1.0);
+    let dt_s = if state.last_us == 0 || now_us.saturating_sub(state.last_us) > STEER_GAP_RESET_US {
+        state.raw = 0.0;
+        if target == 0.0 { 0.0 } else { STEER_FIRST_TICK_S }
+    } else {
+        (now_us.saturating_sub(state.last_us) as f32) * 1e-6
+    };
+    state.last_us = now_us;
+
+    if dt_s > 0.0 {
+        let base_tau_s = (ramp_ms.clamp(MIN_STEERING_RAMP_MS, MAX_STEERING_RAMP_MS)) * 1e-3;
+        let tau_s = if target == 0.0 {
+            base_tau_s * STEER_RELEASE_SCALE
+        } else {
+            base_tau_s
+        };
+        let alpha = 1.0 - (-dt_s / tau_s).exp();
+        state.raw = (state.raw + (target - state.raw) * alpha).clamp(-1.0, 1.0);
+        if target == 0.0 && state.raw.abs() < STEER_REST {
+            state.raw = 0.0;
+        }
+    }
+
+    let mag = state.raw.abs();
+    if mag < STEER_REST {
+        0.0
+    } else {
+        state.raw.signum() * (DRAG_DEAD_ZONE + (1.0 - DRAG_DEAD_ZONE) * mag.min(1.0))
+    }
+}
 
 /// The stick's place after `dx`, `dy` mouse counts: `range` counts make a
 /// full stick, mouse up is stick up (unless `invert_y`), and it stays inside
@@ -3490,6 +4479,115 @@ fn advance_drags(d: &mut DragSticks, left_held: bool, right_held: bool, dx: f32,
     )
 }
 
+/// Positional unit-disc mouse selector for the radial weapon / equipment / radio
+/// wheel (`hud_quick_select`, #3172). Unlike `smooth_mouse_stick` (velocity
+/// filtered with a 40 ms decay to center), this holds the pointer's position on
+/// the unit circle while the mouse rests and lets circular sweeps glide around
+/// all slots without fighting velocity tangents.
+const RADIAL_WHEEL_BASE_COUNTS: f32 = 140.0;
+const RADIAL_WHEEL_DEADZONE: f32 = 0.20;
+const RADIAL_WHEEL_STICK_MIN: f32 = 0.35;
+
+static RADIAL_WHEEL_ACTIVE: AtomicBool = AtomicBool::new(false);
+static RADIAL_WHEEL_GEN: AtomicU64 = AtomicU64::new(0);
+static RADIAL_WHEEL: Mutex<Option<(f32, f32)>> = Mutex::new(None);
+
+fn poll_radial_wheel(active: bool, clear_gen: u64, dx: f32, dy: f32) -> (Option<(f32, f32)>, bool) {
+    poll_radial_wheel_with_hook(active, clear_gen, dx, dy, || {})
+}
+
+fn poll_radial_wheel_with_hook(
+    active: bool,
+    clear_gen: u64,
+    dx: f32,
+    dy: f32,
+    before_lock: impl FnOnce(),
+) -> (Option<(f32, f32)>, bool) {
+    if !active && !RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire) {
+        return (None, false);
+    }
+    let range = if active {
+        radial_wheel_range(look_sensitivity())
+    } else {
+        RADIAL_WHEEL_BASE_COUNTS
+    };
+    before_lock();
+    let mut w = RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner());
+    if active && RADIAL_WHEEL_GEN.load(Ordering::Acquire) != clear_gen {
+        // A concurrent `clear_radial_wheel()` ran after the caller snapshotted
+        // `active = true`; refuse to resurrect the selector from stale state.
+        return (None, false);
+    }
+    let (stick, just_closed) = advance_radial_wheel(&mut w, active, dx, dy, range);
+    RADIAL_WHEEL_ACTIVE.store(w.is_some(), Ordering::Release);
+    (stick, just_closed)
+}
+
+fn clear_radial_wheel() {
+    // Always acquire `RADIAL_WHEEL` before clearing and bump `RADIAL_WHEEL_GEN`
+    // while holding the lock: `discard_motion()` can run on `WndProc`
+    // concurrently with `poll_radial_wheel()` on the input polling thread, so
+    // both in-flight activations and polls carrying a pre-clear `active = true`
+    // snapshot are serialized and cannot resurrect `Some`/true after a clear.
+    let mut w = RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner());
+    RADIAL_WHEEL_GEN.fetch_add(1, Ordering::AcqRel);
+    *w = None;
+    RADIAL_WHEEL_ACTIVE.store(false, Ordering::Release);
+}
+
+fn radial_wheel_range(sens: f32) -> f32 {
+    (RADIAL_WHEEL_BASE_COUNTS / sens.clamp(0.2, 5.0)).clamp(35.0, 500.0)
+}
+
+fn radial_wheel_output(pos: (f32, f32)) -> (f32, f32) {
+    let len = pos.0.hypot(pos.1);
+    if len < RADIAL_WHEEL_DEADZONE {
+        return (0.0, 0.0);
+    }
+    let frac = ((len - RADIAL_WHEEL_DEADZONE) / (1.0 - RADIAL_WHEEL_DEADZONE)).min(1.0);
+    let out = RADIAL_WHEEL_STICK_MIN + (1.0 - RADIAL_WHEEL_STICK_MIN) * frac;
+    (pos.0 / len * out, pos.1 / len * out)
+}
+
+fn radial_wheel_selector_active(
+    wheel_open: bool,
+    captured: bool,
+    map_open: bool,
+    right_drag_held: bool,
+    left_drag_held: bool,
+    flight_mouse: bool,
+    rs_mouse_held: bool,
+) -> bool {
+    wheel_open
+        && captured
+        && !map_open
+        && !right_drag_held
+        && !left_drag_held
+        && !flight_mouse
+        && !rs_mouse_held
+}
+
+/// Advances the radial wheel selector: while `active`, starts at center `(0, 0)`
+/// and integrates raw mouse counts `(dx, -dy)` (never Y-inverted) onto the unit
+/// circle; when `active` becomes `false`, resets to `None` and reports whether
+/// the wheel just closed so callers can clear stale look motion.
+fn advance_radial_wheel(
+    slot: &mut Option<(f32, f32)>,
+    active: bool,
+    dx: f32,
+    dy: f32,
+    range: f32,
+) -> (Option<(f32, f32)>, bool) {
+    if !active {
+        let was_active = slot.take().is_some();
+        return (None, was_active);
+    }
+    let cur = slot.unwrap_or((0.0, 0.0));
+    let pos = normalize_unit_circle(cur.0 + dx / range, cur.1 - dy / range);
+    *slot = Some(pos);
+    (Some(radial_wheel_output(pos)), false)
+}
+
 fn drag_range() -> f32 {
     match DRAG_RANGE_BITS.load(Ordering::Relaxed) {
         0 => DEFAULT_DRAG_RANGE,
@@ -3512,7 +4610,36 @@ fn eval_flight_buttons(cfg: &Bindings, keys: &[KeyState], mb: u32, direct_active
         }
     }
     free.walk_vks.clear();
-    eval_buttons(&free, keys, mb_free, false, false, direct_active)
+    free.soft_trigger_vks.clear();
+    eval_buttons(&free, keys, mb_free, Seat::None, false, direct_active)
+}
+
+/// The seat the keyboard drives from: cars / bikes and boats with
+/// `keyboard_driving` on, else none (on-foot bindings). Boats keep Space's
+/// on-foot binding in [`eval_buttons`].
+fn driving_seat(keyboard_driving: bool, seat: Seat) -> Seat {
+    if keyboard_driving && matches!(seat, Seat::Driver | Seat::BoatDriver) {
+        seat
+    } else {
+        Seat::None
+    }
+}
+
+/// The buttons the keys press outside the pilot's seat, in `seat` from
+/// [`driving_seat`]. In a non-gameplay vehicle camera (`cinematic`) and while
+/// the weapon / item / radio wheel is open (`wheel_open`), whose prompts name
+/// the profile's keys, the lean and handbrake keys press their bindings
+/// ([`eval_buttons`]).
+fn seat_buttons(
+    cfg: &Bindings,
+    keys: &[KeyState],
+    mb: u32,
+    seat: Seat,
+    cinematic: bool,
+    wheel_open: bool,
+    direct_active: bool,
+) -> u32 {
+    eval_buttons(cfg, keys, mb, seat, cinematic || wheel_open, direct_active)
 }
 
 /// The pilot's-seat keys on the pad the game's aircraft read (RT / LT throttle
@@ -3656,10 +4783,37 @@ fn wheel_scroll_buttons(wheel: i32, wheel_open: bool, radial_panels: bool) -> u3
     }
 }
 
+/// Scales active left/right triggers while the `soft_trigger` modifier is held
+/// so keyboard/mouse players can hold partial trigger deflection in precision
+/// minigames such as vault cracking (#5553).
+///
+/// Note on ADS sensitivity: [`is_armed_aiming`] requires `left_trigger > 0.5`,
+/// so holding `soft_trigger` with `soft_trigger_scale <= 0.5` (including the
+/// `0.45` default) uses ordinary unscaled look sensitivity, while scales
+/// `> 0.5` keep `ads_sensitivity` active.
+fn apply_soft_trigger(held: bool, scale: f32, left_trigger: &mut f32, right_trigger: &mut f32) {
+    if !held {
+        return;
+    }
+    let s = scale.clamp(0.05, 0.95);
+    *left_trigger *= s;
+    *right_trigger *= s;
+}
+
+/// Whether the player is actively aiming an equipped weapon on foot (`LT > 0.5`).
+fn is_armed_aiming(on_foot: bool, wheel_open: bool, unarmed: Option<bool>, left_trigger: f32) -> bool {
+    on_foot && !wheel_open && unarmed == Some(false) && left_trigger > 0.5
+}
+
 /// Builds a `PadState` from PC Mouse & Keyboard when `LARP_CONTROLS=mnk` or mouse is captured.
 pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let cfg = load_config();
 
+    // Snapshot the clear generation before reading `CAPTURED` / `wheel_open`:
+    // `clear_radial_wheel()` bumps `RADIAL_WHEEL_GEN` after `CAPTURED` drops on
+    // capture loss / F10 transitions, so a stale `wheel_active = true` snapshot
+    // cannot resurrect the selector after a concurrent clear.
+    let wheel_gen = RADIAL_WHEEL_GEN.load(Ordering::Acquire);
     let direct_active = crate::mousehook::active();
     let captured = CAPTURED.load(Ordering::Relaxed);
     let map_open = crate::mapmouse::is_map_active();
@@ -3676,7 +4830,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     } else {
         crate::vehicle::Seat::None
     };
-    let driving = keyboard_driving_active(crate::vehicle::keyboard_driving(), seat);
+    let driving_seat = driving_seat(crate::vehicle::keyboard_driving(), seat);
+    let driving = driving_seat != Seat::None;
     let flying = cfg.flight.any() && seat == crate::vehicle::Seat::AircraftPilot;
     let flight_mouse = flying && captured && !map_open && FLIGHT_MOUSE.load(Ordering::Relaxed);
 
@@ -3696,10 +4851,21 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     }
 
     let cinematic = driving && crate::vehicle::is_cinematic_camera_active();
+    if !driving {
+        WHEEL_PHONE.lock().unwrap_or_else(|e| e.into_inner()).step(Instant::now(), false, false, false, false);
+    }
     let mut buttons = if flying {
         eval_flight_buttons(&cfg, keys, mb, direct_active)
     } else {
-        eval_buttons(&cfg, keys, mb, driving, cinematic, direct_active)
+        seat_buttons(
+            &cfg,
+            keys,
+            mb,
+            driving_seat,
+            cinematic,
+            wheel_open,
+            direct_active,
+        )
     };
 
     let wheel = wheel_press();
@@ -3713,6 +4879,13 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         trigger_for_seat(keys, mb, cfg.left_trigger_vk, MB_RIGHT, 0x02, flying, &cfg.flight);
     let mut right_trigger =
         trigger_for_seat(keys, mb, cfg.right_trigger_vk, MB_LEFT, 0x01, flying, &cfg.flight);
+    if !driving && !flying && any_bound_vk_held(keys, mb, &cfg.soft_trigger_vks) {
+        let scale = match SOFT_TRIGGER_SCALE_BITS.load(Ordering::Relaxed) {
+            0 => DEFAULT_SOFT_TRIGGER_SCALE,
+            bits => f32::from_bits(bits),
+        };
+        apply_soft_trigger(true, scale, &mut left_trigger, &mut right_trigger);
+    }
     let mut left_y = held_f32(keys, mb, &cfg.move_up) - held_f32(keys, mb, &cfg.move_down);
     let mut left_x = held_f32(keys, mb, &cfg.move_right) - held_f32(keys, mb, &cfg.move_left);
     if driving {
@@ -3727,6 +4900,26 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             &mut right_trigger,
             &mut left_y,
         );
+        let up_held = cfg
+            .buttons
+            .iter()
+            .any(|&(vk, bit)| bit == UP && bound_vk_held(keys, mb, vk));
+        // Always step the state machine: disabling the option or entering a
+        // cinematic camera must clear the inferred-open state, not preserve it
+        // through a short-circuited condition.
+        // Off where Ctrl presses its binding anyway (`seat_buttons`).
+        let phone_enabled = WHEEL_PHONE_BACK.load(Ordering::Relaxed) && !cinematic && !wheel_open;
+        let phone_open = WHEEL_PHONE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .step(
+                Instant::now(),
+                phone_enabled,
+                phone_enabled && up_held,
+                phone_enabled && phone_input_held(&cfg, keys, mb),
+                phone_enabled && wheel_phone_back_held(&cfg, keys),
+            );
+        apply_wheel_phone_back(&cfg, keys, phone_open, &mut buttons, &mut left_y);
     } else if flying {
         apply_flight_overrides(
             &cfg,
@@ -3737,6 +4930,24 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
             &mut right_trigger,
             &mut left_x,
             &mut left_y,
+        );
+    }
+
+    // Analog trigger keys (F11): serialize the enabled check and output
+    // override with the toggle/reset so a stale poll cannot consume movement.
+    if ANALOG_TRIGGERS.load(Ordering::Relaxed) {
+        let dirs = analog_trigger_dirs(&cfg, keys, mb);
+        let mut levels = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+        let enabled = ANALOG_TRIGGERS.load(Ordering::Relaxed);
+        apply_analog_trigger_override(
+            &mut levels,
+            enabled,
+            dirs,
+            Instant::now(),
+            &mut buttons,
+            &mut left_x,
+            &mut left_trigger,
+            &mut right_trigger,
         );
     }
 
@@ -3768,21 +4979,41 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
     let unarmed = if weapon_extras && on_foot { crate::vehicle::is_unarmed() } else { None };
     apply_lmb_melee(on_foot, wheel_open, mb, LMB_MELEE.load(Ordering::Relaxed), unarmed, &mut buttons);
     ARMED_AIMING.store(
-        on_foot && !wheel_open && unarmed == Some(false) && left_trigger > 0.5,
+        is_armed_aiming(on_foot, wheel_open, unarmed, left_trigger),
         Ordering::Relaxed,
     );
 
-    let dx = RAW_DX.swap(0, Ordering::Relaxed) as f32;
-    let dy = RAW_DY.swap(0, Ordering::Relaxed) as f32;
+    let (pending_dx, pending_dy) = take_raw_motion();
+    let dx = pending_dx as f32;
+    let dy = pending_dy as f32;
     let sens = camera_look_sensitivity();
     let invert_y = INVERT_Y.load(Ordering::Relaxed);
     let (left_drag, right_drag) = {
         let mut d = DRAG.lock().unwrap_or_else(|e| e.into_inner());
         advance_drags(&mut d, left_drag_held, right_drag_held, dx, dy, drag_range(), invert_y)
     };
+    let wheel_active = radial_wheel_selector_active(
+        wheel_open,
+        captured,
+        map_open,
+        right_drag_held,
+        left_drag_held,
+        flight_mouse,
+        rs_mouse_held,
+    );
+    let (wheel_stick, wheel_just_closed) = poll_radial_wheel(wheel_active, wheel_gen, dx, dy);
+    if wheel_just_closed {
+        crate::mousehook::clear_motion();
+        let mut f = LOOK_FILTER.lock().unwrap_or_else(|e| e.into_inner());
+        f.vx = 0.0;
+        f.vy = 0.0;
+        f.last = None;
+        f.last_motion = None;
+    }
     // With the direct camera (LARP_MOUSE_CAMERA=direct) live, the mouse turns the camera
-    // itself (`mousehook`), not the stick; in menus, the map, the weapon wheel, and while
-    // holding `right_stick_mouse` (Alt) for minigames it stays here.
+    // itself (`mousehook`), not the stick; on the radial wheel a positional unit-disc
+    // selector holds the chosen slot without snapping back to center (#3172); in menus,
+    // the map, and while holding `right_stick_mouse` (Alt) for minigames it uses the stick.
     let (mut rx, mut ry) = if let Some(r) = right_drag {
         r
     } else if left_drag.is_some() {
@@ -3792,6 +5023,8 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         left_x = stronger(left_x, mx);
         left_y = stronger(left_y, my);
         (0.0, 0.0)
+    } else if let Some(w) = wheel_stick {
+        w
     } else if !rs_mouse_held && crate::mousehook::camera_live() {
         (0.0, 0.0)
     } else if crate::mapmouse::wheel_only() && MAP_OPEN_HINT.load(Ordering::Relaxed) {
@@ -3814,6 +5047,15 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
         };
         (left_x, left_y) = walk_stick(left_x, left_y, scale);
     }
+    left_x = poll_smooth_steering_with_hook(
+        left_x,
+        super::now,
+        driving,
+        wheel_open,
+        map_open,
+        left_drag.is_some(),
+        || {},
+    );
     if let Some(l) = left_drag {
         (left_x, left_y) = l;
     }
@@ -3830,11 +5072,11 @@ pub(super) fn mnk_pad(keys: &[KeyState]) -> PadState {
 }
 
 #[cfg(test)]
-static MOUSE_TEST_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) static INPUT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 #[cfg(test)]
 pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
-    MOUSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    INPUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[cfg(test)]
@@ -3877,7 +5119,7 @@ mod tests {
     #[test]
     fn modern_map_default_keeps_menu_without_an_explicit_map_entry() {
         let cfg = build_bindings(&HashMap::new());
-        let pressed_m = eval_buttons(&cfg, &[ks(b'M')], 0, false, false, false);
+        let pressed_m = eval_buttons(&cfg, &[ks(b'M')], 0, Seat::None, false, false);
 
         assert_ne!(
             pressed_m & MENU,
@@ -3901,7 +5143,7 @@ mod tests {
             ("crouch".to_owned(), "cntrl".to_owned()),
         ]);
         let cfg = build_bindings(&custom);
-        let pressed = |vk| eval_buttons(&cfg, &[ks(vk)], 0, false, false, false);
+        let pressed = |vk| eval_buttons(&cfg, &[ks(vk)], 0, Seat::None, false, false);
 
         let map = pressed(b'M');
         assert_ne!(map & VIEW, 0, "map key should open the map, not menu: {map:#x}");
@@ -3931,6 +5173,73 @@ mod tests {
         assert_eq!(map.get("sensitivity").map(String::as_str), Some("2.5"));
         assert_eq!(map.get("jump").map(String::as_str), Some("E"));
         assert_eq!(map.get("sprint").map(String::as_str), Some("LSHIFT"));
+    }
+
+    #[test]
+    fn switch_values_take_1_on_true_and_yes_as_on() {
+        // The environment and `controls.ini` readers for invert_y,
+        // wheel_invert and keyboard_driving all take these words, through
+        // the shared `larp_core::switch` parser.
+        for word in ["1", "on", "ON", "true", "True", "yes", "YES", " on ", "1 "] {
+            assert!(switch_on("LARP_TEST", word), "{word:?} should be on");
+        }
+        for word in ["0", "off", "OFF", "false", "no", "", " off "] {
+            assert!(!switch_on("LARP_TEST", word), "{word:?} should be off");
+        }
+        // The shared contract: an unknown word is on (with a warning), not
+        // silently off, so a typo such as `LARP_KEYBOARD_DRIVING=maybe`
+        // fails visibly here exactly as it does for other switches.
+        for word in ["2", "garbage", "maybe"] {
+            assert!(
+                switch_on("LARP_TEST", word),
+                "{word:?} (unknown) should read as on under the shared switch policy"
+            );
+        }
+    }
+
+    #[test]
+    fn an_explicit_larp_value_wins_over_darner_while_unset_larp_falls_back() {
+        use std::ffi::OsStr;
+        // The selection contract `env_switch_on` applies: an explicitly set
+        // `LARP_*` -- even empty, off, or not text at all -- wins over
+        // `DARNER_*`; only an unset `LARP_*` falls back to it.
+        for larp_value in ["", "0", "off"] {
+            assert!(
+                !env_switch_on_values(
+                    "LARP_X",
+                    Some(OsStr::new(larp_value)),
+                    "DARNER_X",
+                    Some(OsStr::new("1"))
+                ),
+                "set LARP_X={larp_value:?} must win over DARNER_X=1"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert!(
+                !env_switch_on_values(
+                    "LARP_X",
+                    Some(OsStr::from_bytes(&[0xFF])),
+                    "DARNER_X",
+                    Some(OsStr::new("1"))
+                ),
+                "non-text LARP_X must win over DARNER_X=1"
+            );
+        }
+        assert!(env_switch_on_values(
+            "LARP_X",
+            None,
+            "DARNER_X",
+            Some(OsStr::new("1"))
+        ));
+        assert!(!env_switch_on_values(
+            "LARP_X",
+            None,
+            "DARNER_X",
+            Some(OsStr::new("0"))
+        ));
+        assert!(!env_switch_on_values("LARP_X", None, "DARNER_X", None));
     }
 
     /// A controls.ini in UTF-16 (PowerShell 5's `>` and `Out-File`, Notepad's
@@ -3988,8 +5297,8 @@ mod tests {
         use larp_core::pad::PadControl as C;
         let cfg = build_bindings(&parse_ini_text("move_up = W, Mouse4\n"));
         assert_eq!(cfg.move_up, vec![b'W', 0x05]);
-        assert_eq!(eval_buttons(&cfg, &[], MB_X1, false, false, false) & LEFT_SHOULDER, 0);
-        assert_eq!(eval_buttons(&cfg, &[], MB_X1, true, false, false) & LEFT_SHOULDER, 0);
+        assert_eq!(eval_buttons(&cfg, &[], MB_X1, Seat::None, false, false) & LEFT_SHOULDER, 0);
+        assert_eq!(eval_buttons(&cfg, &[], MB_X1, Seat::Driver, false, false) & LEFT_SHOULDER, 0);
         assert!(any_bound_vk_held(&[], MB_X1, &cfg.move_up));
         let bound = bound_keys_of(&cfg);
         assert!(!keys_of(&bound, C::LeftShoulder).contains(&0x05));
@@ -4178,6 +5487,23 @@ mod tests {
         apply_profile_to(&mut text, &mut entries, Profile::Custom);
         assert_eq!(parse_ini_text(&text).get("jump").map(String::as_str), Some("J"));
         assert_eq!(infer_profile(&parse_ini_text(&text)), Profile::Custom);
+
+        // Switching from a preset to Custom preserves pad_layout; returning to a preset clears it.
+        let mut modern_text = "profile = modern\njump = C\nsprint = D\nheadlights = H\n".to_owned();
+        let mut modern_entries = parse_ini_text(&modern_text);
+        apply_profile_to(&mut modern_text, &mut modern_entries, Profile::Custom);
+        assert_eq!(modern_entries.get("pad_layout").map(String::as_str), Some("classic"));
+        assert_eq!(build_bindings(&modern_entries).pad_layout, PadLayout::Classic);
+        apply_profile_to(&mut modern_text, &mut modern_entries, Profile::Classic);
+        assert!(!modern_entries.contains_key("pad_layout"));
+        assert_eq!(build_bindings(&modern_entries).pad_layout, PadLayout::Default);
+
+        apply_profile_to(&mut modern_text, &mut modern_entries, Profile::Custom);
+        assert_eq!(modern_entries.get("pad_layout").map(String::as_str), Some("default"));
+        assert_eq!(build_bindings(&modern_entries).pad_layout, PadLayout::Default);
+        apply_profile_to(&mut modern_text, &mut modern_entries, Profile::Modern);
+        assert!(!modern_entries.contains_key("pad_layout"));
+        assert_eq!(build_bindings(&modern_entries).pad_layout, PadLayout::Classic);
     }
 
     #[test]
@@ -4200,15 +5526,95 @@ mod tests {
         b.horn_vks = vec![b'G'];
         b.radio_vks = vec![b'Q'];
         // On foot: Q is cover (RB), G does nothing.
-        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, false, false, false), RIGHT_SHOULDER);
-        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, false, false, false), 0);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, Seat::None, false, false), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, Seat::None, false, false), 0);
         // Driving: G is the horn (LS), Q is D-pad Left (radio / vehicle menu), not cover (RB).
-        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, true, false, false), LEFT_STICK);
-        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false), LEFT);
+        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, Seat::Driver, false, false), LEFT_STICK);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, Seat::Driver, false, false), LEFT);
         b.headlights_vks = vec![b'H'];
-        // On foot H does nothing; driving, H is headlights (X).
-        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, false, false, false), 0);
-        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), X);
+        // On foot H does nothing; under default_bindings (Modern PC / in-game Classic),
+        // driving H emits headlights (X).
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, Seat::None, false, false), 0);
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, Seat::Driver, false, false), X);
+    }
+
+    #[test]
+    fn headlights_button_follows_active_control_layout() {
+        let drive_h = |b: &Bindings| eval_buttons(b, &[ks(b'H')], 0, Seat::Driver, false, false);
+
+        // Classic PC preset targets the game's Default controller layout -> H emits B.
+        let classic_pc = build_bindings(&preset_entries(Profile::Classic));
+        assert_eq!(eval_buttons(&classic_pc, &[ks(b'H')], 0, Seat::None, false, false), 0);
+        assert_eq!(drive_h(&classic_pc), B);
+
+        // Modern PC targets the game's Classic controller layout -> H emits X.
+        let modern_pc = build_bindings(&parse_ini_text("profile = modern\nheadlights = H\n"));
+        assert_eq!(eval_buttons(&modern_pc, &[ks(b'H')], 0, Seat::None, false, false), 0);
+        assert_eq!(drive_h(&modern_pc), X);
+
+        // Custom layout started from Modern PC (keeping Space -> X) still emits X.
+        let custom_from_modern = build_bindings(&parse_ini_text("profile = custom\nheadlights = H\n"));
+        assert_eq!(drive_h(&custom_from_modern), X);
+
+        // Custom layout started from Classic PC (keeping Space -> A) still emits B.
+        let mut custom_from_classic_map = preset_entries(Profile::Classic);
+        custom_from_classic_map.insert("profile".to_owned(), "custom".to_owned());
+        custom_from_classic_map.insert("focus".to_owned(), "V".to_owned());
+        let custom_from_classic = build_bindings(&custom_from_classic_map);
+        assert_eq!(drive_h(&custom_from_classic), B);
+
+        // Rebinding Space away falls back to Shift (including VK_RSHIFT 0xA1):
+        // Shift -> A (Classic game layout -> X) vs Shift -> LS (Default game layout -> B).
+        for shift in ["SHIFT", "LSHIFT", "RSHIFT"] {
+            let classic_game = build_bindings(&parse_ini_text(&format!(
+                "jump = C\nsprint = {shift}\nheadlights = H\n"
+            )));
+            assert_eq!(drive_h(&classic_game), X, "sprint = {shift}");
+
+            let default_game = build_bindings(&parse_ini_text(&format!(
+                "sprint = C\njump = B\ncrouch = {shift}\nheadlights = H\n"
+            )));
+            assert_eq!(drive_h(&default_game), B, "crouch = {shift}");
+        }
+
+        let default_rshift_sprint = build_bindings(&parse_ini_text(
+            "profile = classic\nsprint = RSHIFT\njump = D\nheadlights = H\n",
+        ));
+        assert_eq!(drive_h(&default_rshift_sprint), B);
+
+        // Rebinding both jump and sprint preserves layout identity across Modern vs Classic
+        // origins (explicit profile, persisted pad_layout, and bare defaults).
+        let dual_modern_profile = build_bindings(&parse_ini_text(
+            "profile = modern\njump = C\nsprint = D\nheadlights = H\n",
+        ));
+        assert_eq!(drive_h(&dual_modern_profile), X);
+
+        let dual_classic_profile = build_bindings(&parse_ini_text(
+            "profile = classic\njump = C\nsprint = D\ncrouch = V\nreload = G\nheadlights = H\n",
+        ));
+        assert_eq!(drive_h(&dual_classic_profile), B);
+
+        let dual_modern_pad_layout = build_bindings(&parse_ini_text(
+            "profile = custom\npad_layout = classic\njump = C\nsprint = D\nheadlights = H\n",
+        ));
+        assert_eq!(drive_h(&dual_modern_pad_layout), X);
+
+        let dual_classic_pad_layout = build_bindings(&parse_ini_text(
+            "profile = custom\npad_layout = default\njump = C\nsprint = D\nheadlights = H\n",
+        ));
+        assert_eq!(drive_h(&dual_classic_pad_layout), B);
+
+        let dual_modern_bare = build_bindings(&parse_ini_text(
+            "jump = C\nsprint = D\nheadlights = H\n",
+        ));
+        assert_eq!(drive_h(&dual_modern_bare), X);
+
+        let mut dual_classic_custom_map = preset_entries(Profile::Classic);
+        dual_classic_custom_map.insert("profile".to_owned(), "custom".to_owned());
+        dual_classic_custom_map.insert("jump".to_owned(), "C".to_owned());
+        dual_classic_custom_map.insert("sprint".to_owned(), "D".to_owned());
+        let dual_classic_custom = build_bindings(&dual_classic_custom_map);
+        assert_eq!(drive_h(&dual_classic_custom), B);
     }
 
     /// 9soqko, 2026-12-09: on a bike, Tab opened the item wheel but Q (its
@@ -4218,13 +5624,13 @@ mod tests {
         let b = build_bindings(&preset_entries(Profile::Classic));
         let tab_q = [ks(0x09), ks(b'Q')];
         // At the wheel, Tab + Q is LB + RB (switch the wheel's panel), not LB + D-pad Left.
-        assert_eq!(eval_buttons(&b, &tab_q, 0, true, false, false), LEFT_SHOULDER | RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &tab_q, 0, Seat::Driver, false, false), LEFT_SHOULDER | RIGHT_SHOULDER);
         // Q alone at the wheel is still the radio / vehicle menu.
-        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false), LEFT);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, Seat::Driver, false, false), LEFT);
         // On foot nothing changes.
-        assert_eq!(eval_buttons(&b, &tab_q, 0, false, false, false), LEFT_SHOULDER | RIGHT_SHOULDER);
-        // Tab + H at the wheel: H has no on-foot action, so no headlights (X) either.
-        assert_eq!(eval_buttons(&b, &[ks(0x09), ks(b'H')], 0, true, false, false), LEFT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &tab_q, 0, Seat::None, false, false), LEFT_SHOULDER | RIGHT_SHOULDER);
+        // Tab + H at the wheel: H has no on-foot action, so no headlights (B) either.
+        assert_eq!(eval_buttons(&b, &[ks(0x09), ks(b'H')], 0, Seat::Driver, false, false), LEFT_SHOULDER);
     }
 
     /// #3227 / #3449: in a non-gameplay vehicle camera (Cinematic Camera, shop
@@ -4234,60 +5640,195 @@ mod tests {
     fn lean_keys_keep_their_bindings_in_non_gameplay_vehicle_cameras() {
         let b = build_bindings(&preset_entries(Profile::Classic));
         for vk in [0xA2u8, 0xA3] {
-            let mut buttons = eval_buttons(&b, &[ks(vk)], 0, true, true, false);
+            let mut buttons = eval_buttons(&b, &[ks(vk)], 0, Seat::Driver, true, false);
             assert_eq!(buttons, B);
             let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.25);
             apply_driving_overrides(&b, &[ks(vk)], 0, false, true, &mut buttons, &mut lt, &mut rt, &mut ly);
             assert_eq!(ly, 0.25, "no lean in a non-gameplay camera");
             // With the gameplay camera Ctrl still only leans.
-            let mut buttons = eval_buttons(&b, &[ks(vk)], 0, true, false, false);
+            let mut buttons = eval_buttons(&b, &[ks(vk)], 0, Seat::Driver, false, false);
             assert_eq!(buttons, 0);
             apply_driving_overrides(&b, &[ks(vk)], 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
             assert_eq!(ly, -1.0);
         }
-        assert_eq!(eval_buttons(&b, &[ks(0xA0)], 0, true, true, false), LEFT_STICK);
+        assert_eq!(eval_buttons(&b, &[ks(0xA0)], 0, Seat::Driver, true, false), LEFT_STICK);
     }
 
-    /// The radial wheel guard covers the triggers only: with the gameplay
-    /// camera, Shift / Ctrl still lean while the wheel is open, and in a
-    /// non-gameplay camera they do not lean with it open either.
+    /// The left stick at the wheel, as `mnk_pad` hands it in from the move keys
+    /// (W up, S down). Wheel closed: the gameplay camera leans with Shift /
+    /// Ctrl (W / S are gas / brake, not the stick). Wheel open: nothing moves
+    /// the stick, neither the lean keys nor W / S. A non-gameplay camera keeps
+    /// the move keys' stick (menu up / down), wheel open or not.
     #[test]
-    fn the_radial_wheel_leaves_the_lean_to_the_camera() {
+    fn the_radial_wheel_stops_the_lean_and_the_move_keys_on_the_stick() {
         let b = build_bindings(&preset_entries(Profile::Classic));
-        for (vk, lean) in [(0xA0u8, 1.0), (0xA2, -1.0)] {
-            let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 0.0, 0.25);
-            apply_driving_overrides(
-                &b,
-                &[ks(vk)],
-                0,
-                true,
-                false,
-                &mut buttons,
-                &mut lt,
-                &mut rt,
-                &mut ly,
-            );
-            assert_eq!(
-                ly, lean,
-                "lean with the wheel open, gameplay camera ({vk:#x})"
-            );
-            let mut ly = 0.25;
-            apply_driving_overrides(
-                &b,
-                &[ks(vk)],
-                0,
-                true,
-                true,
-                &mut buttons,
-                &mut lt,
-                &mut rt,
-                &mut ly,
-            );
-            assert_eq!(
-                ly, 0.25,
-                "no lean with the wheel open, non-gameplay camera ({vk:#x})"
-            );
+        for (keys, stick, lean) in [
+            ([ks(b'W'), ks(0xA2)], 1.0, -1.0),
+            ([ks(b'S'), ks(0xA0)], -1.0, 1.0),
+            ([ks(b'W'), ks(b'D')], 1.0, 0.0),
+        ] {
+            for (wheel_open, cinematic, expected) in [
+                (true, false, 0.0),
+                (true, true, stick),
+                (false, false, lean),
+                (false, true, stick),
+            ] {
+                let (mut buttons, mut lt, mut rt, mut ly) = (0u32, 0.0, 0.0, stick);
+                apply_driving_overrides(
+                    &b,
+                    &keys,
+                    0,
+                    wheel_open,
+                    cinematic,
+                    &mut buttons,
+                    &mut lt,
+                    &mut rt,
+                    &mut ly,
+                );
+                assert_eq!(
+                    ly, expected,
+                    "{keys:?}, wheel open {wheel_open}, cinematic {cinematic}"
+                );
+            }
         }
+    }
+
+    /// With the weapon / item wheel open at the wheel (`seat_buttons`), the
+    /// lean keys and the handbrake key press what the profile binds them to, as
+    /// the wheel's prompts name them: Modern PC (the built-in bindings) has
+    /// Shift A (put an item on), Ctrl L3 and Space X (use an item); Classic PC
+    /// has Shift L3, Ctrl B and Space A. A custom `sprint = RSHIFT` makes right
+    /// Shift A and leaves left Shift unbound. Closed, Shift / Ctrl only lean and
+    /// Space is the handbrake (A). The Cinematic Camera gives them their
+    /// bindings with the wheel open or not.
+    #[test]
+    fn an_open_wheel_gives_the_lean_and_handbrake_keys_their_bindings() {
+        let modern = build_bindings(&HashMap::new());
+        let classic = build_bindings(&preset_entries(Profile::Classic));
+        let custom = build_bindings(&parse_ini_text("sprint = RSHIFT\n"));
+        for (b, vk, open, closed) in [
+            (&modern, 0xA0u8, A, 0),
+            (&modern, 0xA1, A, 0),
+            (&modern, 0xA2, LEFT_STICK, 0),
+            (&modern, 0x20, X, A),
+            (&classic, 0xA0, LEFT_STICK, 0),
+            (&classic, 0xA3, B, 0),
+            (&classic, 0x20, A, A),
+            (&custom, 0xA1, A, 0),
+            (&custom, 0xA0, 0, 0),
+        ] {
+            for (cinematic, wheel_open, expected) in [
+                (false, true, open),
+                (false, false, closed),
+                (true, true, open),
+                (true, false, open),
+            ] {
+                assert_eq!(
+                    seat_buttons(b, &[ks(vk)], 0, Seat::Driver, cinematic, wheel_open, false),
+                    expected,
+                    "{vk:#x}, cinematic {cinematic}, wheel open {wheel_open}"
+                );
+            }
+        }
+    }
+
+    /// #4559: the phone's back / put-away prompt is B, Ctrl in Classic PC,
+    /// but at the wheel Ctrl only leaned.
+    #[test]
+    fn wheel_phone_ctrl_presses_b_only_while_the_phone_is_open() {
+        let b = build_bindings(&preset_entries(Profile::Classic));
+        let ctrl = [ks(0xA2)];
+        assert!(wheel_phone_back_held(&b, &ctrl));
+        assert!(!wheel_phone_back_held(&b, &[ks(0xA0)]));
+        let run = |open: bool, keys: &[KeyState]| {
+            let mut buttons = eval_buttons(&b, keys, 0, Seat::Driver, false, false);
+            let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
+            apply_driving_overrides(&b, keys, 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
+            apply_wheel_phone_back(&b, keys, open, &mut buttons, &mut ly);
+            (buttons, ly)
+        };
+        // Phone closed: Ctrl leans back, as before.
+        assert_eq!(run(false, &ctrl), (0, -1.0));
+        // Phone open: Ctrl is B and does not lean; Shift still leans forward.
+        assert_eq!(run(true, &ctrl), (B, 0.0));
+        assert_eq!(run(true, &[ks(0xA0)]), (0, 1.0));
+        assert_eq!(run(true, &[ks(0xA0), ks(0xA3)]), (B, 1.0));
+        // Modern PC: B is R and Ctrl is L3, so Ctrl keeps leaning.
+        let m = build_bindings(&HashMap::new());
+        let (mut buttons, mut ly) = (0u32, -1.0f32);
+        apply_wheel_phone_back(&m, &ctrl, true, &mut buttons, &mut ly);
+        assert_eq!((buttons, ly), (0, -1.0));
+    }
+
+    #[test]
+    fn wheel_phone_opens_on_the_phone_key_and_closes_when_idle_or_off_the_wheel() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let mut p = WheelPhone::default();
+        assert!(!p.step(at(0), true, false, false, false), "closed until the phone key");
+        assert!(p.step(at(10), true, true, false, false), "D-pad Up opens it");
+        assert!(p.step(at(20), true, true, false, false), "held, still open");
+        assert!(p.step(at(7_000), true, false, true, false), "phone input keeps it open");
+        assert!(p.step(at(14_000), true, false, false, false), "8 s after the last input");
+        assert!(!p.step(at(15_100), true, false, false, false), "idle 8 s: closed");
+        assert!(!p.step(at(15_200), true, false, true, false), "other input does not reopen it");
+        assert!(
+            !p.step(at(15_250), true, false, true, true),
+            "back alone does not open the phone"
+        );
+        assert!(p.step(at(15_300), true, true, false, false), "a new press does");
+        assert!(
+            p.step(at(15_350), true, false, true, true),
+            "B is forwarded while the phone is open"
+        );
+        assert!(
+            p.step(at(15_360), true, false, true, true),
+            "a held back key stays B rather than turning into lean"
+        );
+        assert!(
+            p.step(at(15_400), true, false, false, false),
+            "brief grace after release"
+        );
+        assert!(
+            p.step(at(16_000), true, false, true, true),
+            "a second back reaches the nested screen"
+        );
+        assert!(
+            p.step(at(16_010), true, false, false, false),
+            "the second back also gets a grace window"
+        );
+        assert!(
+            p.step(at(17_999), true, false, false, false),
+            "grace remains just under two seconds"
+        );
+        assert!(
+            !p.step(at(18_011), true, false, false, false),
+            "idle grace expires and Ctrl can lean again"
+        );
+        assert!(
+            !p.step(at(18_020), false, false, false, false),
+            "leaving the wheel closes it"
+        );
+        let mut q = WheelPhone::default();
+        assert!(
+            q.step(at(19_000), true, true, false, false),
+            "phone is open before leaving the wheel"
+        );
+        assert!(
+            !q.step(at(19_010), false, false, false, false),
+            "leaving the wheel closes an open phone immediately"
+        );
+        assert!(
+            !q.step(at(19_020), true, false, false, true),
+            "back alone does not reopen it after leaving the wheel"
+        );
+        let b = build_bindings(&preset_entries(Profile::Classic));
+        // The handbrake (Space, A) and radio (Q, D-pad Left) keys are not phone input.
+        assert!(!phone_input_held(&b, &[ks(0x20)], 0));
+        assert!(!phone_input_held(&b, &[ks(b'Q')], 0));
+        assert!(phone_input_held(&b, &[ks(0x26)], 0));
+        assert!(phone_input_held(&b, &[ks(0x0D)], 0));
+        assert!(phone_input_held(&b, &[ks(0x08)], 0));
     }
 
     /// W / S drive only with keyboard_driving on (#2278); their help says so.
@@ -4332,9 +5873,31 @@ mod tests {
     }
 
     #[test]
+    fn f10_button_labels_match_on_foot_bindings_in_both_presets() {
+        for profile in [Profile::Classic, Profile::Modern] {
+            let entries = preset_entries(profile);
+            let bindings = build_bindings(&entries);
+            for (label, button) in [
+                ("Jump / Confirm (A)", A),
+                ("Melee (X)", X),
+                ("Reload / Crouch / Back (B)", B),
+                ("Sprint / Horn (LS)", LEFT_STICK),
+            ] {
+                let row = CONTROLS.iter().find(|row| row.label == label).expect(label);
+                let keys = entries.get(row.key).map_or(row.default_text, String::as_str);
+                for key in keys.split(',') {
+                    let vk = parse_vk(key.trim()).expect(key);
+                    let pressed = eval_buttons(&bindings, &[ks(vk)], 0, Seat::None, false, false);
+                    assert_eq!(pressed, button, "{profile:?}: {label} on {key}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn classic_preset_keys_emit_the_games_default_pad_actions() {
         let b = build_bindings(&preset_entries(Profile::Classic));
-        let press = |vk: u8| eval_buttons(&b, &[ks(vk)], 0, false, false, false);
+        let press = |vk: u8| eval_buttons(&b, &[ks(vk)], 0, Seat::None, false, false);
         // Shift runs (L3), it does not jump (A).
         assert_eq!(press(0x10), LEFT_STICK);
         // Space jumps (A), it does not melee (X).
@@ -4355,17 +5918,17 @@ mod tests {
         assert_eq!(press(0x14), LEFT_STICK | RIGHT_STICK);
         // Tab can stay held while the mouse switches panels (LB + RB).
         assert_eq!(
-            eval_buttons(&b, &[ks(0x09)], MB_MIDDLE, false, false, false),
+            eval_buttons(&b, &[ks(0x09)], MB_MIDDLE, Seat::None, false, false),
             LEFT_SHOULDER | RIGHT_SHOULDER,
         );
-        assert_eq!(eval_buttons(&b, &[], MB_MIDDLE, false, false, false), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[], MB_MIDDLE, Seat::None, false, false), RIGHT_SHOULDER);
         // Keyboard B still sends melee (X).
         assert_eq!(press(b'B'), X);
-        // In a vehicle: Space handbrake is A (same button), G horn, Q D-pad Left, H headlights (X).
-        assert_eq!(eval_buttons(&b, &[ks(0x20)], 0, true, false, false), A);
-        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, true, false, false), LEFT_STICK);
-        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, true, false, false), LEFT);
-        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, true, false, false), X);
+        // In a vehicle: Space handbrake is A (same button), G horn, Q D-pad Left, H headlights (B).
+        assert_eq!(eval_buttons(&b, &[ks(0x20)], 0, Seat::Driver, false, false), A);
+        assert_eq!(eval_buttons(&b, &[ks(b'G')], 0, Seat::Driver, false, false), LEFT_STICK);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, Seat::Driver, false, false), LEFT);
+        assert_eq!(eval_buttons(&b, &[ks(b'H')], 0, Seat::Driver, false, false), B);
         // On foot G walks (no pad button) and H is only headlights in a vehicle.
         assert_eq!(press(b'G'), 0);
         assert_eq!(press(b'H'), 0);
@@ -4379,6 +5942,260 @@ mod tests {
         let (x, y) = walk_stick(0.0, -1.0, 0.4);
         assert!(x.abs() < 1e-6 && (y + 0.4).abs() < 1e-6);
         assert_eq!(walk_stick(0.0, 0.0, 0.4), (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_trigger_level_moves_at_the_swing_rate_and_stays_where_it_is_left() {
+        // An 800 ms swing: a key held 0.4 s takes a released trigger half way.
+        assert!((move_trigger_level(0.0, 1, 0.4, 800.0) - 0.5).abs() < 1e-6);
+        assert!((move_trigger_level(0.5, -1, 0.2, 800.0) - 0.25).abs() < 1e-6);
+        // Never past fully pressed, never below released.
+        assert_eq!(move_trigger_level(0.9, 1, 0.4, 800.0), 1.0);
+        assert_eq!(move_trigger_level(0.1, -1, 0.4, 800.0), 0.0);
+        // No key held: the level stays where it was left.
+        assert_eq!(move_trigger_level(0.37, 0, 0.5, 800.0), 0.37);
+    }
+
+    #[test]
+    fn analog_trigger_keys_follow_the_move_and_dpad_bindings() {
+        let dirs = |cfg: &Bindings, held: &[u8]| {
+            let keys: Vec<KeyState> = held.iter().map(|&vk| ks(vk)).collect();
+            analog_trigger_dirs(cfg, &keys, 0)
+        };
+        let cfg = build_bindings(&HashMap::new());
+        assert_eq!(dirs(&cfg, &[b'D']), (1, 0));
+        assert_eq!(dirs(&cfg, &[b'A']), (-1, 0));
+        assert_eq!(dirs(&cfg, &[0x26]), (0, 1)); // Up
+        assert_eq!(dirs(&cfg, &[0x28]), (0, -1)); // Down
+        // Both keys of a pair cancel out; other keys move nothing.
+        assert_eq!(dirs(&cfg, &[b'A', b'D']), (0, 0));
+        assert_eq!(dirs(&cfg, &[b'W', b'S', 0x25, 0x27]), (0, 0));
+        // No key: nothing moves (and none is reported while the window lacks
+        // the focus: `keys()` is empty then).
+        assert_eq!(dirs(&cfg, &[]), (0, 0));
+        // The two pairs at once, each its own way; one pair cancelled while
+        // the other moves.
+        assert_eq!(dirs(&cfg, &[b'D', 0x26]), (1, 1));
+        assert_eq!(dirs(&cfg, &[b'A', 0x28]), (-1, -1));
+        assert_eq!(dirs(&cfg, &[b'D', 0x28]), (1, -1));
+        assert_eq!(dirs(&cfg, &[b'A', b'D', 0x26]), (0, 1));
+        assert_eq!(dirs(&cfg, &[b'D', 0x26, 0x28]), (1, 0));
+        // Rebound keys move the levels instead.
+        let rebound = "move_left = J\nmove_right = L\ndpad_up = I\ndpad_down = K\n";
+        let cfg = build_bindings(&parse_ini_text(rebound));
+        assert_eq!(dirs(&cfg, &[b'L', b'I']), (1, 1));
+        assert_eq!(dirs(&cfg, &[b'J', b'K']), (-1, -1));
+        assert_eq!(dirs(&cfg, &[b'D', 0x26]), (0, 0));
+        // A D-pad direction bound to a mouse button: that button moves the
+        // right level.
+        let cfg = build_bindings(&parse_ini_text("dpad_up = Mouse4\n"));
+        assert_eq!(analog_trigger_dirs(&cfg, &[], MB_X1), (0, 1));
+        assert_eq!(analog_trigger_dirs(&cfg, &[], 0), (0, 0));
+        // A movement direction bound to a mouse button: that button moves the
+        // left level, as on the D-pad side.
+        let cfg = build_bindings(&parse_ini_text("move_right = Mouse4\n"));
+        assert_eq!(analog_trigger_dirs(&cfg, &[], MB_X1), (1, 0));
+        assert_eq!(analog_trigger_dirs(&cfg, &[], 0), (0, 0));
+        assert_eq!(dirs(&cfg, &[b'D']), (0, 0));
+        assert_eq!(analog_trigger_dirs(&cfg, &[ks(b'A')], MB_X1), (0, 0));
+        // Every key listed for a direction moves it; an unbound one, nothing.
+        let cfg = build_bindings(&parse_ini_text("move_left = A, NUM4\nmove_right = none\n"));
+        assert_eq!(dirs(&cfg, &[0x64]), (-1, 0)); // NUM4
+        assert_eq!(dirs(&cfg, &[b'A']), (-1, 0));
+        assert_eq!(dirs(&cfg, &[b'D']), (0, 0));
+    }
+
+    #[test]
+    fn trigger_levels_ramp_on_their_own_and_stay_while_no_key_moves_them() {
+        let close = |got: f32, want: f32| assert!((got - want).abs() < 1e-4, "{got} != {want}");
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + std::time::Duration::from_millis(ms);
+        let mut s = TRIGGERS_RELEASED;
+        // The first poll only starts the clock.
+        assert_eq!(step_trigger_levels(&mut s, (1, 1), at(0), 800.0), (0.0, 0.0));
+        // Both pairs held: each level rises at the swing rate (an 800 ms
+        // swing, 100 ms polls: an eighth a poll).
+        for ms in [100, 200, 300, 400] {
+            step_trigger_levels(&mut s, (1, 1), at(ms), 800.0);
+        }
+        close(s.left, 0.5);
+        close(s.right, 0.5);
+        // Both keys of the left pair held: it stays, the right one goes on.
+        step_trigger_levels(&mut s, (0, 1), at(500), 800.0);
+        close(s.left, 0.5);
+        close(s.right, 0.625);
+        // Opposite ways at once.
+        step_trigger_levels(&mut s, (1, -1), at(600), 800.0);
+        close(s.left, 0.625);
+        close(s.right, 0.5);
+        // No key (as while the window lacks the focus): both stay where they
+        // were left, however long that lasts.
+        step_trigger_levels(&mut s, (0, 0), at(60_600), 800.0);
+        close(s.left, 0.625);
+        close(s.right, 0.5);
+        // A key held again after such a gap moves its level 0.1 s worth at
+        // most.
+        step_trigger_levels(&mut s, (1, 0), at(120_600), 800.0);
+        close(s.left, 0.75);
+        close(s.right, 0.5);
+        // Released and fully pressed are the ends.
+        for ms in (120_700..=122_000).step_by(100) {
+            step_trigger_levels(&mut s, (1, -1), at(ms), 800.0);
+        }
+        assert_eq!((s.left, s.right), (1.0, 0.0));
+    }
+
+    #[test]
+    fn reset_trigger_levels_releases_both_and_clears_clock() {
+        let now = Instant::now();
+        let mut levels = TriggerLevels {
+            left: 0.625,
+            right: 0.5,
+            last: Some(now),
+        };
+
+        reset_trigger_levels(&mut levels);
+        assert_eq!((levels.left, levels.right), (0.0, 0.0));
+        assert_eq!(levels.last, None);
+        // The next neutral poll starts a fresh clock and cannot restore a held level.
+        assert_eq!(
+            step_trigger_levels(
+                &mut levels,
+                (0, 0),
+                now + std::time::Duration::from_secs(5),
+                800.0
+            ),
+            (0.0, 0.0)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn owning_window_focus_and_teardown_messages_reset_analog_trigger_levels() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = INPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const OWNER: usize = 0x5A01;
+        const OTHER: usize = 0x5A02;
+        let owner = OWNER as windows_sys::Win32::Foundation::HWND;
+        let other = OTHER as windows_sys::Win32::Foundation::HWND;
+        let seed_levels = || {
+            ANALOG_TRIGGERS.store(true, Ordering::Relaxed);
+            let mut levels = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+            levels.left = 0.625;
+            levels.right = 0.5;
+            levels.last = Some(Instant::now());
+        };
+        let assert_released = || {
+            let levels = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!((levels.left, levels.right), (0.0, 0.0));
+            assert_eq!(levels.last, None);
+            assert!(ANALOG_TRIGGERS.load(Ordering::Relaxed));
+        };
+
+        assert!(set_capture(owner, true));
+        seed_levels();
+        // A background window losing focus must not reset the presenter's levels.
+        assert!(!handle_window_message(other, wm::WM_KILLFOCUS, 0, 0));
+        {
+            let levels = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!((levels.left, levels.right), (0.625, 0.5));
+            assert!(levels.last.is_some());
+        }
+        assert!(!handle_window_message(owner, wm::WM_KILLFOCUS, 0, 0));
+        assert_released();
+
+        assert!(set_capture(owner, true));
+        seed_levels();
+        assert!(!handle_window_message(
+            owner,
+            wm::WM_ACTIVATE,
+            wm::WA_INACTIVE as usize,
+            0
+        ));
+        assert_released();
+
+        // The disabled-KB+M fast path must not bypass the trigger reset.
+        assert!(set_capture(owner, true));
+        seed_levels();
+        MNK_LIVE_ENABLED.store(false, Ordering::Relaxed);
+        assert!(!handle_window_message(owner, wm::WM_KILLFOCUS, 0, 0));
+        assert_released();
+        MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
+
+        assert!(set_capture(owner, true));
+        seed_levels();
+        assert!(!handle_window_message(owner, wm::WM_DESTROY, 0, 0));
+        assert_released();
+    }
+
+    #[test]
+    fn analog_trigger_poll_rechecks_enabled_before_overriding_pad_input() {
+        let now = Instant::now();
+        let state = Mutex::new(TriggerLevels {
+            left: 0.625,
+            right: 0.5,
+            last: Some(now),
+        });
+        let enabled = AtomicBool::new(true);
+
+        // Model the stale fast-path read, then F11 taking TRIGGER_LEVELS first.
+        let enabled_before_lock = enabled.load(Ordering::Relaxed);
+        assert!(enabled_before_lock);
+        {
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(!toggle_analog_trigger_state(&mut s, &enabled));
+            assert_eq!((s.left, s.right), (0.0, 0.0));
+            assert_eq!(s.last, None);
+        }
+
+        let mut buttons = UP | DOWN | A;
+        let mut left_x = 0.5;
+        let mut left_trigger = 0.25;
+        let mut right_trigger = 0.75;
+        {
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+            let enabled_after_lock = enabled.load(Ordering::Relaxed);
+            apply_analog_trigger_override(
+                &mut s,
+                enabled_after_lock,
+                (1, -1),
+                now + std::time::Duration::from_millis(100),
+                &mut buttons,
+                &mut left_x,
+                &mut left_trigger,
+                &mut right_trigger,
+            );
+        }
+        assert_eq!(buttons, UP | DOWN | A);
+        assert_eq!(left_x, 0.5);
+        assert_eq!((left_trigger, right_trigger), (0.25, 0.75));
+
+        // Positive control: toggling back on restores the analog mapping.
+        {
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(toggle_analog_trigger_state(&mut s, &enabled));
+            s.last = Some(now);
+            apply_analog_trigger_override(
+                &mut s,
+                enabled.load(Ordering::Relaxed),
+                (1, -1),
+                now + std::time::Duration::from_millis(100),
+                &mut buttons,
+                &mut left_x,
+                &mut left_trigger,
+                &mut right_trigger,
+            );
+        }
+        assert_eq!(buttons, A);
+        assert_eq!(left_x, 0.0);
+        assert!((left_trigger - 0.125).abs() < 1e-4);
+        assert_eq!(right_trigger, 0.0);
     }
 
     #[test]
@@ -4404,22 +6221,37 @@ mod tests {
         // `LARP_MAP_MOUSE=wheel`: the wheel goes to the map and only there
         // (the play handling, which makes D-pad presses of it, never sees it).
         assert_eq!(map_route(true, wm::WM_MOUSEWHEEL), MapRoute { let_go: false, to_map: true });
-        // Moves, raw input, the buttons and the focus stay on the captured
-        // path, as in play. The mouse is never let go, so nothing is taken
-        // back when the map closes.
+        // Moves, raw input, the buttons and non-mouse window messages stay on
+        // the captured path, as in play. The mouse is never let go, so nothing
+        // is taken back when the map closes.
+        let non_mouse = [
+            wm::WM_KEYDOWN,
+            wm::WM_PAINT,
+            wm::WM_TIMER,
+            wm::WM_SIZE,
+            wm::WM_KILLFOCUS,
+            wm::WM_SETCURSOR,
+            wm::WM_NCHITTEST,
+            wm::WM_XBUTTONUP,
+        ];
         for m in [wm::WM_MOUSEMOVE, wm::WM_INPUT, wm::WM_KILLFOCUS, wm::WM_SETFOCUS, wm::WM_ACTIVATE]
             .into_iter()
             .chain(buttons)
+            .chain(non_mouse)
         {
             assert_eq!(map_route(true, m), MapRoute { let_go: false, to_map: false }, "message {m:#x}");
         }
-        // The full map mouse, as before: let go, and the map takes the moves,
-        // the buttons (not an X button's up) and the wheel.
+        // The full map mouse: the map takes moves, buttons (except XBUTTONUP),
+        // and the wheel — and only physical mouse activity lets go of capture,
+        // so non-mouse window messages leave a pad-opened map alone.
         for m in [wm::WM_MOUSEMOVE, wm::WM_MOUSEWHEEL].into_iter().chain(buttons) {
             let to_map = m != wm::WM_XBUTTONUP;
-            assert_eq!(map_route(false, m), MapRoute { let_go: true, to_map }, "message {m:#x}");
+            assert_eq!(map_route(false, m), MapRoute { let_go: to_map, to_map }, "message {m:#x}");
         }
         assert_eq!(map_route(false, wm::WM_INPUT), MapRoute { let_go: true, to_map: false });
+        for m in non_mouse {
+            assert_eq!(map_route(false, m), MapRoute { let_go: false, to_map: false }, "message {m:#x}");
+        }
     }
 
     #[test]
@@ -4433,7 +6265,7 @@ mod tests {
 
     #[test]
     fn discard_motion_clears_armed_aiming_so_look_sensitivity_stays_at_the_base() {
-        let _guard = MOUSE_TEST_LOCK
+        let _guard = INPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         ARMED_AIMING.store(true, Ordering::Relaxed);
@@ -4443,7 +6275,7 @@ mod tests {
 
     #[test]
     fn each_wheel_notch_is_a_press_of_its_own_and_a_long_scroll_is_cut_short() {
-        let _guard = MOUSE_TEST_LOCK
+        let _guard = INPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         discard_motion();
@@ -4472,7 +6304,7 @@ mod tests {
 
     #[test]
     fn one_click_is_one_press_to_the_polls_in_every_order() {
-        let _guard = MOUSE_TEST_LOCK
+        let _guard = INPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let saved = MOUSE_BUTTONS.swap(0, Ordering::Relaxed);
@@ -4535,7 +6367,7 @@ mod tests {
             if round % 2 == 0 { (d, 0) } else { (0, d) }
         }
 
-        let _guard = MOUSE_TEST_LOCK
+        let _guard = INPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let saved = MOUSE_BUTTONS.swap(0, Ordering::Relaxed);
@@ -4638,9 +6470,11 @@ mod tests {
             right_stick_left: vec![b'J'],
             right_stick_right: vec![b'L'],
             walk_vks: Vec::new(),
+            soft_trigger_vks: Vec::new(),
             horn_vks: Vec::new(),
             radio_vks: Vec::new(),
             headlights_vks: Vec::new(),
+            pad_layout: PadLayout::Classic,
             left_drag_vks: Vec::new(),
             right_drag_vks: Vec::new(),
             flight: FlightBinds::default(),
@@ -4699,6 +6533,113 @@ mod tests {
         assert_eq!(parse_vk("F5"), Some(0x74));
         assert_eq!(parse_vk("NUM0"), Some(0x60));
         assert_eq!(parse_vk("0x45"), Some(0x45));
+    }
+
+    #[test]
+    fn a_punctuation_key_shows_the_character_its_layout_prints() {
+        // German layout (MapVirtualKeyW's characters on Windows 11, 0x0407).
+        for (vk, layout, shown) in [
+            (0xC0, 'ö', "Ö"),
+            (0xBA, 'ü', "Ü"),
+            (0xDE, 'ä', "Ä"),
+            (0xDB, 'ß', "ß"),
+            (0xBF, '#', "#"),
+            (0xBB, '+', "+"),
+            (0xDC, '^', "^"),
+            (0xDD, '´', "´"),
+            (0xE2, '<', "<"),
+        ] {
+            assert_eq!(key_label(vk, Some(layout)), shown, "{vk:#x}");
+        }
+    }
+
+    #[test]
+    fn a_key_keeps_its_name_where_the_layout_agrees_or_says_nothing() {
+        // US layout: the names describe these characters.
+        assert_eq!(key_label(0xC0, Some('`')), "Grave");
+        assert_eq!(key_label(0xBA, Some(';')), "Semicolon");
+        // Same character on the German layout.
+        assert_eq!(key_label(0xBC, Some(',')), "Comma");
+        // No character (no layout, or not Windows).
+        assert_eq!(key_label(0xC0, None), "Grave");
+        assert_eq!(key_label(0xE2, None), "0xE2");
+        // Not a punctuation key: letters, F keys and the mouse keep their names.
+        assert_eq!(key_label(b'Z', Some('Y')), "Z");
+        assert_eq!(key_label(0x70, Some('x')), "F1");
+        assert_eq!(key_label(0x05, Some('x')), "Mouse4");
+        // A blank or control character is no label.
+        assert_eq!(key_label(0xC0, Some(' ')), "Grave");
+        assert_eq!(key_label(0xC0, Some('\u{8}')), "Grave");
+    }
+
+    /// The F10 menu and the rebind note name a key by its cap, but the settings export and
+    /// controls.ini keep the US name: an export is read on other machines and layouts, and its
+    /// import (`clean_binding`) only knows those names. `walk` has no line in this controls.ini,
+    /// so its keys come from `LARP_WALK_KEY` and must follow the same split. The store is
+    /// process-wide, so the case runs in its own process with its own controls.ini.
+    #[test]
+    fn the_export_keeps_key_names_while_the_menu_shows_the_layout() {
+        const CASE: &str = "LARP_TEST_LAYOUT_LABELS_CASE";
+        if std::env::var_os(CASE).is_some() {
+            fn german(vk: u8) -> Option<char> {
+                match vk {
+                    0xBA => Some('ü'),
+                    0xC0 => Some('ö'),
+                    0xBF => Some('#'),
+                    _ => None,
+                }
+            }
+            let ini = PathBuf::from(std::env::var_os("LARP_CONTROLS_INI").unwrap());
+            assert!(ini.starts_with(std::env::temp_dir()));
+            assert_eq!(controls_path(), ini);
+            TEST_LAYOUT.with(|layout| layout.set(Some(german)));
+
+            // The menu shows the keys' German characters; the export keeps the
+            // names another machine reads as the same keys.
+            assert_eq!(format_binding("move_up"), "Ö, #");
+            let exported = binding_text("move_up");
+            assert_eq!(exported.as_deref(), Some("Grave, Slash"));
+            assert_eq!(clean_binding(exported.as_deref().unwrap()).as_deref(), Some("Grave, Slash"));
+
+            assert_eq!(format_binding("walk"), "Ü");
+            let walk = binding_text("walk");
+            assert_eq!(walk.as_deref(), Some("Semicolon"));
+            assert_eq!(clean_binding(walk.as_deref().unwrap()).as_deref(), Some("Semicolon"));
+
+            let (name, saved) = rebind_control("move_up", 0xBA).unwrap();
+            assert_eq!(name, "Semicolon");
+            assert_eq!(shown_key(&name), "Ü");
+            assert_eq!(format_binding("move_up"), "Ü");
+            assert_eq!(binding_text("move_up").as_deref(), Some("Semicolon"));
+            let text = std::fs::read_to_string(saved).unwrap();
+            assert_eq!(parse_ini_text(&text).get("move_up").map(String::as_str), Some("Semicolon"));
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("larp-layout-labels-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ini = dir.join("controls.ini");
+        std::fs::write(&ini, "move_up = Grave, Slash\n").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+            .env("LARP_CONTROLS_INI", &ini)
+            .env("LARP_WALK_KEY", "Semicolon")
+            .env(CASE, "1")
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "{stdout}{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn a_shown_key_name_falls_back_to_the_text_it_was_given() {
+        assert_eq!(shown_key("F5"), "F5");
+        assert_eq!(shown_key("not a key"), "not a key");
     }
 
     #[test]
@@ -4774,14 +6715,17 @@ mod tests {
     fn focus_presses_ls_and_rs_and_mouse4_override_suppresses_default_lb() {
         // Default: CapsLock presses LS + RS, while Mouse4 keeps default LB.
         let def = build_bindings(&HashMap::new());
-        assert_eq!(eval_buttons(&def, &[ks(0x14)], 0, false, false, false), LEFT_STICK | RIGHT_STICK);
-        assert_eq!(eval_buttons(&def, &[], MB_X1, false, false, false), LEFT_SHOULDER);
+        assert_eq!(eval_buttons(&def, &[ks(0x14)], 0, Seat::None, false, false), LEFT_STICK | RIGHT_STICK);
+        assert_eq!(eval_buttons(&def, &[], MB_X1, Seat::None, false, false), LEFT_SHOULDER);
 
         // Rebound to Mouse4: Mouse4 presses LS + RS only (does not also trigger LB).
         let map = parse_ini_text("focus = Mouse4\n");
         let b = build_bindings(&map);
-        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), LEFT_STICK | RIGHT_STICK);
-        assert_eq!(eval_buttons(&b, &[], MB_X2, false, false, false), RIGHT_SHOULDER);
+        assert_eq!(
+            eval_buttons(&b, &[], MB_X1, Seat::None, false, false),
+            LEFT_STICK | RIGHT_STICK
+        );
+        assert_eq!(eval_buttons(&b, &[], MB_X2, Seat::None, false, false), RIGHT_SHOULDER);
         assert_eq!(parse_vk("Mouse4"), Some(0x05));
         assert_eq!(parse_vk("Mouse5"), Some(0x06));
         assert_eq!(vk_name(0x05), "Mouse4");
@@ -4809,17 +6753,17 @@ mod tests {
         // `melee = Mouse4`: Mouse4 presses X (melee), not the LB fallback.
         let map = parse_ini_text("melee = Mouse4\n");
         let b = build_bindings(&map);
-        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), X);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, Seat::None, false, false), X);
         // `rt = Mouse4`: Mouse4 is claimed by the trigger, no LB fallback.
         let map = parse_ini_text("rt = Mouse4\n");
         let b = build_bindings(&map);
         assert_eq!(b.right_trigger_vk, 0x05);
-        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), 0);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, Seat::None, false, false), 0);
         // `right_stick_left = Mouse4`: Mouse4 moves the right stick only, and
         // no longer also presses the LB fallback (the weapon wheel).
         let b = build_bindings(&parse_ini_text("right_stick_left = Mouse4\n"));
-        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, false), 0);
-        assert_eq!(eval_buttons(&b, &[], MB_X2, false, false, false), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, Seat::None, false, false), 0);
+        assert_eq!(eval_buttons(&b, &[], MB_X2, Seat::None, false, false), RIGHT_SHOULDER);
         // The prompts agree: Mouse4 shows on the right-stick row, not on LB.
         use larp_core::pad::PadControl as C;
         let bound = bound_keys_of(&b);
@@ -4833,8 +6777,8 @@ mod tests {
 
     #[test]
     fn melee_adds_a_key_for_x_beside_jump() {
-        let mouse4 = |b: &Bindings| eval_buttons(b, &[], MB_X1, false, false, false);
-        let space = |b: &Bindings| eval_buttons(b, &[ks(0x20)], 0, false, false, false);
+        let mouse4 = |b: &Bindings| eval_buttons(b, &[], MB_X1, Seat::None, false, false);
+        let space = |b: &Bindings| eval_buttons(b, &[ks(0x20)], 0, Seat::None, false, false);
         // An explicit X binding and a separate melee binding both emit X.
         let b = build_bindings(&parse_ini_text("jump = SPACE\nmelee = Mouse4\n"));
         assert_eq!(mouse4(&b), X, "Mouse4 presses X, not LB");
@@ -4853,7 +6797,7 @@ mod tests {
     #[test]
     fn driving_space_maps_to_a_handbrake_without_on_foot_binding() {
         let cfg = default_bindings();
-        let buttons = eval_buttons(&cfg, &[ks(0x20)], 0, true, false, false);
+        let buttons = eval_buttons(&cfg, &[ks(0x20)], 0, Seat::Driver, false, false);
         assert_ne!(buttons & A, 0, "Space should press A handbrake while driving");
         assert_eq!(buttons & X, 0, "Space must not also trigger on-foot X binding");
     }
@@ -4946,10 +6890,15 @@ mod tests {
     fn wheelchair_seat_keeps_on_foot_triggers_and_skips_driving_overrides() {
         use crate::vehicle::Seat;
 
-        // Only regular vehicle drivers enable keyboard driving overrides.
-        assert!(keyboard_driving_active(true, Seat::Driver));
+        // Only regular vehicle and boat drivers enable keyboard driving overrides.
+        assert_eq!(driving_seat(true, Seat::Driver), Seat::Driver);
+        assert_eq!(driving_seat(true, Seat::BoatDriver), Seat::BoatDriver);
         for seat in [Seat::None, Seat::Wheelchair, Seat::Passenger, Seat::AircraftPilot] {
-            assert!(!keyboard_driving_active(true, seat), "{seat:?} must not use keyboard driving");
+            assert_eq!(
+                driving_seat(true, seat),
+                Seat::None,
+                "{seat:?} must not use keyboard driving"
+            );
         }
     }
 
@@ -4957,7 +6906,7 @@ mod tests {
     fn driving_preserves_gas_brake_and_motorcycle_lean() {
         let cfg = default_bindings();
         let keys = [ks(b'W'), ks(0xA0)];
-        let mut buttons = eval_buttons(&cfg, &keys, 0, true, false, false);
+        let mut buttons = eval_buttons(&cfg, &keys, 0, Seat::Driver, false, false);
         let (mut lt, mut rt, mut ly) = (0.0, 0.0, 0.0);
         apply_driving_overrides(&cfg, &keys, 0, false, false, &mut buttons, &mut lt, &mut rt, &mut ly);
         assert_eq!((lt, rt, ly), (0.0, 1.0, 1.0));
@@ -4970,19 +6919,48 @@ mod tests {
         cfg.buttons.push((b'G', X));
         let space = [ks(0x20)];
         // On foot: Space remains X.
-        assert_eq!(eval_buttons(&cfg, &space, 0, false, false, false), X);
+        assert_eq!(eval_buttons(&cfg, &space, 0, Seat::None, false, false), X);
         // Normal driving: Space becomes A (Handbrake) and suppresses X.
-        assert_eq!(eval_buttons(&cfg, &space, 0, true, false, false), A);
+        assert_eq!(eval_buttons(&cfg, &space, 0, Seat::Driver, false, false), A);
         // Normal driving with secondary X key held simultaneously: keeps both A and X.
         let space_and_g = [ks(0x20), ks(b'G')];
-        assert_eq!(eval_buttons(&cfg, &space_and_g, 0, true, false, false), A | X);
+        assert_eq!(eval_buttons(&cfg, &space_and_g, 0, Seat::Driver, false, false), A | X);
         // Cinematic camera in vehicle: Space yields back to X (Enable Auto Drive).
-        assert_eq!(eval_buttons(&cfg, &space, 0, true, true, false), X);
+        assert_eq!(eval_buttons(&cfg, &space, 0, Seat::Driver, true, false), X);
+        // Boats keep Space as X (boat-to-boat jump), never remapping to A handbrake.
+        assert_eq!(eval_buttons(&cfg, &space, 0, Seat::BoatDriver, false, false), X);
         // Mouse4 bound to handbrake: stays LB on foot, pulls pure handbrake (A) while driving.
         let mut mb_cfg = default_bindings();
         mb_cfg.handbrake_vk = 0x05;
-        assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, false, false, false), LEFT_SHOULDER);
-        assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, true, false, false), A);
+        assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, Seat::None, false, false), LEFT_SHOULDER);
+        assert_eq!(eval_buttons(&mb_cfg, &[], MB_X1, Seat::Driver, false, false), A);
+        assert_eq!(
+            eval_buttons(&mb_cfg, &[], MB_X1, Seat::BoatDriver, false, false),
+            LEFT_SHOULDER
+        );
+    }
+
+    /// Space through the routing boundary (`driving_seat` then `eval_buttons`):
+    /// on foot it jumps (X), on a boat it still jumps (X), in a car it is the
+    /// handbrake (A) with keyboard driving on and the jump (X) with it off; an
+    /// aircraft seat keeps on-foot bindings here.
+    #[test]
+    fn space_routes_by_seat_and_keyboard_driving() {
+        let mut cfg = default_bindings();
+        cfg.buttons.push((0x20, X));
+        let space = [ks(0x20)];
+        let press = |kbd: bool, seat: Seat| {
+            eval_buttons(&cfg, &space, 0, driving_seat(kbd, seat), false, false)
+        };
+        for kbd in [true, false] {
+            assert_eq!(press(kbd, Seat::None), X, "on foot, keyboard_driving={kbd}");
+            assert_eq!(press(kbd, Seat::BoatDriver), X, "boat, keyboard_driving={kbd}");
+            assert_eq!(press(kbd, Seat::AircraftPilot), X, "aircraft, keyboard_driving={kbd}");
+        }
+        assert_eq!(press(true, Seat::Driver), A);
+        assert_eq!(press(false, Seat::Driver), X);
+        assert_eq!(driving_seat(true, Seat::BoatDriver), Seat::BoatDriver);
+        assert_eq!(driving_seat(false, Seat::BoatDriver), Seat::None);
     }
 
     #[test]
@@ -5060,7 +7038,7 @@ mod tests {
     }
 
     #[test]
-    fn a_classic_file_from_before_the_flight_keys_stays_classic_and_takes_them() {
+    fn a_classic_file_from_before_preset_additions_stays_classic_and_takes_them() {
         // The user's file: profile = classic with the layout as it shipped.
         let mut old = preset_entries(Profile::Classic);
         for k in PRESET_ADDITIONS {
@@ -5071,6 +7049,11 @@ mod tests {
         let filled = with_preset_additions(&old, Profile::Classic);
         assert_eq!(filled.get("flight_pitch_down").map(String::as_str), Some("NUM8, I"));
         assert_eq!(filled.get("left_stick_drag").map(String::as_str), Some("MOUSE4"));
+        assert_eq!(filled.get("radio_wheel").map(String::as_str), Some("Q"));
+        assert_eq!(filled.get("headlights").map(String::as_str), Some("H"));
+        let bindings = build_bindings(&filled);
+        assert_eq!(bindings.radio_vks, vec![b'Q']);
+        assert_eq!(bindings.headlights_vks, vec![b'H']);
         // Without the profile line, the old exact layout is Classic PC too.
         old.remove("profile");
         assert_eq!(infer_profile(&old), Profile::Classic);
@@ -5086,8 +7069,10 @@ mod tests {
     }
 
     #[test]
-    fn stock_classic_flight_bindings_upgrade_and_custom_bindings_stay() {
+    fn stock_classic_preset_additions_upgrade_and_custom_bindings_stay() {
         let mut stock = preset_entries(Profile::Classic);
+        stock.remove("radio_wheel");
+        stock.remove("headlights");
         for &(key, value) in PREVIOUS_CLASSIC_FLIGHT {
             stock.insert(key.into(), value.into());
         }
@@ -5101,6 +7086,8 @@ mod tests {
         custom.insert("flight_pitch_up".into(), "T".into());
         assert_eq!(load(&mut custom), Profile::Custom);
         assert_eq!(build_bindings(&custom).flight.pitch_up, vec![b'T']);
+        assert!(!custom.contains_key("radio_wheel"));
+        assert!(!custom.contains_key("headlights"));
 
         let mut compact = stock.clone();
         compact.remove("flight_pitch_up");
@@ -5114,6 +7101,8 @@ mod tests {
         assert_eq!(build_bindings(&older), build_bindings(&preset_entries(Profile::Classic)));
 
         assert_eq!(load(&mut stock), Profile::Classic);
+        assert_eq!(stock.get("radio_wheel").map(String::as_str), Some("Q"));
+        assert_eq!(stock.get("headlights").map(String::as_str), Some("H"));
         assert_eq!(build_bindings(&stock), build_bindings(&preset_entries(Profile::Classic)));
     }
 
@@ -5210,8 +7199,8 @@ mod tests {
         assert_eq!(fly(&b, &[ks(b'Q')], 0).0, X);
         assert_eq!(fly(&b, &[ks(b'W')], 0).4, 1.0);
         // Off the pilot seat nothing changes: Num8 is D-pad Up, Q is cover.
-        assert_eq!(eval_buttons(&b, &[ks(0x68)], 0, false, false, false), UP);
-        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, false, false, false), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&b, &[ks(0x68)], 0, Seat::None, false, false), UP);
+        assert_eq!(eval_buttons(&b, &[ks(b'Q')], 0, Seat::None, false, false), RIGHT_SHOULDER);
     }
 
     #[test]
@@ -5283,16 +7272,16 @@ mod tests {
     #[test]
     fn side_buttons_bound_to_a_drag_do_not_press_lb_rb_or_show_in_prompts() {
         let b = build_bindings(&preset_entries(Profile::Classic));
-        assert_eq!(eval_buttons(&b, &[], MB_X1, false, false, true), 0);
-        assert_eq!(eval_buttons(&b, &[], MB_X2, false, false, true), 0);
+        assert_eq!(eval_buttons(&b, &[], MB_X1, Seat::None, false, true), 0);
+        assert_eq!(eval_buttons(&b, &[], MB_X2, Seat::None, false, true), 0);
         use larp_core::pad::PadControl as C;
         let bound = bound_keys_of(&b);
         assert!(!keys_of(&bound, C::LeftShoulder).contains(&0x05));
         assert!(!keys_of(&bound, C::RightShoulder).contains(&0x06));
         // Modern PC default: the side buttons are still LB / RB.
         let d = default_bindings();
-        assert_eq!(eval_buttons(&d, &[], MB_X1, false, false, true), LEFT_SHOULDER);
-        assert_eq!(eval_buttons(&d, &[], MB_X2, false, false, true), RIGHT_SHOULDER);
+        assert_eq!(eval_buttons(&d, &[], MB_X1, Seat::None, false, true), LEFT_SHOULDER);
+        assert_eq!(eval_buttons(&d, &[], MB_X2, Seat::None, false, true), RIGHT_SHOULDER);
     }
 
     #[test]
@@ -5344,8 +7333,16 @@ mod tests {
                 raw_mouse_delta: None,
                 ops: Vec::new(),
                 thread_cursor_counts: HashMap::new(),
+                foreground: 0,
             });
             Self
+        }
+
+        fn set_foreground(hwnd: usize) {
+            let mut guard = MOCK_OS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(mock) = guard.as_mut() {
+                mock.foreground = hwnd;
+            }
         }
 
         fn set_register_result(ok: bool) {
@@ -5405,13 +7402,21 @@ mod tests {
         mnk_live_enabled: bool,
         rebind_capturing: bool,
         map_released: bool,
+        map_active_for_test: bool,
+        map_open_hint: bool,
+        last_map_poll_us: u64,
+        focus_released: bool,
+        pad_last_active: bool,
+        uncaptured_mouse_xy: u32,
+        uncaptured_mouse_xy_valid: bool,
         menu_open: bool,
         menu_capture: u8,
         mouse_buttons: u32,
         right_stick_mouse_active: bool,
-        raw_dx: i32,
-        raw_dy: i32,
+        raw_motion: u64,
         wheel_accum: i32,
+        analog_triggers: bool,
+        trigger_levels: (f32, f32, Option<Instant>),
     }
 
     #[cfg(windows)]
@@ -5423,6 +7428,13 @@ mod tests {
             } else {
                 None
             };
+            let analog_triggers = ANALOG_TRIGGERS.swap(false, Ordering::Relaxed);
+            let trigger_levels = {
+                let mut levels = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+                let saved = (levels.left, levels.right, levels.last);
+                reset_trigger_levels(&mut levels);
+                saved
+            };
             let saved = Self {
                 prev_presenter_handler,
                 install_presenter,
@@ -5433,17 +7445,31 @@ mod tests {
                 mnk_live_enabled: MNK_LIVE_ENABLED.load(Ordering::Relaxed),
                 rebind_capturing: REBIND_CAPTURING.load(Ordering::Relaxed),
                 map_released: MAP_RELEASED.load(Ordering::Relaxed),
+                map_active_for_test: crate::mapmouse::map_active_for_test(),
+                map_open_hint: MAP_OPEN_HINT.load(Ordering::Relaxed),
+                last_map_poll_us: LAST_MAP_POLL_US.load(Ordering::Relaxed),
+                focus_released: FOCUS_RELEASED.load(Ordering::Relaxed),
+                pad_last_active: PAD_LAST_ACTIVE.load(Ordering::Relaxed),
+                uncaptured_mouse_xy: UNCAPTURED_MOUSE_XY.load(Ordering::Relaxed),
+                uncaptured_mouse_xy_valid: UNCAPTURED_MOUSE_XY_VALID.load(Ordering::Relaxed),
                 menu_open: crate::settings::is_open(),
                 menu_capture: MENU_CAPTURE.load(Ordering::Relaxed),
                 mouse_buttons: MOUSE_BUTTONS.load(Ordering::Relaxed),
                 right_stick_mouse_active: RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed),
-                raw_dx: RAW_DX.load(Ordering::Relaxed),
-                raw_dy: RAW_DY.load(Ordering::Relaxed),
+                raw_motion: RAW_MOTION.load(Ordering::Relaxed),
                 wheel_accum: WHEEL_ACCUM.load(Ordering::Relaxed),
+                analog_triggers,
+                trigger_levels,
             };
             MNK_LIVE_ENABLED.store(true, Ordering::Relaxed);
             REBIND_CAPTURING.store(false, Ordering::Relaxed);
             MAP_RELEASED.store(false, Ordering::Relaxed);
+            crate::mapmouse::set_map_active_for_test(false);
+            MAP_OPEN_HINT.store(false, Ordering::Relaxed);
+            LAST_MAP_POLL_US.store(0, Ordering::Relaxed);
+            FOCUS_RELEASED.store(false, Ordering::Relaxed);
+            PAD_LAST_ACTIVE.store(false, Ordering::Relaxed);
+            UNCAPTURED_MOUSE_XY_VALID.store(false, Ordering::Relaxed);
             crate::settings::set_menu_open_for_test(false);
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             CAPTURED.store(false, Ordering::Relaxed);
@@ -5452,8 +7478,7 @@ mod tests {
             set_thread_hidden_by_hwnd_for_test(0);
             MOUSE_BUTTONS.store(0, Ordering::Relaxed);
             RIGHT_STICK_MOUSE_ACTIVE.store(false, Ordering::Relaxed);
-            RAW_DX.store(0, Ordering::Relaxed);
-            RAW_DY.store(0, Ordering::Relaxed);
+            RAW_MOTION.store(0, Ordering::Relaxed);
             WHEEL_ACCUM.store(0, Ordering::Relaxed);
             WHEEL_GAP.store(false, Ordering::Relaxed);
             saved
@@ -5473,13 +7498,27 @@ mod tests {
             MNK_LIVE_ENABLED.store(self.mnk_live_enabled, Ordering::Relaxed);
             REBIND_CAPTURING.store(self.rebind_capturing, Ordering::Relaxed);
             MAP_RELEASED.store(self.map_released, Ordering::Relaxed);
+            crate::mapmouse::set_map_active_for_test(self.map_active_for_test);
+            MAP_OPEN_HINT.store(self.map_open_hint, Ordering::Relaxed);
+            LAST_MAP_POLL_US.store(self.last_map_poll_us, Ordering::Relaxed);
+            FOCUS_RELEASED.store(self.focus_released, Ordering::Relaxed);
+            PAD_LAST_ACTIVE.store(self.pad_last_active, Ordering::Relaxed);
+            UNCAPTURED_MOUSE_XY.store(self.uncaptured_mouse_xy, Ordering::Relaxed);
+            UNCAPTURED_MOUSE_XY_VALID.store(self.uncaptured_mouse_xy_valid, Ordering::Relaxed);
             crate::settings::set_menu_open_for_test(self.menu_open);
             MENU_CAPTURE.store(self.menu_capture, Ordering::Relaxed);
             MOUSE_BUTTONS.store(self.mouse_buttons, Ordering::Relaxed);
             RIGHT_STICK_MOUSE_ACTIVE.store(self.right_stick_mouse_active, Ordering::Relaxed);
-            RAW_DX.store(self.raw_dx, Ordering::Relaxed);
-            RAW_DY.store(self.raw_dy, Ordering::Relaxed);
+            RAW_MOTION.store(self.raw_motion, Ordering::Relaxed);
             WHEEL_ACCUM.store(self.wheel_accum, Ordering::Relaxed);
+            {
+                let mut levels = TRIGGER_LEVELS.lock().unwrap_or_else(|e| e.into_inner());
+                let (left, right, last) = self.trigger_levels;
+                levels.left = left;
+                levels.right = right;
+                levels.last = last;
+            }
+            ANALOG_TRIGGERS.store(self.analog_triggers, Ordering::Relaxed);
         }
     }
 
@@ -5571,7 +7610,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn opening_settings_restores_the_stationary_pointer_after_releasing_capture() {
-        let _guard = MOUSE_TEST_LOCK
+        let _guard = INPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _mock = MockOsGuard::install();
@@ -5603,7 +7642,7 @@ mod tests {
     fn syskeydown_f10_releases_mouse_capture_without_releasing_on_other_syskeys() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-        let _guard = MOUSE_TEST_LOCK
+        let _guard = INPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _mock = MockOsGuard::install();
@@ -5661,10 +7700,383 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn real_uncaptured_mouse_motion_reclaims_capture_after_pad_closed_menu() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = INPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        let hwnd = 0x1001usize as windows_sys::Win32::Foundation::HWND;
+        assert!(set_capture(hwnd, true));
+        PAD_LAST_ACTIVE.store(true, Ordering::Relaxed);
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 0));
+        crate::settings::set_menu_open_for_test(true);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        crate::settings::set_menu_open_for_test(false);
+        assert!(!crate::mapmouse::is_map_active());
+
+        // Stationary notifications do not switch ownership back to the mouse.
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!mouse_captured());
+        assert!(pad_last_active());
+
+        // Sub-threshold movement keeps pad ownership; four client-pixel counts recapture.
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 2));
+        assert!(!mouse_captured());
+        assert!(pad_last_active());
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 4));
+        assert!(mouse_captured());
+        assert!(!pad_last_active());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pad_opened_map_keeps_capture_on_non_mouse_messages_and_releases_per_pad_activity() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = INPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+        let hwnd = 0x1001usize as windows_sys::Win32::Foundation::HWND;
+
+        crate::mapmouse::set_map_active_for_test(true);
+        assert!(crate::mapmouse::is_map_active());
+        assert!(set_capture(hwnd, true));
+        MockOsGuard::take_ops();
+
+        // When pad_last_active() is false (mouse was captured before opening the map),
+        // non-mouse window messages keep capture instead of popping the OS cursor.
+        assert!(!pad_last_active());
+        for (msg, lparam) in [
+            (wm::WM_SETCURSOR, wm::HTCLIENT as isize),
+            (wm::WM_NCHITTEST, 0),
+            (wm::WM_TIMER, 0),
+            (wm::WM_PAINT, 0),
+            (wm::WM_XBUTTONUP, 0),
+        ] {
+            assert!(!handle_window_message(hwnd, msg, 0, lparam), "message {msg:#x}");
+            assert!(mouse_captured(), "capture lost on message {msg:#x}");
+            assert!(!MAP_RELEASED.load(Ordering::Relaxed), "MAP_RELEASED set on {msg:#x}");
+        }
+        assert!(MockOsGuard::take_ops().is_empty());
+
+        // Real mouse activity while !pad_last_active() releases capture and marks MAP_RELEASED.
+        assert!(!handle_window_message(hwnd, wm::WM_INPUT, 0, 0));
+        assert!(!mouse_captured());
+        assert!(MAP_RELEASED.load(Ordering::Relaxed));
+
+        assert!(set_capture(hwnd, true));
+        MAP_RELEASED.store(false, Ordering::Relaxed);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!mouse_captured());
+        assert!(MAP_RELEASED.load(Ordering::Relaxed));
+
+        assert!(set_capture(hwnd, true));
+        MAP_RELEASED.store(false, Ordering::Relaxed);
+        assert!(!handle_window_message(hwnd, wm::WM_LBUTTONDOWN, 0, 0));
+        assert!(!mouse_captured());
+        assert!(MAP_RELEASED.load(Ordering::Relaxed));
+
+        // When pad_last_active() is true, non-mouse messages and sub-threshold jitter
+        // preserve both capture and pad ownership; deliberate motion or clicks release.
+        assert!(set_capture(hwnd, true));
+        MAP_RELEASED.store(false, Ordering::Relaxed);
+        PAD_LAST_ACTIVE.store(true, Ordering::Relaxed);
+        assert!(pad_last_active());
+        assert!(!handle_window_message(hwnd, wm::WM_SETCURSOR, 0, wm::HTCLIENT as isize));
+        assert!(!handle_window_message(hwnd, wm::WM_NCHITTEST, 0, 0));
+        assert!(mouse_captured());
+        assert!(pad_last_active());
+        assert!(!MAP_RELEASED.load(Ordering::Relaxed));
+
+        MockOsGuard::set_raw_mouse_delta(Some((1, 1)));
+        assert!(!handle_window_message(hwnd, wm::WM_INPUT, 0, 0));
+        assert!(mouse_captured());
+        assert!(pad_last_active());
+        assert!(!MAP_RELEASED.load(Ordering::Relaxed));
+
+        MockOsGuard::set_raw_mouse_delta(Some((4, 0)));
+        assert!(!handle_window_message(hwnd, wm::WM_INPUT, 0, 0));
+        assert!(!mouse_captured());
+        assert!(!pad_last_active());
+        assert!(MAP_RELEASED.load(Ordering::Relaxed));
+
+        assert!(set_capture(hwnd, true));
+        MAP_RELEASED.store(false, Ordering::Relaxed);
+        PAD_LAST_ACTIVE.store(true, Ordering::Relaxed);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(mouse_captured());
+        assert!(pad_last_active());
+
+        assert!(!handle_window_message(hwnd, wm::WM_LBUTTONDOWN, 0, 0));
+        assert!(!mouse_captured());
+        assert!(!pad_last_active());
+        assert!(MAP_RELEASED.load(Ordering::Relaxed));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn closed_map_menu_or_refocus_takes_the_mouse_back_without_a_mouse_move() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = INPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const TEST_RAW: usize = 0x1003;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        MockOsGuard::set_foreground(TEST_RAW);
+        let retaken_by_the_poll = || {
+            let _ = MockOsGuard::take_ops();
+            retake_after_release();
+            assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::PostCursorSync(TEST_RAW)]);
+            assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
+            assert!(mouse_captured());
+            let _ = MockOsGuard::take_ops();
+            retake_after_release();
+            assert_eq!(MockOsGuard::take_ops(), vec![]);
+        };
+
+        // The map let the mouse go; it has closed since, and only the pad is used.
+        assert!(set_capture(hwnd, true));
+        set_capture(hwnd, false);
+        MAP_RELEASED.store(true, Ordering::Relaxed);
+        retaken_by_the_poll();
+        assert!(!MAP_RELEASED.load(Ordering::Relaxed));
+
+        // F10 menu opened and closed with the pad.
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 0));
+        crate::settings::set_menu_open_for_test(true);
+        assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
+        retake_after_release();
+        assert!(!MockOsGuard::take_ops().contains(&MockOsOp::PostCursorSync(TEST_RAW)));
+        crate::settings::set_menu_open_for_test(false);
+        retaken_by_the_poll();
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
+
+        // Alt-tab away and back: not while another window is in front.
+        assert!(!handle_window_message(hwnd, wm::WM_ACTIVATE, 0, 0));
+        assert!(!handle_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
+        assert!(!mouse_captured());
+        MockOsGuard::set_foreground(0x2222);
+        let _ = MockOsGuard::take_ops();
+        retake_after_release();
+        assert_eq!(MockOsGuard::take_ops(), vec![]);
+        assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
+        assert!(!mouse_captured());
+        // Nor for a map let-go left pending while another window is in front.
+        MAP_RELEASED.store(true, Ordering::Relaxed);
+        for _ in 0..3 {
+            retake_after_release();
+        }
+        assert_eq!(MockOsGuard::take_ops(), vec![]);
+        MockOsGuard::set_foreground(TEST_RAW);
+        retaken_by_the_poll();
+        assert!(!MAP_RELEASED.load(Ordering::Relaxed));
+
+        // Let go with F6 (the player's choice): a later refocus leaves it let go.
+        assert!(handle_window_message(hwnd, wm::WM_KEYDOWN, 0x75, 0));
+        assert!(!mouse_captured());
+        assert!(!handle_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
+        let _ = MockOsGuard::take_ops();
+        retake_after_release();
+        assert_eq!(MockOsGuard::take_ops(), vec![]);
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!mouse_captured());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn f10_open_and_close_without_window_message_still_retakes_capture_and_keeps_pad_active() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = INPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const TEST_RAW: usize = 0x1005;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        MockOsGuard::set_foreground(TEST_RAW);
+        assert!(set_capture(hwnd, true));
+        PAD_LAST_ACTIVE.store(true, Ordering::Relaxed);
+        assert!(pad_last_active());
+
+        // Windows delivers F10 via WM_SYSKEYDOWN: releases capture and leaves MENU_CAP_F10_PENDING.
+        assert!(!handle_window_message(hwnd, wm::WM_SYSKEYDOWN, 0x79, 0));
+        assert!(!mouse_captured());
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_F10_PENDING);
+
+        // Before the 8 ms poll opens the menu, neither the poll nor a stray WM_NULL recaptures.
+        let _ = MockOsGuard::take_ops();
+        retake_after_release();
+        assert_eq!(MockOsGuard::take_ops(), vec![]);
+        assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
+        assert!(!mouse_captured());
+
+        // Settings menu opens and closes with pad input only (no intervening window messages).
+        crate::settings::set_menu_open_for_test(true);
+        retake_after_release();
+        assert!(!MockOsGuard::take_ops().contains(&MockOsOp::PostCursorSync(TEST_RAW)));
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_OPEN);
+        crate::settings::set_menu_open_for_test(false);
+
+        // Next poll nudges with WM_NULL, which recaptures while keeping pad_last_active().
+        let _ = MockOsGuard::take_ops();
+        retake_after_release();
+        assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::PostCursorSync(TEST_RAW)]);
+        assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
+        assert!(mouse_captured());
+        assert!(pad_last_active());
+        assert_eq!(MENU_CAPTURE.load(Ordering::Relaxed), MENU_CAP_IDLE);
+
+        let _ = MockOsGuard::take_ops();
+        retake_after_release();
+        assert_eq!(MockOsGuard::take_ops(), vec![]);
+
+        // A stationary cursor or zero-delta raw input after recapture leaves pad ownership intact.
+        MockOsGuard::set_raw_mouse_delta(Some((0, 0)));
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!handle_window_message(hwnd, wm::WM_INPUT, 0, 0));
+        assert!(mouse_captured());
+        assert!(pad_last_active());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_retake_nudge_in_flight_loses_to_focus_loss_f10_and_mouse_keyboard_off() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = INPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const TEST_RAW: usize = 0x1004;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        MockOsGuard::set_foreground(TEST_RAW);
+        let nudged_after_map_let_go = || {
+            MAP_RELEASED.store(true, Ordering::Relaxed);
+            let _ = MockOsGuard::take_ops();
+            retake_after_release();
+            assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::PostCursorSync(TEST_RAW)]);
+        };
+        assert!(set_capture(hwnd, true));
+        set_capture(hwnd, false);
+
+        // Focus moves to another window between the nudge and its arrival: no capture.
+        nudged_after_map_let_go();
+        MockOsGuard::set_foreground(0x2222);
+        assert!(!handle_window_message(hwnd, wm::WM_KILLFOCUS, 0, 0));
+        assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
+        assert!(!mouse_captured());
+        MockOsGuard::set_foreground(TEST_RAW);
+        FOCUS_RELEASED.store(false, Ordering::Relaxed);
+
+        // F10 opens between the nudge and its arrival: no capture, and the let-go
+        // waits for the menu to close.
+        nudged_after_map_let_go();
+        crate::settings::set_menu_open_for_test(true);
+        assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
+        assert!(!mouse_captured());
+        crate::settings::set_menu_open_for_test(false);
+        MAP_RELEASED.store(false, Ordering::Relaxed);
+        MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
+
+        // Mouse & Keyboard turned off between the nudge and its arrival: no capture,
+        // and the poll stops nudging while it stays off.
+        nudged_after_map_let_go();
+        MNK_LIVE_ENABLED.store(false, Ordering::Relaxed);
+        assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
+        assert!(!mouse_captured());
+        let _ = MockOsGuard::take_ops();
+        retake_after_release();
+        assert_eq!(MockOsGuard::take_ops(), vec![]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn mouse_takeover_on_map_retakes_capture_when_pad_closes_map() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+
+        let _guard = INPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _mock = MockOsGuard::install();
+        let _reset = CaptureStateReset::save_and_reset(false);
+
+        const TEST_RAW: usize = 0x1006;
+        let hwnd = TEST_RAW as windows_sys::Win32::Foundation::HWND;
+        MockOsGuard::set_foreground(TEST_RAW);
+        assert!(set_capture(hwnd, true));
+        PAD_LAST_ACTIVE.store(true, Ordering::Relaxed);
+        assert!(pad_last_active());
+
+        // Pad opens the map: non-mouse window messages keep capture intact.
+        crate::mapmouse::set_map_active_for_test(true);
+        assert!(crate::mapmouse::is_map_active());
+        let _ = MockOsGuard::take_ops();
+        assert!(!handle_window_message(hwnd, wm::WM_SETCURSOR, 0, wm::HTCLIENT as isize));
+        assert!(mouse_captured());
+        assert!(!MAP_RELEASED.load(Ordering::Relaxed));
+        assert!(MockOsGuard::take_ops().is_empty());
+
+        // Mouse takes over on the map: drops capture and marks MAP_RELEASED.
+        MockOsGuard::set_raw_mouse_delta(Some((4, 0)));
+        assert!(!handle_window_message(hwnd, wm::WM_INPUT, 0, 0));
+        assert!(!mouse_captured());
+        assert!(!pad_last_active());
+        assert!(MAP_RELEASED.load(Ordering::Relaxed));
+
+        // Pad activity drives map close: poll must wait while the map is still open.
+        PAD_LAST_ACTIVE.store(true, Ordering::Relaxed);
+        assert!(pad_last_active());
+        let _ = MockOsGuard::take_ops();
+        retake_after_release();
+        assert_eq!(MockOsGuard::take_ops(), vec![]);
+        assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
+        assert!(!mouse_captured());
+        assert!(MAP_RELEASED.load(Ordering::Relaxed));
+
+        // Once the map closes, stationary mouse events still leave pad ownership uncaptured,
+        // and the next poll nudges with WM_NULL to retake capture while keeping pad_last_active().
+        crate::mapmouse::set_map_active_for_test(false);
+        assert!(!crate::mapmouse::is_map_active());
+        MockOsGuard::set_raw_mouse_delta(Some((0, 0)));
+        assert!(!handle_window_message(hwnd, wm::WM_MOUSEMOVE, 0, 0));
+        assert!(!handle_window_message(hwnd, wm::WM_INPUT, 0, 0));
+        assert!(!mouse_captured());
+        assert!(pad_last_active());
+        assert!(MAP_RELEASED.load(Ordering::Relaxed));
+
+        let _ = MockOsGuard::take_ops();
+        retake_after_release();
+        assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::PostCursorSync(TEST_RAW)]);
+        assert!(!handle_window_message(hwnd, wm::WM_NULL, 0, 0));
+        assert!(mouse_captured());
+        assert!(owns_capture(TEST_RAW));
+        assert!(!MAP_RELEASED.load(Ordering::Relaxed));
+        assert!(pad_last_active());
+
+        let _ = MockOsGuard::take_ops();
+        retake_after_release();
+        assert_eq!(MockOsGuard::take_ops(), vec![]);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn presenter_hwnd_captures_retargets_raw_input_and_handles_f10_focus_and_teardown() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-        let _guard = MOUSE_TEST_LOCK
+        let _guard = INPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _mock = MockOsGuard::install();
@@ -5913,7 +8325,7 @@ mod tests {
         use std::sync::mpsc::sync_channel;
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-        let _guard = MOUSE_TEST_LOCK
+        let _guard = INPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _mock = MockOsGuard::install();
@@ -6089,7 +8501,7 @@ mod tests {
     fn raw_input_hwnd_serializes_concurrent_registrations_and_teardowns() {
         use std::sync::Barrier;
 
-        let _guard = MOUSE_TEST_LOCK
+        let _guard = INPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _mock = MockOsGuard::install();
@@ -6195,7 +8607,7 @@ mod tests {
     fn failed_raw_input_retarget_preserves_prior_capture_and_wm_input_ignores_non_owner() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-        let _guard = MOUSE_TEST_LOCK
+        let _guard = INPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _mock = MockOsGuard::install();
@@ -6236,8 +8648,7 @@ mod tests {
 
         // WM_INPUT arriving on non-owner hwnd_b (or null HWND) is ignored while hwnd_a owns capture.
         MockOsGuard::set_raw_mouse_delta(Some((18, -11)));
-        RAW_DX.store(0, Ordering::Relaxed);
-        RAW_DY.store(0, Ordering::Relaxed);
+        RAW_MOTION.store(0, Ordering::Relaxed);
 
         assert!(!handle_window_message(hwnd_b, wm::WM_INPUT, 0, 0xCAFE));
         assert!(!handle_window_message(
@@ -6246,13 +8657,11 @@ mod tests {
             0,
             0xCAFE,
         ));
-        assert_eq!(RAW_DX.load(Ordering::Relaxed), 0);
-        assert_eq!(RAW_DY.load(Ordering::Relaxed), 0);
+        assert_eq!(pending_motion(), (0, 0));
 
         // WM_INPUT arriving on owning hwnd_a accumulates relative motion normally.
         assert!(!handle_window_message(hwnd_a, wm::WM_INPUT, 0, 0xCAFE));
-        assert_eq!(RAW_DX.load(Ordering::Relaxed), 18);
-        assert_eq!(RAW_DY.load(Ordering::Relaxed), -11);
+        assert_eq!(pending_motion(), (18, -11));
 
         // Also verify uncaptured click when RegisterRawInputDevices fails falls through unhandled.
         assert!(!set_capture(hwnd_a, false));
@@ -6264,12 +8673,59 @@ mod tests {
         assert_eq!(MockOsGuard::take_ops(), vec![MockOsOp::RegisterRaw(HWND_B)]);
     }
 
+    #[test]
+    fn a_raw_packet_is_taken_together_not_split() {
+        let _guard = INPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // #5954: with the two old statics, a poll after the X update and
+        // before the Y update delivered (18, 0) then (0, -11). One packed
+        // word: a poll before the packet lands sees nothing, after it
+        // sees both axes, and concurrent packets accumulate.
+        RAW_MOTION.store(0, Ordering::Relaxed);
+        assert_eq!(take_raw_motion(), (0, 0));
+        add_raw_motion(18, -11);
+        assert_eq!(take_raw_motion(), (18, -11));
+        assert_eq!(take_raw_motion(), (0, 0));
+        add_raw_motion(1, 2);
+        add_raw_motion(3, 4);
+        assert_eq!(take_raw_motion(), (4, 6));
+        // Concurrent producers, taken from while they run: every packet
+        // lands exactly once. The assertion is on the drained total
+        // after joining, never on timing.
+        const PRODUCERS: i32 = 4;
+        const PACKETS: i32 = 250;
+        let producers: Vec<_> = (0..PRODUCERS)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    for _ in 0..PACKETS {
+                        add_raw_motion(1, -1);
+                    }
+                })
+            })
+            .collect();
+        let mut taken = (0i32, 0i32);
+        while producers.iter().any(|p| !p.is_finished()) {
+            let (x, y) = take_raw_motion();
+            taken.0 += x;
+            taken.1 += y;
+        }
+        for p in producers {
+            p.join().unwrap();
+        }
+        let (x, y) = take_raw_motion();
+        taken.0 += x;
+        taken.1 += y;
+        assert_eq!(taken, (PRODUCERS * PACKETS, -PRODUCERS * PACKETS));
+        assert_eq!(take_raw_motion(), (0, 0));
+    }
+
     #[cfg(windows)]
     #[test]
     fn disabled_mnk_releases_capture_only_for_owning_hwnd() {
         use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
-        let _guard = MOUSE_TEST_LOCK
+        let _guard = INPUT_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _mock = MockOsGuard::install();
@@ -6354,7 +8810,7 @@ mod tests {
             // Left/right Alt + Enter/Tab/F4 suppress both pad buttons and stick holds/drags.
             for alt_vk in [0xA4, 0xA5] {
                 let chord = [ks(alt_vk), ks(chord_vk)];
-                assert_eq!(eval_buttons(&cfg, &chord, 0, false, false, true), 0);
+                assert_eq!(eval_buttons(&cfg, &chord, 0, Seat::None, false, true), 0);
                 assert_eq!(
                     mouse_stick_holds(&cfg, &chord, 0, true, true, false),
                     (false, false, false),
@@ -6362,7 +8818,7 @@ mod tests {
             }
             // Standalone Enter / Tab / F4 still emit their bound pad button.
             assert_eq!(
-                eval_buttons(&cfg, &[ks(chord_vk)], 0, false, false, true),
+                eval_buttons(&cfg, &[ks(chord_vk)], 0, Seat::None, false, true),
                 standalone_button,
             );
         }
@@ -6394,7 +8850,7 @@ mod tests {
 
     #[test]
     fn discard_motion_clears_drag_state_and_right_stick_mouse_flag() {
-        let _guard = MOUSE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = INPUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         RIGHT_STICK_MOUSE_ACTIVE.store(true, Ordering::Relaxed);
         *DRAG.lock().unwrap_or_else(|e| e.into_inner()) = DragSticks {
             left: Some((0.5, -0.5)),
@@ -6404,6 +8860,16 @@ mod tests {
         discard_motion();
         assert!(!RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed));
         assert_eq!(*DRAG.lock().unwrap_or_else(|e| e.into_inner()), DragSticks::default());
+    }
+
+    #[test]
+    fn discard_motion_clears_smooth_steering_state() {
+        let _guard = test_lock();
+        let prev = *STEER.lock().unwrap_or_else(|e| e.into_inner());
+        *STEER.lock().unwrap_or_else(|e| e.into_inner()) = SteerState { raw: 0.85, last_us: 1_000_000 };
+        discard_motion();
+        assert_eq!(*STEER.lock().unwrap_or_else(|e| e.into_inner()), SteerState::default());
+        *STEER.lock().unwrap_or_else(|e| e.into_inner()) = prev;
     }
 
     #[test]
@@ -6420,5 +8886,446 @@ mod tests {
         assert_eq!(wheel_scroll_buttons(-1, false, true), RIGHT);
         assert_eq!(wheel_scroll_buttons(1, true, true), LEFT_SHOULDER);
         assert_eq!(wheel_scroll_buttons(-1, true, true), RIGHT_SHOULDER);
+    }
+
+    #[test]
+    fn smooth_steering_ramps_progressively_and_reaches_full_lock() {
+        let mut s = SteerState::default();
+        // First 16 ms tick clears dead zone with a gentle nudge, not instant full lock.
+        let first = step_smooth_steering(&mut s, 1.0, 1_000_000, 120.0);
+        assert!(first > DRAG_DEAD_ZONE && first < 0.45, "first tick should be gentle: {first}");
+
+        // Stepping in 16 ms increments monotonically increases toward full lock.
+        let mut prev = first;
+        let mut t = 1_000_000;
+        for _ in 0..35 {
+            t += 16_000;
+            let cur = step_smooth_steering(&mut s, 1.0, t, 120.0);
+            assert!(cur >= prev && cur <= 1.0);
+            prev = cur;
+        }
+        assert!(prev > 0.98, "holding key should reach near full lock: {prev}");
+    }
+
+    #[test]
+    fn smooth_steering_releases_faster_than_attack_and_snaps_to_zero() {
+        let mut attack = SteerState::default();
+        let _ = step_smooth_steering(&mut attack, 1.0, 1_000_000, 120.0);
+        let _ = step_smooth_steering(&mut attack, 1.0, 1_066_000, 120.0);
+        let attack_delta = attack.raw;
+
+        let mut release = SteerState { raw: 1.0, last_us: 1_000_000 };
+        let _ = step_smooth_steering(&mut release, 0.0, 1_066_000, 120.0);
+        let release_delta = 1.0 - release.raw;
+        assert!(release_delta > attack_delta, "release ({release_delta}) should outpace attack ({attack_delta})");
+
+        let mut t = 1_066_000;
+        let mut out = 1.0;
+        for _ in 0..30 {
+            t += 16_000;
+            out = step_smooth_steering(&mut release, 0.0, t, 120.0);
+        }
+        assert_eq!(out, 0.0);
+        assert_eq!(release.raw, 0.0);
+    }
+
+    #[test]
+    fn smooth_steering_counter_steer_crosses_zero_quickly() {
+        let mut s = SteerState { raw: 0.85, last_us: 1_000_000 };
+        // At tau=120 ms, target=-1.0 from +0.85 crosses zero in ~74 ms.
+        let mut t = 1_000_000;
+        let mut out = 1.0;
+        for _ in 0..5 {
+            t += 16_000;
+            out = step_smooth_steering(&mut s, -1.0, t, 120.0);
+        }
+        assert!(out < 0.0, "counter-steer should cross zero within 80 ms: {out}");
+    }
+
+    #[test]
+    fn smooth_steering_resets_after_idle_gap_and_preserves_profile() {
+        let mut s = SteerState { raw: 0.9, last_us: 1_000_000 };
+        // Gap > 250 ms resets stale steering rather than decaying from old state.
+        let out = step_smooth_steering(&mut s, 0.0, 1_500_000, 120.0);
+        assert_eq!(out, 0.0);
+        assert_eq!(s.raw, 0.0);
+
+        let mut entries = parse_ini_text("profile = classic\nsmooth_steering = 1\n");
+        let _ = load_profile(&mut String::new(), &mut entries);
+        assert_eq!(infer_profile(&entries), Profile::Classic);
+
+        // Blanks explicitly disable; quoted words stay unstripped (matching `switch::on_off`).
+        for blank in ["", "   ", "\t\r\n"] {
+            assert_eq!(parse_smooth_steering_ms(blank), None, "{blank:?}");
+        }
+        for quoted in ["\"1\"", "\"on\"", "\"0\"", "\"off\"", "\"160\"", "\"\""] {
+            assert_eq!(parse_smooth_steering_ms(quoted), None, "{quoted:?}");
+        }
+        assert_eq!(parse_smooth_steering_ms(" 0 "), None);
+        assert_eq!(parse_smooth_steering_ms("0\r"), None);
+        assert_eq!(parse_smooth_steering_ms("OFF"), None);
+        assert_eq!(parse_smooth_steering_ms("false"), None);
+        assert_eq!(parse_smooth_steering_ms("no"), None);
+        assert_eq!(parse_smooth_steering_ms(" 1 "), Some(DEFAULT_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("1\r"), Some(DEFAULT_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("on"), Some(DEFAULT_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("YES"), Some(DEFAULT_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("true"), Some(DEFAULT_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("160"), Some(160.0));
+        assert_eq!(parse_smooth_steering_ms("10"), Some(MIN_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("0.5"), Some(MIN_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("900"), Some(MAX_STEERING_RAMP_MS));
+        assert_eq!(parse_smooth_steering_ms("-5"), None);
+        assert_eq!(parse_smooth_steering_ms("garbage"), None);
+    }
+
+    #[test]
+    fn smooth_steering_gate_applies_only_while_driving_and_resets_otherwise() {
+        // Active only in driver seat without wheel/map/left-drag.
+        let mut s = SteerState::default();
+        let out = apply_smooth_steering_gate(&mut s, 1.0, 1_000_000, 120.0, true, false, false, false);
+        assert!(out > DRAG_DEAD_ZONE && out < 1.0, "expected ramped output, got {out}");
+        assert!(s.raw > 0.0);
+
+        // Leaving driver seat passes binary input through and clears filter state.
+        let out = apply_smooth_steering_gate(&mut s, 1.0, 1_016_000, 120.0, false, false, false, false);
+        assert_eq!(out, 1.0);
+        assert_eq!(s.raw, 0.0);
+        assert_eq!(s.last_us, 0);
+
+        // Weapon wheel, map overlay, and mouse left-drag each bypass and reset state.
+        for (wheel, map, drag) in [(true, false, false), (false, true, false), (false, false, true)] {
+            s = SteerState { raw: 0.75, last_us: 1_000_000 };
+            let out = apply_smooth_steering_gate(&mut s, -1.0, 1_016_000, 120.0, true, wheel, map, drag);
+            assert_eq!(out, -1.0);
+            assert_eq!(s.raw, 0.0);
+            assert_eq!(s.last_us, 0);
+        }
+
+        // Disabled by default: smooth_steering_ms() returns None when bits are 0
+        // and skips evaluating the clock callback.
+        let _guard = test_lock();
+        let prev = SMOOTH_STEERING_MS_BITS.swap(0, Ordering::Relaxed);
+        assert_eq!(smooth_steering_ms(), None);
+        let mut clock_called = false;
+        let out = poll_smooth_steering_with_hook(
+            0.75,
+            || {
+                clock_called = true;
+                1_000_000
+            },
+            true,
+            false,
+            false,
+            false,
+            || {},
+        );
+        assert_eq!(out, 0.75);
+        assert!(!clock_called);
+        SMOOTH_STEERING_MS_BITS.store(prev, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn smooth_steering_disable_clears_stale_filter_state() {
+        let _guard = test_lock();
+        let prev_bits = SMOOTH_STEERING_MS_BITS.load(Ordering::Relaxed);
+        let prev_steer = *STEER.lock().unwrap_or_else(|e| e.into_inner());
+
+        set_smooth_steering_ms(Some(DEFAULT_STEERING_RAMP_MS));
+        *STEER.lock().unwrap_or_else(|e| e.into_inner()) = SteerState { raw: 0.85, last_us: 1_000_000 };
+
+        // Disabling on config reload clears STEER so re-enabling within STEER_GAP_RESET_US starts fresh.
+        set_smooth_steering_ms(None);
+        assert_eq!(smooth_steering_ms(), None);
+        assert_eq!(*STEER.lock().unwrap_or_else(|e| e.into_inner()), SteerState::default());
+
+        set_smooth_steering_ms(Some(DEFAULT_STEERING_RAMP_MS));
+        let mut s = STEER.lock().unwrap_or_else(|e| e.into_inner());
+        let out = apply_smooth_steering_gate(&mut s, 0.0, 1_016_000, DEFAULT_STEERING_RAMP_MS, true, false, false, false);
+        assert_eq!(out, 0.0);
+        assert_eq!(s.raw, 0.0);
+
+        *s = prev_steer;
+        drop(s);
+        SMOOTH_STEERING_MS_BITS.store(prev_bits, Ordering::Release);
+    }
+
+    #[test]
+    fn smooth_steering_concurrent_disable_during_poll_keeps_state_reset() {
+        let _guard = test_lock();
+        let prev_bits = SMOOTH_STEERING_MS_BITS.load(Ordering::Relaxed);
+        let prev_steer = *STEER.lock().unwrap_or_else(|e| e.into_inner());
+
+        set_smooth_steering_ms(Some(DEFAULT_STEERING_RAMP_MS));
+        *STEER.lock().unwrap_or_else(|e| e.into_inner()) = SteerState { raw: 0.85, last_us: 1_000_000 };
+
+        let paused = Arc::new(std::sync::Barrier::new(2));
+        let resume = Arc::new(std::sync::Barrier::new(2));
+        let paused_worker = Arc::clone(&paused);
+        let resume_worker = Arc::clone(&resume);
+
+        let handle = std::thread::spawn(move || {
+            poll_smooth_steering_with_hook(1.0, || 1_016_000, true, false, false, false, move || {
+                paused_worker.wait();
+                resume_worker.wait();
+            })
+        });
+
+        // Wait until the poll thread passed its outer enabled check, then disable before it locks STEER.
+        paused.wait();
+        set_smooth_steering_ms(None);
+        resume.wait();
+
+        let out = handle.join().expect("poll worker should not panic");
+        assert_eq!(out, 1.0);
+        assert_eq!(*STEER.lock().unwrap_or_else(|e| e.into_inner()), SteerState::default());
+
+        *STEER.lock().unwrap_or_else(|e| e.into_inner()) = prev_steer;
+        SMOOTH_STEERING_MS_BITS.store(prev_bits, Ordering::Release);
+    }
+
+    #[test]
+    fn soft_trigger_modifier_scales_active_triggers_and_parses_config() {
+        let mut lt = 1.0_f32;
+        let mut rt = 1.0_f32;
+        apply_soft_trigger(false, 0.45, &mut lt, &mut rt);
+        assert_eq!((lt, rt), (1.0, 1.0));
+        assert!(is_armed_aiming(true, false, Some(false), lt));
+
+        apply_soft_trigger(true, 0.45, &mut lt, &mut rt);
+        assert!((lt - 0.45).abs() < 1e-6);
+        assert!((rt - 0.45).abs() < 1e-6);
+        // Scale <= 0.5 stays below the 0.5 ADS threshold (ordinary look sensitivity).
+        assert!(!is_armed_aiming(true, false, Some(false), lt));
+
+        // Scale > 0.5 keeps ADS sensitivity active.
+        let (mut lt_hi, mut rt_hi) = (1.0_f32, 0.0_f32);
+        apply_soft_trigger(true, 0.60, &mut lt_hi, &mut rt_hi);
+        assert!(is_armed_aiming(true, false, Some(false), lt_hi));
+
+        let mut zero_lt = 0.0_f32;
+        let mut one_rt = 1.0_f32;
+        apply_soft_trigger(true, 0.01, &mut zero_lt, &mut one_rt);
+        assert_eq!(zero_lt, 0.0);
+        assert!((one_rt - 0.05).abs() < 1e-6);
+
+        // Exposed in F10 -> Controls catalog, unbound by default.
+        assert!(
+            CONTROLS.iter().any(|m| m.key == "soft_trigger" && m.default_text == "none"),
+            "soft_trigger must have a ControlMeta row"
+        );
+
+        let map = parse_ini_text("soft_trigger = V, MOUSE5\nsoft_trigger_scale = 0.65\n");
+        let cfg = build_bindings(&map);
+        assert_eq!(cfg.soft_trigger_vks, vec![b'V', 0x06]);
+        assert!((parse_soft_trigger_scale(&map) - 0.65).abs() < 1e-6);
+        // Claiming MOUSE5 prevents MB_X2 from also firing RIGHT_SHOULDER (RB).
+        assert_eq!(eval_buttons(&cfg, &[], MB_X2, Seat::None, false, false) & RIGHT_SHOULDER, 0);
+
+        let off = build_bindings(&parse_ini_text("soft_trigger = none\n"));
+        assert!(off.soft_trigger_vks.is_empty());
+    }
+
+    #[test]
+    fn radial_wheel_holds_sector_when_mouse_rests_and_never_snaps_to_center() {
+        let mut slot = None;
+        let range = radial_wheel_range(1.0);
+
+        // Opening the wheel with no motion stays centered inside deadzone.
+        let (out, closed) = advance_radial_wheel(&mut slot, true, 0.0, 0.0, range);
+        assert_eq!(out, Some((0.0, 0.0)));
+        assert!(!closed);
+
+        // Micro-jitter inside RADIAL_WHEEL_DEADZONE stays centered.
+        let (out, _) = advance_radial_wheel(&mut slot, true, 10.0, -5.0, range);
+        assert_eq!(out, Some((0.0, 0.0)));
+
+        // Flicking up-right selects the NE sector (mouse up = -dy -> +ry).
+        let (out, _) = advance_radial_wheel(&mut slot, true, 120.0, -120.0, range);
+        let (rx, ry) = out.expect("active wheel stick");
+        assert!(rx > 0.5 && ry > 0.5, "expected NE sector, got ({rx}, {ry})");
+        let len = rx.hypot(ry);
+        assert!(len >= RADIAL_WHEEL_STICK_MIN && len <= 1.001, "len={len}");
+
+        // Resting the mouse across many polls keeps the exact sector (no 40 ms snap-back).
+        for _ in 0..50 {
+            let (held, closed) = advance_radial_wheel(&mut slot, true, 0.0, 0.0, range);
+            assert_eq!(held, Some((rx, ry)));
+            assert!(!closed);
+        }
+
+        // Closing the wheel resets cleanly and signals `just_closed` once.
+        let (out, closed) = advance_radial_wheel(&mut slot, false, 0.0, 0.0, range);
+        assert_eq!(out, None);
+        assert!(closed);
+        assert_eq!(slot, None);
+        let (out, closed) = advance_radial_wheel(&mut slot, false, 0.0, 0.0, range);
+        assert_eq!(out, None);
+        assert!(!closed);
+    }
+
+    #[test]
+    fn radial_wheel_circular_sweep_glides_through_all_four_quadrants() {
+        let mut slot = None;
+        let range = radial_wheel_range(1.0);
+
+        // Start at East (+x, 0)
+        let (out, _) = advance_radial_wheel(&mut slot, true, range, 0.0, range);
+        let (rx, ry) = out.unwrap();
+        assert!(rx > 0.95 && ry.abs() < 0.05, "East: ({rx}, {ry})");
+
+        // Sweep counter-clockwise: up -> North (0, +y)
+        let (out, _) = advance_radial_wheel(&mut slot, true, -range, -range, range);
+        let (rx, ry) = out.unwrap();
+        assert!(rx.abs() < 0.05 && ry > 0.95, "North: ({rx}, {ry})");
+
+        // Sweep to West (-x, 0)
+        let (out, _) = advance_radial_wheel(&mut slot, true, -range, range, range);
+        let (rx, ry) = out.unwrap();
+        assert!(rx < -0.95 && ry.abs() < 0.05, "West: ({rx}, {ry})");
+
+        // Sweep to South (0, -y)
+        let (out, _) = advance_radial_wheel(&mut slot, true, range, range, range);
+        let (rx, ry) = out.unwrap();
+        assert!(rx.abs() < 0.05 && ry < -0.95, "South: ({rx}, {ry})");
+    }
+
+    #[test]
+    fn radial_wheel_range_scales_inversely_with_sensitivity_and_clamps() {
+        assert!((radial_wheel_range(1.0) - RADIAL_WHEEL_BASE_COUNTS).abs() < 0.01);
+        assert!(radial_wheel_range(2.0) < radial_wheel_range(1.0));
+        assert!(radial_wheel_range(0.5) > radial_wheel_range(1.0));
+        assert!(radial_wheel_range(100.0) >= 35.0);
+        assert!(radial_wheel_range(0.01) <= 500.0);
+    }
+
+    #[test]
+    fn radial_wheel_selector_yields_to_flight_mouse_and_rs_mouse_override() {
+        assert!(radial_wheel_selector_active(true, true, false, false, false, false, false));
+        assert!(!radial_wheel_selector_active(true, true, false, false, false, true, false));
+        assert!(!radial_wheel_selector_active(true, true, false, false, false, false, true));
+        assert!(!radial_wheel_selector_active(false, true, false, false, false, false, false));
+        assert!(!radial_wheel_selector_active(true, false, false, false, false, false, false));
+        assert!(!radial_wheel_selector_active(true, true, true, false, false, false, false));
+    }
+
+    #[test]
+    fn radial_wheel_inactive_fast_path_skips_mutex_and_clears_once_on_close() {
+        let _test_guard = INPUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_radial_wheel();
+        assert!(!RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
+
+        // Hold the mutex on this thread: if the inactive fast path attempted to
+        // lock `RADIAL_WHEEL`, this call would deadlock.
+        let clear_gen = RADIAL_WHEEL_GEN.load(Ordering::Acquire);
+        {
+            let _held = RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(poll_radial_wheel(false, clear_gen, 12.0, -8.0), (None, false));
+        }
+
+        // Activating with a current generation acquires the mutex and sets the active flag.
+        let (stick, closed) = poll_radial_wheel(true, clear_gen, 100.0, 0.0);
+        assert!(stick.is_some());
+        assert!(!closed);
+        assert!(RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
+
+        // First inactive poll clears state once, reports `just_closed`, and resets the flag.
+        assert_eq!(poll_radial_wheel(false, clear_gen, 0.0, 0.0), (None, true));
+        assert!(!RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
+
+        // Subsequent inactive polls stay lock-free again.
+        {
+            let _held = RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(poll_radial_wheel(false, clear_gen, 0.0, 0.0), (None, false));
+        }
+    }
+
+    #[test]
+    fn radial_wheel_concurrent_clear_prevents_stale_poll_resurrection() {
+        use std::sync::{Arc, Barrier};
+
+        let _test_guard = INPUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_radial_wheel();
+        let stale_gen = RADIAL_WHEEL_GEN.load(Ordering::Acquire);
+
+        let paused_before_lock = Arc::new(Barrier::new(2));
+        let cleared = Arc::new(Barrier::new(2));
+        let paused_worker = Arc::clone(&paused_before_lock);
+        let cleared_worker = Arc::clone(&cleared);
+
+        let worker = std::thread::spawn(move || {
+            poll_radial_wheel_with_hook(true, stale_gen, 120.0, 0.0, || {
+                // Simulate `mnk_pad` having snapshotted `active = true` and `stale_gen`,
+                // then pausing before acquiring `RADIAL_WHEEL`.
+                paused_worker.wait();
+                cleared_worker.wait();
+            })
+        });
+
+        // Wait until the poller has passed the fast path and is paused before locking,
+        // then run a concurrent `clear_radial_wheel()` from another thread.
+        paused_before_lock.wait();
+        clear_radial_wheel();
+        cleared.wait();
+
+        let (stick, just_closed) = worker.join().expect("poller thread panicked");
+        assert_eq!((stick, just_closed), (None, false));
+        assert!(!RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
+        assert!(RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner()).is_none());
+
+        // A subsequent poll with the post-clear generation still activates normally.
+        let fresh_gen = RADIAL_WHEEL_GEN.load(Ordering::Acquire);
+        let (stick, closed) = poll_radial_wheel(true, fresh_gen, 120.0, 0.0);
+        assert!(stick.is_some());
+        assert!(!closed);
+        assert!(RADIAL_WHEEL_ACTIVE.load(Ordering::Acquire));
+        clear_radial_wheel();
+    }
+
+    #[test]
+    #[ignore = "microbenchmark: run in --release with -- --ignored --nocapture"]
+    fn bench_radial_wheel_inactive_path() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let _test_guard = INPUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_radial_wheel();
+        const ITERS: u64 = 10_000_000;
+
+        let t0 = Instant::now();
+        let mut acc_before = 0usize;
+        for _ in 0..ITERS {
+            let mut w = RADIAL_WHEEL.lock().unwrap_or_else(|e| e.into_inner());
+            let (stick, closed) = advance_radial_wheel(
+                &mut w,
+                black_box(false),
+                black_box(0.0),
+                black_box(0.0),
+                radial_wheel_range(look_sensitivity()),
+            );
+            acc_before += usize::from(stick.is_some()) + usize::from(closed);
+        }
+        let before_ns = t0.elapsed().as_nanos() as f64 / ITERS as f64;
+
+        let t1 = Instant::now();
+        let mut acc_after = 0usize;
+        for _ in 0..ITERS {
+            let clear_gen = RADIAL_WHEEL_GEN.load(Ordering::Acquire);
+            let (stick, closed) = poll_radial_wheel(
+                black_box(false),
+                black_box(clear_gen),
+                black_box(0.0),
+                black_box(0.0),
+            );
+            acc_after += usize::from(stick.is_some()) + usize::from(closed);
+        }
+        let after_ns = t1.elapsed().as_nanos() as f64 / ITERS as f64;
+
+        assert_eq!(acc_before, 0);
+        assert_eq!(acc_after, 0);
+        println!(
+            "radial_wheel inactive path ({ITERS} iters): before={before_ns:.2} ns/poll (mutex+sensitivity), after={after_ns:.2} ns/poll (atomic fast path), speedup={:.1}x",
+            before_ns / after_ns.max(0.001)
+        );
     }
 }

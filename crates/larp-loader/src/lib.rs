@@ -21,8 +21,36 @@
 //!    point on a thread with the stack size the image asks for; from then
 //!    on, pass every thread start and end on to the attached images.
 
+/// `println!`, `eprintln!` and `eprint!` for this crate, over
+/// `larp_core::out`: the standard ones panic when the write fails (a
+/// closed pipe, a full disk). The crash report and the threads' stacks
+/// are said from here, in a process that is already going down, where a
+/// second panic would lose the report. Defined before the modules, so
+/// every one of them says its lines through these. (Tests keep the
+/// standard ones, whose lines the test harness captures.)
+#[cfg(not(test))]
+#[allow(unused_macros)]
+macro_rules! println {
+    ($($line:tt)*) => {
+        ::larp_core::out::stdout(format_args!($($line)*))
+    };
+}
+#[cfg(not(test))]
+macro_rules! eprintln {
+    ($($line:tt)*) => {
+        ::larp_core::out::stderr(format_args!($($line)*))
+    };
+}
+#[cfg(not(test))]
+macro_rules! eprint {
+    ($($text:tt)*) => {
+        ::larp_core::out::stderr_text(format_args!($($text)*))
+    };
+}
+
 mod console_insn;
 mod crash;
+mod crash_dump;
 mod detour;
 mod hooks;
 pub mod prepare;
@@ -46,7 +74,7 @@ pub use crash::{
 };
 pub use after::call_after;
 pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
-pub use prepare::{PrepareError, PreparedImage, prepare};
+pub use prepare::{PrepareError, PreparedImage, prepare, prepare_owned};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
 pub use hooks::{watchdog_heartbeat, watchdog_quit_flag};

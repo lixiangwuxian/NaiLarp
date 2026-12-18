@@ -47,11 +47,12 @@ pub(crate) fn wanted() -> bool {
     static OFF: AtomicBool = AtomicBool::new(false);
     static CHECKED: AtomicBool = AtomicBool::new(false);
     if !CHECKED.load(Ordering::Relaxed) {
-        let off = std::env::var("LARP_FG_HUDLESS")
-            .is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false" | "no"));
-        OFF.store(off, Ordering::Relaxed);
+        let disabled = std::env::var("LARP_FG_HUDLESS").is_ok_and(|v| {
+            larp_core::switch::match_word(&v, &["0", "off", "false", "no"]).is_some()
+        });
+        OFF.store(disabled, Ordering::Relaxed);
         CHECKED.store(true, Ordering::Relaxed);
-        if off {
+        if disabled {
             tracing::info!("hudless: LARP_FG_HUDLESS=0, interface capture off");
         }
     }
@@ -171,7 +172,9 @@ pub(crate) fn before_target_draw(list: &HostList, target: This, pipeline: &HostP
     let Some(copy) = hudless_texture(texture, id) else { return };
     crate::cardzones::own(list, CARD_COPY);
     // To a layout that holds the copy's read, the copy, back to the layout
-    // the draw's own preparation finds it in.
+    // the draw uses (`before_shown_target` runs inside `if ran` after `prepare`
+    // and before the draw call; `targets_used` emits no barriers for
+    // title-owned presented textures, so `layout_now` is unchanged).
     let [to, back] = crate::barriers::around(texture, crate::barriers::WHOLE, layout, crate::barriers::ACCESS_COPY_SOURCE);
     crate::barriers::record_textures(&list.list, std::slice::from_ref(&to));
     // SAFETY: an open list; the source is in a copy-source layout in it,
@@ -321,4 +324,26 @@ pub(crate) fn presented(shown: &ID3D12Resource) -> Option<ID3D12Resource> {
         );
     }
     first.map(|c| c.texture)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn hudless_off_words_are_case_insensitive() {
+        for value in [
+            "0", "off", "OFF", "Off", "oFf", " off ", "false", "FALSE", "False", "fAlSe",
+            " FALSE ", "no", "NO", "No", "nO",
+        ] {
+            assert!(
+                larp_core::switch::match_word(value, &["0", "off", "false", "no"]).is_some(),
+                "{value:?} should switch the capture off"
+            );
+        }
+        for value in ["", "1", "on", "true", "yes", "offf", "nop"] {
+            assert!(
+                larp_core::switch::match_word(value, &["0", "off", "false", "no"]).is_none(),
+                "{value:?} should leave the capture on"
+            );
+        }
+    }
 }

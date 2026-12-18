@@ -236,36 +236,6 @@ fn heap_free(ptr: *mut u8) {
 }
 
 
-/// An opt-in `LARP_*` switch: set (`1`, `on`, `true`) means on; unset, `0`,
-/// `off` or `false` means off.
-fn env_switch_on(name: &str) -> bool {
-    match std::env::var(name) {
-        Ok(v) => {
-            let v = v.trim();
-            !v.is_empty()
-                && v != "0"
-                && !v.eq_ignore_ascii_case("off")
-                && !v.eq_ignore_ascii_case("false")
-        }
-        Err(_) => false,
-    }
-}
-
-/// Whether a `LARP_*` switch, given as the environment would return it, is on.
-#[cfg(test)]
-fn env_switch_on_value(var: Option<&str>) -> bool {
-    match var {
-        Some(v) => {
-            let v = v.trim();
-            !v.is_empty()
-                && v != "0"
-                && !v.eq_ignore_ascii_case("off")
-                && !v.eq_ignore_ascii_case("false")
-        }
-        None => false,
-    }
-}
-
 /// Whether APU heap blocks stay in the process's working set
 /// (`LARP_AUDIO_LOCK=1`: yes). The title's XMA input and rings live on this
 /// heap; when a long session has paged most of larp's committed memory out,
@@ -274,7 +244,7 @@ fn env_switch_on_value(var: Option<&str>) -> bool {
 /// those pages resident. Off until asked; at most 1 GiB is locked.
 fn audio_lock() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| env_switch_on("LARP_AUDIO_LOCK"))
+    *ON.get_or_init(|| larp_core::switch::on("LARP_AUDIO_LOCK"))
 }
 
 /// Locked APU heap bytes so far (`LARP_AUDIO_LOCK`).
@@ -1826,18 +1796,6 @@ mod tests {
         assert!(heap_range_fits(16, 16, 0));
         assert!(!heap_range_fits(16, 8, 9));
         assert!(!heap_range_fits(16, usize::MAX - 7, 16));
-    }
-
-    #[test]
-    fn audio_lock_is_off_until_asked() {
-        assert!(!env_switch_on_value(None));
-        assert!(!env_switch_on_value(Some("")));
-        assert!(!env_switch_on_value(Some("0")));
-        assert!(!env_switch_on_value(Some(" off ")));
-        assert!(!env_switch_on_value(Some("False")));
-        assert!(env_switch_on_value(Some("1")));
-        assert!(env_switch_on_value(Some("on")));
-        assert!(env_switch_on_value(Some("TRUE")));
     }
 
     #[test]

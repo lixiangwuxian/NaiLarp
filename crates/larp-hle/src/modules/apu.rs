@@ -601,19 +601,15 @@ impl Stream {
         // (checked against `room` above), written as bytes: it need not be
         // aligned.
         let write = |at: usize, v: f32| unsafe { output.add(at * 4).cast::<[u8; 4]>().write_unaligned(v.to_le_bytes()) };
+        // Visit the contiguous spans before removing the whole prefix at once.
+        let samples = give * channels;
+        let values = converter.output.range(..samples).enumerate();
         if deinterleaved {
-            let mut out = converter.output.drain(..give * 2);
-            for i in 0..give {
-                if let (Some(l), Some(r)) = (out.next(), out.next()) {
-                    write(i, l);
-                    write(chunk + i, r);
-                }
-            }
+            values.for_each(|(i, &v)| write(i / 2 + (i % 2) * chunk, v));
         } else {
-            for (i, sample) in converter.output.drain(..give * channels).enumerate() {
-                write(i, sample);
-            }
+            values.for_each(|(i, &v)| write(i, v));
         }
+        converter.output.drain(..samples);
         let left = converter.output.len() / channels;
         result.frames = give as u32;
         result.output_length = match (give, deinterleaved) {
@@ -709,6 +705,15 @@ impl Converter {
         let frames = active.len() / channels;
         let target = if target.is_finite() { target.clamp(*PITCHES.start(), *PITCHES.end()) } else { self.pitch };
         let ramp = ramp.abs();
+        // The zero-phase 1:1 span needs no per-frame pitch/cursor updates.
+        // Keep its iterator expansion out of the general loop's codegen.
+        if self.pitch == 1.0 && target == 1.0 && ramp == 0.0 && self.pos.to_bits() == 0 && frames > 1 {
+            let used = frames - 1;
+            Self::append_unity(&mut self.output, active, used * channels, channels);
+            self.input_head += used * channels;
+            self.compact_input();
+            return used;
+        }
         while (self.pos as usize) + 1 < frames {
             let i = self.pos as usize;
             let t = (self.pos - i as f64) as f32;
@@ -731,6 +736,18 @@ impl Converter {
         self.pos -= used as f64;
         self.compact_input();
         used
+    }
+
+    /// Retain the original interpolation expression, including its NaN and
+    /// signed-zero behavior, while appending a whole span at once.
+    #[inline(never)]
+    fn append_unity(output: &mut VecDeque<f32>, active: &[f32], samples: usize, channels: usize) {
+        output.extend(
+            active[..samples]
+                .iter()
+                .zip(&active[channels..])
+                .map(|(&a, &b)| a + (b - a) * 0.0),
+        );
     }
 
     /// Reclaims consumed prefix without shifting on every command: clears
@@ -913,6 +930,86 @@ mod tests {
         }
     }
 
+    fn reference_run(converter: &mut Converter, target: f32, ramp: f32) -> usize {
+        let channels = converter.channels;
+        let active = &converter.input[converter.input_head..];
+        let frames = active.len() / channels;
+        let target = if target.is_finite() { target.clamp(*PITCHES.start(), *PITCHES.end()) } else { converter.pitch };
+        let ramp = ramp.abs();
+        while (converter.pos as usize) + 1 < frames {
+            let i = converter.pos as usize;
+            let t = (converter.pos - i as f64) as f32;
+            for c in 0..channels {
+                let (a, b) = (active[i * channels + c], active[(i + 1) * channels + c]);
+                converter.output.push_back(a + (b - a) * t);
+            }
+            converter.pos += f64::from(converter.pitch);
+            // No ramp: straight to the target.
+            converter.pitch = if ramp == 0.0 {
+                target
+            } else if converter.pitch < target {
+                (converter.pitch + ramp).min(target)
+            } else {
+                (converter.pitch - ramp).max(target)
+            };
+        }
+        let used = (converter.pos as usize).min(frames);
+        converter.input_head += used * channels;
+        converter.pos -= used as f64;
+        converter.compact_input();
+        used
+    }
+
+
+    /// Preserve every output bit and retained cursor across unity/pitched
+    /// transitions, short commands, queue wrapping and unusual float inputs.
+    #[test]
+    fn unity_span_matches_general_conversion_and_retained_state() {
+        for channels in [1, 2] {
+            for phase in [0.0f64, -0.0, 0.5, 1.25, 7.0] {
+                for start_pitch in [0.125, 0.5, 1.0, 8.0] {
+                    let mut got = Converter::new(channels, start_pitch);
+                    let mut expected = Converter::new(channels, start_pitch);
+                    got.pos = phase;
+                    expected.pos = phase;
+                    let values = [0.0, -0.0, f32::from_bits(1), -f32::from_bits(1),
+                        0.25, -0.75, f32::MAX, -f32::MAX, f32::INFINITY,
+                        f32::NEG_INFINITY, f32::from_bits(0x7fc01234),
+                        f32::from_bits(0x7f801234)];
+                    for step in 0..32 {
+                        let frames = [0, 1, 2, 256, 960, 1024, 3, 0][step % 8];
+                        let input = (0..frames * channels).map(|i| values[(i + step) % values.len()]);
+                        got.input.extend(input.clone());
+                        expected.input.extend(input);
+                        let (target, ramp) = match step % 8 {
+                            0..=3 => (1.0, 0.0),
+                            4 => (0.5, 0.0),
+                            5 => (1.0, 0.125),
+                            6 => (f32::NAN, 0.0),
+                            _ => (1.0, f32::NAN),
+                        };
+                        assert_eq!(got.run(target, ramp), reference_run(&mut expected, target, ramp));
+                        assert_eq!(got.pitch.to_bits(), expected.pitch.to_bits());
+                        assert_eq!(got.pos.to_bits(), expected.pos.to_bits());
+                        assert_eq!(got.input_frames(), expected.input_frames());
+                        assert!(got.input[got.input_head..].iter().zip(&expected.input[expected.input_head..])
+                            .all(|(a,b)| a.to_bits() == b.to_bits()));
+                        assert_eq!(got.output.len(), expected.output.len());
+                        assert!(got.output.iter().zip(&expected.output).all(|(a,b)| a.to_bits() == b.to_bits()),
+                            "channels={channels} phase={phase:?} start_pitch={start_pitch} step={step}");
+                        let take = if step % 3 == 0 { got.output.len() / 2 } else { got.output.len() };
+                        got.output.drain(..take);
+                        expected.output.drain(..take);
+                        if step % 13 == 12 {
+                            got.reset();
+                            expected.reset();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn the_converter_follows_its_pitch() {
         // Pitch 1: the input as it is (behind by the one frame it needs).
@@ -1013,9 +1110,11 @@ mod tests {
             let (given, state, data) = (second.frames, second.state, second.state_data);
             assert_eq!((given, state & OUTPUT_READY), (256, OUTPUT_READY));
             assert_eq!(data & 0xffff, 143);
-            // SAFETY: the output just written.
-            let pcm = unsafe { std::slice::from_raw_parts(base.wrapping_add(0x1_0000).cast::<f32>(), 512) };
-            let frame = |i: usize| if deinterleaved { (pcm[i], pcm[256 + i]) } else { (pcm[2 * i], pcm[2 * i + 1]) };
+            let frame = |i: usize| {
+                // SAFETY: the full output initialized all 512 samples. Borrow only between commands.
+                let pcm = unsafe { std::slice::from_raw_parts(base.wrapping_add(0x1_0000).cast::<f32>(), 512) };
+                if deinterleaved { (pcm[i], pcm[256 + i]) } else { (pcm[2 * i], pcm[2 * i + 1]) }
+            };
             for i in [0, 1, 199, 200, 255] {
                 assert_eq!(frame(i), ((i % 200) as f32, -((i % 200) as f32)), "frame {i}");
             }
@@ -1023,8 +1122,47 @@ mod tests {
             command.id.options = FLUSH;
             command.input_length = 0;
             let flushed = run(handle, (&raw const command).cast());
-            let given = flushed.frames;
-            assert_eq!(given, 143);
+            let (given, bytes) = (flushed.frames, flushed.output_length);
+            assert_eq!((given, bytes), (143, 4 * if deinterleaved { 256 + 143 } else { 2 * 143 }));
+            assert_eq!(frame(0), (56.0, -56.0));
+            assert_eq!(frame(142), (198.0, -198.0));
+            assert_eq!(XApuDisconnect(handle), S_OK);
+        }
+    }
+
+    /// Stereo PCM at unity pitch, including command enqueue and result dequeue.
+    /// `cargo test --release -p larp-hle --lib pcm_output_throughput -- --ignored --nocapture`
+    #[test]
+    #[ignore = "benchmark"]
+    fn pcm_output_throughput() {
+        const FRAMES: u32 = 960;
+        const RUNS: u32 = 8192;
+        for options in [0, DEINTERLEAVED_OUTPUT] {
+            let (handle, base) = connect(CONVERT_PCM, FRAMES, options);
+            let start = activate(0, 2, 1.0);
+            assert_eq!({ run(handle, (&raw const start).cast()).error }, S_OK);
+            // The connection provides zeroed input and a separate output block.
+            let command = Process {
+                id: id(PROCESS, 0),
+                pitch_ramp: 0.0,
+                target_pitch: 1.0,
+                first_frame: 0,
+                frame_count: FRAMES,
+                input_length: FRAMES * 2 * 4,
+                input: base,
+                output_length: FRAMES * 2 * 4,
+                output: base.wrapping_add(0x1_0000),
+            };
+            let process = || run(handle, (&raw const command).cast()).frames;
+            for _ in 0..64 {
+                process();
+            }
+            let before = std::time::Instant::now();
+            let frames: u32 = (0..RUNS).map(|_| process()).sum();
+            let elapsed = before.elapsed();
+            assert_eq!(frames, RUNS * FRAMES);
+            let layout = if options == 0 { "interleaved" } else { "planar" };
+            println!("{layout} {FRAMES} frames: {:?} per command", elapsed / RUNS);
             assert_eq!(XApuDisconnect(handle), S_OK);
         }
     }

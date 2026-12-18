@@ -73,6 +73,83 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+/// `LARP_OPT_RECORD_PRIORITY` (opt-in, unlike the flags above): 1 (`1` or
+/// `on`) raises the title's recording threads to `THREAD_PRIORITY_HIGHEST`
+/// (`crate::list`'s `recording_priority`); 2 (`ab`) switches that at every
+/// frame-rate line, for a measurement in one run; 0 (unset or anything
+/// else) leaves them as the title made them.
+///
+/// Windows only, as the docs say: off Windows the setting is not read here
+/// at all and every reader reports 0, so raising the threads and the `ab`
+/// line are silent no-ops.
+pub(crate) fn opt_record_priority() -> u8 {
+    #[cfg(windows)]
+    {
+        *RECORD_PRIORITY.get_or_init(|| {
+            let mode = record_priority_mode(std::env::var_os("LARP_OPT_RECORD_PRIORITY").as_deref());
+            if let Some(what) = record_priority_text(mode) {
+                tracing::info!(mode, "perf: {what} (LARP_OPT_RECORD_PRIORITY)");
+            }
+            mode
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// [`opt_record_priority`]'s mode, read once.
+#[cfg(windows)]
+static RECORD_PRIORITY: OnceLock<u8> = OnceLock::new();
+
+/// [`opt_record_priority`]'s mode if it has been read (at the first reset of
+/// a title list), else 0, without reading it: a report line asks this and
+/// says nothing of the setting before the title has recorded anything.
+/// Off Windows this is 0 without reading, like [`opt_record_priority`].
+pub(crate) fn record_priority_if_read() -> u8 {
+    #[cfg(windows)]
+    {
+        RECORD_PRIORITY.get().copied().unwrap_or(0)
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
+}
+
+/// The mode a value of `LARP_OPT_RECORD_PRIORITY` asks for, through the
+/// shared switch parser (`larp_core::switch::word_in`): the listed words
+/// (`0`, `off`, `1`, `on`, `ab`, case-insensitive, padding ignored) map to
+/// 0/0/1/1/2; unset or empty is 0, and any other spelling warns and is 0.
+/// See [`opt_record_priority`]. Compiled where it is used: Windows builds
+/// read it; tests anywhere exercise the parser (off Windows no reader calls
+/// it, so a non-Windows build without tests would leave it dead).
+#[cfg(any(windows, test))]
+fn record_priority_mode(value: Option<&std::ffi::OsStr>) -> u8 {
+    match larp_core::switch::word_in(
+        "LARP_OPT_RECORD_PRIORITY",
+        value,
+        &["0", "off", "1", "on", "ab"],
+    ) {
+        Some("1" | "on") => 1,
+        Some("ab") => 2,
+        _ => 0,
+    }
+}
+
+/// What a [`record_priority_mode`] does, for its line at the first read:
+/// none for 0, which leaves the threads as the title made them, so a run
+/// without the setting says nothing of a priority it never set.
+#[cfg(any(windows, test))]
+fn record_priority_text(mode: u8) -> Option<&'static str> {
+    match mode {
+        1 => Some("title recording threads at HIGHEST priority"),
+        2 => Some("title recording threads priority switched at every frame-rate line (ab)"),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
@@ -94,5 +171,40 @@ mod tests {
                 "{v:?} should turn the flag off"
             );
         }
+    }
+
+    #[test]
+    fn record_priority_is_opt_in() {
+        use super::record_priority_mode;
+        for (v, mode) in [
+            (None, 0),
+            (Some(""), 0),
+            (Some("0"), 0),
+            (Some("off"), 0),
+            (Some("yes"), 0),
+            (Some("1"), 1),
+            (Some(" on "), 1),
+            (Some("ON"), 1),
+            (Some("ab"), 2),
+            (Some("AB\r\n"), 2),
+        ] {
+            assert_eq!(record_priority_mode(v.map(std::ffi::OsStr::new)), mode, "{v:?}");
+        }
+    }
+
+    #[test]
+    fn record_priority_says_what_each_mode_does() {
+        use super::{record_priority_mode, record_priority_text};
+        let text = |v: &str| record_priority_text(record_priority_mode(Some(OsStr::new(v))));
+        // Off: the threads keep the title's priority, so no line claims one.
+        for v in ["0", "off", ""] {
+            assert_eq!(text(v), None, "{v:?} sets no priority and says none");
+        }
+        assert_eq!(record_priority_text(0), None);
+        let on = text("on").expect("mode 1 says what it sets");
+        assert!(on.contains("HIGHEST"), "mode 1 names the priority: {on:?}");
+        let ab = text("ab").expect("mode 2 says what it does");
+        assert!(ab.contains("every frame-rate line"), "mode 2 says it switches: {ab:?}");
+        assert_ne!(on, ab, "the two modes say different things");
     }
 }

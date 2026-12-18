@@ -499,7 +499,7 @@ fn aspect_viewport_for(buf: [u32; 2], win: [u32; 2]) -> Option<D3D12_VIEWPORT> {
 
 fn stretch() -> bool {
     static STRETCH: OnceLock<bool> = OnceLock::new();
-    *STRETCH.get_or_init(|| std::env::var("LARP_STRETCH").is_ok_and(|v| v.trim() == "1"))
+    *STRETCH.get_or_init(|| larp_core::switch::on("LARP_STRETCH"))
 }
 
 /// Where a picture of size `buf` shows in a window of client size `client`, as

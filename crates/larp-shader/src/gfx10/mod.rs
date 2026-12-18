@@ -18,9 +18,121 @@ mod fields;
 mod opcodes;
 mod sp3;
 
-pub use fields::{Cache, Dpp, Fields, NULL, Operand, Sdwa, Valu};
+pub use fields::{Cache, Dpp, Fields, NULL, Operand, Sdwa, SmallOps, Valu};
 
 use crate::ShaderError;
+
+/// Inline buffer for the dwords of a machine (or synthetic) instruction,
+/// avoiding a heap `Vec` allocation per decoded instruction.
+#[derive(Clone, Copy)]
+pub struct Words {
+    data: [u32; 6],
+    len: u8,
+}
+
+impl Words {
+    #[inline]
+    pub const fn empty() -> Self {
+        Self { data: [0; 6], len: 0 }
+    }
+
+    #[inline]
+    pub fn from_slice(words: &[u32]) -> Self {
+        assert!(words.len() <= 6, "instruction exceeds 6 dwords: {}", words.len());
+        let mut out = Self::empty();
+        out.data[..words.len()].copy_from_slice(words);
+        out.len = words.len() as u8;
+        out
+    }
+
+    #[inline]
+    pub fn push(&mut self, word: u32) {
+        let idx = usize::from(self.len);
+        assert!(idx < 6, "instruction exceeds 6 dwords");
+        self.data[idx] = word;
+        self.len += 1;
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u32] {
+        &self.data[..usize::from(self.len)]
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u32] {
+        let len = usize::from(self.len);
+        &mut self.data[..len]
+    }
+}
+
+impl Default for Words {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl std::ops::Deref for Words {
+    type Target = [u32];
+    #[inline]
+    fn deref(&self) -> &[u32] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for Words {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u32] {
+        self.as_mut_slice()
+    }
+}
+
+impl PartialEq for Words {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for Words {}
+
+impl std::fmt::Debug for Words {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_slice(), f)
+    }
+}
+
+impl From<&[u32]> for Words {
+    #[inline]
+    fn from(words: &[u32]) -> Self {
+        Self::from_slice(words)
+    }
+}
+
+impl<const N: usize> From<[u32; N]> for Words {
+    #[inline]
+    fn from(words: [u32; N]) -> Self {
+        Self::from_slice(&words)
+    }
+}
+
+impl<'a> IntoIterator for &'a Words {
+    type Item = &'a u32;
+    type IntoIter = std::slice::Iter<'a, u32>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl IntoIterator for Words {
+    type Item = u32;
+    type IntoIter = std::iter::Take<std::array::IntoIter<u32, 6>>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.data.into_iter().take(usize::from(self.len))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Encoding {
@@ -53,7 +165,7 @@ pub struct Instruction {
     pub encoding: Encoding,
     pub opcode: u16,
     /// Every dword of the instruction, including literals and extra dwords.
-    pub words: Vec<u32>,
+    pub words: Words,
 }
 
 impl Instruction {
@@ -62,6 +174,14 @@ impl Instruction {
         name(self.encoding, self.opcode)
     }
 }
+
+/// The bits selected by a SOPK hardware-register operand for HW_REG_MODE.
+pub(crate) fn mode_bits(imm: u16) -> Option<std::ops::Range<u16>> {
+    let first = imm >> 6 & 31;
+    (imm & 63 == 1).then_some(first..first + (imm >> 11) + 1)
+}
+
+pub(crate) const MODE_IEEE: u16 = 9;
 
 /// Decodes every instruction reachable from offset 0, sorted by offset.
 pub fn decode(code: &[u8]) -> Result<Vec<Instruction>, ShaderError> {
@@ -126,11 +246,12 @@ fn walk_code(
         return Err(isa(code.len(), "code size is not a multiple of 4"));
     }
     let words = code.len() / 4;
-    let mut slot = vec![u32::MAX; words];
+    // Grow the index as control flow reaches new offsets. Input may include an unused tail.
+    let mut slot = Vec::with_capacity(words.min(8192));
     let mut list: Vec<Instruction> = Vec::with_capacity((words / 2).min(4096));
     let mut pending = vec![0usize];
     while let Some(mut offset) = pending.pop() {
-        while offset >= code.len() || slot[offset / 4] == u32::MAX {
+        while slot.get(offset / 4).is_none_or(|&id| id == u32::MAX) {
             let inst = instruction(code, offset)?;
             let next = offset + 4 * inst.words.len();
             let flow = control(&inst, code.len(), |at| {
@@ -142,7 +263,16 @@ fn walk_code(
             if stop(&inst, flow) {
                 return Ok(list);
             }
-            slot[offset / 4] = list.len() as u32;
+            let index = offset / 4;
+            if index == slot.len() {
+                slot.push(list.len() as u32);
+            } else {
+                if index > slot.len() {
+                    // A jump grows the index through its target in a single reservation.
+                    slot.resize(index + 1, u32::MAX);
+                }
+                slot[index] = list.len() as u32;
+            }
             list.push(inst);
             match flow {
                 Flow::Next => offset = next,
@@ -272,7 +402,12 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
         // Literal constant, SDWA, DPP16, DPP8, DPP8 with fetch-inactive.
         let extra = usize::from(matches!(src0, 0xFF | 0xF9 | 0xFA | 0xE9 | 0xEA));
         match w >> 25 {
-            0x3F => (Encoding::Vop1, (w >> 9) & 0xFF, 1 + extra),
+            0x3F => {
+                let opcode = (w >> 9) & 0xFF;
+                // v_nop, v_pipeflush and v_clrexcp ignore SRC0.
+                let len = if matches!(opcode, 0x00 | 0x1b | 0x41) { 1 } else { 1 + extra };
+                (Encoding::Vop1, opcode, len)
+            }
             0x3E => (Encoding::Vopc, (w >> 17) & 0xFF, 1 + extra),
             op => {
                 let mk_ak = name(Encoding::Vop2, op as u16).is_some_and(|n| {
@@ -346,11 +481,15 @@ fn instruction(code: &[u8], offset: usize) -> Result<Instruction, ShaderError> {
             _ => return Err(isa(offset, "unknown encoding")),
         }
     };
+    let mut words = Words::empty();
+    for i in 0..len {
+        words.push(word(i)?);
+    }
     Ok(Instruction {
         offset,
         encoding,
         opcode: opcode as u16,
-        words: (0..len).map(word).collect::<Result<_, _>>()?,
+        words,
     })
 }
 
@@ -428,6 +567,32 @@ fn isa(offset: usize, reason: &'static str) -> ShaderError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operandless_vop1_keeps_the_next_instruction() {
+        for opcode in [0, 0x1b, 0x41] {
+            for src in 0..512 {
+                let words = [0x7e00_0000u32 | (opcode << 9) | src, 0xbf81_0000];
+                let code = words.map(u32::to_le_bytes).concat();
+                let decoded = decode(&code).expect("two instructions");
+                assert_eq!(decoded.len(), 2);
+                assert_eq!((decoded[1].offset, decoded[1].name()), (4, Some("s_endpgm")));
+            }
+        }
+        let code = [0x7e00_02ffu32, 123, 0xbf81_0000].map(u32::to_le_bytes).concat();
+        assert_eq!(decode(&code).unwrap()[1].offset, 8);
+    }
+
+    #[test]
+    fn vop3_cmpx_writes_exec_in_either_wave_size() {
+        let code = [0xd411_0005u32, 0x0001_e501, 0xbf81_0000].map(u32::to_le_bytes).concat();
+        let decoded = decode(&code).unwrap();
+        assert_eq!(decoded[0].name(), Some("v_cmpx_lt_f32"));
+        for (wave64, dwords) in [(false, 1), (true, 2)] {
+            let Fields::Valu(v) = decoded[0].fields(wave64) else { panic!("expected a VALU instruction") };
+            assert_eq!(v.dst, Some(Operand::Scalar { code: 126, dwords }));
+        }
+    }
 
     #[test]
     fn opcode_lut_matches_binary_search_for_all_encodings() {
@@ -526,6 +691,22 @@ mod tests {
     }
 
     #[test]
+    fn inline_words_and_small_ops_preserve_capacity_and_equality() {
+        let mut w = Words::from_slice(&[1, 2, 3, 4, 5]);
+        assert_eq!(w.len(), 5);
+        w.push(6);
+        assert_eq!(&*w, &[1, 2, 3, 4, 5, 6]);
+        let mut a = SmallOps::<4>::from([Operand::Const(128), Operand::Literal(7)]);
+        a.push(Operand::Vector { reg: 2, dwords: 1 });
+        let mut b = SmallOps::<4>::from([Operand::Const(128), Operand::Literal(7), Operand::Vector { reg: 2, dwords: 1 }, Operand::Const(200)]);
+        b.as_mut_slice();
+        let mut c = SmallOps::<4>::from([Operand::Const(128), Operand::Literal(7)]);
+        c.push(Operand::Vector { reg: 2, dwords: 1 });
+        assert_eq!(a, c);
+        assert_ne!(a, b);
+    }
+
+    #[test]
     fn scan_features_detects_bvh_perm_movrel_and_backward_branch_fail_closed() {
         let to_bytes = |words: &[u32]| -> Vec<u8> { words.iter().flat_map(|w| w.to_le_bytes()).collect() };
 
@@ -593,6 +774,29 @@ mod tests {
         ]);
         assert!(decode(&overlap).is_err());
         assert_eq!(scan_features(&overlap), CodeFeatures::ALL);
+    }
+
+    #[test]
+    fn decode_fills_reachable_holes_and_ignores_a_trailing_payload() {
+        // Jump ahead, then branch back into a gap. The back edge to the first
+        // instruction must terminate, and the unreachable middle stays absent.
+        let mut words = vec![0u32; 4099];
+        words[0] = 0xbf82_0fff; // s_branch to word 4096
+        words[2] = 0xbf82_fffd; // s_branch to word 0
+        words[4096] = 0xbf84_f001; // s_cbranch_scc0 to word 2
+        words[4097] = 0xbf81_0000; // s_endpgm
+        let mut code: Vec<_> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let decoded = decode(&code).unwrap();
+        assert_eq!(
+            decoded.iter().map(|inst| inst.offset).collect::<Vec<_>>(),
+            [0, 8, 16384, 16388]
+        );
+        code.resize(code.len() + 32 * 1024, 0xff);
+        assert_eq!(decode(&code).unwrap(), decoded);
+        assert_eq!(
+            scan_features(&code),
+            CodeFeatures { backward_branch: true, ..CodeFeatures::default() }
+        );
     }
 
     #[test]

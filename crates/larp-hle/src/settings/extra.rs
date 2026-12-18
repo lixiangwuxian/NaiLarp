@@ -64,7 +64,7 @@ pub(super) const STARTS: &[Start] = &[
     Start {
         key: "prompts",
         store: Store::Menu,
-        values: &[("auto", "menu.choice.auto"), ("xbox", "Xbox"), ("playstation", "PlayStation"), ("keys", "look.prompts.keys")],
+        values: &[("auto", "menu.choice.auto"), ("xbox", "Xbox"), ("playstation", "PlayStation"), ("nintendo", "Nintendo"), ("keys", "look.prompts.keys")],
         first: Some("LARP_PROMPTS"),
     },
     Start {
@@ -152,6 +152,7 @@ pub(super) const STARTS: &[Start] = &[
             ("top-right", "look.corner.top_right"),
             ("bottom-left", "look.corner.bottom_left"),
             ("bottom-right", "look.corner.bottom_right"),
+            ("below-status-bars", "look.corner.below_status_bars"),
         ],
         first: Some("LARP_PANEL_CORNER"),
     },
@@ -232,9 +233,48 @@ impl Selection {
     }
 }
 
+/// Whether a `LARP_NO_ADVISOR` value already read silences the advisor, the
+/// runtime switch policy ([`larp_core::switch::value_on`]) without its
+/// warning, which this per-frame path must not repeat: one pair of
+/// surrounding quotes goes (`set LARP_X="0"` stores `"0"`), blank and off
+/// words and non-text read as not silenced, on words and unknown words as
+/// silenced.
+fn advisor_silenced(raw: &std::ffi::OsStr) -> bool {
+    raw.to_str().is_some_and(|text| {
+        let word = larp_core::switch::unquoted(text);
+        !word.is_empty() && larp_core::switch::on_off(word).unwrap_or(true)
+    })
+}
+
+/// The F10 advisor row is the inverse of `LARP_NO_ADVISOR`: the switch on
+/// selects the row's `0` (advisor off), while off or empty selects `1`.
+/// Keep the value-to-index mapping pure so it can be tested without mutating
+/// the process environment from a parallel test.
+fn advisor_selection_index(o: &Start, raw: &std::ffi::OsStr) -> Option<usize> {
+    if o.key != "advisor" {
+        return None;
+    }
+    let want = if advisor_silenced(raw) { "0" } else { "1" };
+    o.values.iter().position(|(value, _)| *value == want)
+}
+
 /// Read the active value once for both the label and the chooser.
 pub(super) fn selection(s: &State, i: usize) -> Selection {
     let o = &STARTS[i];
+    // The advisor row follows the runtime switch exactly, blank values
+    // included: a blank `LARP_NO_ADVISOR` reads as unset (the advisor
+    // runs) even when the menu files says off, and an unknown word reads
+    // as on. `fixed` treats blank as choosing nothing, which would show
+    // the menu value instead. Values the menu itself set this run
+    // (`SET_BY_MENU`) keep the normal path.
+    if o.key == "advisor"
+        && let Some(raw) = o.first.and_then(|var| std::env::var_os(var))
+        && !SET_BY_MENU.lock().unwrap_or_else(|e| e.into_inner()).contains(&"LARP_NO_ADVISOR")
+    {
+        if let Some(index) = advisor_selection_index(o, &raw) {
+            return Selection { index, custom: None };
+        }
+    }
     if fixed(i)
         && let Some(raw) = o.first.and_then(first_raw)
         && let Some(index) = match_first_value(o, &raw)
@@ -305,11 +345,16 @@ fn match_first_value(o: &Start, raw: &str) -> Option<usize> {
     let find = |needle: &str| o.values.iter().position(|(v, _)| v.eq_ignore_ascii_case(needle));
 
     // `LARP_NO_ADVISOR` is inverted relative to the `advisor` on/off row.
+    // The runtime reads it through the shared switch policy (unknown words
+    // read as on, with a warning); `on_off` is that policy without the
+    // warning, which this per-frame path must not repeat.
     if o.key == "advisor" {
-        return match lower.as_str() {
-            "1" | "true" | "on" | "yes" => find("0"),
-            "0" | "false" | "off" | "no" => find("1"),
-            _ => None,
+        let word = larp_core::switch::unquoted(trimmed);
+        return match larp_core::switch::on_off(word) {
+            Some(true) => find("0"),
+            Some(false) => find("1"),
+            None if word.is_empty() => None,
+            None => find("0"),
         };
     }
 
@@ -335,6 +380,7 @@ fn match_first_value(o: &Start, raw: &str) -> Option<usize> {
             _ => None,
         },
         "prompts" => match lower.as_str() {
+            "switch" | "switch-pro" => find("nintendo"),
             "ps" | "ps5" | "dualsense" => find("playstation"),
             "mnk" | "kbm" | "keyboard" => find("keys"),
             _ => None,
@@ -795,6 +841,56 @@ mod tests {
         }
     }
 
+    /// The advisor row's fast path reads the runtime switch exactly,
+    /// quoted values included: cmd stores `set LARP_NO_ADVISOR="0"` with
+    /// the quotes, and the runtime strips them, so `"0"` must not silence.
+    #[test]
+    fn advisor_silenced_matches_the_runtime_switch() {
+        use std::ffi::OsStr;
+        for value in ["1", "on", "ON", "yes", "\"yes\"", "maybe", "\"maybe\""] {
+            assert!(advisor_silenced(OsStr::new(value)), "{value:?} should silence");
+        }
+        for value in ["0", "off", "no", "", " ", "\"0\"", "\"off\"", "\"\"", "\" \""] {
+            assert!(!advisor_silenced(OsStr::new(value)), "{value:?} should not silence");
+        }
+    }
+
+    /// The F10 row index follows the inverted runtime switch, including
+    /// one pair of cmd quotes, blank values, and unknown words.
+    #[test]
+    fn advisor_selection_index_maps_switch_words_to_the_f10_row() {
+        let advisor = &STARTS[start("advisor").expect("advisor row")];
+        for (raw, expected) in [
+            (r#""0""#, 0),
+            (r#""off""#, 0),
+            (r#""yes""#, 1),
+            (r#""""#, 0),
+            (r#""maybe""#, 1),
+        ] {
+            assert_eq!(
+                advisor_selection_index(advisor, std::ffi::OsStr::new(raw)),
+                Some(expected),
+                "{raw:?} must select F10 advisor row index {expected}"
+            );
+        }
+    }
+
+    /// Non-text reads as not silenced, as the runtime switch reads it off.
+    #[cfg(unix)]
+    #[test]
+    fn advisor_silenced_reads_non_text_as_not_silenced() {
+        use std::os::unix::ffi::OsStrExt;
+        assert!(!advisor_silenced(std::ffi::OsStr::from_bytes(&[0xFF])));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn advisor_silenced_reads_a_lone_surrogate_as_not_silenced() {
+        use std::os::windows::ffi::OsStringExt;
+        let value = std::ffi::OsString::from_wide(&[0xD800]);
+        assert!(!advisor_silenced(value.as_os_str()));
+    }
+
     #[test]
     fn env_and_cli_values_map_to_start_option_choices() {
         let by_key = |k: &str| &STARTS[start(k).unwrap_or_else(|| panic!("missing start {k}"))];
@@ -810,10 +906,27 @@ mod tests {
         assert_eq!(val("fg_backend", "larp"), Some("ngx"));
         assert_eq!(val("fg_backend", "unknown"), None);
 
+        for raw in ["nintendo", "switch", "switch-pro", " SWITCH-PRO "] {
+            assert_eq!(val("prompts", raw), Some("nintendo"), "{raw}");
+        }
+        assert_eq!(val("prompts", "auto"), Some("auto"));
+        assert_eq!(val("prompts", "xbox"), Some("xbox"));
+        assert_eq!(val("prompts", "ps5"), Some("playstation"));
+        assert_eq!(val("prompts", "keyboard"), Some("keys"));
+
         assert_eq!(val("advisor", "1"), Some("0"));
         assert_eq!(val("advisor", "true"), Some("0"));
+        assert_eq!(val("advisor", "yes"), Some("0"));
+        assert_eq!(val("advisor", "maybe"), Some("0"));
         assert_eq!(val("advisor", "0"), Some("1"));
         assert_eq!(val("advisor", "off"), Some("1"));
+        // One pair of surrounding quotes goes, as the runtime switch reads
+        // it; a quoted blank chooses nothing here, as a blank does.
+        assert_eq!(val("advisor", "\"0\""), Some("1"));
+        assert_eq!(val("advisor", "\"off\""), Some("1"));
+        assert_eq!(val("advisor", "\"yes\""), Some("0"));
+        assert_eq!(val("advisor", "\"maybe\""), Some("0"));
+        assert_eq!(val("advisor", "\"\""), None);
 
         assert_eq!(val("mfg_unlocker", "1"), Some("1"));
         assert_eq!(val("mfg_unlocker", "true"), Some("1"));

@@ -111,23 +111,24 @@ fn hdr_wanted(asked: u8, env_on: bool) -> bool {
 pub fn hdr_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     let env_on = *ON.get_or_init(|| {
-        std::env::var("LARP_HDR").is_ok_and(|v| asked_on(&v))
-            || std::env::var("DARNER_HDR").is_ok_and(|v| asked_on(&v))
+        std::env::var("LARP_HDR").is_ok_and(|v| larp_core::switch::on_off(&v) == Some(true))
+            || std::env::var("DARNER_HDR").is_ok_and(|v| larp_core::switch::on_off(&v) == Some(true))
     });
     hdr_wanted(HDR_ASKED.load(Ordering::Relaxed), env_on)
 }
 
-/// Whether a `LARP_HDR` value asks for HDR10: `1`, the spaces around it
-/// left out (a cmd line's `set LARP_HDR=1 && ...` leaves `1 `, which kept
-/// HDR off with nothing said), as `LARP_HDR_PAPER_WHITE` is read.
-fn asked_on(value: &str) -> bool {
-    value.trim() == "1"
-}
+// Whether a `LARP_HDR` value asks for HDR10 is the shared switch
+// reader's on-words (`larp_core::switch::on_off`: `1`, `on`, `true`,
+// `yes`, any case, surrounding spaces left out -- a cmd line's
+// `set LARP_HDR=1 && ...` leaves `1 `, which kept HDR off with nothing
+// said). Anything else (`0`, `off`, `false`, `no`, blank, or a word
+// nobody listed) does not ask, silently, as `LARP_HDR_PAPER_WHITE`'s
+// reader also does for values that are not numbers.
 
 #[cfg(test)]
 mod tests {
     use super::{
-        HDR_ASKED, MAX_NITS_RANGE, PAPER_WHITE_RANGE, ask_hdr, asked_bits, asked_nits, asked_on, env_max_nits, env_paper_white,
+        HDR_ASKED, MAX_NITS_RANGE, PAPER_WHITE_RANGE, ask_hdr, asked_bits, asked_nits, env_max_nits, env_paper_white,
         hdr_wanted, nits_wanted,
     };
     use std::sync::atomic::Ordering;
@@ -203,12 +204,18 @@ mod tests {
     }
 
     #[test]
-    fn hdr_is_asked_for_by_1_with_spaces_around_it() {
+    fn hdr_is_asked_for_by_1_or_a_switch_on_word() {
+        // Through the shared switch reader `hdr_enabled` uses.
+        let asked_on = |v: &str| larp_core::switch::on_off(v) == Some(true);
         // `set LARP_HDR=1 && larp.exe ...` in cmd leaves `1 `.
-        for v in ["1", "1 ", " 1", "\t1\r\n"] {
+        for v in [
+            "1", "1 ", " 1", "\t1\r\n", "on", "ON", " on ", "true", "TRUE", " true ", "yes", "YES",
+        ] {
             assert!(asked_on(v), "{v:?} asks for HDR");
         }
-        for v in ["", "0", " 0 ", "10", "on"] {
+        for v in [
+            "", "0", " 0 ", "10", "2", "off", "OFF", "false", "no", "garbage",
+        ] {
             assert!(!asked_on(v), "{v:?} does not");
         }
     }

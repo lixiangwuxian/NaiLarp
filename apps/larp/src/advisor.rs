@@ -5,11 +5,25 @@
 //!    which can cause `0x887A0005` Device Lost crashes.
 //! 2. Whether desktop RAM is running below its SMBIOS rated speed (XMP/EXPO off).
 //!
-//! Set `LARP_NO_ADVISOR=1` to silence.
+//! Set `LARP_NO_ADVISOR=1` (or `on` / `true` / `yes`) to silence.
+
+/// Whether `LARP_NO_ADVISOR` silences [`check`], read with
+/// [`larp_core::switch::on`] so the words the settings layer maps onto
+/// the advisor row (`1` / `true` / `on` / `yes` for `off` there) are the
+/// words that silence here too.
+#[cfg(any(windows, test))]
+fn silenced() -> bool {
+    silenced_for(std::env::var_os("LARP_NO_ADVISOR").as_deref())
+}
+
+/// `LARP_NO_ADVISOR` already read: the shared switch policy decides.
+fn silenced_for(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::value_on("LARP_NO_ADVISOR", value)
+}
 
 #[cfg(windows)]
 pub fn check(heap: Option<Option<u32>>, own_exe: Option<&std::path::Path>) {
-    if std::env::var("LARP_NO_ADVISOR").is_ok_and(|v| v.trim() == "1") {
+    if larp_hle::on_wine() || silenced() {
         return;
     }
 
@@ -159,6 +173,26 @@ mod tests {
     use super::parse_smbios_ram_below_rated;
 
     use super::nv_heap_command;
+
+    #[test]
+    fn no_advisor_switch_words_silence_the_advisor() {
+        for word in ["1", "on", "ON", "true", "True", "yes", " YES "] {
+            assert!(
+                super::silenced_for(Some(std::ffi::OsStr::new(word))),
+                "{word:?} should silence the advisor"
+            );
+        }
+        for word in ["0", "off", "OFF", "false", "no", ""] {
+            assert!(
+                !super::silenced_for(Some(std::ffi::OsStr::new(word))),
+                "{word:?} should not silence the advisor"
+            );
+        }
+        assert!(
+            !super::silenced_for(None),
+            "unset should not silence the advisor"
+        );
+    }
 
     #[test]
     fn heap_command_is_the_bare_path_when_no_quoting_is_needed() {

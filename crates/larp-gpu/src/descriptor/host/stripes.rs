@@ -6,12 +6,17 @@
 // Adapted from Darner 710852a (descriptor/host.rs), based on ReVIctory
 // 74ff043. The mapping is fixed for each heap's entire lifetime. Every
 // reader, writer, eviction check and try-lock must choose the same stripe.
+/// The mode `LARP_DESCRIPTOR_STRIPES`'s value asks for: the number it parses
+/// to once surrounding spaces are trimmed (cmd keeps the trailing space after
+/// `set LARP_DESCRIPTOR_STRIPES=0 && ...`), defaulting to mode 1 (1024 hashed
+/// cache-line-sized locks) when unset or not a number.
+pub(super) fn parse_mode(raw: Option<&str>) -> u8 {
+    raw.and_then(|v| v.trim().parse().ok()).unwrap_or(1)
+}
+
 pub(super) struct Stripes {
     bits: u32,
     hash: bool,
-}
-pub(super) fn parse_mode(raw: Option<&str>) -> u8 {
-    raw.and_then(|v| v.trim().parse().ok()).unwrap_or(1)
 }
 
 impl Stripes {
@@ -89,10 +94,18 @@ mod tests {
         assert_eq!(parse_mode(None), 1);
         assert_eq!(parse_mode(Some("")), 1);
         assert_eq!(parse_mode(Some("bad")), 1);
+        assert_eq!(parse_mode(Some("soon")), 1);
+        assert_eq!(parse_mode(Some("1 2")), 1);
+        // Trailing/leading spaces (e.g. `set LARP_DESCRIPTOR_STRIPES=0 && ...`)
+        // must trim cleanly instead of falling back to the default.
         assert_eq!(parse_mode(Some("0")), 0);
+        assert_eq!(parse_mode(Some("0 ")), 0);
         assert_eq!(parse_mode(Some(" 0 ")), 0);
         assert_eq!(parse_mode(Some("1")), 1);
+        assert_eq!(parse_mode(Some("1 ")), 1);
+        assert_eq!(parse_mode(Some(" 1")), 1);
         assert_eq!(parse_mode(Some("2")), 2);
+        assert_eq!(parse_mode(Some(" 2 ")), 2);
         assert_eq!(Stripes::new(1_000_000, parse_mode(None)).len(), 1024);
     }
 }

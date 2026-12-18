@@ -1,0 +1,14 @@
+# The UI's menu input contexts that let the mouse go (inputrules::ui_menu_context): the hash of
+# the context's ActionContext, its name, menu (1).
+4418DF2D	FrontendMenu	1
+A6CE7C6D	SocialMenu	1
+ED4ABC4C	ShopMenu	1
+D60D9673	StatusFeedMessage	1
+24048EA3	TaskLogMenu	1
+B4787757	ReadOverlayMenu	1
+76854AF7	ATM_UI	1
+F44AB179	LaptopUI	1
+16D36DC4	GenericMenu	1
+FB6FE25B	ArcadeGameMenuUi	1
+45EAEB29	StorageManagementMenu	1
+19591F0E	ShootingRangeMenu	1

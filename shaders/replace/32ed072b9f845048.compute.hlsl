@@ -125,7 +125,15 @@ void comp_main()
                 _247 = _241.Proceed();
             } while (_247);
             uint _248 = _241.CommittedStatus();
+#ifndef LARP_COMMITTED_GUARD
             float _250 = _241.CommittedRayT();
+#else /* LARP_COMMITTED_GUARD */
+            float _250 = 0.0f;
+            [branch] if (_248 == 1u)
+            {
+                _250 = _241.CommittedRayT();
+            }
+#endif /* LARP_COMMITTED_GUARD */
             _251 = _248 == 1u;
             _253 = _250;
         }

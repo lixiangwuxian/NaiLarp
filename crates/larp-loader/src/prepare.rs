@@ -43,8 +43,22 @@ impl PreparedImage {
 /// * `FORCE_INTEGRITY` cleared, checksum zeroed: the copy is unsigned.
 pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
     let info = ImageInfo::parse(original)?;
-    let mut bytes = original.to_vec();
+    let original_hash = blake3::hash(original);
+    prepare_parsed(original.to_vec(), info, original_hash)
+}
 
+/// Prepares an owned image in place, avoiding a second full-size allocation.
+pub fn prepare_owned(original: Vec<u8>) -> Result<PreparedImage, PrepareError> {
+    let info = ImageInfo::parse(&original)?;
+    let original_hash = blake3::hash(&original);
+    prepare_parsed(original, info, original_hash)
+}
+
+fn prepare_parsed(
+    mut bytes: Vec<u8>,
+    info: ImageInfo,
+    original_hash: blake3::Hash,
+) -> Result<PreparedImage, PrepareError> {
     let fh = layout::file_header_offset(&bytes).ok_or(PrepareError::Patch("no file header"))?;
     let opt =
         layout::optional_header_offset(&bytes).ok_or(PrepareError::Patch("no optional header"))?;
@@ -110,7 +124,7 @@ pub fn prepare(original: &[u8]) -> Result<PreparedImage, PrepareError> {
     Ok(PreparedImage {
         info,
         bytes,
-        original_hash: blake3::hash(original),
+        original_hash,
     })
 }
 
@@ -187,6 +201,52 @@ fn write(bytes: &mut [u8], at: usize, v: &[u8]) -> Result<(), PrepareError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepare_owned_reuses_input_allocation_and_matches_borrowed_output() {
+        let original = build_pe(0x1000, &[DIR64 << 12 | 0x018, DIR64 << 12 | 0x020]);
+        let borrowed = prepare(&original).expect("borrowed preparation should accept the fixture");
+
+        let owned_input = original.clone();
+        let input_ptr = owned_input.as_ptr();
+        let input_capacity = owned_input.capacity();
+        let owned =
+            prepare_owned(owned_input).expect("owned preparation should accept the fixture");
+
+        assert_eq!(
+            owned.bytes.as_ptr(),
+            input_ptr,
+            "owned preparation must reuse the input allocation"
+        );
+        assert_eq!(
+            owned.bytes.capacity(),
+            input_capacity,
+            "owned preparation must not grow the input allocation"
+        );
+        assert_eq!(
+            owned.bytes, borrowed.bytes,
+            "owned and borrowed paths must produce identical patched bytes"
+        );
+        assert_eq!(
+            owned.original_hash,
+            blake3::hash(&original),
+            "hash must identify the unmodified image"
+        );
+        assert_eq!(owned.original_hash, borrowed.original_hash);
+        assert_eq!(
+            layout::read_u16(&owned.bytes, RELOC_BLOCK + 8),
+            Some(0),
+            "TLS callback relocation must be neutralised on the owned path"
+        );
+        assert_eq!(
+            layout::read_u16(&owned.bytes, RELOC_BLOCK + 10),
+            Some(DIR64 << 12 | 0x020),
+            "unrelated relocation must be preserved on the owned path"
+        );
+        assert_eq!(owned.info.machine, borrowed.info.machine);
+        assert_eq!(owned.info.size_of_image, borrowed.info.size_of_image);
+        assert_eq!(owned.info.sections.len(), borrowed.info.sections.len());
+    }
 
     #[test]
     fn dir64_target_rejects_page_offset_overflow() {

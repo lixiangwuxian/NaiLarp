@@ -9,12 +9,13 @@
 //! 75.9 ms with their bytes, and under Wine each one also takes the lock
 //! over the process's memory map.
 //!
-//! Here the bytes are copied in place with unrolled SSE2/AVX2 SIMD loops
+//! Here the bytes are copied in place with unrolled leaf SIMD loops
 //! (64B-unrolled SSE2 baseline, 128B-unrolled 32B-aligned-dst AVX2 when
-//! available), only where the source is known readable from our own notes,
-//! decided before the copy (`crate::watch::read_only_why`): every 64 KiB block
-//! of the range is view memory we made read-only ourselves and the runtime has
-//! not remapped since, and the copy runs while the runtime cannot remap it
+//! available, 256B-unrolled 64B-aligned-dst AVX-512F when available), only
+//! where the source is known readable from our own notes, decided before the
+//! copy (`crate::watch::read_only_why`): every 64 KiB block of the range is
+//! view memory we made read-only ourselves and the runtime has not remapped
+//! since, and the copy runs while the runtime cannot remap it
 //! (`crate::watch::title_memory_reading_now`). Only into memory of ours
 //! (`crate::host::read_to`). Anything else (write-watched heaps, whose
 //! protection is the title's; blocks open for writing; memory that is no
@@ -36,7 +37,7 @@
 //!   every reader ([`read`] says why such a view is readable).
 //!
 //! A vectored handler stays as a backstop: an access violation or in-page
-//! error at the routine's one copy instruction sends the thread to the
+//! error within the copy routine's load/store range sends the thread to the
 //! failure return, and the kernel then reads the range. The reads above
 //! expect none; one reader relies on it ([`copy_known`] of memory that
 //! may be gone). Guard pages and stack overflows are not taken.
@@ -261,14 +262,15 @@ std::arch::global_asm!(
 
 #[cfg(target_arch = "x86_64")]
 unsafe extern "C" {
-    /// Copies `len` bytes from `src` to `dst` using SSE2/register ops; 0 if
-    /// done, 1 if a page faulted (part of `dst` may be written).
+    /// Copies `len` bytes forward from `src` to `dst` using SSE2/register ops;
+    /// 0 if done, 1 if a page faulted (part of `dst` may be written). `src`
+    /// and `dst` must not overlap (forward copy, not `memmove`-safe).
     fn larp_read_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32;
-    /// Copies `len >= 128` bytes from `src` to `dst` using a 128B-unrolled
-    /// 32B-aligned-dst AVX2 loop; 0 if done, 1 if a page faulted.
+    /// Copies `len >= 128` bytes forward from `src` to `dst` using a
+    /// 128B-unrolled 32B-aligned-dst AVX2 loop; 0 if done, 1 if a page faulted.
     fn larp_read_in_place_avx2(dst: *mut u8, src: *const u8, len: usize) -> u32;
-    /// Copies `len >= 256` bytes from `src` to `dst` using a 256B-unrolled
-    /// 64B-aligned-dst AVX-512F loop; 0 if done, 1 if a page faulted.
+    /// Copies `len >= 256` bytes forward from `src` to `dst` using a
+    /// 256B-unrolled 64B-aligned-dst AVX-512F loop; 0 if done, 1 if a page faulted.
     fn larp_read_in_place_avx512(dst: *mut u8, src: *const u8, len: usize) -> u32;
     /// The SSE2/register copy range, and where a fault in it goes on.
     static larp_read_in_place_fast_start: u8;
@@ -393,7 +395,7 @@ fn install_slow() {
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
     // SAFETY: the handler reads the exception and moves only a thread that
-    // faulted on our copy instructions to that routine's failure return.
+    // faulted within our copy routines to that routine's failure return.
     ONCE.call_once(|| unsafe {
         AddVectoredExceptionHandler(1, Some(on_fault));
     });
@@ -569,8 +571,8 @@ pub(crate) enum ReadOutcome {
     FallbackKernel,
 }
 
-/// Copies `len` bytes of title memory at `src` to `dst` with the routine's
-/// one instruction and nothing asked first: for a source the caller knows
+/// Copies `len` bytes of title memory at `src` to `dst` with the in-place
+/// copy routine and nothing asked first: for a source the caller knows
 /// committed (the fed heap's memory, `crate::heapfeed`, shown whole by the
 /// runtime's views when its card buffer was made, and reserved for the
 /// run), or for one that may be gone, where a failed read is the answer
@@ -580,7 +582,8 @@ pub(crate) enum ReadOutcome {
 /// written) or if a streaming-arena page was warm-released / reallocated
 /// across the copy (`crate::pager::warm_read_before` / `warm_read_after`):
 /// the caller then reads through the kernel or gives up. `dst` is mapped
-/// writable memory of ours of `len` bytes.
+/// writable memory of ours of `len` bytes that does not overlap
+/// `[src, src + len)` (forward copy, not `memmove`-safe).
 pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
@@ -605,7 +608,8 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
 /// [`ReadOutcome::Copied`], [`ReadOutcome::DeadWarm`] (streaming-arena warm-pool
 /// release or mid-copy ABA — must NOT fall back to `ReadProcessMemory`), and
 /// [`ReadOutcome::FallbackKernel`]. `dst` is mapped writable memory of ours of
-/// `len` bytes.
+/// `len` bytes that does not overlap `[src, src + len)` (forward copy, not
+/// `memmove`-safe).
 /// Like [`read_checked`], reusing an already-captured streaming-arena
 /// [`crate::pager::WarmReadGuard`] so an in-place attempt and any subsequent
 /// kernel fallback share the exact same pre-read generation snapshot.
@@ -877,6 +881,36 @@ mod tests {
         }
         unsafe {
             VirtualFree(base.cast(), 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn small_and_large_copy_recover_cleanly_from_null_and_page_boundary_faults() {
+        let mut dst = vec![0u8; 1024 + 128];
+        for len in [1, 2, 4, 8, 15, 16, 32, 64, 128, 256, 1024, 1088] {
+            assert!(!copy_known(std::ptr::null(), dst.as_mut_ptr(), len));
+        }
+        // SAFETY: allocating two pages for this test and freeing them before return.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!base.is_null());
+        let mut old = 0u32;
+        // SAFETY: second page lies within the 8192-byte allocation.
+        let ok = unsafe { VirtualProtect((base as *mut u8).add(4096).cast(), 4096, PAGE_NOACCESS, &mut old) };
+        assert_ne!(ok, 0);
+        for back in [1usize, 4, 8, 16, 32, 64, 100, 128, 200] {
+            // SAFETY: `base + 4096 - back` starts inside the readable page and crosses into PAGE_NOACCESS.
+            let src = unsafe { (base as *const u8).add(4096 - back) };
+            let len = back + 32;
+            assert!(!copy_known(src, dst.as_mut_ptr(), len));
+            // SAFETY: VEH is installed by `copy_known` above; `dst` is writable for `len` bytes.
+            assert_ne!(unsafe { larp_read_in_place(dst.as_mut_ptr(), src, len) }, 0);
+        }
+        // SAFETY: `base + 4096 - 64` crosses into PAGE_NOACCESS.
+        let src_large = unsafe { (base as *const u8).add(4096 - 64) };
+        assert!(!copy_known(src_large, dst.as_mut_ptr(), 1024 + 64));
+        // SAFETY: matches the VirtualAlloc above.
+        unsafe {
+            VirtualFree(base, 0, MEM_RELEASE);
         }
     }
 }

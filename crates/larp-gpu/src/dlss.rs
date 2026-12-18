@@ -121,11 +121,6 @@ static RENDER_THREAD: AtomicBool = AtomicBool::new(false);
 /// Why neither DLSS nor FSR answers in this run, where neither can.
 static NOT_USED: OnceLock<String> = OnceLock::new();
 
-/// Both sides of the title's render size are multiples of this: it makes
-/// targets of a half, a quarter and a sixteenth of the size rounding down
-/// and counts the 16-pixel tiles they hold rounding up.
-const GRID: i32 = 16;
-
 /// Whether `upscaler` can answer in this run.
 fn ready(upscaler: u32) -> bool {
     match upscaler {
@@ -270,7 +265,8 @@ fn taken() -> u64 {
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
+    let scale_waits = own_scale_waits(upscaler_of(taken), OWN_SCALE.load(Relaxed), OWN_TAKEN.load(Relaxed));
+    if request != 0 && taken != NOT_TAKEN && (taken != asked_for() || scale_waits) {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -298,6 +294,7 @@ pub(crate) fn on() -> bool {
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::slotfree::frame_reset();
+    OWN_TAKEN.store(OWN_SCALE.load(Relaxed), Relaxed);
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
     if was != asked {
@@ -316,15 +313,114 @@ pub fn answers() -> bool {
 }
 
 /// The render size on the path DLSS or FSR answers for an output of `width` x
-/// `height`: each side the scale taken of the output's, to the nearest
-/// line of the title's grid ([`GRID`]) that is not past the output's.
+/// `height`: the scale taken of it ([`larp_core::upscale::lit_scale`]).
 pub fn render_size(width: i32, height: i32) -> (i32, i32) {
-    let scale = f64::from(f32::from_bits(taken() as u32));
-    let side = |output: i32| {
-        let lines = (f64::from(output) * scale / f64::from(GRID) + 0.5).floor() as i32;
-        lines.min(output / GRID).max(1) * GRID
+    let asked = f64::from(f32::from_bits(taken() as u32));
+    let scale = larp_core::upscale::lit_scale(width, height, asked);
+    let size = larp_core::upscale::scaled_size(width, height, scale);
+    if scale < asked {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        if !SAID.swap(true, Relaxed) {
+            tracing::info!(
+                asked,
+                scale,
+                output = format_args!("{width}x{height}"),
+                render = format_args!("{}x{}", size.0, size.1),
+                "upscaler: the render size is held to 4096 pixels a side, the most the title's tiled lighting reaches \
+                 (said once)"
+            );
+        }
+    }
+    size
+}
+
+/// The title's render scale as the settings set it, for its own temporal
+/// upscaler (TAA2): the numerator in the high half, the denominator in the
+/// low; 0 while the settings leave it at the title's, which is two thirds
+/// of the output whatever the scale says.
+static OWN_SCALE: AtomicU64 = AtomicU64::new(0);
+/// [`OWN_SCALE`] as the title's last frame reset took it.
+static OWN_TAKEN: AtomicU64 = AtomicU64::new(0);
+
+/// Whether the title's own upscaler, answering, still has its sizes from
+/// another render scale than the settings ask: its frame reset is then
+/// asked for ([`render_frame_begins`]). The title's settings manager asks
+/// for one only when the value in its block changes, and the console
+/// default leaves the block as it was (1/1 to the console default changes
+/// nothing there).
+fn own_scale_waits(upscaler: u32, scale: u64, taken: u64) -> bool {
+    upscaler == OWN && scale != taken
+}
+
+/// Asks for a render size of `numerator / denominator` of the output size
+/// on the title's own upscaler, or (`None`) for the title's own two thirds.
+/// From any thread, taken at the title's next frame reset.
+pub fn ask_own_scale(ratio: Option<(u32, u32)>) {
+    let packed = match ratio {
+        Some((n, d)) if n > 0 && d > 0 && n <= d => u64::from(n) << 32 | u64::from(d),
+        _ => 0,
     };
-    (side(width), side(height))
+    OWN_SCALE.store(packed, Relaxed);
+}
+
+/// The render size and the size it resolves to for an output of `width` x
+/// `height` on the title's own upscaler, if the settings set its render
+/// scale: each render side the output's times the scale as the title works
+/// it out (`numerator * side / denominator`, rounding down), resolved to
+/// the whole output as FidelityFX's is.
+pub fn own_sizes(width: i32, height: i32) -> Option<((i32, i32), (i32, i32))> {
+    own_sizes_at(OWN_SCALE.load(Relaxed), width, height)
+}
+
+fn own_sizes_at(packed: u64, width: i32, height: i32) -> Option<((i32, i32), (i32, i32))> {
+    if packed == 0 || width <= 0 || height <= 0 {
+        return None;
+    }
+    let (n, d) = (i64::from((packed >> 32) as u32), i64::from(packed as u32));
+    let side = |output: i32| ((n * i64::from(output)) / d).clamp(1, i64::from(output)) as i32;
+    Some(((side(width), side(height)), (width, height)))
+}
+
+#[cfg(test)]
+mod own_scale_tests {
+    use super::{DLSS, OWN, own_scale_waits, own_sizes_at};
+
+    #[test]
+    fn a_scale_change_the_block_does_not_show_still_resets_the_frame() {
+        // 1/1 to the console default: the title's block holds 1/1 both ways.
+        assert!(own_scale_waits(OWN, 0, packed(1, 1)));
+        assert!(own_scale_waits(OWN, packed(1, 1), 0));
+        assert!(!own_scale_waits(OWN, packed(1, 1), packed(1, 1)));
+        // DLSS or FSR answering: the own upscaler's scale is not used.
+        assert!(!own_scale_waits(DLSS, packed(1, 1), 0));
+    }
+
+    fn packed(n: u64, d: u64) -> u64 {
+        n << 32 | d
+    }
+
+    #[test]
+    fn the_titles_own_two_thirds_is_kept_while_nothing_is_set() {
+        assert_eq!(own_sizes_at(0, 2560, 1440), None);
+    }
+
+    #[test]
+    fn one_to_one_renders_the_whole_output() {
+        assert_eq!(own_sizes_at(packed(1, 1), 2560, 1440), Some(((2560, 1440), (2560, 1440))));
+    }
+
+    #[test]
+    fn a_part_is_of_the_output_not_of_two_thirds_of_it() {
+        // 2/3 of 1440p, not 2/3 of the title's 1706x960.
+        assert_eq!(own_sizes_at(packed(2, 3), 2560, 1440), Some(((1706, 960), (2560, 1440))));
+        assert_eq!(own_sizes_at(packed(1, 2), 2560, 1440), Some(((1280, 720), (2560, 1440))));
+        assert_eq!(own_sizes_at(packed(29, 30), 3840, 2160), Some(((3712, 2088), (3840, 2160))));
+    }
+
+    #[test]
+    fn no_output_size_is_left_to_the_title() {
+        assert_eq!(own_sizes_at(packed(1, 1), 0, 1440), None);
+    }
 }
 
 // FidelityFX API constants (`ffx_api.h`, `ffx_upscale.h`).
@@ -353,13 +449,18 @@ const DLSS_MV_LOW_RES: i32 = 1 << 1;
 const DLSS_MV_JITTERED: i32 = 1 << 2;
 const DLSS_DEPTH_INVERTED: i32 = 1 << 3;
 const DLSS_AUTO_EXPOSURE: i32 = 1 << 6;
-/// `NVSDK_NGX_DLSS_Hint_Render_Preset_*`: per-tier Transformer defaults
-/// when `LARP_DLSS_PRESET` is unset (DLAA/UQ/Q/B -> K, Performance -> M,
-/// UltraPerformance -> L). Never default DLAA to legacy CNN Preset F, which
-/// produces flickering black ringing speckles on grazing-angle car headlight
-/// road reflections.
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_K`: the first transformer model, asked
+/// by default on RTX 20/30 (whose tensor cores have no FP8 math, so K runs
+/// faster than M) and for DLAA/UltraQuality/Quality/Balanced on Ada+. Never
+/// default DLAA to legacy CNN Preset F, which produces flickering black
+/// ringing speckles on grazing-angle car headlight road reflections.
 const PRESET_K: u32 = 11;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_L`: transformer preset for
+/// UltraPerformance on Ada+.
 const PRESET_L: u32 = 12;
+/// `NVSDK_NGX_DLSS_Hint_Render_Preset_M`: the second transformer model, asked
+/// by default for Performance from Ada on (FP8 tensor math starts there) and
+/// on any adapter larp does not place.
 const PRESET_M: u32 = 13;
 
 /// `NVSDK_NGX_SUCCEED`.
@@ -908,23 +1009,53 @@ fn probe(allocate: GetParams, destroy: DestroyParams) -> Option<Layout> {
     None
 }
 
+/// The preset NGX is asked when `LARP_DLSS_PRESET` names none: K before Ada
+/// (RTX 20/30 have no FP8 tensor math), M from Ada on and on any other adapter.
+fn default_preset(arch: crate::mfg::Arch) -> u32 {
+    use crate::mfg::Arch;
+    match arch {
+        Arch::AmpereTuring => PRESET_K,
+        Arch::Ada | Arch::Blackwell | Arch::Other => PRESET_M,
+    }
+}
+
+/// Resolves the global preset override (or `None` for per-tier Transformer
+/// defaults) from `LARP_DLSS_PRESET` and the adapter architecture:
+/// - Explicit `LARP_DLSS_PRESET` wins on every architecture.
+/// - On Turing/Ampere (no FP8 tensor cores), unset uses uniform K.
+/// - From Ada on, unset uses per-tier Transformer defaults (`None`:
+///   DLAA/UQ/Q/B -> K, Performance -> M, UltraPerformance -> L).
+fn resolve_preset(parsed: Option<u32>, arch: crate::mfg::Arch) -> Option<u32> {
+    parsed.or_else(|| (default_preset(arch) == PRESET_K).then_some(PRESET_K))
+}
+
 /// The explicit global preset override (`LARP_DLSS_PRESET`: a letter or the
-/// number), or `None` to apply per-tier DLSS 4.5 defaults. Read once, at NGX's
-/// start: an unrecognised value is warned once and falls back to per-tier auto.
-fn preset() -> Option<u32> {
+/// number) or architecture default (`Some(K)` on RTX 20/30, `None` for per-tier
+/// Transformer defaults on Ada+), and whether `LARP_DLSS_PRESET` named it.
+/// Read once, at NGX's start: an unrecognised value is warned once.
+fn preset(arch: crate::mfg::Arch) -> (Option<u32>, bool) {
     let value = std::env::var("LARP_DLSS_PRESET").ok();
-    parse_preset(value.as_deref()).unwrap_or_else(|v| {
-        tracing::warn!(
-            "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): per-tier defaults are asked"
-        );
-        None
-    })
+    match parse_preset(value.as_deref()) {
+        Ok(Some(p)) => (Some(p), true),
+        Ok(None) => (resolve_preset(None, arch), false),
+        Err(v) => {
+            let fallback = resolve_preset(None, arch);
+            tracing::warn!(
+                "LARP_DLSS_PRESET=\"{v}\" is no preset NGX has (A to O, or 0 to 15): {}",
+                fallback.map_or_else(
+                    || "per-tier defaults are asked".to_owned(),
+                    |p| format!("preset {} is asked", preset_name(p)),
+                )
+            );
+            (fallback, false)
+        }
+    }
 }
 
 /// `LARP_DLSS_PRESET`'s value as an optional global override: `A`..`O` are
 /// 1..15, and a number is taken as it is if NGX has it (0, its default, to 15).
-/// Unset or blank returns `Ok(None)` (use per-tier defaults); anything else is
-/// the trimmed value, refused.
+/// Unset or blank returns `Ok(None)` (use architecture/per-tier defaults);
+/// anything else is the trimmed value, refused.
 fn parse_preset(value: Option<&str>) -> Result<Option<u32>, &str> {
     let v = value.unwrap_or("").trim();
     if v.is_empty() {
@@ -1017,7 +1148,7 @@ pub fn prepare() -> Result<String, String> {
     let paths: &'static [*const u16] = Box::leak(
         model.as_deref().map(|p| Box::leak(wide(p).into_boxed_slice()).as_ptr()).into_iter().collect(),
     );
-    let log = std::env::var_os("LARP_DLSS_LOG").is_some_and(|v| v == "1");
+    let log = larp_core::switch::on("LARP_DLSS_LOG");
     let info: &'static CommonInfo = Box::leak(Box::new(CommonInfo {
         paths: if paths.is_empty() { std::ptr::null() } else { paths.as_ptr() },
         path_count: paths.len() as u32,
@@ -1076,7 +1207,13 @@ pub fn prepare() -> Result<String, String> {
             model.as_deref().unwrap_or("none: LARP_DLSS_PATH unset")
         ));
     }
-    let preset = preset();
+    let arch = crate::mfg::arch();
+    let (preset, named) = preset(arch);
+    let source = match (named, arch) {
+        (true, _) => "LARP_DLSS_PRESET",
+        (false, crate::mfg::Arch::AmpereTuring) => "default for RTX 20/30",
+        (false, _) => "default",
+    };
     let negate_jitter = parse_negate_jitter(std::env::var("LARP_DLSS_JITTER").ok().as_deref());
     let _ = NGX.set(Ngx {
         capability: get_capability,
@@ -1090,7 +1227,7 @@ pub fn prepare() -> Result<String, String> {
         negate_jitter,
     });
     Ok(format!(
-        "NGX core {core}, model folder {}, preset {}, parameter maps with {}{}",
+        "NGX core {core}, model folder {}, preset {} ({source}), parameter maps with {}{}",
         model.as_deref().unwrap_or("none (the program's own)"),
         preset.map_or_else(|| "auto (DLAA/UQ/Q/B=K, P=M, UP=L)".to_owned(), preset_name),
         layout.name,
@@ -1458,8 +1595,8 @@ fn once_failed(what: &str, result: u32) {
 }
 
 /// The perf-quality value for a render-to-output ratio. A size on the
-/// title's grid ([`GRID`]) lies a little to either side of its mode's
-/// ratio.
+/// title's grid ([`larp_core::upscale::GRID`]) lies a little to either side
+/// of its mode's ratio.
 fn perf_quality(ratio: f32) -> i32 {
     match ratio {
         r if r >= 0.98 => 5,  // DLAA
@@ -1843,7 +1980,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
 
 #[cfg(test)]
 mod tests {
-    use super::{History, parse_negate_jitter, parse_preset};
+    use super::{History, default_preset, parse_negate_jitter, parse_preset};
+    use crate::mfg::Arch;
 
     const NGX_SUCCESS: u32 = 1;
     const NGX_FAIL: u32 = 0xBAD0_0000;
@@ -1904,7 +2042,7 @@ mod tests {
 
     #[test]
     fn the_dlss_preset_is_a_letter_or_a_number_ngx_knows_else_refused() {
-        // Unset or blank: None (auto per-tier defaults).
+        // Unset or blank: None (auto per-tier / architecture defaults).
         for value in [None, Some(""), Some("  "), Some("\t")] {
             assert_eq!(parse_preset(value), Ok(None), "{value:?}");
         }
@@ -1913,7 +2051,7 @@ mod tests {
         assert_eq!(parse_preset(Some("13")), Ok(Some(13)));
         assert_eq!(parse_preset(Some("0")), Ok(Some(0)));
         assert_eq!(parse_preset(Some("15")), Ok(Some(15)));
-        // Refused, with the trimmed value for the warning: caller falls back to per-tier auto.
+        // Refused, with the trimmed value for the warning: caller falls back to default.
         assert_eq!(parse_preset(Some("Z")), Err("Z"));
         assert_eq!(parse_preset(Some(" z ")), Err("z"));
         assert_eq!(parse_preset(Some("KL")), Err("KL"));
@@ -1921,6 +2059,25 @@ mod tests {
         assert_eq!(parse_preset(Some("99")), Err("99"));
         assert_eq!(parse_preset(Some("-1")), Err("-1"));
         assert_eq!(parse_preset(Some("1.5")), Err("1.5"));
+    }
+
+    #[test]
+    fn default_preset_is_k_before_ada_and_m_from_ada_on() {
+        // NGX's render-preset hint numbers: K is 11, M is 13.
+        assert_eq!(default_preset(Arch::AmpereTuring), 11);
+        assert_eq!(default_preset(Arch::Ada), 13);
+        assert_eq!(default_preset(Arch::Blackwell), 13);
+        assert_eq!(default_preset(Arch::Other), 13);
+    }
+
+    #[test]
+    fn an_asked_preset_wins_over_the_architecture_default() {
+        use super::{PRESET_K, resolve_preset};
+        assert_eq!(resolve_preset(None, Arch::AmpereTuring), Some(PRESET_K));
+        assert_eq!(resolve_preset(None, Arch::Ada), None);
+        assert_eq!(resolve_preset(parse_preset(Some("M")).unwrap(), Arch::AmpereTuring), Some(13));
+        assert_eq!(resolve_preset(parse_preset(Some("0")).unwrap(), Arch::AmpereTuring), Some(0));
+        assert_eq!(resolve_preset(parse_preset(Some("K")).unwrap(), Arch::Ada), Some(11));
     }
 
     #[test]

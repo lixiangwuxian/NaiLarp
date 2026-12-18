@@ -12,6 +12,27 @@ names another. The mechanism, the folder's lookup and what it checks: `crates/la
 - `<stage>`: `compute`, `pixel`, `vertex` or `mesh` (profiles `cs_6_6`, `ps_6_6`, `vs_6_6`, `ms_6_6`; entry
   `main`).
 - Nothing derived from the title's files goes in this folder beyond what the HLSL itself states.
+- No `[noinline]`: AMD's Windows driver (32.0.32029.2010, RX 7900 XTX) cannot compile a function call left in the DXIL,
+  however small the function, and removes the device (`0x887A0020`) instead of refusing the pipeline.
+
+## Wave size of the shadow queries
+
+The compute replacements `1250dc0656b3c091`, `fb515ca95d694c18` and `ffd9788ba9fec033`
+request **32 lanes** with `[WaveSize(32)]` on `main`. This is a property of the compiled shader.
+The host maximum controls translation (`emit::set_host_max_wave`). Both offline translation
+and runtime binding call `shader_replace::apply`, which looks up the hash and stage and
+selects a heap variant. Neither lookup nor the binding and native 16-bit checks filter on
+wave width. The separate NVIDIA driver policy applies only to `191ecaed66eea3b1`.
+
+A host supporting both 32 and 64 lanes can therefore use these same 32-lane kernels even
+with a maximum of 64. There is no 64-lane build of these three kernels and no loader
+fallback guaranteed for a device supporting only 64 lanes. A successful lookup on such a
+profile says nothing about whether the device can create the pipeline.
+
+`cargo test -p larp --test shader_sources` checks the entry attributes and applies the
+built DXIL with a synthetic binding interface for NVIDIA/max 32 and AMD/max 64, on both
+heap layouts. This exercises offline selection only. AMD pipeline creation, rendering and
+timing still require hardware.
 
 ## Descriptor heap layouts
 
@@ -21,6 +42,16 @@ writes the 1,000,000-slot DXIL to the replacement directory and the 2,097,152-sl
 base file's binding declarations with the wide variant. If any installed replacement lacks a usable
 wide variant, the layer uses the 1,000,000-slot heap for the whole run. When packaging a build, copy
 the entire `target/shader-replace/` tree, including the subdirectories and the binding declarations.
+
+## Builds for an Intel card
+
+A source that reads a ray query's committed hit has those reads twice: as they were, and under
+`#ifdef LARP_COMMITTED_GUARD` inside a `[branch]` that only a committed triangle hit enters (so does
+`trace_shadow_rays.hlsli`). The build compiles such a source once more with the define into `intel/`
+(and `intel/heap-2097152/`), and the loader takes that build on an Intel card under Windows
+(`LARP_COMMITTED_GUARD`), where the other form hung the device (#2246). Without the define the source
+preprocesses to what it was: the files of the other folders do not change with it. Keep both forms in
+step when editing such a read.
 
 Both layouts keep the layer's fixed-size slot shift and stride arrays. Their bounds are independent of
 the descriptor heap layout.
@@ -111,7 +142,11 @@ that computes an index has no such clamp unless it writes one).
 A buffer in the view heap is viewed as the translation reads it, and must be read the same way:
 `ByteAddressBuffer` / `RWByteAddressBuffer` (raw) for every untyped access (dword loads, stores, atomics,
 typed-format loads, and indexed ones at index x the console descriptor's stride); `Buffer<float4>` /
-`RWBuffer<float4>` for `buffer_load_format` / `buffer_store_format`. A raw view begins on the 16 bytes at or
+`RWBuffer<float4>` for `buffer_load_format` / `buffer_store_format`, except a view the title makes
+`R32_UINT` and fills with packed words, read and written as `Buffer<uint>` / `RWBuffer<uint>` so the
+bits pass unconverted: the tile list at table 0 +0x780 in `191ecaed66eea3b1`, `b8f3f7979d6bbc50` and
+`eae3498e6553afa8`. The translations of the shadow and raster classifiers that share this list read it as
+uint too (`uint_buffer` in `crates/larp-shader/src/emit/by_hash.rs`). A raw view begins on the 16 bytes at or
 below the console view's start: add the slot's shift from `t253` to every byte offset through it, unless the
 sum passes 2^32, and take it from a size (`shifted(slot, offset)` in the files here). Texture atomics: `R32_UINT`
 (`RWTexture*<uint>`) for 32-bit, `R32G32_UINT` (`RWTexture*<uint2>`) for 64-bit operations.
@@ -290,6 +325,11 @@ reflection stripped). The build compiles with `-enable-16bit-types`: a replaceme
 and on a device without them it is refused at its program's first use and the translation runs. A container compiled without
 validation (`-Vd`, digest zero) is accepted: the layer sets the digest native D3D12 checks and says so in the
 log line.
+
+Replacements that include `view_heap_layout.hlsli` are compiled for both the 1,000,000-slot and
+2,097,152-slot view heaps. Copy the full built `shader-replace` directory alongside the executable,
+including the `heap-2097152` subdirectory. On a wide heap, seven portable lighting replacements use
+their translated shaders until a matching wide build is available.
 
 ## What the log says
 

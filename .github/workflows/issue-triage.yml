@@ -45,8 +45,13 @@ jobs:
             }
 
             const isBug = (issue.labels || []).some(l => l.name === 'bug') || /^\[Bug\]/i.test(issue.title || '');
-            const hasLog = /user-attachments\/files\/|\.log\b|\.zip\b|larp-logs-|```[\s\S]{80,}```/i.test(issue.body || '');
-
+            // This exact label mirrors bug_report.yml; user-authored Logs headings may contain real links.
+            const formLogsHeading = '### Logs (`bin\\larp.exe zip-logs` or `play.log`)';
+            const bodyWithoutFormHeading = (issue.body || '')
+              .split(/\r?\n/)
+              .filter(line => line.trim() !== formLogsHeading)
+              .join('\n');
+            const hasLog = /user-attachments\/files\/|\.log\b|\.zip\b|larp-logs-|```[\s\S]{80,}```/i.test(bodyWithoutFormHeading);
             if (isBug && !hasLog) {
               labels.push('needs-logs');
               await github.rest.issues.createComment({

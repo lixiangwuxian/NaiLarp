@@ -1831,7 +1831,14 @@ void comp_main()
                     {
                     }
                     rq_hit = rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifndef LARP_COMMITTED_GUARD
                     rq_t = rq.CommittedRayT();
+#else /* LARP_COMMITTED_GUARD */
+                    [branch] if (rq_hit)
+                    {
+                        rq_t = rq.CommittedRayT();
+                    }
+#endif /* LARP_COMMITTED_GUARD */
                 }
                 uint _5017 = rq_hit ? asuint(rq_t) : _2224;
                 uint _5018 = rq_hit ? 1u : 0u;

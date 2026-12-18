@@ -356,8 +356,8 @@ pub fn create_ended(ok: bool) {
             // Counted as readback objects, not as taken buffers.
             if !ok {
                 crate::copyback::readbacks::released(start);
-                crate::regions::untake(start);
-                crate::shadow::let_go_taken(start as u64);
+                let end = crate::regions::untake(start);
+                crate::shadow::let_go_taken(start as u64, end);
             }
             let _ = len;
         } else if ok {
@@ -374,8 +374,8 @@ pub fn create_ended(ok: bool) {
             #[cfg(not(feature = "diagnostics"))]
             let _ = len;
         } else {
-            crate::regions::untake(start);
-            crate::shadow::let_go_taken(start as u64);
+            let end = crate::regions::untake(start);
+            crate::shadow::let_go_taken(start as u64, end);
             #[cfg(feature = "diagnostics")]
             counts::add(counts::FAILED, 1);
         }
@@ -939,8 +939,8 @@ pub fn released(memory: usize, cpu_kind: u8) {
     crate::bufobj::seen::gone(memory, false);
     // A readback object (either heap): no longer the GPU's.
     if crate::copyback::readbacks::released(memory) {
-        crate::regions::untake(memory);
-        crate::shadow::let_go_taken(memory as u64);
+        let end = crate::regions::untake(memory);
+        crate::shadow::let_go_taken(memory as u64, end);
         if registry_on() {
             registry().remove(&memory);
         }
@@ -949,8 +949,8 @@ pub fn released(memory: usize, cpu_kind: u8) {
     if cpu_kind > 1 {
         return;
     }
-    if crate::regions::untake(memory) {
-        crate::shadow::let_go_taken(memory as u64);
+    if let Some(end) = crate::regions::untake(memory) {
+        crate::shadow::let_go_taken(memory as u64, Some(end));
         #[cfg(feature = "diagnostics")]
         counts::add(counts::TAKEN_RELEASED, 1);
     }
@@ -992,8 +992,8 @@ fn stale_takes(resource: &Resource) -> Option<usize> {
         }
         // A readback object's entry goes with its take, as at its release.
         crate::copyback::readbacks::released(start);
-        crate::regions::untake(start);
-        crate::shadow::let_go_taken(start as u64);
+        let end = crate::regions::untake(start);
+        crate::shadow::let_go_taken(start as u64, end);
         if STALE_TAKES.fetch_add(1, Relaxed) == 0 {
             tracing::warn!(
                 taken = format_args!("{start:#x}"),
@@ -1587,6 +1587,12 @@ pub(crate) mod check {
 mod tests {
     use super::*;
 
+    // `touches` is a conservative fast-path query over per-class min/max bounds;
+    // it may report gaps between unrelated final ranges. Tests need exact overlap.
+    fn has_wcheap_final(from: usize, to: usize) -> bool {
+        crate::finals::meeting(from, to).iter().any(|f| f.class == Class::WcHeap)
+    }
+
     #[test]
     fn read_unlock_preserves_open_write_lock_and_finalization() {
         const BASE: usize = 0x7000_1000_0000;
@@ -1608,7 +1614,7 @@ mod tests {
         assert!(!open().contains_key(&BASE));
         unlocking(read_lock);
         assert!(!open().contains_key(&BASE));
-        assert!(!crate::finals::touches(BASE, BASE + 256));
+        assert!(!has_wcheap_final(BASE, BASE + 256));
 
         // An overlapping read lock/unlock while a write lock is open must not
         // decrement or remove the write lock's `OPEN` entry.
@@ -1618,13 +1624,13 @@ mod tests {
         locked(read_lock);
         unlocking(read_lock);
         assert_eq!(open().get(&BASE).map(|e| e.openers), Some(1));
-        assert!(!crate::finals::touches(BASE, BASE + 256));
+        assert!(!has_wcheap_final(BASE, BASE + 256));
 
         // Closing the real write lock now observes its open entry and marks the
         // written range final.
         unlocking(write_lock);
         assert!(!open().contains_key(&BASE));
-        assert!(crate::finals::touches(BASE, BASE + 256));
+        assert!(has_wcheap_final(BASE, BASE + 256));
 
         // Nested write locks stay balanced across an interleaved read unlock.
         locked(write_lock);
@@ -1634,10 +1640,10 @@ mod tests {
         assert_eq!(open().get(&BASE).map(|e| e.openers), Some(2));
         unlocking(write_lock);
         assert_eq!(open().get(&BASE).map(|e| e.openers), Some(1));
-        assert!(!crate::finals::touches(BASE, BASE + 256));
+        assert!(!has_wcheap_final(BASE, BASE + 256));
         unlocking(write_lock);
         assert!(!open().contains_key(&BASE));
-        assert!(crate::finals::touches(BASE, BASE + 256));
+        assert!(has_wcheap_final(BASE, BASE + 256));
 
         crate::finals::end(BASE, BASE + LEN, Ended::BufferReleased);
     }
@@ -1675,7 +1681,7 @@ mod tests {
         // range final.
         unlocking(write_lock);
         assert!(!open().contains_key(&BASE));
-        assert!(crate::finals::touches(BASE, BASE + 256));
+        assert!(has_wcheap_final(BASE, BASE + 256));
 
         crate::finals::end(BASE, BASE + LEN, Ended::BufferReleased);
     }
@@ -1757,11 +1763,11 @@ mod tests {
         unlocking(write_lock2);
         assert!(!object2.lock_open());
         assert_eq!(open().get(&BASE2).map(|e| e.openers), Some(1));
-        assert!(!crate::finals::touches(BASE2, BASE2 + 256));
+        assert!(!has_wcheap_final(BASE2, BASE2 + 256));
 
         unlocking(write_lock2);
         assert!(!open().contains_key(&BASE2));
-        assert!(crate::finals::touches(BASE2, BASE2 + 256));
+        assert!(has_wcheap_final(BASE2, BASE2 + 256));
 
         let _ = crate::bufobj::released(BASE);
         let _ = crate::bufobj::released(BASE2);

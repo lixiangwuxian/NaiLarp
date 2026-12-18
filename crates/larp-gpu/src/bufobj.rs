@@ -947,7 +947,7 @@ pub(crate) fn opened() -> u64 {
 /// A write lock on `object` closes (`tex_unlock` at entry): whether one
 /// was seen open.
 pub(crate) fn lock_closing(object: &Object) -> bool {
-    let seen = object.open.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
+    let seen = object.open.try_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_ok();
     if seen {
         OPEN_NOW.fetch_sub(1, Release);
     }

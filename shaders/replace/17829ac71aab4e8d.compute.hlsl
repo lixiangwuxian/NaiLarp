@@ -736,7 +736,11 @@ void comp_main()
                                         }
                                     }
                                     rq2_hit = rq2.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifndef LARP_COMMITTED_GUARD
                                     if (rq2_hit)
+#else /* LARP_COMMITTED_GUARD */
+                                    [branch] if (rq2_hit)
+#endif /* LARP_COMMITTED_GUARD */
                                     {
                                         rq2_t = rq2.CommittedRayT();
                                     }

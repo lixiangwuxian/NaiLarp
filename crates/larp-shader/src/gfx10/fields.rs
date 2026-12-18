@@ -38,6 +38,118 @@ pub enum Operand {
     },
 }
 
+/// Inline small operand buffer (2 for SOP/DS, 4 for VALU), eliminating
+/// per-instruction heap `Vec<Operand>` allocations during decoding.
+#[derive(Clone, Copy)]
+pub struct SmallOps<const N: usize> {
+    items: [Operand; N],
+    len: u8,
+}
+
+impl<const N: usize> SmallOps<N> {
+    #[inline]
+    pub const fn empty() -> Self {
+        Self {
+            items: [Operand::Const(0); N],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, op: Operand) {
+        let idx = usize::from(self.len);
+        assert!(idx < N, "SmallOps<{N}> overflow");
+        self.items[idx] = op;
+        self.len += 1;
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[Operand] {
+        &self.items[..usize::from(self.len)]
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [Operand] {
+        let len = usize::from(self.len);
+        &mut self.items[..len]
+    }
+}
+
+impl<const N: usize> Default for SmallOps<N> {
+    #[inline]
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl<const N: usize> std::ops::Deref for SmallOps<N> {
+    type Target = [Operand];
+    #[inline]
+    fn deref(&self) -> &[Operand] {
+        self.as_slice()
+    }
+}
+
+impl<const N: usize> std::ops::DerefMut for SmallOps<N> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [Operand] {
+        self.as_mut_slice()
+    }
+}
+
+impl<const N: usize> PartialEq for SmallOps<N> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<const N: usize> Eq for SmallOps<N> {}
+
+impl<const N: usize> std::fmt::Debug for SmallOps<N> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_slice(), f)
+    }
+}
+
+impl<const N: usize, const K: usize> From<[Operand; K]> for SmallOps<N> {
+    #[inline]
+    fn from(ops: [Operand; K]) -> Self {
+        const { assert!(K <= N) };
+        let mut out = Self::empty();
+        out.items[..K].copy_from_slice(&ops);
+        out.len = K as u8;
+        out
+    }
+}
+
+impl<'a, const N: usize> IntoIterator for &'a SmallOps<N> {
+    type Item = &'a Operand;
+    type IntoIter = std::slice::Iter<'a, Operand>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl<'a, const N: usize> IntoIterator for &'a mut SmallOps<N> {
+    type Item = &'a mut Operand;
+    type IntoIter = std::slice::IterMut<'a, Operand>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_mut_slice().iter_mut()
+    }
+}
+
+impl<const N: usize> IntoIterator for SmallOps<N> {
+    type Item = Operand;
+    type IntoIter = std::iter::Take<std::array::IntoIter<Operand, N>>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.into_iter().take(usize::from(self.len))
+    }
+}
+
 /// Operand code of `null` (no register; reads as 0).
 pub const NULL: u8 = 125;
 const VCC: u8 = 106;
@@ -55,7 +167,7 @@ pub enum Fields {
     /// SOP1, SOP2, SOPC, SOPK; `imm` is SOPK's 16-bit immediate.
     Sop {
         dst: Option<Operand>,
-        src: Vec<Operand>,
+        src: SmallOps<2>,
         imm: Option<u16>,
     },
     /// The 16-bit immediate: branch offset in dwords, wait counts, message...
@@ -81,7 +193,7 @@ pub enum Fields {
     Ds {
         dst: Option<Operand>,
         addr: Option<Operand>,
-        data: Vec<Operand>,
+        data: SmallOps<2>,
         offset0: u8,
         offset1: u8,
         gds: bool,
@@ -146,7 +258,7 @@ pub struct Valu {
     pub carry: Option<Operand>,
     /// In operand order, including the implicit VCC of VOP2 `v_cndmask_b32`
     /// and carry-in, and the literal of `v_madmk`/`v_madak` forms.
-    pub src: Vec<Operand>,
+    pub src: SmallOps<4>,
     /// Bit i applies to `src[i]`. For VOP3P, `neg` is the low half's.
     pub neg: u8,
     pub abs: u8,
@@ -201,12 +313,12 @@ impl Instruction {
                 let sdst = scalar((w0 >> 16 & 0x7F) as u8, dst);
                 let ssrc = |shift: u32, dwords| source(w0 >> shift & 0xFF, dwords, w1);
                 let (dst, src) = match self.encoding {
-                    Encoding::Sop2 => (Some(sdst), vec![ssrc(0, src0), ssrc(8, src1)]),
-                    Encoding::Sopc => (None, vec![ssrc(0, src0), ssrc(8, src1)]),
+                    Encoding::Sop2 => (Some(sdst), SmallOps::from([ssrc(0, src0), ssrc(8, src1)])),
+                    Encoding::Sopc => (None, SmallOps::from([ssrc(0, src0), ssrc(8, src1)])),
                     _ => match name {
-                        "s_getpc_b64" => (Some(sdst), vec![]),
-                        "s_setpc_b64" | "s_rfe_b64" => (None, vec![ssrc(0, src0)]),
-                        _ => (Some(sdst), vec![ssrc(0, src0)]),
+                        "s_getpc_b64" => (Some(sdst), SmallOps::empty()),
+                        "s_setpc_b64" | "s_rfe_b64" => (None, SmallOps::from([ssrc(0, src0)])),
+                        _ => (Some(sdst), SmallOps::from([ssrc(0, src0)])),
                     },
                 };
                 Fields::Sop {
@@ -218,15 +330,15 @@ impl Instruction {
             Encoding::Sopk => {
                 let sdst = scalar((w0 >> 16 & 0x7F) as u8, 1 + u8::from(name == "s_call_b64"));
                 let (dst, src) = match name {
-                    "s_setreg_imm32_b32" => (None, vec![Operand::Literal(w1)]),
-                    "s_version" => (None, vec![]),
+                    "s_setreg_imm32_b32" => (None, SmallOps::from([Operand::Literal(w1)])),
+                    "s_version" => (None, SmallOps::empty()),
                     n if n.starts_with("s_cmpk_")
                         || n.starts_with("s_waitcnt_")
                         || n == "s_setreg_b32" =>
                     {
-                        (None, vec![sdst])
+                        (None, SmallOps::from([sdst]))
                     }
-                    _ => (Some(sdst), vec![]),
+                    _ => (Some(sdst), SmallOps::empty()),
                 };
                 Fields::Sop {
                     dst,
@@ -301,17 +413,25 @@ impl Instruction {
                             | "ds_gws_sema_release_all"
                     ) {
                     0
-                } else if pair || name.contains("cmpst") || name.contains("mskor") {
+                } else if pair
+                    || name.contains("cmpst")
+                    || name.contains("mskor")
+                    || name.starts_with("ds_wrap")
+                {
+                    // (ds_wrap_rtn_b32 takes the wrap limit and the value
+                    // to add: data0 and data1.)
                     2
                 } else {
                     1
                 };
+                let mut ds_data = SmallOps::empty();
+                for i in 0..data {
+                    ds_data.push(vector(w1 >> (8 + 8 * i) & 0xFF, ty));
+                }
                 Fields::Ds {
                     dst: returns.then(|| vector(w1 >> 24, ty * (1 + u8::from(pair)))),
                     addr: (!no_addr).then(|| vector(w1 & 0xFF, 1)),
-                    data: (0..data)
-                        .map(|i| vector(w1 >> (8 + 8 * i) & 0xFF, ty))
-                        .collect(),
+                    data: ds_data,
                     offset0: w0 as u8,
                     offset1: (w0 >> 8) as u8,
                     gds: bit(w0, 17),
@@ -512,22 +632,22 @@ impl Instruction {
                             VCC
                         };
                         v.dst = v.dst.or(Some(scalar(mask, lanes)));
-                        v.src = vec![op0, op1];
+                        v.src = SmallOps::from([op0, op1]);
                     }
                     Encoding::Vop1 => {
                         v.dst = Some(valu_dst(name, w0 >> 17 & 0xFF, dst_n));
-                        v.src = vec![op0];
+                        v.src = SmallOps::from([op0]);
                     }
                     _ => {
                         v.dst = Some(vector(w0 >> 17 & 0xFF, dst_n));
                         v.src = match name {
                             n if n.ends_with("mk_f32") || n.ends_with("mk_f16") => {
-                                vec![op0, Operand::Literal(ext), op1]
+                                SmallOps::from([op0, Operand::Literal(ext), op1])
                             }
                             n if n.ends_with("ak_f32") || n.ends_with("ak_f16") => {
-                                vec![op0, op1, Operand::Literal(ext)]
+                                SmallOps::from([op0, op1, Operand::Literal(ext)])
                             }
-                            _ => vec![op0, op1],
+                            _ => SmallOps::from([op0, op1]),
                         };
                         if carry_in {
                             v.src.push(scalar(VCC, lanes));
@@ -558,22 +678,21 @@ impl Instruction {
                     _ if VOP3_TWO_SOURCES.contains(&name) => 2,
                     _ => 3,
                 };
-                v.src = (0..count)
-                    .map(|i| {
-                        let code = field(i as u32);
-                        if i == 0 && name.starts_with("v_interp_") {
-                            Operand::Attr {
-                                index: (code & 0x3F) as u8,
-                                chan: (code >> 6 & 3) as u8,
-                                high: code >> 8 & 1 == 1,
-                            }
-                        } else if i == 2 && carry_in {
-                            source(code, lanes, w(2))
-                        } else {
-                            source(code, src_n[i], w(2))
+                for i in 0..count {
+                    let code = field(i as u32);
+                    let op = if i == 0 && name.starts_with("v_interp_") {
+                        Operand::Attr {
+                            index: (code & 0x3F) as u8,
+                            chan: (code >> 6 & 3) as u8,
+                            high: code >> 8 & 1 == 1,
                         }
-                    })
-                    .collect();
+                    } else if i == 2 && carry_in {
+                        source(code, lanes, w(2))
+                    } else {
+                        source(code, src_n[i], w(2))
+                    };
+                    v.src.push(op);
+                }
                 v.clamp = w0 >> 15 & 1 == 1;
                 v.neg = (w1 >> 29) as u8;
                 if self.encoding == Encoding::Vop3p {
@@ -590,7 +709,9 @@ impl Instruction {
                     }
                 }
                 let vdst = w0 & 0xFF;
-                v.dst = Some(if compare {
+                v.dst = Some(if name.starts_with("v_cmpx") {
+                    scalar(EXEC, lanes)
+                } else if compare {
                     scalar(vdst as u8, lanes)
                 } else {
                     valu_dst(name, vdst, dst_n)
@@ -773,7 +894,8 @@ fn data_dwords(name: &str) -> u8 {
 }
 
 /// Address dwords of an image opcode: offset, bias, compare, derivatives,
-/// coordinates, then LOD/clamp/mip, packed in pairs with `a16`.
+/// coordinates, then LOD/clamp/mip. A16 packs coordinates and LOD/clamp/mip;
+/// the G16 opcode independently packs each direction of derivatives.
 fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
     // (coordinates, derivatives per direction) for 1D 2D 3D CUBE 1D_ARRAY
     // 2D_ARRAY 2D_MSAA 2D_MSAA_ARRAY.
@@ -795,6 +917,7 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
         _ => {}
     }
     let (mut whole, mut derivs, mut packed): (u8, u8, u8) = (0, 0, coords);
+    let mut g16 = false;
     if let Some(rest) = name
         .strip_prefix("image_sample")
         .or_else(|| name.strip_prefix("image_gather4"))
@@ -804,15 +927,114 @@ fn image_addr_dwords(name: &str, dim: u8, a16: bool) -> u8 {
                 "o" | "b" | "c" => whole += 1,
                 "d" | "cd" => derivs = grads,
                 "l" | "cl" => packed += 1,
+                "g16" => g16 = true,
                 _ => {}
             }
         }
     } else if name.contains("_mip") {
         packed += 1;
     }
-    if a16 {
-        whole + 2 * derivs.div_ceil(2) + packed.div_ceil(2)
+    let derivs = if g16 {
+        2 * derivs.div_ceil(2)
     } else {
-        whole + 2 * derivs + packed
+        2 * derivs
+    };
+    let packed = if a16 { packed.div_ceil(2) } else { packed };
+    whole + derivs + packed
+}
+
+#[cfg(test)]
+mod operand_count_tests {
+    use super::*;
+
+    const DIM_2D: u8 = 1;
+    const DIM_3D: u8 = 2;
+
+    /// The `_g16` forms pack their derivatives two to a dword; the
+    /// coordinates and the rest stay 32-bit.
+    #[test]
+    fn g16_derivatives_are_packed_two_to_a_dword() {
+        assert_eq!(image_addr_dwords("image_sample_d", DIM_2D, false), 6);
+        assert_eq!(image_addr_dwords("image_sample_d_g16", DIM_2D, false), 4);
+        assert_eq!(image_addr_dwords("image_sample_d", DIM_3D, false), 9);
+        assert_eq!(image_addr_dwords("image_sample_d_g16", DIM_3D, false), 7);
+        assert_eq!(image_addr_dwords("image_sample_c_d_g16", DIM_2D, false), 5);
+        assert_eq!(image_addr_dwords("image_sample_d", DIM_2D, true), 5);
+        assert_eq!(image_addr_dwords("image_sample_d_g16", DIM_2D, true), 3);
+    }
+
+    #[test]
+    fn a16_coordinates_keep_full_gradients_without_g16() {
+        // GFX10.3: image_sample_d v10, [v1,v7,v5,v9,v11], s[0:7], s[8:11]
+        // dmask:0x1 dim:SQ_RSRC_IMG_2D a16, followed by s_endpgm.
+        let words = [0xf088_010au32, 0x4040_0a01, 0x0b09_0507, 0xbf81_0000];
+        let code: Vec<_> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let list = crate::gfx10::decode(&code).unwrap();
+        assert_eq!(list[0].name(), Some("image_sample_d"));
+        assert_eq!(list[1].name(), Some("s_endpgm"));
+        for wave64 in [false, true] {
+            let Fields::Image { addr, .. } = list[0].fields(wave64) else {
+                panic!("expected image operands");
+            };
+            assert_eq!(addr, [1, 7, 5, 9, 11].map(|r| vector(r, 1)));
+        }
+    }
+
+    fn ds_data_operands(opcode: u32) -> usize {
+        let words: [u32; 3] = [
+            (0x36 << 26) | (opcode << 18),
+            // addr v1, data0 v2, data1 v3, vdst v4.
+            0x0403_0201,
+            0xBF81_0000, // s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let list = crate::gfx10::decode(&code).expect("decode");
+        match list[0].fields(false) {
+            Fields::Ds { data, .. } => data.len(),
+            other => panic!("not a DS instruction: {other:?}"),
+        }
+    }
+
+    /// ds_wrap_rtn_b32 takes the wrap limit and the value to add.
+    #[test]
+    fn ds_wrap_takes_two_data_operands() {
+        assert_eq!(ds_data_operands(0x34), 2, "ds_wrap_rtn_b32");
+        assert_eq!(ds_data_operands(0x20), 1, "ds_add_rtn_u32");
+    }
+
+    /// An NSA image_sample_d_g16 (2D) followed by s_endpgm: its four
+    /// addresses (s, t and the packed derivatives) are the four VGPRs it
+    /// names, none taken from past its own dwords, and the next instruction
+    /// is decoded where it starts.
+    #[test]
+    fn nsa_g16_addresses_are_the_ones_encoded() {
+        // MIMG, opcode 0xa2 (bits 24:18 and 0), one NSA dword, dim 2D,
+        // dmask 0xF.
+        let w0 = (0x3C << 26)
+            | ((0xa2 & 0x7F) << 18)
+            | (0xa2 >> 7)
+            | (1 << 1)
+            | (u32::from(DIM_2D) << 3)
+            | (0xF << 8);
+        let words: [u32; 4] = [
+            w0,
+            // vaddr v1, vdata v10, srsrc s[0:7], ssamp s[0:3].
+            0x0000_0A01,
+            // The NSA dword: v7, v5, v9 (the last byte unused).
+            0x0009_0507,
+            0xBF81_0000, // s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let list = crate::gfx10::decode(&code).expect("decode");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].name(), Some("image_sample_d_g16"));
+        assert_eq!(list[0].words.len(), 3);
+        assert_eq!(list[1].name(), Some("s_endpgm"));
+        match list[0].fields(false) {
+            Fields::Image { addr, .. } => {
+                assert_eq!(addr, [1, 7, 5, 9].map(|r| vector(r, 1)));
+            }
+            other => panic!("not an image instruction: {other:?}"),
+        }
     }
 }

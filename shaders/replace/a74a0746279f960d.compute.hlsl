@@ -911,7 +911,11 @@ void comp_main()
                         uint _1090;
                         uint _1091;
                         uint _1092;
+#ifndef LARP_COMMITTED_GUARD
                         if (_1041 && (_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT))
+#else /* LARP_COMMITTED_GUARD */
+                        [branch] if (_1041 && (_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT))
+#endif /* LARP_COMMITTED_GUARD */
                         {
                             float2 _1075 = _rq.CommittedTriangleBarycentrics();
                             _1084 = true;
@@ -1823,7 +1827,11 @@ void comp_main()
                                 uint _1689;
                                 uint _1690;
                                 uint _1691;
+#ifndef LARP_COMMITTED_GUARD
                                 if (_1642 && (_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT))
+#else /* LARP_COMMITTED_GUARD */
+                                [branch] if (_1642 && (_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT))
+#endif /* LARP_COMMITTED_GUARD */
                                 {
                                     float2 _1674 = _rq.CommittedTriangleBarycentrics();
                                     _1683 = true;
@@ -3143,7 +3151,11 @@ void comp_main()
                     {
                         bool _3654;
                         float _3655;
+#ifndef LARP_COMMITTED_GUARD
                         if (_3640 && (_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT))
+#else /* LARP_COMMITTED_GUARD */
+                        [branch] if (_3640 && (_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT))
+#endif /* LARP_COMMITTED_GUARD */
                         {
                             _3654 = true;
                             _3655 = _rq.CommittedRayT();

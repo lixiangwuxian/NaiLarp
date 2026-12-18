@@ -205,14 +205,21 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         }
     };
     let first = list.first_use(placed as usize);
-    // Copied at the list's first use of the view and again after a write
-    // of the source in the list (its last use is then another than this
-    // read). The copy stands where the title reads the view: the source in
+    // Refresh on first use and whenever the source's write generation changes.
+    // A source SRV read between a write and this alias copy must not hide it.
+    // The copy stands where the title reads the view: the source in
     // a layout shaders read it in, which holds a copy's read
     // (`crate::barriers`); the view's own texture is one the title does
     // not track, in the common layout, which holds the copy's write.
-    let written = crate::resource::host_side(source).is_some_and(|(copy, _)| list.uses(source, &copy, COPY_SOURCE));
-    if !first && !written {
+    let Some(to_copy) = crate::resource::host_copy(placed) else {
+        return false;
+    };
+    let Some((from_copy, _)) = crate::resource::host_side(source) else {
+        return false;
+    };
+    let written = list.uses(source, &from_copy, COPY_SOURCE);
+    let (alias_dirty, write_epoch) = list.alias_write_epoch(&to_copy, &from_copy);
+    if !first && !written && !alias_dirty {
         return true;
     }
     crate::list::uses(list, placed, COPY_DEST);
@@ -295,6 +302,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     if to_copy.rest().is_none() {
         crate::barriers::record_textures(&list.list, &[crate::barriers::copy_dest_to_common(to)]);
     }
+    list.alias_refreshed(&to_copy, &from_copy, write_epoch);
     list.keep(buffer);
     true
 }

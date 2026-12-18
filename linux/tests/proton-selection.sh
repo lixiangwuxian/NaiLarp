@@ -36,6 +36,23 @@ fake_proton() {
   fi
 }
 
+# Writes the version file of the vkd3d-proton in the Proton at $1, for a build
+# $2 commits after the vkd3d-1.1 tag, as Proton's Makefile does.
+vkd3d_version() {
+  mkdir -p "$1/files/lib/wine/vkd3d-proton"
+  printf ' 16ff748bd71a8662ac993fdf66f79370357608c4 vkd3d-proton (vkd3d-1.1-%s-g16ff748bd)\n' "$2" \
+    >"$1/files/lib/wine/vkd3d-proton/version"
+}
+
+translator_state() {
+  local proton="$1"
+  (
+    # shellcheck source=/dev/null
+    source "$COMMON"
+    larp_proton_translator_state "$proton"
+  )
+}
+
 # A fake Vulkan ICD manifest in $1 named $2 with library_path $3.
 fake_icd() {
   local dir="$1" file="$2" lib="$3"
@@ -170,6 +187,17 @@ check "AMD: a newer tree without the export is passed over" \
 
 home="$(fake_home)"
 experimental="$home/.local/share/Steam/steamapps/common/Proton - Experimental"
+old_em="$home/.local/share/Steam/compatibilitytools.d/Proton-EM Latest"
+fake_proton "$old_em" fsr4
+vkd3d_version "$old_em" 5071
+vkd3d_version "$experimental" 5742
+check "AMD: old FSR4 Proton-EM is skipped for fixed Experimental" \
+  "$(pick "$home" amd)" "$experimental"
+check "AMD: explicit PROTONPATH still honors old FSR4 Proton-EM" \
+  "$(pick "$home" amd "$old_em")" "$old_em"
+
+home="$(fake_home)"
+experimental="$home/.local/share/Steam/steamapps/common/Proton - Experimental"
 fake_proton "$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-3" fsr4
 check "AMD: GE-Proton 11 before 11-16 (crashes RADV) is not picked by itself" \
   "$(pick "$home" amd)" "$experimental"
@@ -186,11 +214,60 @@ home="$(fake_home)"
 fake_proton "$home/system-compat/proton-cachyos" fsr4
 check "AMD: a system-wide FSR 4 Proton is found" "$(pick "$home" amd)" "$home/system-compat/proton-cachyos"
 
+home="$(fake_empty_home)"
+cachy="$home/.local/share/Steam/compatibilitytools.d/Proton-CachyOS Latest"
+fake_proton "$cachy" fsr4
+check "NVIDIA fallback: uppercase Proton-CachyOS is found in a user library" \
+  "$(pick "$home" nvidia)" "$cachy"
+
+home="$(fake_empty_home)"
+cachy="$home/system-compat/Proton-CachyOS Latest"
+fake_proton "$cachy" fsr4
+check "NVIDIA fallback: uppercase Proton-CachyOS is found system-wide" \
+  "$(pick "$home" nvidia)" "$cachy"
+
 home="$(fake_home)"
 experimental="$home/.local/share/Steam/steamapps/common/Proton - Experimental"
 fake_proton "$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-3-x86_64" fsr4
 check "AMD: GE-Proton11-3-x86_64 tarball (< 11-16) is also skipped" \
   "$(pick "$home" amd)" "$experimental"
+
+home="$(fake_home)"
+experimental="$home/.local/share/Steam/steamapps/common/Proton - Experimental"
+ge_renamed="$home/.local/share/Steam/compatibilitytools.d/my-ge-build"
+fake_proton "$ge_renamed" fsr4
+printf '1784963766 GE-Proton11-3\n' >"$ge_renamed/version"
+check "AMD: a renamed GE-Proton11-3 copy (named by its version file) is also skipped" \
+  "$(pick "$home" amd)" "$experimental"
+
+home="$(fake_home)"
+experimental="$home/.local/share/Steam/steamapps/common/Proton - Experimental"
+ge_spoof="$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-16"
+fake_proton "$ge_spoof" fsr4
+printf '1784963766 GE-Proton11-3\n' >"$ge_spoof/version"
+check "AMD: a GE-Proton11-3 copy renamed GE-Proton11-16 (version file) is also skipped" \
+  "$(pick "$home" amd)" "$experimental"
+
+home="$(fake_home)"
+ge_renamed_new="$home/.local/share/Steam/compatibilitytools.d/renamed-ge"
+fake_proton "$ge_renamed_new" fsr4
+printf '1796000000 GE-Proton11-16\n' >"$ge_renamed_new/version"
+check "AMD: a renamed GE-Proton11-16 copy (named by its version file) is picked" \
+  "$(pick "$home" amd)" "$ge_renamed_new"
+
+home="$(fake_home)"
+fake_proton "$home/.local/share/Steam/compatibilitytools.d/zz-backup" fsr4
+printf '1796000000 GE-Proton11-16\n' >"$home/.local/share/Steam/compatibilitytools.d/zz-backup/version"
+fake_proton "$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-18" fsr4
+check "AMD: the newer GE build wins over a renamed older one (sorted by build version)" \
+  "$(pick "$home" amd)" "$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-18"
+
+home="$(fake_home)"
+fake_proton "$home/.local/share/Steam/compatibilitytools.d/aaa" fsr4
+printf '1797000000 GE-Proton11-20\n' >"$home/.local/share/Steam/compatibilitytools.d/aaa/version"
+fake_proton "$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-16" fsr4
+check "AMD: a renamed newer GE build wins over an older canonical name" \
+  "$(pick "$home" amd)" "$home/.local/share/Steam/compatibilitytools.d/aaa"
 
 home="$(fake_home)"
 ge17="$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-17-x86_64"
@@ -207,6 +284,18 @@ printf '1792530497 cachyos-11.0-20261015-slr\n' >"$cachy/version"
 check "AMD: older proton-cachyos-slr (20261015) is skipped during auto-selection" \
   "$(pick "$home" amd)" "$experimental"
 check "AMD: ... but explicit PROTONPATH to older proton-cachyos-slr is kept" \
+  "$(pick "$home" amd "$cachy")" "$cachy"
+
+# A proton-cachyos build under another folder name (umu's "Proton-CachyOS
+# Latest", a hand-renamed copy): the version file says what it is.
+home="$(fake_home)"
+experimental="$home/.local/share/Steam/steamapps/common/Proton - Experimental"
+cachy="$home/.local/share/Steam/compatibilitytools.d/Proton-CachyOS Latest"
+fake_proton "$cachy" fsr4
+printf '1792530497 cachyos-11.0-20261015-slr\n' >"$cachy/version"
+check "AMD: older proton-cachyos under another folder name (Proton-CachyOS Latest) is skipped" \
+  "$(pick "$home" amd)" "$experimental"
+check "AMD: ... but explicit PROTONPATH to it is kept" \
   "$(pick "$home" amd "$cachy")" "$cachy"
 
 home="$(fake_home)"
@@ -229,6 +318,20 @@ check "AMD: ... and reports a skip note on stderr" \
   "yes"
 check "NVIDIA: older proton-cachyos-slr is still allowed in fallback" \
   "$(pick "$home" nvidia)" "$cachy"
+
+home="$(fake_empty_home)"
+custom="$home/.local/share/Steam/steamapps/common/Proton custom"
+fake_proton "$custom" fsr4
+printf '1784963766 GE-Proton11-3\n' >"$custom/version"
+check "AMD: a renamed GE-Proton11-3 under steamapps/common is not picked in fallback" \
+  "$(pick "$home" amd)" ""
+
+home="$(fake_empty_home)"
+custom="$home/.local/share/Steam/steamapps/common/Proton custom"
+fake_proton "$custom" fsr4
+printf '1797000000 GE-Proton11-18\n' >"$custom/version"
+check "AMD: a renamed GE-Proton11-18 under steamapps/common is picked in fallback" \
+  "$(pick "$home" amd)" "$custom"
 
 home="$(fake_empty_home)"
 ge3="$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-3-x86_64"
@@ -348,6 +451,13 @@ home="$(fake_home)"
 ge3="$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-3-x86_64"
 fake_proton "$ge3" fsr4
 check "AMD non-RADV (AMD_VULKAN_ICD=AMDVLK): GE-Proton11-3-x86_64 is still not picked for FSR 4" \
+  "$(pick "$home" amd "" AMD_VULKAN_ICD=AMDVLK)" "$home/.local/share/Steam/steamapps/common/Proton - Experimental"
+
+home="$(fake_home)"
+ge_renamed="$home/.local/share/Steam/compatibilitytools.d/my-ge-build"
+fake_proton "$ge_renamed" fsr4
+printf '1784963766 GE-Proton11-3\n' >"$ge_renamed/version"
+check "AMD non-RADV (AMD_VULKAN_ICD=AMDVLK): a renamed GE-Proton11-3 copy is still not picked for FSR 4" \
   "$(pick "$home" amd "" AMD_VULKAN_ICD=AMDVLK)" "$home/.local/share/Steam/steamapps/common/Proton - Experimental"
 
 home="$(fake_home)"
@@ -505,11 +615,121 @@ got="$(hint "$home" "$logs/frame0.log" "$home/.local/share/Steam/compatibilityto
 check "#4000 hint: under a shader-fixed GE-Proton, asks for a report instead" "$(holds "$got" "Please report it")" "yes"
 check "#4000 hint: under a shader-fixed GE-Proton, offers no other Proton" "$(holds "$got" "PROTONPATH=")" "no"
 
+home2="$(fake_home)"
+experimental2="$home2/.local/share/Steam/steamapps/common/Proton - Experimental"
+fake_proton "$home2/.local/share/Steam/compatibilitytools.d/renamed-ge" fsr4
+printf '1797000000 GE-Proton11-18\n' >"$home2/.local/share/Steam/compatibilitytools.d/renamed-ge/version"
+got="$(hint "$home2" "$logs/frame0.log" "$experimental2")"
+check "#4000 hint: a renamed shader-fixed GE-Proton is offered" \
+  "$(holds "$got" "PROTONPATH=$home2/.local/share/Steam/compatibilitytools.d/renamed-ge ")" "yes"
+
 check "#4000 hint: silent when a swap chain was made" "$(hint "$home" "$logs/presented.log" "$experimental")" "rc=0"
 check "#4000 hint: silent for a stall in a later frame" "$(hint "$home" "$logs/later.log" "$experimental")" "rc=0"
 check "#4000 hint: silent after a clean run" "$(hint "$home" "$logs/clean.log" "$experimental")" "rc=0"
 check "#4000 hint: silent for an empty log" "$(hint "$home" "$logs/empty.log" "$experimental")" "rc=0"
 check "#4000 hint: silent when there is no log" "$(hint "$home" "$logs/none.log" "$experimental")" "rc=0"
+
+# --- a vkd3d-proton with the old shader translation ------------------------
+
+home="$(fake_home)"
+experimental="$home/.local/share/Steam/steamapps/common/Proton - Experimental"
+ge17="$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-17"
+proton11="$home/.local/share/Steam/steamapps/common/Proton 11.0"
+fake_proton "$proton11" no-switch
+vkd3d_version "$experimental" 5679
+check "NVIDIA: an Experimental with the old translation is kept without a fixed GE-Proton" \
+  "$(pick "$home" nvidia)" "$experimental"
+fake_proton "$ge17" fsr4
+check "NVIDIA: a fixed GE-Proton before an Experimental with the old translation" \
+  "$(pick "$home" nvidia)" "$ge17"
+check "NVIDIA: ... but explicit PROTONPATH to that Experimental is kept" \
+  "$(pick "$home" nvidia "$experimental")" "$experimental"
+vkd3d_version "$experimental" 5705
+check "NVIDIA: the last commit before the new translation counts as old" "$(pick "$home" nvidia)" "$ge17"
+vkd3d_version "$experimental" 5706
+check "NVIDIA: an Experimental with the new translation stays first" "$(pick "$home" nvidia)" "$experimental"
+printf 'no-git-repo-info\n' >"$experimental/files/lib/wine/vkd3d-proton/version"
+check "NVIDIA: an Experimental that does not name its build stays first" "$(pick "$home" nvidia)" "$experimental"
+
+check "vkd3d state: an unrecognised version is unknown" "$(translator_state "$experimental")" unknown
+vkd3d_version "$experimental" 5705
+check "vkd3d state: 5705 is old" "$(translator_state "$experimental")" old
+vkd3d_version "$experimental" 5706
+check "vkd3d state: 5706 is fixed" "$(translator_state "$experimental")" fixed
+
+home="$(fake_home)"
+experimental="$home/.local/share/Steam/steamapps/common/Proton - Experimental"
+vkd3d_version "$experimental" 5705
+system_ge="$home/system-compat/GE-Proton11-17"
+fake_proton "$system_ge" fsr4
+check "NVIDIA: a system-wide fixed GE preempts old Experimental" \
+  "$(pick "$home" nvidia)" "$system_ge"
+
+home="$(fake_home)"
+experimental="$home/.local/share/Steam/steamapps/common/Proton - Experimental"
+vkd3d_version "$experimental" 5705
+secondary="$home/secondary-library"
+renamed_ge="$secondary/compatibilitytools.d/renamed-fixed-ge"
+mkdir -p "$secondary/steamapps"
+printf '"path" "%s"\n' "$secondary" >"$home/.local/share/Steam/steamapps/libraryfolders.vdf"
+fake_proton "$renamed_ge" fsr4
+printf '1796000000 GE-Proton11-17\n' >"$renamed_ge/version"
+check "NVIDIA: a renamed fixed GE in a secondary library preempts old Experimental" \
+  "$(pick "$home" nvidia)" "$renamed_ge"
+
+# larp_old_translator_hint on log $2 and Proton $3 in home $1, as hint does.
+old_hint() {
+  local home="$1" log="$2" proton="$3"
+  (
+    export HOME="$home"
+    export LARP_SYSTEM_COMPAT_TOOLS="$home/system-compat"
+    # shellcheck source=/dev/null
+    source "$COMMON"
+    larp_old_translator_hint "$log" "$proton" 2>&1
+    echo "rc=0"
+  )
+}
+
+home="$(fake_empty_home)"
+cachy="$home/system-compat/proton-cachyos-slr"
+fake_proton "$cachy" fsr4
+printf '1792530497 cachyos-11.0-20261015-slr\n' >"$cachy/version"
+logs="$home/logs"
+mkdir -p "$logs"
+printf "\r\nthread 'larp-pipelines-6' (768) has overflowed its stack\r\n[larp exited with code 3] \r\n" >"$logs/overflow.log"
+printf ' INFO larp_gpu::host: host device: D3D12 device made\r\n[larp exited with code 3] \r\n' >"$logs/abort.log"
+printf ' INFO larp_gpu::host: host device: D3D12 device made\r\n[larp exited with code 0] \r\n' >"$logs/clean.log"
+
+check "old translation hint: silent for an abort under a Proton that does not name its build" \
+  "$(old_hint "$home" "$logs/abort.log" "$cachy")" "rc=0"
+got="$(old_hint "$home" "$logs/overflow.log" "$cachy")"
+check "old translation hint: a worker's overflow is enough, and the Proton is named" \
+  "$(first_line "$got")" "note: larp was aborted under proton-cachyos-slr (1792530497 cachyos-11.0-20261015-slr)."
+check "old translation hint: without a GE-Proton installed, says which to install" \
+  "$(holds "$got" "Try GE-Proton 11-16 or newer")" "yes"
+check "old translation hint: status 0 after a hint" "$(holds "$got" "rc=0")" "yes"
+
+vkd3d_version "$cachy" 5656
+ge17="$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-17"
+fake_proton "$ge17" fsr4
+check "old translation hint: an abort under the old translation offers the GE-Proton installed" \
+  "$(holds "$(old_hint "$home" "$logs/abort.log" "$cachy")" "PROTONPATH=$ge17 ")" "yes"
+
+vkd3d_version "$cachy" 5706
+check "old translation hint: a confirmed-fixed build is silent even after worker overflow" \
+  "$(old_hint "$home" "$logs/overflow.log" "$cachy")" "rc=0"
+vkd3d_version "$cachy" 5705
+check "old translation hint: a confirmed-old build is named after exit 3" \
+  "$(holds "$(old_hint "$home" "$logs/abort.log" "$cachy")" "note: larp was aborted under proton-cachyos-slr")" "yes"
+printf 'no-git-repo-info\n' >"$cachy/files/lib/wine/vkd3d-proton/version"
+check "old translation hint: unknown version still requires a worker overflow" \
+  "$(old_hint "$home" "$logs/abort.log" "$cachy")" "rc=0"
+check "old translation hint: unknown version reports an actual worker overflow" \
+  "$(holds "$(old_hint "$home" "$logs/overflow.log" "$cachy")" "note: larp was aborted under proton-cachyos-slr")" "yes"
+check "old translation hint: silent after a clean run" "$(old_hint "$home" "$logs/clean.log" "$cachy")" "rc=0"
+check "old translation hint: silent when there is no log" "$(old_hint "$home" "$logs/none.log" "$cachy")" "rc=0"
+check "old translation hint: silent under a fixed GE-Proton" \
+  "$(old_hint "$home" "$logs/overflow.log" "$ge17")" "rc=0"
 
 printf '\n%d passed, %d failed\n' "$passes" "$failures"
 [[ "$failures" -eq 0 ]]

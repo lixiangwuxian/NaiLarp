@@ -853,7 +853,11 @@ void comp_main()
                                             if (_q1_traced)
                                             {
                                                 _q1_hit = _rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifndef LARP_COMMITTED_GUARD
                                                 if (_q1_hit)
+#else /* LARP_COMMITTED_GUARD */
+                                                [branch] if (_q1_hit)
+#endif /* LARP_COMMITTED_GUARD */
                                                 {
                                                     _q1_t = _rq.CommittedRayT();
                                                     _q1_front = _rq.CommittedTriangleFrontFace();
@@ -1595,7 +1599,11 @@ void comp_main()
                                                 if (_q2_traced)
                                                 {
                                                     _q2_hit = _rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifndef LARP_COMMITTED_GUARD
                                                     if (_q2_hit)
+#else /* LARP_COMMITTED_GUARD */
+                                                    [branch] if (_q2_hit)
+#endif /* LARP_COMMITTED_GUARD */
                                                     {
                                                         _q2_t = _rq.CommittedRayT();
                                                         _q2_front = _rq.CommittedTriangleFrontFace();
@@ -1853,7 +1861,11 @@ void comp_main()
                                                             if (_q3_traced)
                                                             {
                                                                 _q3_hit = _rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifndef LARP_COMMITTED_GUARD
                                                                 if (_q3_hit)
+#else /* LARP_COMMITTED_GUARD */
+                                                                [branch] if (_q3_hit)
+#endif /* LARP_COMMITTED_GUARD */
                                                                 {
                                                                     _q3_t = _rq.CommittedRayT();
                                                                     _q3_front = _rq.CommittedTriangleFrontFace();
@@ -2500,7 +2512,11 @@ void comp_main()
                                         // v34 the loop's count, which the cap test after X (0x490c) reads; v28.
                                         bool _q4_hit = false;
                                         float _q4_t = 0.0f;
+#ifndef LARP_COMMITTED_GUARD
                                         if (_q4_traced && (_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT))
+#else /* LARP_COMMITTED_GUARD */
+                                        [branch] if (_q4_traced && (_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT))
+#endif /* LARP_COMMITTED_GUARD */
                                         {
                                             _q4_hit = true;
                                             _q4_t = _rq.CommittedRayT();
@@ -2693,7 +2709,11 @@ void comp_main()
                                             // v37 the loop's count, which the cap test after X (0x5684) reads; v29.
                                             bool _q5_hit = false;
                                             float _q5_t = 0.0f;
+#ifndef LARP_COMMITTED_GUARD
                                             if (_q5_traced && (_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT))
+#else /* LARP_COMMITTED_GUARD */
+                                            [branch] if (_q5_traced && (_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT))
+#endif /* LARP_COMMITTED_GUARD */
                                             {
                                                 _q5_hit = true;
                                                 _q5_t = _rq.CommittedRayT();

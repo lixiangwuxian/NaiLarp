@@ -1036,6 +1036,18 @@ public:
     */
     LPCWSTR GetName() const;
 
+    /** \brief larp: the completely empty blocks the pool holds now. The pool releases no
+    block when it empties; the layer releases them with `ReleaseOldestEmptyBlock`. */
+    size_t GetEmptyBlockCount();
+
+    /** \brief larp: when (`GetTickCount64()`, ms) the block that has been completely empty the
+    longest became empty. FALSE if the pool holds no empty block. */
+    BOOL GetOldestEmptySince(UINT64* pSinceMs);
+
+    /** \brief larp: releases the block that has been completely empty the longest, never below
+    the pool's minimum block count. FALSE if it released none. */
+    BOOL ReleaseOldestEmptyBlock();
+
     /** \brief Begins defragmentation process of the current pool.
 
     \param pDesc Structure filled with parameters of defragmentation.
@@ -1191,6 +1203,10 @@ right after Direct3D 12 is initialized and keep it alive until before Direct3D d
 class D3D12MA_API Allocator : public IUnknownImpl
 {
 public:
+    /** \brief larp: whether this allocator's pools keep the blocks that empty, for the caller to
+    release by its own ceiling. Off (the default), a pool releases them as upstream does.
+    */
+    void LarpSetKeepEmptyBlocks(bool keep);
     /// Returns cached options retrieved from D3D12 device.
     const D3D12_FEATURE_DATA_D3D12_OPTIONS& GetD3D12Options() const;
     /** \brief Returns true if `D3D12_FEATURE_DATA_ARCHITECTURE1::UMA` was found to be true.

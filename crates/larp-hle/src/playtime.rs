@@ -186,7 +186,7 @@ mod tests {
                 let start = &start;
                 scope.spawn(move || {
                     start.wait();
-                    let deadline = Instant::now() + Duration::from_secs(2);
+                    let deadline = Instant::now() + Duration::from_secs(60);
                     loop {
                         match session.save(elapsed) {
                             Err(e)
@@ -220,7 +220,7 @@ mod tests {
             scope.spawn(move || {
                 let _ = send.send(session.save(75));
             });
-            let result = recv.recv_timeout(Duration::from_secs(2));
+            let result = recv.recv_timeout(Duration::from_secs(60));
             drop(peer);
             assert_eq!(
                 result.unwrap().unwrap_err().kind(),

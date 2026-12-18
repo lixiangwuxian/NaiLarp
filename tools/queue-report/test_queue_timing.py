@@ -338,5 +338,27 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(result.stdout, "")
 
 
+
+    def test_each_play_launcher_hands_tee_one_plain_line_per_write(self):
+        # PowerShell 5.1 turns a native program's redirected stderr into error records, and Tee-Object writes
+        # their formatted text: an "At line" block, a prefix, and every line broken at the console's width.
+        # A pipeline through ForEach-Object hands Tee strings instead, one whole line per write, which is what
+        # a "framewaits:" report needs to be parsed. Read rather than run: the launchers are shell text.
+        launchers = Path(__file__).resolve().parents[2] / "docs" / "launchers"
+        play_launchers = sorted(launchers.glob("*-Play-*.bat"))
+        self.assertTrue(play_launchers)
+        for launcher in play_launchers:
+            launch_lines = [
+                line for line in launcher.read_text(encoding="utf-8").splitlines()
+                if "bin\\larp.exe') run $env:LARP_GAME_EXE" in line
+            ]
+            self.assertTrue(launch_lines, launcher.name)
+            for line in launch_lines:
+                self.assertIn(
+                    "2>&1 | ForEach-Object { $_.ToString() } | Tee-Object",
+                    line,
+                    f"{launcher.name}: every game launch must preserve its plain-line recovery log",
+                )
+
 if __name__ == "__main__":
     unittest.main()

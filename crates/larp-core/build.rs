@@ -1,6 +1,9 @@
-use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::Path;
+
+// The build script and the runtime catalog test use the same parser, so escaped
+// braces and duplicate placeholder counts cannot drift between them.
+include!("src/placeholders.rs");
 
 struct Locale {
     tag: String,
@@ -269,6 +272,14 @@ fn main() {
                 "{}: message key {key:?} has no English text",
                 path.display(),
             );
+            if i != english {
+                assert_eq!(
+                    counts(text),
+                    counts(&locales[english].messages[key]),
+                    "{}: message key {key:?} has different {{n}} placeholders than English",
+                    path.display(),
+                );
+            }
             writeln!(output, "({key:?}, {text:?}),").unwrap();
         }
         output.push_str("]},\n");

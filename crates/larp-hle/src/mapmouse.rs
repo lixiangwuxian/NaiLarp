@@ -123,6 +123,8 @@ const MIN_MAP_DRAG_SENS: f32 = 0.05;
 const MAX_MAP_DRAG_SENS: f32 = 50.0;
 /// A press moves this far (squared, client pixels) before it is a drag.
 const MAP_DRAG_THRESHOLD_SQ: i64 = 16;
+/// Client-pixel motion squared needed for mouse to claim the map pointer.
+const MAP_CURSOR_ACTIVATE_SQ: i64 = 4;
 /// A pulsed button is held at least this long and for this many polls of the pad.
 const PULSE_MIN_US: u64 = 60_000;
 const PULSE_MIN_POLLS: u32 = 2;
@@ -216,6 +218,7 @@ static CURSOR_UI_NX: AtomicU32 = AtomicU32::new(0x3f00_0000);
 static CURSOR_UI_NY: AtomicU32 = AtomicU32::new(0x3f00_0000);
 /// The mouse has moved on the open map: the map's cursor follows it.
 static CURSOR_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PAD_RESET_PENDING: AtomicBool = AtomicBool::new(false);
 static WHEEL_DELTA: AtomicI32 = AtomicI32::new(0);
 static DRAG_STEP: Mutex<Option<DragStep>> = Mutex::new(None);
 static UI: Mutex<Ui> = Mutex::new(Ui::new());
@@ -476,9 +479,26 @@ unsafe fn is_map_active_at(base: usize, handler: u64, map_cam_override: u64, rec
     }
 }
 
+#[cfg(test)]
+static FORCE_ACTIVE_FOR_TEST: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+pub(crate) fn set_map_active_for_test(active: bool) {
+    FORCE_ACTIVE_FOR_TEST.store(active, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+pub(crate) fn map_active_for_test() -> bool {
+    FORCE_ACTIVE_FOR_TEST.load(Ordering::Relaxed)
+}
+
 /// Whether the title's interactive world map is open and updating (and the
 /// F10 menu is closed).
 pub fn is_map_active() -> bool {
+    #[cfg(test)]
+    if FORCE_ACTIVE_FOR_TEST.load(Ordering::Relaxed) {
+        return !crate::settings::is_open();
+    }
     let base = BASE.load(Ordering::Acquire);
     if base == 0 || crate::settings::is_open() {
         return false;
@@ -883,6 +903,8 @@ struct Held {
 struct Ui {
     /// The map was open at the last look.
     on_map: bool,
+    /// Last client-space cursor position, used to ignore synthetic stationary moves.
+    last_xy: Option<(i32, i32)>,
     lmb: Option<Held>,
     mmb: Option<Held>,
     /// Buttons held when the map opened: theirs until let go.
@@ -896,12 +918,32 @@ impl Ui {
     const fn new() -> Self {
         Self {
             on_map: false,
+            last_xy: None,
             lmb: None,
             mmb: None,
             swallow_lmb: false,
             swallow_mmb: false,
             swallow_rmb: false,
             pulses: Vec::new(),
+        }
+    }
+
+    fn note_move_xy(&mut self, x: i32, y: i32) -> bool {
+        match self.last_xy {
+            None => {
+                self.last_xy = Some((x, y));
+                false
+            }
+            Some((lx, ly)) => {
+                let dx = i64::from(x) - i64::from(lx);
+                let dy = i64::from(y) - i64::from(ly);
+                if dx * dx + dy * dy >= MAP_CURSOR_ACTIVATE_SQ {
+                    self.last_xy = Some((x, y));
+                    true
+                } else {
+                    false
+                }
+            }
         }
     }
 
@@ -915,11 +957,15 @@ impl Ui {
     }
 
     /// Follows the map opening and closing; true while it is open.
+    /// A newly opened map starts without a mouse cursor: only fresh mouse
+    /// movement on it shows one, so a pad-opened map never inherits a stale
+    /// position from the last mouse session.
     fn sync(&mut self, on_map: bool) -> bool {
         if on_map != self.on_map {
             *self = Self::new();
             self.on_map = on_map;
             if on_map {
+                CURSOR_ACTIVE.store(false, Ordering::Relaxed);
                 // SAFETY: plain key state queries.
                 let down = |vk: u16| unsafe {
                     windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(i32::from(vk)) < 0
@@ -1080,21 +1126,26 @@ pub(crate) fn on_touchpad_zoom(delta: i32) {
 }
 
 /// The window's mouse messages (its thread). The title still gets them.
-pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) {
+pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize) -> bool {
     if !*ON || BASE.load(Ordering::Relaxed) == 0 {
-        return;
+        return false;
     }
     let mut ui = lock(&UI);
     if !ui.sync(is_map_active()) {
-        return;
+        return false;
     }
     let (x, y) = ((lparam & 0xffff) as i16 as i32, ((lparam >> 16) & 0xffff) as i16 as i32);
     let now = now_us();
     match message {
         wm::WM_MOUSEMOVE => {
             let Some((norm, ui_norm)) = client_norms(hwnd, x, y) else {
-                return;
+                return false;
             };
+            let already_active = CURSOR_ACTIVE.load(Ordering::Relaxed);
+            let moved_enough = ui.note_move_xy(x, y);
+            if !already_active && !moved_enough && ui.lmb.is_none() && ui.mmb.is_none() {
+                return false;
+            }
             CURSOR_NX.store(norm[0].to_bits(), Ordering::Relaxed);
             CURSOR_NY.store(norm[1].to_bits(), Ordering::Relaxed);
             CURSOR_UI_NX.store(ui_norm[0].to_bits(), Ordering::Relaxed);
@@ -1105,6 +1156,7 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
             {
                 queue_drag(dx, dy, prev_norm, norm);
             }
+            true
         }
         wm::WM_LBUTTONDOWN | wm::WM_MBUTTONDOWN => {
             let (norm, ui_norm) = client_norms(hwnd, x, y).unwrap_or_else(|| (cursor_norm(), cursor_ui_norm()));
@@ -1126,6 +1178,7 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
             } else if !ui.swallow_mmb {
                 ui.mmb = held;
             }
+            true
         }
         wm::WM_LBUTTONUP => {
             ui.swallow_lmb = false;
@@ -1134,6 +1187,7 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
             {
                 ui.push(Press::A, now);
             }
+            true
         }
         wm::WM_MBUTTONUP => {
             ui.swallow_mmb = false;
@@ -1142,17 +1196,28 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
             {
                 ui.push(Press::X, now);
             }
+            true
         }
         wm::WM_RBUTTONDOWN => {
             if !ui.swallow_rmb {
                 ui.push(Press::B, now);
             }
+            true
         }
-        wm::WM_RBUTTONUP => ui.swallow_rmb = false,
+        wm::WM_RBUTTONUP => {
+            ui.swallow_rmb = false;
+            true
+        }
         wm::WM_XBUTTONDOWN => match (wparam >> 16) & 0xffff {
-            1 => ui.push(Press::LeftShoulder, now),
-            2 => ui.push(Press::RightShoulder, now),
-            _ => {}
+            1 => {
+                ui.push(Press::LeftShoulder, now);
+                true
+            }
+            2 => {
+                ui.push(Press::RightShoulder, now);
+                true
+            }
+            _ => false,
         },
         wm::WM_MOUSEWHEEL => {
             let delta = wheel_delta(wparam, *WHEEL_INVERT);
@@ -1167,9 +1232,16 @@ pub(crate) fn on_message(hwnd: HWND, message: u32, wparam: usize, lparam: isize)
                 // triggers zoom.
                 ui.push(press, now);
             }
+            true
         }
-        _ => {}
+        _ => false,
     }
+}
+
+pub(crate) fn on_pad_activity() {
+    CURSOR_ACTIVE.store(false, Ordering::Relaxed);
+    WHEEL_DELTA.store(0, Ordering::Relaxed);
+    PAD_RESET_PENDING.store(true, Ordering::Release);
 }
 
 /// A `WM_MOUSEWHEEL`'s turn (its `wparam`'s high word: 120 a notch, up
@@ -1207,6 +1279,12 @@ pub(crate) fn pad() -> MapPad {
         return pad;
     }
     let mut ui = lock(&UI);
+    if PAD_RESET_PENDING.swap(false, Ordering::AcqRel) {
+        let on_map = ui.on_map;
+        *ui = Ui::new();
+        ui.on_map = on_map;
+        *lock(&DRAG_STEP) = None;
+    }
     if !ui.sync(is_map_active()) {
         return pad;
     }
@@ -1524,5 +1602,83 @@ mod tests {
         // Non-finite or zero deltas are ignored.
         accumulate_touchpad_drag(&mut slot, f32::NAN, 0.1);
         assert_eq!(slot.unwrap().cur_norm, [0.95, 0.15]);
+    }
+
+    #[test]
+    fn map_cursor_ignores_stationary_motion_and_handles_coordinate_extremes() {
+        let mut ui = Ui::new();
+        assert!(!ui.note_move_xy(500, 300));
+        assert!(!ui.note_move_xy(500, 300));
+        assert!(!ui.note_move_xy(501, 300));
+        assert!(ui.note_move_xy(502, 300));
+
+        // LPARAM coordinates are signed 16-bit values. Their maximum delta
+        // exceeds i16 and would overflow an i32 square at the old code path.
+        let mut extremes = Ui::new();
+        assert!(!extremes.note_move_xy(i16::MIN.into(), i16::MIN.into()));
+        assert!(extremes.note_move_xy(i16::MAX.into(), i16::MAX.into()));
+    }
+
+    #[test]
+    fn pad_activity_clears_mouse_owned_map_cursor_state() {
+        let _guard = crate::modules::gameinput::mouse::INPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let was_active = CURSOR_ACTIVE.swap(true, Ordering::Relaxed);
+        let old_wheel = WHEEL_DELTA.swap(120, Ordering::Relaxed);
+        let old_reset_pending = PAD_RESET_PENDING.swap(false, Ordering::Relaxed);
+
+        struct RestoreMapCursorState {
+            cursor_active: bool,
+            wheel_delta: i32,
+            reset_pending: bool,
+        }
+
+        impl Drop for RestoreMapCursorState {
+            fn drop(&mut self) {
+                CURSOR_ACTIVE.store(self.cursor_active, Ordering::Relaxed);
+                WHEEL_DELTA.store(self.wheel_delta, Ordering::Relaxed);
+                PAD_RESET_PENDING.store(self.reset_pending, Ordering::Relaxed);
+            }
+        }
+
+        let _restore = RestoreMapCursorState {
+            cursor_active: was_active,
+            wheel_delta: old_wheel,
+            reset_pending: old_reset_pending,
+        };
+        on_pad_activity();
+        assert!(!CURSOR_ACTIVE.load(Ordering::Relaxed));
+        assert_eq!(WHEEL_DELTA.load(Ordering::Relaxed), 0);
+        assert!(PAD_RESET_PENDING.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn opening_the_map_starts_without_a_stale_mouse_cursor() {
+        let _guard = crate::modules::gameinput::mouse::INPUT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct RestoreCursorActive(bool);
+        impl Drop for RestoreCursorActive {
+            fn drop(&mut self) {
+                CURSOR_ACTIVE.store(self.0, Ordering::Relaxed);
+            }
+        }
+        let _restore = RestoreCursorActive(CURSOR_ACTIVE.swap(true, Ordering::Relaxed));
+
+        let mut ui = Ui::new();
+        assert!(ui.sync(true));
+        assert!(!CURSOR_ACTIVE.load(Ordering::Relaxed));
+
+        // Fresh mouse activity while the map stays open is preserved across polls.
+        CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+        assert!(ui.sync(true));
+        assert!(CURSOR_ACTIVE.load(Ordering::Relaxed));
+
+        // Closing and reopening clears any stale cursor again.
+        assert!(!ui.sync(false));
+        CURSOR_ACTIVE.store(true, Ordering::Relaxed);
+        assert!(ui.sync(true));
+        assert!(!CURSOR_ACTIVE.load(Ordering::Relaxed));
     }
 }

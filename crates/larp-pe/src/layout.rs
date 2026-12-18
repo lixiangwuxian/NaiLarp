@@ -150,6 +150,45 @@ mod tests {
         );
     }
 
+    fn image_with_directories(lfanew: u32, directories: u32) -> Vec<u8> {
+        let optional = lfanew as usize + NT_SIGNATURE_SIZE + FILE_HEADER_SIZE;
+        let mut data =
+            vec![0; optional + OPT_DATA_DIRECTORY + directories as usize * DATA_DIRECTORY_SIZE];
+        data[DOS_E_LFANEW..DOS_E_LFANEW + 4].copy_from_slice(&lfanew.to_le_bytes());
+        data[lfanew as usize..lfanew as usize + 4].copy_from_slice(b"PE\0\0");
+        let file = lfanew as usize + NT_SIGNATURE_SIZE;
+        let size_of_opt = (OPT_DATA_DIRECTORY + directories as usize * DATA_DIRECTORY_SIZE) as u16;
+        let size_at = file + FILE_HEADER_SIZE_OF_OPTIONAL_HEADER;
+        data[size_at..size_at + 2].copy_from_slice(&size_of_opt.to_le_bytes());
+        let count = optional + OPT_NUMBER_OF_RVA_AND_SIZES;
+        data[count..count + 4].copy_from_slice(&directories.to_le_bytes());
+        data
+    }
+
+    #[test]
+    fn header_and_directory_offsets_follow_the_dos_pointer_and_count() {
+        let data = image_with_directories(0x80, 16);
+        assert_eq!(file_header_offset(&data), Some(0x84));
+        assert_eq!(optional_header_offset(&data), Some(0x98));
+        assert_eq!(data_directory_offset(&data, 0), Some(0x98 + OPT_DATA_DIRECTORY));
+        assert_eq!(
+            data_directory_offset(&data, 1),
+            Some(0x98 + OPT_DATA_DIRECTORY + DATA_DIRECTORY_SIZE)
+        );
+        assert_eq!(
+            data_directory_offset(&data, 15),
+            Some(0x98 + OPT_DATA_DIRECTORY + 15 * DATA_DIRECTORY_SIZE)
+        );
+        assert_eq!(data_directory_offset(&data, 16), None);
+
+        assert_eq!(file_header_offset(&[0; DOS_E_LFANEW + 3]), None);
+        assert_eq!(optional_header_offset(&[0; 4]), None);
+        assert_eq!(
+            data_directory_offset(&data[..0x98 + OPT_NUMBER_OF_RVA_AND_SIZES + 2], 0),
+            None
+        );
+    }
+
     #[test]
     fn rejects_directory_past_size_of_optional_header() {
         // Only 6 data directories fit inside SizeOfOptionalHeader (112 + 6*8 = 160),
@@ -167,6 +206,19 @@ mod tests {
         let buf = minimal_pe_header(size_of_opt, 16, 0xC8);
         assert_eq!(data_directory_offset(&buf, dir::IMPORT), None);
         assert_eq!(data_directory_offset(&buf, dir::BOUND_IMPORT), None);
+    }
+
+    #[test]
+    fn reads_values_only_when_the_whole_field_is_present() {
+        let data = [0x78, 0x56, 0x34, 0x12, 0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01];
+        assert_eq!(read_u32(&data, 0), Some(0x1234_5678));
+        assert_eq!(read_u32(&data, 8), Some(0x0123_4567));
+        assert_eq!(read_u32(&data, 9), None);
+        assert_eq!(read_u32(&data, usize::MAX), None);
+        assert_eq!(read_u64(&data, 0), Some(0x89ab_cdef_1234_5678));
+        assert_eq!(read_u64(&data, 4), Some(0x0123_4567_89ab_cdef));
+        assert_eq!(read_u64(&data, 5), None);
+        assert_eq!(read_u64(&data, usize::MAX), None);
     }
 
     #[test]

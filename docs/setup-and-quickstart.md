@@ -14,7 +14,7 @@ To run the game, you need **two things**:
 > **Download a `...-FULL.zip` release package (not "Source code (zip)")!**
 > Running `larp.exe` outside a `Larp\bin\` folder without `shader-replace\` will fail immediately with:
 > `Error: no replacement shaders: none of these folders exists: ...\shader-replace`
-> Download the **`...-FULL.zip`** for your channel from [**Releases**](https://github.com/larpcity/larp/releases/latest) for a first install, or extract **`...-UPDATE.zip`** over an existing `Larp\` folder to update without losing saves or caches.
+> Download the **`...-FULL.zip`** for your channel from [**Releases**](https://github.com/larpcity/larp/releases/latest) for a first install. For an existing installation, follow the [UPDATE steps](releases.md#updating-without-recompiling-shaders) to replace the shipped shaders and keep your saves and caches.
 
 Expected `Larp\` folder layout:
 ```text
@@ -23,6 +23,7 @@ Larp\
 ├── series-s.cmd
 ├── series-x.cmd
 ├── options.ini
+├── user.ps1              (optional — your own launch settings; copy user.example.ps1. Updates keep it)
 ├── controls.ini          (optional — see docs/controls.example.ini)
 ├── game-dir.txt          (created by configure.cmd)
 ├── mods\                 (optional — drop .dll / .asi trainers here)
@@ -73,20 +74,21 @@ Since **v1.1.8 (#852)**, `larp.exe` automatically prefers high-performance hardw
 |---|---|---|---|
 | **16–32 GB** (RTX 4080/4090/5070 Ti/5080/5090, RX 7900/9070 XT) | `series-x.cmd` | `stream_budget = default` | DLSS/FSR Quality, Frame Gen 2x–4x, Reflex On |
 | **12 GB** (RTX 3060 12GB, 4070, 5070, RX 6700 XT / 9060 XT) | `series-s.cmd` *(or `series-x.cmd` w/ budget)* | `stream_budget = 3000` (if Series X) | DLSS/FSR Quality or Balanced, Frame Gen 2x |
-| **8–10 GB** (RTX 3070, 3070 Ti, 3080 10GB, 4060 Ti 8GB) | **`series-s.cmd`** | `stream_budget = 2500` (8 GB cards: auto ≈2500 if unset) | DLSS Quality or Balanced, Frame Gen 2x, Texture Detail Default/-1 |
+| **8–10 GB** (RTX 3070, 3070 Ti, 3080 10GB, 4060 Ti 8GB) | **`series-s.cmd`** | `stream_budget =` unset on 8 GB (auto ≈2400–2730 MB if unset in `options.ini` and, if you use F10's new look (Menu style = new), Memory → Memory budgets → Streaming budget = default — sane default, not yet measured on 8 GB; a manual value replaces the automatic one: it can lower the title's budget but never raise it — below the auto value it pins lower, above it it gives back the withheld memory); `2500` on 10 GB (unverified: 10 GB cards may report <10240 MiB and get the auto value instead — check the `streamed memory:` line in `play.log` with no budget set) | DLSS Quality or Balanced, Frame Gen 2x, Texture Detail Default/-1 |
 | **6 GB** (RTX 2060, 3060 Laptop, 4050 Laptop — *tight!*) | **`series-s.cmd`** | leave `stream_budget` unset (auto: 2400; below about 2200 the game misses roads and faces and may crash, #3080) | DLSS Performance, Texture Detail -2, close browsers/overlays |
 
+**16 GB RAM + 8 GB VRAM (e.g. RTX 5060 Ti 8 GB) — example starting point, not a validated preset:** the suggested base is [`options-16gb-8gb.example.ini`](options-16gb-8gb.example.ini) (`frame_rate = 30` and no `stream_budget` line (and, if you use F10's new look (Menu style = new), Memory → Memory budgets → Streaming budget = default) — automatic on 8 GB cards, the sane default though that automatic value is not yet measured on 8 GB hardware, see the table above; measured on an RTX 5060 Ti 8 GB / 16 GB RAM) plus the `[picture]` rows of [`settings-16gb-8gb.example.ini`](settings-16gb-8gb.example.ini) (Series S, DLSS Performance at 1280×720, texture detail 2 levels down, frame generation **off** to start, Reflex on not Boost) — copy them to `Larp\options.ini` (that `options.ini` route is for the packaged PowerShell launcher, `series-s.cmd`) and `Larp\data\<title id>\settings.ini`, or set the same values in F10/options. For the Linux FULL package's `linux/run.sh`, set `LARP_FRAME_RATE=30` explicitly so the same 30 fps cap applies instead of relying on that script's default. That file's `[untested]` rows (RT shadows/BVH on Low, title qualities at their low floors) are experimental starting values, not hardware-validated as a set: try them and drop any that look or behave wrong. Leave `LARP_PRELOAD_THREADS` unset (it is RAM-capped automatically). Expect the first compile to take tens of minutes on 16 GB; after it, input is released and a grey idle screen waits for Enter/Start (see Step 5). Raise one knob at a time only if the F9 VRAM row stays well under target.
 > [!WARNING]
 > **Don't slash `stream_budget` on small cards.** Left at `default`, the title keeps its own streaming budget (just under 4000 MB with `series-s.cmd`, just under 6000 MB with `series-x.cmd`). On cards with less than 10 GiB of dedicated VRAM, larp lowers it automatically to a third of the card's memory (or of the process's current card budget, whichever is smaller), never below 2400 MB, and `play.log` says so: `streamed memory: the title's pool budget lowered from N MB to M MB`. A manual value far below that starves streaming. Textures and models stay low-detail, missing, or pop in late, and during a scripted streaming wait (prologue, prison → heist, bank heist) the title's own deadlock check can end the run with `0x80000003` at `+0x2279daa` (see [Troubleshooting](troubleshooting-and-crashes.md#3-diagnosing-exit--2147483645-0x80000003-by-exact-crash-offset)). To save VRAM on a 6 GB card, use `series-s.cmd`, lower **Texture Detail** in `F10`, and close other GPU-heavy apps instead.
 
 > [!NOTE]
 > **Do I always launch via `series-s.cmd` or `series-x.cmd`?**
-> Yes! Do **not** double-click `larp.exe` directly — `series-s.cmd` and `series-x.cmd` set `LARP_CACHE_DIR`, `LARP_DATA_DIR`, `LARP_DLSS_PATH`, and `LARP_FSR_PATH`. You can right-click `series-s.cmd` or `series-x.cmd` and click **Send to > Desktop (create shortcut)** for one-click launching.
+> Yes! Do **not** double-click `larp.exe` directly — `series-s.cmd`, `series-x.cmd`, and the bundled `.bat` templates configure persistent data (`LARP_DATA_DIR`), `LARP_DLSS_PATH`, and `LARP_FSR_PATH`. The `.bat` templates leave `LARP_CACHE_DIR` unset by default so Larp puts derived caches beside the configured game folder on the same volume (falling back to `%LOCALAPPDATA%\larp\cache` when unavailable or read-only); an explicit `LARP_CACHE_DIR` override still wins. You can right-click any launcher and click **Send to > Desktop (create shortcut)** for one-click launching.
 >
 > **Prefer separate one-click launchers for KB+M, Xbox, and PlayStation gamepads?** See [docs/launchers/README.md](launchers/README.md) for pure-ASCII `.bat` templates with matching on-screen prompts (`keys` / `xbox` / `playstation` + DualSense adaptive triggers).
 
 ### Step 5 — Wait for Shader Precompilation at Startup!
-On first launch (or after clearing `Larp\cache`), **all keyboard, mouse, and controller input is intentionally held** until the pipeline compilation counter at the top of the window reaches 100%. Once `play.log` prints:
+On first launch (or after clearing the active cache directory shown by `larp.exe config`), **all keyboard, mouse, and controller input is intentionally held** until the pipeline compilation counter at the top of the window reaches 100%. Once `play.log` prints:
 ```text
 pipelines: every queued one is made, the title gets its input
 ```
@@ -106,10 +108,10 @@ The report includes the build, runtime, console profile, hardware model and memo
 
 ## 3. Updating GPU Drivers, Moving the Cache, or Updating `larp.exe`
 
-- **Driver updates (v1.1.7+):** Native Windows pipeline caches are automatically scoped by adapter, driver version, and PIX mode (`cache\pipelines\blobs-windows-v1-<adapter>-<driver>-plain`, PR #376), so driver updates safely create a fresh folder without colliding with old blobs. You can delete older driver folders (or the legacy `cache\pipelines\blobs\` folder) to reclaim ~6 GB of disk space.
+- **Driver updates (v1.1.7+):** Native Windows pipeline caches are automatically scoped by adapter, driver version, and PIX mode (`<cache-dir>\pipelines\blobs-windows-v1-<adapter>-<driver>-plain`, PR #376), so driver updates safely create a fresh folder without colliding with old blobs. You can delete older driver folders (or the legacy `pipelines\blobs\` folder) to reclaim ~6 GB of disk space.
 - **Move pipeline cache to another drive (#512):** Set `LARP_PIPELINE_CACHE_DIR=D:\larp-pipelines` or add `pipeline_cache_dir = D:\larp-pipelines` in `data\7952987A\settings.ini`. A folder whose name has a `;` or `#` goes in double quotes (`pipeline_cache_dir = "D:\My #1 games\pipelines"`); unquoted, a `;` or `#` starts a comment.
-- **Faster first compilation on Windows:** Optionally run `2b-Optional-Defender-Exclusion-RunAsAdmin.bat` (included in Windows zips) to exclude `cache\pipelines` from real-time antivirus scans.
-- **Deleting `Larp\cache` never touches your saves** — saves always live in `Larp\data\`.
+- **Faster first compilation on Windows:** Optionally run `2b-Optional-Defender-Exclusion-RunAsAdmin.bat` (included in Windows zips) after one successful normal launch to exclude the active pipeline-cache directory shown by `larp.exe config` from real-time antivirus scans.
+- **Deleting the active cache directory shown by `larp.exe config` never touches your saves** — saves always live in `data\` (under your active `LARP_DATA_DIR`, normally `Larp\data\` with the bundled launchers).
 
 ---
 
@@ -166,7 +168,7 @@ For which generator works on which card, and the OptiScaler + MFG Unlocker setup
 
 Use this when you want DLSS Frame Generation / Multi-Frame Generation through [MFG Unlocker](https://github.com/dashdogy/MFG-Unlocker) (typically on RTX 30-series cards), or the built-in unlocker on RTX 40/50. An external unlocker hooks NVIDIA Streamline, not larp's default NGX path. The Streamline backend was merged in #133; from v1.1.7 it is picked automatically for the unlocker when the files are there (#492, #438, #473).
 
-Set this in `Larp\bin\launch.ps1` (or in the shell before `larp.exe run`), or turn on **MFG Unlocker** in the `F10` menu (**Frames** tab, under *Compatibility mods*):
+Set this in `Larp\user.ps1` (copy `user.example.ps1` to make it; updates keep `user.ps1` and replace `bin\launch.ps1`), or in the shell before `larp.exe run`, or turn on **MFG Unlocker** in the `F10` menu (**Frames** tab, under *Compatibility mods*):
 
 ```powershell
 $env:LARP_MFG_UNLOCKER = '1'

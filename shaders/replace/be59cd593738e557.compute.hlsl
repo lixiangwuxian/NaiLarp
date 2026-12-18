@@ -919,7 +919,11 @@ void comp_main()
                                             bool _1585;
                                             float _1586;
                                             uint _1587;
+#ifndef LARP_COMMITTED_GUARD
                                             if (_1569 && (_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT))
+#else /* LARP_COMMITTED_GUARD */
+                                            [branch] if (_1569 && (_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT))
+#endif /* LARP_COMMITTED_GUARD */
                                             {
                                                 _1585 = true;
                                                 _1586 = _rq.CommittedRayT();
@@ -1256,7 +1260,11 @@ void comp_main()
                                                 bool _1913;
                                                 float _1914;
                                                 uint _1915;
+#ifndef LARP_COMMITTED_GUARD
                                                 if (_1899 && (_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT))
+#else /* LARP_COMMITTED_GUARD */
+                                                [branch] if (_1899 && (_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT))
+#endif /* LARP_COMMITTED_GUARD */
                                                 {
                                                     _1913 = true;
                                                     _1914 = _rq.CommittedRayT();
@@ -1399,7 +1407,11 @@ void comp_main()
                                                             bool _1989;
                                                             float _1990;
                                                             uint _1991;
+#ifndef LARP_COMMITTED_GUARD
                                                             if (_1975 && (_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT))
+#else /* LARP_COMMITTED_GUARD */
+                                                            [branch] if (_1975 && (_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT))
+#endif /* LARP_COMMITTED_GUARD */
                                                             {
                                                                 _1989 = true;
                                                                 _1990 = _rq.CommittedRayT();

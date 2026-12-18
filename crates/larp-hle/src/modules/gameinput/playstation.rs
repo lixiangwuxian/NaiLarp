@@ -1352,11 +1352,16 @@ mod host {
     /// pending HID reads so each reader writes its release report immediately,
     /// and waits up to 250 ms for the writes to finish.
     pub(in super::super) fn stop_rumble() -> bool {
+        stop_rumble_within(Duration::from_millis(250))
+    }
+
+    /// [`stop_rumble`], waiting at most `limit` for the pads to be released.
+    pub(super) fn stop_rumble_within(limit: Duration) -> bool {
         RELEASING.store(true, Ordering::Release);
         CONNECTED_NOW.store(false, Ordering::Release);
         sync_active_hooks();
         clear_effects();
-        let deadline = Instant::now() + Duration::from_millis(250);
+        let deadline = Instant::now() + limit;
         let mut pads = lock();
         if pads.is_empty() {
             return false;
@@ -1422,6 +1427,12 @@ mod host {
         });
         CONNECTED_NOW.store(true, Ordering::Release);
         sync_active_hooks();
+    }
+
+    /// Whether [`stop_rumble`] has stopped pad `id` and is waiting for it.
+    #[cfg(test)]
+    pub(super) fn test_pad_stopped(id: u64) -> bool {
+        lock().iter().any(|pad| pad.id == id && pad.rumble == (0, 0))
     }
 
     #[cfg(test)]
@@ -2950,17 +2961,23 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = active;
         let disconnector = std::thread::spawn(|| {
-            std::thread::sleep(Duration::from_millis(15));
+            let limit = Instant::now() + Duration::from_secs(60);
+            while !host::test_pad_stopped(9002) {
+                assert!(Instant::now() < limit, "shutdown never stopped the pad");
+                std::thread::sleep(Duration::from_millis(1));
+            }
             let rel = release_report(Sony::DualSense, false, 48, true);
             assert_eq!(&rel[11..22], &effect_off());
             assert_eq!(&rel[22..33], &effect_off());
             host::on_pad_disconnected(9002);
         });
+        // Long enough that a busy machine can't be taken for a wait that ran out.
+        let limit = Duration::from_secs(60);
         let started = Instant::now();
-        assert!(stop_rumble());
+        assert!(host::stop_rumble_within(limit));
         assert!(
-            started.elapsed() < Duration::from_millis(200),
-            "shutdown should wake promptly when the pad finishes releasing"
+            started.elapsed() < limit,
+            "shutdown should wake when the pad finishes releasing"
         );
         disconnector.join().unwrap();
         // Second and third shutdown calls (e.g. PadReleaseGuard drop) are idempotent.

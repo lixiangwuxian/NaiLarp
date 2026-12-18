@@ -870,7 +870,11 @@ void comp_main()
                                         if (_q1_traced)
                                         {
                                             _q1_hit = _rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
+#ifndef LARP_COMMITTED_GUARD
                                             if (_q1_hit)
+#else /* LARP_COMMITTED_GUARD */
+                                            [branch] if (_q1_hit)
+#endif /* LARP_COMMITTED_GUARD */
                                             {
                                                 _q1_t = _rq.CommittedRayT();
                                                 _q1_front = _rq.CommittedTriangleFrontFace();
@@ -1350,7 +1354,11 @@ void comp_main()
                                     // loop's count, which the cap test after X (0x2724) reads; v27.
                                     bool _q2_hit = false;
                                     float _q2_t = 0.0f;
+#ifndef LARP_COMMITTED_GUARD
                                     if (_q2_traced && (_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT))
+#else /* LARP_COMMITTED_GUARD */
+                                    [branch] if (_q2_traced && (_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT))
+#endif /* LARP_COMMITTED_GUARD */
                                     {
                                         _q2_hit = true;
                                         _q2_t = _rq.CommittedRayT();
@@ -1542,7 +1550,11 @@ void comp_main()
                                         // loop's count, which the cap test after X (0x3494) reads; v29.
                                         bool _q3_hit = false;
                                         float _q3_t = 0.0f;
+#ifndef LARP_COMMITTED_GUARD
                                         if (_q3_traced && (_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT))
+#else /* LARP_COMMITTED_GUARD */
+                                        [branch] if (_q3_traced && (_rq.CommittedStatus() == COMMITTED_TRIANGLE_HIT))
+#endif /* LARP_COMMITTED_GUARD */
                                         {
                                             _q3_hit = true;
                                             _q3_t = _rq.CommittedRayT();
