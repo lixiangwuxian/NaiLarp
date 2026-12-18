@@ -2033,7 +2033,9 @@ impl Read {
     /// `None` on any legacy buffer (`heapfeed`, `pieces`, mirrored/legacy shadows)
     /// or ambiguity so callers safely fall back to a `Global` barrier.
     fn resolve_enhanced_buffer(&mut self, resource: usize) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
-        if resource == 0 {
+        // Windows never maps user-mode objects below 64 KiB (0x10000); reject
+        // null/sentinel handles and synthetic test handles before dereferencing.
+        if resource < 0x10000 {
             return None;
         }
         let (data, len) = crate::resource::buffer_bytes(resource as crate::object::This)?;

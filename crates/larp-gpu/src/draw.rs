@@ -14789,7 +14789,7 @@ fn indirect_compute_drop_records_the_list_and_its_roots() {
         .new_list()
         .unwrap();
     let mut state = State::default();
-    state.compute = vec![Root::Table(0x1234), Root::Constants(vec![0xbeef])];
+    state.compute = vec![Root::Table(0x1234), Root::Constants(RootConstants::Heap(vec![0xbeef]))];
     // No pipeline set: neither command can run. Only dispatch uses compute roots.
     assert!(state.execute_indirect(&list, (0, 16, 1), 0, None) == Prepare::Dropped);
     assert!(state.execute_indirect(&list, (2, 12, 1), 0, None) == Prepare::Dropped);

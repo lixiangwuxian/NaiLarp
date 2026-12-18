@@ -226,6 +226,7 @@ pub const WINDOWS_AMD_DEFAULTS: bool = true;
 
 /// [`windows_switch_for`] of a value already read, on an AMD card or not, under Wine or not;
 /// `name` is only for the warning.
+#[cfg(test)]
 fn windows_switch_for(name: &str, value: Option<&std::ffi::OsStr>, is_amd: bool, on_wine: bool) -> bool {
     larp_core::switch::asked_in(name, value).unwrap_or(WINDOWS_AMD_DEFAULTS && is_amd && !on_wine)
 }

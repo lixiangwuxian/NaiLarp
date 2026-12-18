@@ -907,7 +907,7 @@ impl Plan {
 
 impl Stage {
     #[allow(clippy::too_many_arguments)]
-    fn from_translated(
+    pub(super) fn from_translated(
         shader: Arc<Shader>,
         translated: &Translated,
         user_data: Option<(u32, u32)>,
@@ -3422,8 +3422,8 @@ mod replacement_fallback_tests {
 
         assert!(!fallback_pso.stages[1].translated().replaced);
         assert_eq!(&fallback_pso.stages[1].dxil().expect("fallback code")[..], &ps_original[..]);
-        // Off an Intel adapter the pipeline's root signature is cut to its own views.
-        assert_eq!(fallback_pso.stages[1].user_data, Some((0, 4)));
+        // Under the canonical VsPs root-signature palette, PS user_data is bound at param 1.
+        assert_eq!(fallback_pso.stages[1].user_data, Some((1, 4)));
         assert!(!fallback_pso.stages[1].heap_structures);
         let cached_fallback = ps.translate_unreplaced(false).expect("fallback translation cached on Shader");
         assert!(std::ptr::eq(fallback_pso.stages[1].translated(), cached_fallback));

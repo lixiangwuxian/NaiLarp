@@ -8913,8 +8913,8 @@ mod helper_shader_gpu_tests {
     #[test]
     fn rt_helper_shaders_dispatch_and_read_back_on_gpu() {
         use super::{
-            COPY, COPY_ROOT, DECODE, DECODE_ROOT, INSTANCES, INSTANCES_ROOT, POSITIONS,
-            POSITIONS_ROOT, TRIANGLES, TRIANGLES_ROOT, Pass, pass,
+            COPY, COPY_ROOT, DECODE, DECODE_ROOT, INSTANCES_DIAG, INSTANCES_FAST, POSITIONS,
+            POSITIONS_ROOT, TRIANGLES, TRIANGLES_ROOT, Pass, RootShape, pass,
         };
         use windows::Win32::Graphics::Direct3D12::*;
         use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -8942,8 +8942,20 @@ mod helper_shader_gpu_tests {
             .expect("DECODE PSO");
         let positions = pass(&device, "test positions", POSITIONS, &POSITIONS_ROOT)
             .expect("POSITIONS PSO");
-        let instances = pass(&device, "test instances", INSTANCES, &INSTANCES_ROOT)
-            .expect("INSTANCES PSO");
+        let instances_diag = pass(
+            &device,
+            "test instances diag",
+            INSTANCES_DIAG,
+            &RootShape { constants: 4, srvs: 3, uavs: 3 },
+        )
+        .expect("INSTANCES_DIAG PSO");
+        let instances_fast = pass(
+            &device,
+            "test instances fast",
+            INSTANCES_FAST,
+            &RootShape { constants: 4, srvs: 3, uavs: 2 },
+        )
+        .expect("INSTANCES_FAST PSO");
         let triangles = pass(&device, "test triangles", TRIANGLES, &TRIANGLES_ROOT)
             .expect("TRIANGLES PSO");
         let copy = pass(&device, "test copy", COPY, &COPY_ROOT).expect("COPY PSO");
@@ -9501,7 +9513,7 @@ mod helper_shader_gpu_tests {
         let misses_initial = 0u32.to_le_bytes();
         let array_initial = vec![0xEE; 2 * 4];
         let instance_result = run_multi_pass(
-            &instances,
+            &instances_diag,
             &[&instance_src, &instance_table, &instance_copies],
             &[2, 1, 0, 0],
             &[&instance_out_initial, &misses_initial, &array_initial],
@@ -9522,6 +9534,16 @@ mod helper_shader_gpu_tests {
         assert_eq!(instance_out, expected_instances);
         assert_eq!(to_u32s(instance_result[1].clone()), vec![1]);
         assert_eq!(to_u32s(instance_result[2].clone()), vec![0x1234, u32::MAX]);
+
+        let fast_result = run_multi_pass(
+            &instances_fast,
+            &[&instance_src, &instance_table, &instance_copies],
+            &[2, 1, 0, 0],
+            &[&instance_out_initial, &array_initial],
+            1,
+        );
+        assert_eq!(to_u32s(fast_result[0].clone()), expected_instances);
+        assert_eq!(to_u32s(fast_result[1].clone()), vec![0x1234, u32::MAX]);
 
         // COPY reads and writes the same structured UAV without overlapping its ranges.
         let pool_initial = words_bytes(&[

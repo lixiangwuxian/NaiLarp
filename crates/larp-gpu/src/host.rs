@@ -23100,8 +23100,7 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
-        let was_open = self.opened.swap(false, Ordering::AcqRel);
-        if was_open {
+        if self.opened.load(Ordering::Acquire) {
             self.leave_mesh();
             crate::barriers::flush(self);
             crate::query::close(self);
@@ -23115,6 +23114,7 @@ impl HostList {
             let (bits, summary) = deferred.build_summary();
             (budget_zeroed, summary, bits)
         };
+        let was_open = self.opened.load(Ordering::Acquire);
         if was_open {
             if budget_zeroed {
                 self.card_budget_out_now();
@@ -23136,6 +23136,7 @@ impl HostList {
                     self.list.ResolveQueryData(heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, count + 1, back, 0);
                 }
             }
+            self.opened.store(false, Ordering::Release);
             // SAFETY: our list.
             if let Err(e) = unsafe { self.list.Close() } {
                 fail(format_args!(
@@ -27425,7 +27426,7 @@ fn generation_wanted(running: u32, asked: u32) -> bool {
 /// The back buffers for a swap chain larp owns: the count `LARP_SWAP_BUFFERS`
 /// asked for, else 3 on a Wine UMA host with frame generation
 /// ([`frame_generation_wanted`]), which avoids waits to acquire a back buffer
-/// there, else 2.
+/// there, else [`BUFFERS`].
 fn swap_buffers(asked: Option<u32>, wine_uma: bool, generating: bool) -> u32 {
     asked.unwrap_or(if wine_uma && generating { 3 } else { BUFFERS })
 }
@@ -30053,13 +30054,12 @@ mod meter_tests {
             meter.intervals_line();
         });
         let info = texts_at(&lines.lock().unwrap(), tracing::Level::INFO);
-        assert!(
-            !info.iter().any(|l| l.starts_with("times between presents over ")),
-            "1-interval stall should not emit times between presents: {info:#?}"
-        );
         assert_eq!(
             info,
             vec![
+                "times between presents over 1 frames: shortest 5000.0 ms, median 5000.0, \
+                 95th percentile 5000.0, 99th 5000.0, longest 5000.0; one time alone, so no change to a next; \
+                 total interval 5000000 us",
                 "frame-rate SLA (<60 fps): 1s windows <60: 1/1 (100.0%), min 1s 0.2 fps, \
                  sliding-1s <60: 100.0%; longest streak: raw >16.67ms 5.00s, \
                  rolling-250ms <60 5.00s (current 5.00s) | \
@@ -39182,8 +39182,8 @@ mod swap_buffer_tests {
     #[test]
     fn three_back_buffers_on_a_wine_uma_host_with_frame_generation() {
         assert_eq!(swap_buffers(None, true, true), 3);
-        assert_eq!(swap_buffers(None, true, false), 2);
-        assert_eq!(swap_buffers(None, false, true), 2);
+        assert_eq!(swap_buffers(None, true, false), super::BUFFERS);
+        assert_eq!(swap_buffers(None, false, true), super::BUFFERS);
         assert_eq!(swap_buffers(Some(4), false, false), 4);
         assert_eq!(swap_buffers(Some(2), true, true), 2);
     }

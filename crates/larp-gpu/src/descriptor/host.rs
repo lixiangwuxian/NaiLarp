@@ -4157,11 +4157,12 @@ impl HostHeap {
         }
         let kept = make_event_texture(self.cpu(index), &hosted, &texture, &words, true);
         let wanted_null = null_kind_for(&view);
+        let nk_raw = self.null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed);
         let skip_keep_none = kept.is_none()
             && crate::perf_flags::opt_view_mirror()
             && prev_made == 0
             && wanted_null != NULL_KIND_OTHER
-            && self.null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed) == wanted_null;
+            && (nk_raw & NULL_KIND_MASK) == wanted_null;
         if kept.is_none() && !skip_keep_none {
             null_for(&view, self.cpu(index));
         }
@@ -4178,19 +4179,22 @@ impl HostHeap {
             match (&kept, making) {
                 (None, _) => {
                     self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
-                    if !skip_keep_none {
-                        self.null_kind[index as usize].store(wanted_null, std::sync::atomic::Ordering::Relaxed);
+                    if !skip_keep_none || (nk_raw & NULL_KIND_TEXEVENT) == 0 {
+                        self.null_kind[index as usize]
+                            .store(wanted_null | NULL_KIND_TEXEVENT, std::sync::atomic::Ordering::Relaxed);
                     }
                     crate::texevents::unshown(handle);
                 }
                 (Some(_), Some(m)) => {
                     self.made[index as usize].store(key, std::sync::atomic::Ordering::Relaxed);
-                    self.null_kind[index as usize].store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Relaxed);
+                    self.null_kind[index as usize]
+                        .store(NULL_KIND_OTHER | NULL_KIND_TEXEVENT, std::sync::atomic::Ordering::Relaxed);
                     crate::texevents::slot_made(m);
                 }
                 (Some(_), None) => {
                     self.made[index as usize].store(key, std::sync::atomic::Ordering::Relaxed);
-                    self.null_kind[index as usize].store(NULL_KIND_OTHER, std::sync::atomic::Ordering::Relaxed);
+                    self.null_kind[index as usize]
+                        .store(NULL_KIND_OTHER | NULL_KIND_TEXEVENT, std::sync::atomic::Ordering::Relaxed);
                 }
             }
             let shift = shift_for_stride(0, view_stride_word(&view));
@@ -4245,7 +4249,7 @@ impl HostHeap {
         let guard = ArcAheadGuard { host: Arc::clone(self), index };
         #[cfg(feature = "diagnostics")]
         {
-            let buffer = self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index);
+            let buffer = self.buffers.contains(index);
             let was = prev_made;
             let what = || match view_at(was as u32, (was >> 32) as u32) {
                 _ if was == REMADE_AWAY => "a record that named another texture since".to_string(),
@@ -4333,9 +4337,11 @@ impl HostHeap {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             debug_assert_eq!(self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed), prev_made);
+            let te_bit = self.null_kind[index as usize].load(std::sync::atomic::Ordering::Relaxed)
+                & NULL_KIND_TEXEVENT;
             self.made[index as usize].store(0, std::sync::atomic::Ordering::Relaxed);
             self.null_kind[index as usize].store(
-                if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV },
+                (if self.sampler { NULL_KIND_OTHER } else { NULL_KIND_DEFAULT_SRV }) | te_bit,
                 std::sync::atomic::Ordering::Relaxed,
             );
             self.set_shift(index, 0);
