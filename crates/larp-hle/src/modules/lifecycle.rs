@@ -248,9 +248,7 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
 /// Puts our procedure in front of the title's.
 fn hook(hwnd: HWND) {
     #[cfg(windows)]
-    {
-        larp_gpu::on_presenter_message(Some(super::gameinput::mouse::handle_window_message));
-    }
+    register_presenter_message_handler();
     if hwnd.is_null() {
         return;
     }
@@ -467,6 +465,27 @@ pub(crate) fn handle_presenter_close(hwnd: HWND, message: u32, wparam: WPARAM) -
         larp_gpu::is_presenter_close_target,
         |why| end_title(why, Box::new(|| {})),
     )
+}
+
+#[cfg(windows)]
+fn handle_presenter_window_message(
+    hwnd: *mut c_void,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> bool {
+    if handle_presenter_close(hwnd, message, wparam) {
+        return true;
+    }
+    super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam)
+}
+
+/// Registers the single shared `larp-hle` presenter window message handler with
+/// `larp-gpu`, so both `settings::init` and `lifecycle::hook` install the same
+/// close + mouse handler and never overwrite one another.
+#[cfg(windows)]
+pub(crate) fn register_presenter_message_handler() {
+    larp_gpu::on_presenter_message(Some(handle_presenter_window_message));
 }
 
 /// Suspends the title as the console does when it ends it, runs `then`
@@ -1327,5 +1346,29 @@ mod title_window_hook_tests {
             |why| reasons.push(why),
         ));
         assert_eq!(reasons, vec!["window closed", "window closed (WM_CLOSE)"]);
+    }
+
+    #[test]
+    fn hooking_a_title_window_keeps_the_unified_presenter_close_handler() {
+        let _mouse_guard = crate::modules::gameinput::mouse::test_lock();
+        let prev = larp_gpu::on_presenter_message(None);
+        struct Restore(Option<larp_gpu::WindowMessageHandler>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = larp_gpu::on_presenter_message(self.0);
+            }
+        }
+        let _restore = Restore(prev);
+
+        register_presenter_message_handler();
+        // Calling `hook` for a title window must not clobber the unified close + mouse
+        // presenter handler with a mouse-only callback.
+        hook(std::ptr::null_mut());
+        let installed = larp_gpu::on_presenter_message(None)
+            .expect("unified presenter handler must stay installed after hook()");
+        assert!(std::ptr::fn_addr_eq(
+            installed,
+            handle_presenter_window_message as larp_gpu::WindowMessageHandler,
+        ));
     }
 }
