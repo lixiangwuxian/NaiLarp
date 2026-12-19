@@ -1150,11 +1150,11 @@ impl Module {
 
     /// Run the selected passes, then the optional D2 memory optimizations
     /// before the final removal of dead instructions and declarations.
-    pub(crate) fn optimise_shader(&mut self, passes: u32, mesh: bool, d2: bool) {
-        self.optimise_shader_inner(passes, mesh, d2, true);
+    pub(crate) fn optimise_shader(&mut self, passes: u32, group_barriers: bool, d2: bool) {
+        self.optimise_shader_inner(passes, group_barriers, d2, true);
     }
 
-    fn optimise_shader_inner(&mut self, passes: u32, mesh: bool, d2: bool, keep_tree: bool) {
+    fn optimise_shader_inner(&mut self, passes: u32, group_barriers: bool, d2: bool, keep_tree: bool) {
         let mut effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | DEAD | HOIST | LICM | GUARDED) != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
@@ -1294,7 +1294,7 @@ impl Module {
             // Segment at the original barriers, even redundant ones.
             let widened = self.deschoist_merge_srv_loads();
             let narrowed = passes & FOLD != 0 && passes & DEAD != 0 && self.narrow_dead_raw_loads();
-            let pruned = mesh && self.pass_barrier();
+            let pruned = group_barriers && self.pass_barrier();
             if widened || narrowed || pruned {
                 dead_clean = false;
                 if pruned && passes & DEAD == 0 {
@@ -2031,11 +2031,18 @@ impl Module {
                 let Some(bits) = self.int_bits(self.type_of(*x)) else {
                     return FloatNonNeg::default();
                 };
-                if bits <= 64 {
+                if bits <= 32 {
+                    let max_u = self.known_u32_max(*x, 4);
+                    FloatNonNeg {
+                        bound: Some(Self::magnitude_ceiling(max_u as f32)),
+                        nonneg_zero: true,
+                        unit_interval: max_u <= 1,
+                    }
+                } else if bits <= 64 {
                     FloatNonNeg {
                         bound: Some(bits as f32),
                         nonneg_zero: true,
-                        unit_interval: bits == 1,
+                        unit_interval: false,
                     }
                 } else {
                     FloatNonNeg::default()
@@ -2045,7 +2052,14 @@ impl Module {
                 let Some(bits) = self.int_bits(self.type_of(*x)) else {
                     return FloatNonNeg::default();
                 };
-                if bits <= 64 {
+                if bits <= 32 {
+                    let max_abs = self.known_i32_abs_max(*x) as f32;
+                    FloatNonNeg {
+                        bound: Some(Self::magnitude_ceiling(max_abs)),
+                        nonneg_zero: false,
+                        unit_interval: false,
+                    }
+                } else if bits <= 64 {
                     FloatNonNeg {
                         bound: Some(bits as f32),
                         nonneg_zero: false,
@@ -2116,10 +2130,28 @@ impl Module {
                     V::Inst(i) => matches!(self.insts[i as usize].op, Op::Cast(Cast::UiToFp, _)),
                     _ => self.float_k(*a).is_some_and(|x| x.to_bits() == 0 || x >= 1.0),
                 };
+                let nonneg_zero = bound.is_some() && whole && k > 0.0 && lower < 125.0;
+                let unit_interval = nonneg_zero
+                    && match *a {
+                        V::Inst(ai) => {
+                            if let Op::Cast(Cast::UiToFp, ux) = self.insts[ai as usize].op
+                                && self.int_bits(self.type_of(ux)).is_some_and(|b| b <= 32)
+                            {
+                                f64::from(self.known_u32_max(ux, 4)) <= f64::from(k)
+                            } else {
+                                false
+                            }
+                        }
+                        _ => self.float_k(*a).is_some_and(|x| x >= 0.0 && x <= k),
+                    };
                 FloatNonNeg {
-                    bound,
-                    nonneg_zero: bound.is_some() && whole && k > 0.0 && lower < 125.0,
-                    unit_interval: false,
+                    bound: if unit_interval {
+                        Some(bound.map_or(0.0, |e| e.min(0.0)))
+                    } else {
+                        bound
+                    },
+                    nonneg_zero,
+                    unit_interval,
                 }
             }
             Op::Select(_, a, b) => {
@@ -2275,6 +2307,40 @@ impl Module {
                     }
                     // FMad(a, b, c) = a * b + c.
                     ("dx.op.tertiary.f32", 46, [a, b, c]) => {
+                        // Recognize `Unorm` `norm_quotient_f32(UiToFp(field), w)`:
+                        // `FMad(f, hi, f * lo)` where `hi > 0`, `lo >= 0`, and
+                        // `max_u * hi + max_u * lo <= 1.0` under both fused and unfused
+                        // rounding -> provably in `[+0.0, 1.0]`.
+                        if let Some((f_val, hi_k)) = match (self.float_k(*a), self.float_k(*b)) {
+                            (None, Some(k)) if k.is_finite() && k > 0.0 => Some((*a, k)),
+                            (Some(k), None) if k.is_finite() && k > 0.0 => Some((*b, k)),
+                            _ => None,
+                        } && let V::Inst(fi) = f_val
+                            && let Op::Cast(Cast::UiToFp, ux) = self.insts[fi as usize].op
+                            && self.int_bits(self.type_of(ux)).is_some_and(|bits| bits <= 32)
+                            && let V::Inst(ci) = *c
+                            && let Op::Bin(Bin::Mul, m0, m1) = self.insts[ci as usize].op
+                            && let Some(lo_k) = if m0 == f_val {
+                                self.float_k(m1)
+                            } else if m1 == f_val {
+                                self.float_k(m0)
+                            } else {
+                                None
+                            }
+                            && lo_k.is_finite()
+                            && lo_k >= 0.0
+                        {
+                            let top_f = self.known_u32_max(ux, 4) as f32;
+                            if top_f.mul_add(hi_k, top_f * lo_k) <= 1.0
+                                && (top_f * hi_k + top_f * lo_k) <= 1.0
+                            {
+                                return FloatNonNeg {
+                                    bound: Some(0.0),
+                                    nonneg_zero: true,
+                                    unit_interval: true,
+                                };
+                            }
+                        }
                         let (pa, pb, pc) = (info(*a), info(*b), info(*c));
                         let ab_nonneg = self.is_legacy_square(*a, *b) || (pa.nonneg_zero && pb.nonneg_zero);
                         FloatNonNeg {
@@ -2284,6 +2350,53 @@ impl Module {
                                 .zip(pc.bound)
                                 .and_then(|((ea, eb), ec)| held((ea + eb).max(ec) + 1.0)),
                             nonneg_zero: ab_nonneg && pc.nonneg_zero,
+                            unit_interval: false,
+                        }
+                    }
+                    // Dot2 / Dot3 / Dot4: finite when all operand pairs are finite;
+                    // nonneg_zero when every term is a legacy square or product of nonneg_zero.
+                    ("dx.op.dot2.f32", 54, dot_args) if dot_args.len() == 4 => {
+                        let mut max_term: Option<f32> = Some(f32::NEG_INFINITY);
+                        let mut nonneg = true;
+                        for k in 0..2 {
+                            let (a, b) = (dot_args[k], dot_args[2 + k]);
+                            let (pa, pb) = (info(a), info(b));
+                            max_term = max_term.zip(pa.bound.zip(pb.bound)).map(|(m, (ea, eb))| m.max(ea + eb));
+                            nonneg &= self.is_legacy_square(a, b) || (pa.nonneg_zero && pb.nonneg_zero);
+                        }
+                        FloatNonNeg {
+                            bound: max_term.and_then(|m| held(m + 1.0)),
+                            nonneg_zero: nonneg,
+                            unit_interval: false,
+                        }
+                    }
+                    ("dx.op.dot3.f32", 55, dot_args) if dot_args.len() == 6 => {
+                        let mut max_term: Option<f32> = Some(f32::NEG_INFINITY);
+                        let mut nonneg = true;
+                        for k in 0..3 {
+                            let (a, b) = (dot_args[k], dot_args[3 + k]);
+                            let (pa, pb) = (info(a), info(b));
+                            max_term = max_term.zip(pa.bound.zip(pb.bound)).map(|(m, (ea, eb))| m.max(ea + eb));
+                            nonneg &= self.is_legacy_square(a, b) || (pa.nonneg_zero && pb.nonneg_zero);
+                        }
+                        FloatNonNeg {
+                            bound: max_term.and_then(|m| held(m + 2.0)),
+                            nonneg_zero: nonneg,
+                            unit_interval: false,
+                        }
+                    }
+                    ("dx.op.dot4.f32", 56, dot_args) if dot_args.len() == 8 => {
+                        let mut max_term: Option<f32> = Some(f32::NEG_INFINITY);
+                        let mut nonneg = true;
+                        for k in 0..4 {
+                            let (a, b) = (dot_args[k], dot_args[4 + k]);
+                            let (pa, pb) = (info(a), info(b));
+                            max_term = max_term.zip(pa.bound.zip(pb.bound)).map(|(m, (ea, eb))| m.max(ea + eb));
+                            nonneg &= self.is_legacy_square(a, b) || (pa.nonneg_zero && pb.nonneg_zero);
+                        }
+                        FloatNonNeg {
+                            bound: max_term.and_then(|m| held(m + 2.0)),
+                            nonneg_zero: nonneg,
                             unit_interval: false,
                         }
                     }
@@ -9491,8 +9604,12 @@ impl Module {
             }
             let nz_a = self.is_provably_nonzero_finite_f32(info.ma);
             let nz_b = self.is_provably_nonzero_finite_f32(info.mb);
-            let fin_a = nz_a || self.is_provably_finite_f32(info.ma, 8);
-            let fin_b = nz_b || self.is_provably_finite_f32(info.mb, 8);
+            let fin_a = nz_a
+                || self.is_provably_finite_f32(info.ma, 8)
+                || self.float_nonneg_info(info.ma).bound.is_some();
+            let fin_b = nz_b
+                || self.is_provably_finite_f32(info.mb, 8)
+                || self.float_nonneg_info(info.mb).bound.is_some();
 
             if (fin_a && fin_b)
                 || nz_a
@@ -15244,7 +15361,7 @@ mod tests {
             let c_half = k2.m.cmp(k2.b, pred::OEQ, cl, f0);
             let sel_half = k2.m.select(k2.b, c_half, f0, m_half);
 
-            // Full legacy_mul with `rsqrt(FMax(fa, 1e-6))` * `sampleCmp`: both finite!
+            // Full legacy_mul with `rsqrt(FMax(fa, 1e-6))` * `sampleCmp`: both finite AND nonneg!
             let rsq = k2.m.call(k2.b, unary_f32, vec![op25, cl_lo]);
             let scmp_r = k2.m.call(k2.b, scmp_fn, vec![op65, fb]);
             let scmp = k2.m.extract(k2.b, scmp_r, 0);
@@ -15254,9 +15371,20 @@ mod tests {
             let c_or = k2.m.bin(k2.b, Bin::Or, c_a, c_b);
             let sel_full = k2.m.select(k2.b, c_or, f0, m_full);
 
+            // Signed finite * finite (`sitofp(a_i) * sampleCmp`): can produce `-3 * 0 = -0.0`,
+            // so bit-exact lowering MUST keep its 1 select + 2 cmps at both bits=0 and bits=2.
+            let s_fin = k2.m.cast(k2.b, Cast::SiToFp, a_i, f32t);
+            let m_signed = k2.m.bin(k2.b, Bin::Mul, s_fin, scmp);
+            let cs_a = k2.m.cmp(k2.b, pred::OEQ, s_fin, f0);
+            let cs_b = k2.m.cmp(k2.b, pred::OEQ, scmp, f0);
+            let cs_or = k2.m.bin(k2.b, Bin::Or, cs_a, cs_b);
+            let sel_signed = k2.m.select(k2.b, cs_or, f0, m_signed);
+
             let out0 = k2.m.cast(k2.b, Cast::Bitcast, sel_half, i32t);
             let out1 = k2.m.cast(k2.b, Cast::Bitcast, sel_full, i32t);
+            let out2 = k2.m.cast(k2.b, Cast::Bitcast, sel_signed, i32t);
             k2.m.call(k2.b, k2.writes, vec![out0, out1]);
+            k2.m.call(k2.b, k2.writes, vec![out2, out2]);
             k2.m.terminate(k2.b, Term::Ret);
             k2.m.optimise(ALL);
             let selects = k2.m.blocks[k2.b]
@@ -15273,10 +15401,10 @@ mod tests {
             (k2.m, selects, cmps)
         };
 
-        // At bits=0: half-finite nonzero-finite folds unconditionally (0 selects for it),
-        // while finite*finite (rsqrt * sampleCmp) keeps its 1 select + 2 cmps.
+        // At bits=0: nonzero-finite half-finite AND nonneg finite*finite (rsqrt(FMax) * sampleCmp)
+        // both fold bit-exactly, while signed finite*finite keeps its 1 select + 2 cmps.
         let (_, sel0, cmp0) = build_legacy_mul_case(0);
-        assert_eq!(sel0, 1, "at bits=0, nonzero-finite half-finite folds, finite*finite stays guarded");
+        assert_eq!(sel0, 1, "at bits=0, nonneg finite*finite folds, signed finite*finite stays guarded");
         assert_eq!(cmp0, 2);
 
         // At bits=2 the same: finite factors of unknown sign keep both compares, as
@@ -22953,5 +23081,97 @@ mod legacy_mul_fold_tests {
             s.m.optimise(FOLD | DEAD);
             assert_eq!(count_selects(&s.m), 1, "guard lost for divisor {d:?}");
         }
+    }
+
+    #[test]
+    fn wave11_float_nonneg_and_legacy_mul_fmad_dot_unorm_snorm_saturate() {
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let ty = s.t.f32;
+        let (x_raw, y_raw) = load_two_u32s(&mut s, b);
+
+        // 1. Unorm 8-bit `format_load` decode: `select(field == 255, 1.0, FMad(UiToFp(field), hi, UiToFp(field) * lo))`
+        let mask255 = s.m.i32(255);
+        let field8 = s.m.bin(b, Bin::And, x_raw, mask255);
+        let f8 = s.m.cast(b, Cast::UiToFp, field8, ty);
+        let (hi_bits, lo_bits) = crate::emit::lower::norm_quotient_consts(8);
+        let hi_v = s.m.f32(hi_bits);
+        let lo_v = s.m.f32(lo_bits);
+        let corr = s.m.bin(b, Bin::Mul, f8, lo_v);
+        let q_unorm = s.op(b, "tertiary.f32", Attr::ReadNone, ty, 46, &[f8, hi_v, corr]);
+        let one = s.m.f32(1.0f32.to_bits());
+        let at_top = s.m.cmp(b, pred::EQ, field8, mask255);
+        let unorm8 = s.m.select(b, at_top, one, q_unorm);
+        let p_unorm = s.m.float_nonneg_info(unorm8);
+        assert_eq!(p_unorm.bound, Some(0.0));
+        assert!(p_unorm.nonneg_zero);
+        assert!(p_unorm.unit_interval);
+
+        // 2. Snorm 16-bit `format_load` decode: `FMax(FMad(SiToFp(ashr(shl(x, 16), 16)), hi, fs * lo), -1.0)`
+        let k16 = s.m.i32(16);
+        let shl16 = s.m.bin(b, Bin::Shl, y_raw, k16);
+        let s16 = s.m.bin(b, Bin::AShr, shl16, k16);
+        let fs16 = s.m.cast(b, Cast::SiToFp, s16, ty);
+        let inv = 1.0f64 / 32767.0f64;
+        let shi = s.m.f32((inv as f32).to_bits());
+        let slo = s.m.f32(((inv - f64::from(inv as f32)) as f32).to_bits());
+        let scorr = s.m.bin(b, Bin::Mul, fs16, slo);
+        let sq = s.op(b, "tertiary.f32", Attr::ReadNone, ty, 46, &[fs16, shi, scorr]);
+        let neg_one = s.m.f32((-1.0f32).to_bits());
+        let snorm16 = s.op(b, "binary.f32", Attr::ReadNone, ty, 35, &[sq, neg_one]);
+        let p_snorm = s.m.float_nonneg_info(snorm16);
+        assert!(p_snorm.bound.is_some(), "Snorm16 decode must be provably finite");
+        assert!(!p_snorm.nonneg_zero, "Snorm16 can be negative");
+        assert!(s.m.is_provably_finite_f32(snorm16, 8));
+
+        // 3. Dot2 / Dot3 / Dot4 of finite nonneg (and legacy-square) inputs.
+        let dot2 = s.op(b, "dot2.f32", Attr::ReadNone, ty, 54, &[unorm8, unorm8, unorm8, unorm8]);
+        let p_dot2 = s.m.float_nonneg_info(dot2);
+        assert!(p_dot2.bound.is_some());
+        assert!(p_dot2.nonneg_zero);
+        let dot3_sq = s.op(
+            b,
+            "dot3.f32",
+            Attr::ReadNone,
+            ty,
+            55,
+            &[snorm16, snorm16, snorm16, snorm16, snorm16, snorm16],
+        );
+        let p_dot3_sq = s.m.float_nonneg_info(dot3_sq);
+        assert!(p_dot3_sq.bound.is_some());
+        assert!(p_dot3_sq.nonneg_zero, "dot3(v, v) of defined finite v is nonneg_zero");
+        let dot4_mixed = s.op(
+            b,
+            "dot4.f32",
+            Attr::ReadNone,
+            ty,
+            56,
+            &[snorm16, unorm8, unorm8, unorm8, unorm8, unorm8, unorm8, unorm8],
+        );
+        let p_dot4_mixed = s.m.float_nonneg_info(dot4_mixed);
+        assert!(p_dot4_mixed.bound.is_some());
+        assert!(!p_dot4_mixed.nonneg_zero, "dot4 with signed term is finite but not nonneg_zero");
+
+        // 4. Saturate of nonneg_zero is finite + nonneg_zero + unit_interval, and legacy_mul
+        // with `dot3(v, v)` folds to 0 selects while `snorm16 * unorm8` (zero-sign-sensitive)
+        // keeps its select, and zero-sign-insensitive `snorm16 * unorm8` folds to 0 selects!
+        let sat_nonneg = s.op(b, "unary.f32", Attr::ReadNone, ty, 7, &[dot2]);
+        let p_sat = s.m.float_nonneg_info(sat_nonneg);
+        assert_eq!(p_sat.bound, Some(0.0));
+        assert!(p_sat.nonneg_zero);
+        assert!(p_sat.unit_interval);
+
+        let lm_exact = emit_legacy_mul(&mut s, b, dot3_sq, sat_nonneg);
+        sink_f32(&mut s, b, lm_exact);
+
+        // Zero-sign-insensitive consumer (FAdd with +1.0) on signed finite * finite:
+        let lm_insens = emit_legacy_mul(&mut s, b, snorm16, unorm8);
+        let absorbed = s.m.bin(b, Bin::Add, lm_insens, one);
+        sink_f32(&mut s, b, absorbed);
+
+        s.m.terminate(b, Term::Ret);
+        s.m.optimise(FOLD | DEAD);
+        // Only the 1 `at_top` select in `unorm8` survives; both `legacy_mul` selects fold away!
+        assert_eq!(count_selects(&s.m), 1, "both legacy_mul selects must fold away");
     }
 }

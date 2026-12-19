@@ -1622,11 +1622,15 @@ fn a_host_float_mode_changes_the_translation_identity() {
     let (settings_zero, build_zero) = digests(0);
     let (settings_one, build_one) = digests(1);
     let (settings_all, build_all) = digests(0b111);
+    let (settings_fast_mul, build_fast_mul) = digests(0b1111);
     assert_ne!(settings_zero, settings_one);
     assert_ne!(settings_one, settings_all);
+    assert_ne!(settings_all, settings_fast_mul);
     assert_ne!(build_zero, build_one);
     assert_ne!(build_one, build_all);
+    assert_ne!(build_all, build_fast_mul);
     assert_eq!(digests(0b101), digests(0b101));
+    assert_eq!(digests(0b1111), digests(0b1111));
 }
 
 #[test]

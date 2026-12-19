@@ -217,8 +217,8 @@ pub fn loop_report() -> bool {
 }
 
 /// Whether the translator switches made for AMD's Windows driver alone are on by default
-/// on native Windows AMD hosts: `LARP_LOOP_EXIT`, `LARP_JOIN_EDGES`, `LARP_HEAP_FIRST_LANE`,
-/// and `LARP_NO_LIVE_QUADS` (all gated on `host_is_amd() && !on_wine()` so NVIDIA and Intel
+/// on native Windows AMD hosts: `LARP_LOOP_EXIT`, `LARP_HEAP_FIRST_LANE`, and
+/// `LARP_NO_LIVE_QUADS` (all gated on `host_is_amd() && !on_wine()` so NVIDIA and Intel
 /// Windows hosts and Wine/Proton stay completely unaffected unless explicitly opted in).
 /// `larp-gpu`'s compiler guard (`LARP_COMPILER_GUARD`, which only activates when `amdxc64.dll`
 /// is loaded) and its AMD worker cap follow it too.
@@ -229,6 +229,12 @@ pub const WINDOWS_AMD_DEFAULTS: bool = true;
 #[cfg(test)]
 fn windows_switch_for(name: &str, value: Option<&std::ffi::OsStr>, is_amd: bool, on_wine: bool) -> bool {
     larp_core::switch::asked_in(name, value).unwrap_or(WINDOWS_AMD_DEFAULTS && is_amd && !on_wine)
+}
+
+/// [`join_edges`] for a raw environment value.
+#[cfg(test)]
+fn join_edges_for(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_JOIN_EDGES", value).unwrap_or(true)
 }
 
 /// `LARP_LOOP_EXIT`: a loop whose back edge is a block of its own (a latch reached from one
@@ -249,15 +255,15 @@ pub fn loop_exit() -> bool {
 
 /// `LARP_JOIN_EDGES`: empty edge blocks are left out of the module
 /// ([`bitcode::Module::skip_empty_edges`]), so that a loop whose exits all lead to one join
-/// has one exit block, as DXC's code has, not one empty block per exit, which the AMD
-/// compiler joined behind per-lane flags (CS 8cb27ccf 144 -> 72 VGPRs, 57724872 96 -> 45).
-/// Exact: no instruction moves. On by default on native Windows AMD hosts ([`WINDOWS_AMD_DEFAULTS`]);
-/// off elsewhere unless an on word (`1`). Part of the translation: the shader cache keys on it
-/// ([`crate::SWITCHES`], and its value as this host takes it). Ported from cool_fox 1e316adbe.
+/// has one exit block, as DXC's code has, not one empty block per exit, which backend
+/// compilers joined behind per-lane flags (CS 8cb27ccf 144 -> 72 VGPRs, 57724872 96 -> 45).
+/// Exact: no instruction moves. On by default everywhere; override with `LARP_JOIN_EDGES=0`.
+/// Part of the translation: the shader cache keys on it ([`crate::SWITCHES`], and its value
+/// as this host takes it). Ported from cool_fox 1e316adbe.
 pub fn join_edges() -> bool {
     static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     let asked = *ASKED.get_or_init(|| larp_core::switch::asked("LARP_JOIN_EDGES"));
-    asked.unwrap_or(WINDOWS_AMD_DEFAULTS && lower::host_is_amd() && !on_wine())
+    asked.unwrap_or(true)
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -308,7 +314,7 @@ fn shader_d2_value(opt: u32, value: Option<&std::ffi::OsStr>) -> bool {
     opt & bitcode::opt::LOADS != 0 && shader_d2_asked(value)
 }
 
-/// Whether same-block SRV widening and mesh fence pruning run. Both
+/// Whether same-block SRV widening and mesh/compute fence pruning run. Both
 /// require LOADS and default to on unless `LARP_SHADER_D2` disables them.
 /// The shader cache and warm manifest use this effective value.
 pub fn shader_d2() -> bool {
@@ -2383,6 +2389,16 @@ mod windows_amd_default_tests {
         assert!(!windows_switch_for(None, true, true));
         assert!(!super::live_quads_host_for(true, false, true));
         assert!(!super::lower::heap_first_lane_default(true, true, None));
+    }
+
+    #[test]
+    fn join_edges_is_default_on_everywhere() {
+        use std::ffi::OsStr;
+        assert!(super::join_edges_for(None));
+        assert!(super::join_edges_for(Some(OsStr::new(""))));
+        assert!(super::join_edges_for(Some(OsStr::new("1"))));
+        assert!(!super::join_edges_for(Some(OsStr::new("0"))));
+        assert!(!super::join_edges_for(Some(OsStr::new("off"))));
     }
 }
 

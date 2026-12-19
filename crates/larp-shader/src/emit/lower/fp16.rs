@@ -67,7 +67,7 @@ impl Lower<'_> {
         let half = self.s.m.half();
         let h = self.s.m.cast(c, Cast::FpTrunc, f, half);
         let word = self.half_dword(h);
-        if self.s.m.is_computed(f) {
+        if self.s.m.is_computed(f) || host_float_bits() & 8 != 0 {
             return Some(word);
         }
         let x = self.as_int(f);
@@ -207,6 +207,49 @@ impl Lower<'_> {
                 let max = name == "v_max3_f16";
                 let t = self.half_max_min(max, a, b);
                 self.half_max_min(max, t, third)
+            }
+            "v_med3_f16" if host_float_bits() & 1 != 0 || host_float_bits() & 8 != 0 => {
+                let (a, b, third) = (src(self, 0)?, src(self, 1)?, src(self, 2)?);
+                if host_float_bits() & 4 != 0 {
+                    let k = [a, b, third].map(|x| self.s.m.half_k(x).map(f16_to_f32));
+                    let ordered = match k {
+                        [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
+                        [Some(x), None, Some(y)] => Some((b, a, third, x, y)),
+                        [Some(x), Some(y), None] => Some((third, a, b, x, y)),
+                        _ => None,
+                    };
+                    if let Some((val, k1, k2, x, y)) = ordered
+                        && !x.is_nan()
+                        && !y.is_nan()
+                    {
+                        let (lo, hi) = if x.total_cmp(&y).is_le() { (k1, k2) } else { (k2, k1) };
+                        let raised = self.binary_f16(35, val, lo);
+                        return Ok(Some(if v.clamp {
+                            let clamped = self.binary_f16(36, raised, hi);
+                            self.unary_f16(7, clamped)
+                        } else {
+                            self.binary_f16(36, raised, hi)
+                        }));
+                    }
+                }
+                let lo = self.binary_f16(36, a, b);
+                let hi = self.binary_f16(35, a, b);
+                let t = self.binary_f16(36, hi, third);
+                self.binary_f16(35, lo, t)
+            }
+            "v_rcp_f16" if host_float_bits() & 8 != 0 => {
+                let a = src(self, 0)?;
+                let one = self.s.m.f16(0x3C00);
+                self.s.m.bin(self.cur, Bin::SDiv, one, a)
+            }
+            "v_sqrt_f16" | "v_rsq_f16" | "v_fract_f16" if host_float_bits() & 8 != 0 => {
+                let op = match name {
+                    "v_sqrt_f16" => 24,
+                    "v_rsq_f16" => 25,
+                    _ => 22,
+                };
+                let a = src(self, 0)?;
+                self.unary_f16(op, a)
             }
             "v_trunc_f16" | "v_floor_f16" | "v_ceil_f16" | "v_rndne_f16" => {
                 let op = match name {
@@ -2296,5 +2339,125 @@ mod tests {
         run_cases(&sh, &[[0x1234_5678, 0, 0, 0]], |label, _, got| {
             assert_eq!(got & 0xFFFF, 0x3C00, "{label}: tie-to-even 0x3F80_1000 must fold to 0x3C00");
         });
+    }
+
+    #[test]
+    fn fast_float_bit3_expands_native_f16_and_f32_math_and_validates() {
+        // 1. Native FP16 `v_med3_f16` (at bits=1 and bits=15), `f16_bits_native` without NaN guard,
+        //    and native `v_rcp_f16` / `v_sqrt_f16` / `v_rsq_f16` / `v_fract_f16` at bits=15.
+        let vop3 = |op: u16, vdst: u8, s0: u16, s1: u16, s2: u16| -> [u32; 2] {
+            [
+                0xD500_0000 | (u32::from(op) << 16) | u32::from(vdst),
+                (u32::from(s2) << 18) | (u32::from(s1) << 9) | u32::from(s0),
+            ]
+        };
+        let mut f16_words = Vec::new();
+        // v_cvt_f16_f32 v5, v1 (uncomputed loaded f32 -> exercises f16_bits_native)
+        f16_words.push(vop1(0x00a, 5, vgpr(1)));
+        // v_med3_f16 v6, v1, v2, v3 (VOP3 op 0x357)
+        f16_words.extend_from_slice(&vop3(0x357, 6, vgpr(1), vgpr(2), vgpr(3)));
+        // v_rcp_f16 v7, v6 (VOP1 op 0x054)
+        f16_words.push(vop1(0x054, 7, vgpr(6)));
+        // v_sqrt_f16 v8, v7 (VOP1 op 0x055)
+        f16_words.push(vop1(0x055, 8, vgpr(7)));
+        // v_rsq_f16 v9, v8 (VOP1 op 0x056)
+        f16_words.push(vop1(0x056, 9, vgpr(8)));
+        // v_fract_f16 v10, v9 (VOP1 op 0x05f)
+        f16_words.push(vop1(0x05f, 10, vgpr(9)));
+        // v_add_f16 v0, v5, v10
+        f16_words.push(vop2(0x32, 0, vgpr(5), 10));
+
+        for host_wave32 in [true, false] {
+            let prev_w = super::super::TEST_HOST_WAVE32.replace(Some(host_wave32));
+            let (sh_fast, ops_fast) = crate::emit::shader::recording(|| {
+                with_host_native16(true, || with_host_float_bits(0b1111, || build_cs(&f16_words)))
+            });
+            let list_fast = crate::emit::shader::LISTING.with(|l| l.borrow().clone());
+            let sh_base = with_host_native16(true, || with_host_float_bits(0b0111, || build_cs(&f16_words)));
+            let list_base = crate::emit::shader::LISTING.with(|l| l.borrow().clone());
+            super::super::TEST_HOST_WAVE32.set(prev_w);
+
+            assert!(!sh_fast.dxil.is_empty());
+            assert!(!sh_base.dxil.is_empty());
+            // At bits=15 (bit 3 ON): native `unary.f16` for Sqrt (24), Rsqrt (25), Frc (22),
+            // native `fdiv half 1.0h`, `binary.f16` for v_med3_f16, and NO `UNO` NaN-payload guard.
+            assert!(
+                ops_fast.iter().any(|o| o == "binary.f16") && ops_fast.iter().any(|o| o == "unary.f16"),
+                "wave32={host_wave32} bits=15 must emit native f16 ops: {ops_fast:?}"
+            );
+            assert!(
+                list_fast.contains("Bin(SDiv, Half(15360),")
+                    && list_fast.contains("[Int(24),")
+                    && list_fast.contains("[Int(25),")
+                    && list_fast.contains("[Int(22),"),
+                "wave32={host_wave32} bits=15 must emit native f16 rcp/sqrt/rsq/fract:\n{list_fast}"
+            );
+            assert!(
+                !list_fast.contains("Cast(FpExt,"),
+                "wave32={host_wave32} bits=15 native f16 chain must stay in half without FpExt:\n{list_fast}"
+            );
+            assert!(
+                list_base.contains("Cast(FpExt,"),
+                "wave32={host_wave32} bits=7 must keep f32 fallback (FpExt) for rcp/sqrt/rsq/fract:\n{list_base}"
+            );
+
+            // Direct loaded f32 -> f16 bit store exercises `f16_bits_native`'s NaN-payload guard.
+            let cvt_only = [vop1(0x00a, 0, vgpr(1))];
+            let prev_w2 = super::super::TEST_HOST_WAVE32.replace(Some(host_wave32));
+            let _cvt_fast = with_host_native16(true, || with_host_float_bits(0b1111, || build_cs(&cvt_only)));
+            let list_cvt_fast = crate::emit::shader::LISTING.with(|l| l.borrow().clone());
+            let _cvt_base = with_host_native16(true, || with_host_float_bits(0b0111, || build_cs(&cvt_only)));
+            let list_cvt_base = crate::emit::shader::LISTING.with(|l| l.borrow().clone());
+            super::super::TEST_HOST_WAVE32.set(prev_w2);
+            assert!(
+                !list_cvt_fast.contains("Select("),
+                "wave32={host_wave32} bits=15 f16_bits_native must skip NaN-payload select guard:\n{list_cvt_fast}"
+            );
+            assert!(
+                list_cvt_base.contains("Select("),
+                "wave32={host_wave32} bits=7 f16_bits_native must keep NaN-payload select guard:\n{list_cvt_base}"
+            );
+        }
+
+        // 2. Fast-float f32 lowering under bit 3: `v_mad_legacy_f32` -> `tertiary.f32(46)` (FMad),
+        //    `v_med3_f32` -> 4-op median (no UNO NaN checks), `v_fract_f32` -> single `Frc`,
+        //    `v_sin_f32` / `v_cos_f32` -> direct `Sin`/`Cos(x * 2pi)`.
+        let mut f32_words = Vec::new();
+        // v_mad_legacy_f32 v5, v1, v2, v3 (VOP3 op 0x140)
+        f32_words.extend_from_slice(&vop3(0x140, 5, vgpr(1), vgpr(2), vgpr(3)));
+        // v_med3_f32 v6, v5, v2, v3 (VOP3 op 0x157)
+        f32_words.extend_from_slice(&vop3(0x157, 6, vgpr(5), vgpr(2), vgpr(3)));
+        // v_fract_f32 v7, v6 (VOP1 op 0x020)
+        f32_words.push(vop1(0x020, 7, vgpr(6)));
+        // v_sin_f32 v8, v7 (VOP1 op 0x035)
+        f32_words.push(vop1(0x035, 8, vgpr(7)));
+        // v_cos_f32 v9, v7 (VOP1 op 0x036)
+        f32_words.push(vop1(0x036, 9, vgpr(7)));
+        // v_add_f32 v0, v8, v9
+        f32_words.push(vop2(0x03, 0, vgpr(8), 9));
+
+        for host_wave32 in [true, false] {
+            let prev_w = super::super::TEST_HOST_WAVE32.replace(Some(host_wave32));
+            let (_sh_fast, ops_fast) = crate::emit::shader::recording(|| {
+                with_host_float_bits(0b1111, || build_cs(&f32_words))
+            });
+            let list_fast = crate::emit::shader::LISTING.with(|l| l.borrow().clone());
+            let _sh_base = with_host_float_bits(0b0111, || build_cs(&f32_words));
+            let list_base = crate::emit::shader::LISTING.with(|l| l.borrow().clone());
+            super::super::TEST_HOST_WAVE32.set(prev_w);
+
+            assert!(
+                ops_fast.iter().any(|o| o == "tertiary.f32") && list_fast.contains("[Int(46),"),
+                "wave32={host_wave32} bits=15 v_mad_legacy_f32 must emit FMad (tertiary.f32): {ops_fast:?}\n{list_fast}"
+            );
+            assert!(
+                !list_fast.contains("Select("),
+                "wave32={host_wave32} bits=15 mad_legacy/med3/fract/trig must emit zero selects:\n{list_fast}"
+            );
+            assert!(
+                list_base.contains("Select("),
+                "wave32={host_wave32} bits=7 must keep exact select guards:\n{list_base}"
+            );
+        }
     }
 }

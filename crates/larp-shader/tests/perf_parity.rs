@@ -295,18 +295,18 @@ fn fixtures() -> Vec<(&'static str, u32, NativeProgram, Vec<u8>)> {
 #[test]
 fn wave32_and_wave64_dxil_parity() {
     // The compute fixtures take their raw views through a table (a
-    // RootType::Table UAV), so the t253 shift (#6328), BYTES_PLACE heap-offset
-    // decode (0e1f8649), Wave 1-9 optimizer passes, and Wave 10 default
-    // promotion (`DEFAULT = ALL` + `D2` default on) update their DXIL; the
-    // pixel fixtures have no tabled raw view and are unchanged.
+    // RootType::Table UAV), so branchless packed t252 shift decode (with
+    // HostHeap::set_shift shift_epoch invalidation), LARP_JOIN_EDGES default ON,
+    // compute barrier fence pruning, and expanded float proofs shrink their
+    // DXIL; the pixel fixtures have no tabled raw view and are unchanged.
     const EXPECTED: &[(&str, usize, &str)] = &[
-        ("cs_w32_loop", 2588, "3a46013dfb7b054bd96fdfa510da3f56d967cf80ef967a5efe9d4521a349ff30"),
-        ("cs_w32_skip_join", 2844, "001a6e92109f87e575eb0c7205e1fe0da04bca57dae75093e5e5af7d51501247"),
-        ("cs_w64_skip_join_h32", 2904, "85c8ef122121c96d3a8788e979d1ec2f4bb9d573ba882fb5e16add432199d3e5"),
-        ("cs_w64_skip_join_h64", 2832, "452ffee27ae6c21816672dbc694d8adc4f97e4765933b615267301b164e58e66"),
-        ("cs_w64_early_out_h32", 2908, "965dd4bb63d9c93b6b729264c0bcc78286e0d37b009dae0bc58fdb1a69dccdb7"),
-        ("cs_w32_large", 4296, "1abcc48a047e2d32ad2ca16547e3456f1de7f50e14989b2333c89c4cbc846037"),
-        ("cs_w64_large_h32", 3312, "30b577a7e103243708aec6c2be6cdefe41f891dcebc819f629b319624c2a30e1"),
+        ("cs_w32_loop", 2440, "8c981b2c12481455b3193441e435826a584afb77e67175b063da6fc285b5276b"),
+        ("cs_w32_skip_join", 2640, "a1d78c61732e7fc00414add2a09f1b5f8ec9a28dc2247ae50cd6c5e68825a00c"),
+        ("cs_w64_skip_join_h32", 2716, "d13487844a92a21054f38e443dfd397e433041c6a29d2bbe10bc5f1d9eafd7bf"),
+        ("cs_w64_skip_join_h64", 2644, "02157ca4bd0800c313ed5edf809a25d67c26f1770c6918d74161f291dbb45f41"),
+        ("cs_w64_early_out_h32", 2716, "c11e9d56addf95095a32bb60477ee70f2130cd04328227811a4062acd04641be"),
+        ("cs_w32_large", 4212, "922bd6895def1e58696d6da623b375e74037e243265de51c5ed4da8dacf151e5"),
+        ("cs_w64_large_h32", 3204, "8f0c5014af4e80944149637002575837753c95a0940f7c545b58fc93cd39087c"),
         ("ps_w32_lane", 1490, "cf05ef3807229852d1c12e720467ebf4c373add6c2691b7430f4629733faf84d"),
         ("ps_w64_lane", 1498, "b150d01cc63218a0db163038fd252741129f49c991ec751ff7f482e2f9f6064b"),
     ];

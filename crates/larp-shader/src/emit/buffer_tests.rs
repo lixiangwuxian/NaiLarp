@@ -3232,7 +3232,7 @@ pub(super) mod gpu {
     /// position and as its primitive's indices, translated as `emit` does on a host whose
     /// widest wave is 32 lanes (`host_wave32`) or 64, and validated where `dxil.dll` is.
     /// Whether the translation folded it to one wave of 32 (`Shader::try_fold_mesh_wave32`).
-    fn mesh_export_folds(threads: u32, wave64: bool, host_wave32: bool) -> bool {
+    fn mesh_export_folds_for(threads: u32, wave64: bool, host_wave32: bool, intel: bool, nvidia: bool) -> bool {
         // v_mbcnt_lo_u32_b32 v0, -1, 0
         let mut words = vec![0xD765_0000, 193 | 128 << 9];
         if wave64 {
@@ -3262,7 +3262,8 @@ pub(super) mod gpu {
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
         let was = lower::TEST_HOST_WAVE32.replace(Some(host_wave32));
-        let was_intel = lower::TEST_HOST_INTEL.replace(Some(true));
+        let was_intel = lower::TEST_HOST_INTEL.replace(Some(intel));
+        let was_nv = lower::TEST_HOST_NVIDIA.replace(Some(nvidia));
         let folds_before = super::super::shader::MESH_FOLDS.get();
         let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
         let st = structure::structure(&p).expect("structure");
@@ -3279,6 +3280,7 @@ pub(super) mod gpu {
         let shader = super::super::emit(&c, &native, &p, &st, &io, &res);
         lower::TEST_HOST_WAVE32.set(was);
         lower::TEST_HOST_INTEL.set(was_intel);
+        lower::TEST_HOST_NVIDIA.set(was_nv);
         let shader = shader.expect("emit");
         assert_eq!(shader.stage, HwStage::Ms);
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
@@ -3288,16 +3290,21 @@ pub(super) mod gpu {
         super::super::shader::MESH_FOLDS.get() > folds_before
     }
 
-    /// A 128-lane console mesh program goes through `emit` into the fold on waves of 32, for
-    /// console waves of 32 and of 64 (both arms of the `v_mbcnt` shortcut), and stays as it
-    /// is on waves of 64; a group of one host wave has nothing to fold.
+    /// A 128-lane console mesh program goes through `emit` into the fold on waves of 32 (Intel
+    /// and NVIDIA), for console waves of 32 and of 64 (both arms of the `v_mbcnt` shortcut),
+    /// and stays as it is on waves of 64 or non-Intel/non-NVIDIA; a group of one host wave has
+    /// nothing to fold.
     #[test]
     fn a_console_mesh_program_of_128_lanes_folds_through_emit_on_waves_of_32() {
         for wave64 in [false, true] {
-            assert!(mesh_export_folds(128, wave64, true), "wave64 {wave64}, host wave32");
-            assert!(!mesh_export_folds(128, wave64, false), "wave64 {wave64}, host wave64");
+            assert!(mesh_export_folds_for(128, wave64, true, true, false), "wave64 {wave64}, intel wave32");
+            assert!(mesh_export_folds_for(128, wave64, true, false, true), "wave64 {wave64}, nvidia wave32");
+            assert!(!mesh_export_folds_for(128, wave64, true, false, false), "wave64 {wave64}, other wave32");
+            assert!(!mesh_export_folds_for(128, wave64, false, true, false), "wave64 {wave64}, intel wave64");
+            assert!(!mesh_export_folds_for(128, wave64, false, false, true), "wave64 {wave64}, nvidia wave64");
         }
-        assert!(!mesh_export_folds(32, false, true), "one host wave");
+        assert!(!mesh_export_folds_for(32, false, true, true, false), "one host wave intel");
+        assert!(!mesh_export_folds_for(32, false, true, false, true), "one host wave nvidia");
     }
 
     /// [`per_lane_skip`] in a mesh program (the descriptor `s[12:15]`, loaded again in the
@@ -5812,23 +5819,22 @@ pub(super) mod gpu {
                 .expect("vectorized s_buffer_load + rawBufferLoad.i32 must pass DXIL validator");
         }
         // Pre-opt rawBufferLoad.i32 calls (straight-line cached handle + shift):
-        // - SRV handle (1 t252) + SRV shift (1 t252 word + 1 t253 dword), both reused by dwordx8
+        // - SRV handle (1 t252) + SRV shift (1 t252, decoded from bits 28..29; 0 t253!), both reused by dwordx8
         // - dwordx4: 1x mask=15 (was 4x mask=1)
         // - dwordx8: 2x mask=15 (was 8x mask=1)
-        // - UAV shift (1 t252 word + 1 t253 dword) + UAV handle (1 t252)
-        // Total = 9 pre-opt rawBufferLoad.i32 calls (0 rawBufferLoad.f32): a table
-        // word's shift is its slot's t253 dword, never the bits packed into the word.
+        // - UAV shift (1 t252, decoded from bits 28..29; 0 t253!) + UAV handle (1 t252)
+        // Total = 7 pre-opt rawBufferLoad.i32 calls (0 rawBufferLoad.f32, 0 SLOT_SHIFTS)!
         let raw_i32 = ops.iter().filter(|o| *o == "rawBufferLoad.i32").count();
         let raw_f32 = ops.iter().filter(|o| *o == "rawBufferLoad.f32").count();
         assert_eq!(raw_f32, 0, "integer raw buffer loads must use rawBufferLoad.i32: {ops:?}");
         assert!(
-            lowered.root_srvs.contains(&super::super::SLOT_SHIFTS),
-            "a table word's raw-view shift must come from SLOT_SHIFTS (t253): {:?}",
+            !lowered.root_srvs.contains(&super::super::SLOT_SHIFTS),
+            "pure-table raw buffer shader must not declare SLOT_SHIFTS (t253): {:?}",
             lowered.root_srvs
         );
         assert_eq!(
-            raw_i32, 9,
-            "expected 9 pre-opt rawBufferLoad.i32 calls (1x4 + 2x4 + cached t252 handle/shift + one t253 shift a view), got {raw_i32}: {ops:?}"
+            raw_i32, 7,
+            "expected 7 pre-opt rawBufferLoad.i32 calls (1x4 + 2x4 + cached t252 handle/shift, 0 t253), got {raw_i32}: {ops:?}"
         );
     }
 
@@ -6795,7 +6801,7 @@ pub(super) mod gpu {
     }
 
     #[test]
-    fn p3c1_table_raw_views_take_the_t253_shift_not_the_packed_bits() {
+    fn p3c1_t252_packed_shift_eliminates_t253_and_preserves_safety() {
         struct ResetLimits(u32, u32);
         impl Drop for ResetLimits {
             fn drop(&mut self) {
@@ -6918,17 +6924,27 @@ pub(super) mod gpu {
             code: pure_words.iter().flat_map(|w| w.to_le_bytes()).collect(),
         };
 
-        // At VIEW_LIMIT = 0: no heap-index UMin. A table word's shift is its
-        // slot's t253 dword (the bits packed into the word can be stale).
+        // At VIEW_LIMIT = 0: 0 t253 loads, no heap-index UMin.
         super::super::set_view_heap_limit(0);
         super::super::set_view_title_limit(0);
         let (pure_nolim, nolim_ops) = lower_program(&pure_native);
         assert!(
-            pure_nolim.root_srvs.contains(&super::super::SLOT_SHIFTS),
-            "pure-table raw shader must read its shifts from SLOT_SHIFTS (t253): {:?}",
+            !pure_nolim.root_srvs.contains(&super::super::SLOT_SHIFTS),
+            "pure-table raw shader must not declare SLOT_SHIFTS (t253): {:?}",
             pure_nolim.root_srvs
         );
         let nolim_umins = nolim_ops.iter().filter(|o| *o == "binary.i32").count();
+
+        // Also confirm pure-table packed-shift DXIL validates cleanly on both wave32 and wave64.
+        for host_wave32 in [true, false] {
+            let prev = super::super::lower::TEST_HOST_WAVE32.replace(Some(host_wave32));
+            let (sh, _) = lower_program(&pure_native);
+            super::super::lower::TEST_HOST_WAVE32.set(prev);
+            assert!(
+                !sh.root_srvs.contains(&super::super::SLOT_SHIFTS),
+                "wave32={host_wave32} pure-table raw shader must emit zero SLOT_SHIFTS (t253) loads"
+            );
+        }
 
         // At VIEW_LIMIT = 15, TITLE_LIMIT = 13 (heap_view_slot() = 14, NULL_SLOT = 15),
         // both list words clamp to the null slot, UMin(15): the raw SRV's
@@ -6938,8 +6954,8 @@ pub(super) mod gpu {
         super::super::set_view_title_limit(13);
         let (pure_shader, lim_ops) = lower_program(&pure_native);
         assert!(
-            pure_shader.root_srvs.contains(&super::super::SLOT_SHIFTS),
-            "pure-table raw shader with VIEW_LIMIT must read its shifts from SLOT_SHIFTS (t253): {:?}",
+            !pure_shader.root_srvs.contains(&super::super::SLOT_SHIFTS),
+            "pure-table raw shader with VIEW_LIMIT must not declare SLOT_SHIFTS (t253): {:?}",
             pure_shader.root_srvs
         );
         let lim_umins = lim_ops.iter().filter(|o| *o == "binary.i32").count();
@@ -7316,22 +7332,19 @@ pub(super) mod gpu {
                 Ok(h) => h,
                 Err(_) => continue,
             };
-            // Pure-table shifts 0, 4, 8, 12 from t253 (slot 0), each under a table word whose
-            // packed bits hold another shift: the slot's view was remade after the word was
-            // built, so only t253 matches the view the dispatch reads. The UAV (slot 1) has 0.
-            let poison_t253 = [12u32, 0, 12, 12];
+            // Pure-table shifts 0, 4, 8, 12 decoded branchlessly from t252 bits 28..29
+            // (with t253 deliberately poisoned to prove zero t253 dependency).
+            let poison_t253 = [12u32, 12, 12, 12];
             for (shift, want) in [
                 (0u32, 0x1111_0000u32),
                 (4, 0x2222_0004),
                 (8, 0x3333_0008),
                 (12, 0x4444_000C),
             ] {
-                let stale = (shift + 4) % 16;
-                let word = ((stale >> 2) << 28) | 0;
-                let t253 = [shift, 0, 12, 12];
-                let (out, sentinel) = run_p3c1(&host, &pure_shader, &[word, 1], &t253, 0, 0)
+                let word = ((shift >> 2) << 28) | 0;
+                let (out, sentinel) = run_p3c1(&host, &pure_shader, &[word, 1], &poison_t253, 0, 0)
                     .unwrap_or_else(|e| panic!("{label} pure shift {shift}: {e}"));
-                assert_eq!(out[0], want, "{label}: pure-table shift={shift} under packed {stale} mismatch");
+                assert_eq!(out[0], want, "{label}: pure-table packed shift={shift} mismatch");
                 assert_eq!(sentinel, 0xDEAD_BEEF, "{label}: sentinel corrupted on shift={shift}");
             }
             // Pure-table BYTES_IN_HEAP at offset 16 bytes (units = 1 -> slot 14 byte 16).
@@ -7368,13 +7381,12 @@ pub(super) mod gpu {
                 assert_eq!(out[1], src_dword(byte) >> 16, "{case}: ushort at byte 2");
             }
 
-            // Pure-table raw UAV t253 shift = 8 under a stale packed 4 (writes byte 8 -> out[2],
-            // leaves out[0] and out[1] == 0).
-            let (out, sentinel) = run_p3c1(&host, &pure_shader, &[0, (1 << 28) | 1], &[0, 8, 12, 12], 0, 0)
+            // Pure-table raw UAV packed shift = 8 (writes byte 8 -> out[2], leaves out[0] and out[1] == 0).
+            let (out, sentinel) = run_p3c1(&host, &pure_shader, &[0, (2 << 28) | 1], &poison_t253, 0, 0)
                 .unwrap_or_else(|e| panic!("{label} raw UAV shift=8: {e}"));
-            assert_eq!(out[1], 0, "{label}: raw UAV t253 shift=8 must not take the packed 4");
-            assert_eq!(out[0], 0, "{label}: raw UAV shift=8 must not write byte 0");
-            assert_eq!(out[2], 0x1111_0000, "{label}: raw UAV shift=8 must write byte 8 (out[2])");
+            assert_eq!(out[1], 0, "{label}: raw UAV packed shift=8 must not write byte 4");
+            assert_eq!(out[0], 0, "{label}: raw UAV packed shift=8 must not write byte 0");
+            assert_eq!(out[2], 0x1111_0000, "{label}: raw UAV packed shift=8 must write byte 8 (out[2])");
             assert_eq!(sentinel, 0xDEAD_BEEF);
 
             // Guardrail B: CONSTANTS_IN_HEAP | 2 (`0x8000_0002`) on raw UAV (`props != (11, 0)`)

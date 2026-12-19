@@ -1,4 +1,4 @@
-//! Mesh memory fences and same-block widening of read-only raw SRV loads.
+//! Mesh and compute memory fences and same-block widening of read-only raw SRV loads.
 //! Neither pass edits edges, terminators or the set of blocks.
 
 use super::*;
@@ -74,7 +74,7 @@ impl Module {
         }
     }
 
-    /// Keep mesh rendezvous (including those around setMeshOutputCounts).
+    /// Keep threadgroup rendezvous (including those around setMeshOutputCounts).
     /// A fence is redundant only when no path to it accesses that memory.
     pub(super) fn pass_barrier(&mut self) -> bool {
         let Some(&barrier) = self.func_ids.get("dx.op.barrier") else {
@@ -677,7 +677,7 @@ mod tests {
                     if enabled { 1 } else { 2 },
                     "{listing}"
                 );
-                let mode = if enabled && mesh { 9 } else { 11 };
+                let mode = if enabled { 9 } else { 11 };
                 assert!(
                     listing.contains(&format!("Int(80), Int({mode})")),
                     "{listing}"
@@ -806,6 +806,102 @@ mod tests {
             assert_eq!(s.m.deschoist_merge_srv_loads(), case == "control", "{case}");
             if case != "control" {
                 assert_eq!(s.m.listing(), before, "{case}");
+            }
+        }
+    }
+
+    #[test]
+    fn compute_barrier_prunes_uav_fence_only_when_no_uav_access_reaches_it() {
+        let mut validator =
+            crate::emit::validator::Validator::load(crate::emit::validator::Validator::default_path().as_deref());
+        // (a) LDS-only compute shader strips UAV fence bit 2 (11 -> 9) while keeping
+        // SYNC | TGSM, on both wave32 and wave64, and validates cleanly.
+        for wave in [32u32, 64] {
+            let mut s = Shader::new(false);
+            s.threads = Some([wave, 1, 1]);
+            s.wave_size = Some(wave);
+            s.lds_dwords = wave;
+            let b = s.entry;
+            let zero = s.m.i32(0);
+            let tid = s.op(b, "threadIdInGroup.i32", Attr::ReadNone, s.t.i32, 95, &[zero]);
+            let lds = s.lds();
+            let ptr = s.m.element(b, lds, tid);
+            s.m.store(b, ptr, tid);
+            let bar = barrier(&mut s, 11);
+            let loaded = s.m.load(b, ptr);
+            store_uav(&mut s, b, loaded);
+            s.m.terminate(b, Term::Ret);
+            s.m.optimise_shader(ALL, true, true);
+            assert_eq!(
+                s.m.int_k(args(&s.m, bar)[1]),
+                Some((32, 9)),
+                "LDS-only CS barrier (wave{wave}) must strip UAV bit 2 (11 -> 9)"
+            );
+            let mut dxil = s.finish();
+            if let Ok(v) = &mut validator {
+                v.validate(&mut dxil)
+                    .unwrap_or_else(|e| panic!("CS wave{wave} LDS-only pruned barrier failed validation: {e:?}"));
+            }
+        }
+
+        // (b) Compute shader with UAV store (straight-line OR across a loop back-edge)
+        // or UAV atomic or UAV read MUST KEEP UAV fence bit 2 (11).
+        for (label, case) in [
+            ("straight_uav_store", 0),
+            ("loop_backedge_uav_store", 1),
+            ("uav_atomic", 2),
+            ("heap_uav_read", 3),
+        ] {
+            let mut s = Shader::new(false);
+            s.threads = Some([64, 1, 1]);
+            s.wave_size = Some(64);
+            s.lds_dwords = 64;
+            let b = s.entry;
+            let one = s.m.i32(1);
+            let zero = s.m.i32(0);
+            let ptr = shared(&mut s);
+            s.m.store(b, ptr, one);
+            match case {
+                0 => {
+                    store_uav(&mut s, b, one);
+                    let bar = barrier(&mut s, 11);
+                    s.m.terminate(b, Term::Ret);
+                    s.m.optimise_shader(ALL, true, true);
+                    assert_eq!(s.m.int_k(args(&s.m, bar)[1]), Some((32, 11)), "{label}");
+                }
+                1 => {
+                    let bar = barrier(&mut s, 11);
+                    let tail = s.m.new_block();
+                    s.m.terminate(b, Term::Br(tail));
+                    store_uav(&mut s, tail, one);
+                    let tid = s.op(tail, "threadIdInGroup.i32", Attr::ReadNone, s.t.i32, 95, &[zero]);
+                    let cond = s.m.cmp(tail, pred::EQ, tid, zero);
+                    let exit = s.m.new_block();
+                    s.m.terminate(tail, Term::CondBr(cond, b, exit));
+                    s.m.terminate(exit, Term::Ret);
+                    s.m.optimise_shader(ALL, true, true);
+                    assert_eq!(s.m.int_k(args(&s.m, bar)[1]), Some((32, 11)), "{label}");
+                }
+                2 => {
+                    let h = s.root_uav_handle(0);
+                    let iu = s.m.undef(s.t.i32);
+                    let _ = s.op(b, "atomicBinOp.i32", Attr::NoUnwind, s.t.i32, 78, &[h, zero, zero, iu, iu, one]);
+                    let bar = barrier(&mut s, 11);
+                    s.m.terminate(b, Term::Ret);
+                    s.m.optimise_shader(ALL, true, true);
+                    assert_eq!(s.m.int_k(args(&s.m, bar)[1]), Some((32, 11)), "{label}");
+                }
+                3 => {
+                    let h = s.root_uav_handle(0);
+                    let ld = s.raw_buffer_load_i32(b, h, zero, 1, 4, true);
+                    let v = s.m.extract(b, ld, 0);
+                    s.m.store(b, ptr, v);
+                    let bar = barrier(&mut s, 11);
+                    s.m.terminate(b, Term::Ret);
+                    s.m.optimise_shader(ALL, true, true);
+                    assert_eq!(s.m.int_k(args(&s.m, bar)[1]), Some((32, 11)), "{label}");
+                }
+                _ => unreachable!(),
             }
         }
     }

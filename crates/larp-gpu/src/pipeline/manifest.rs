@@ -2699,6 +2699,7 @@ mod tests {
         check("native16 switch", probe(&[("LARP_HOST_NATIVE16", "0")], "64", "0"), true);
         for (key, value, changes) in [
             ("LARP_SHADER_OPT", "0", true),
+            ("LARP_JOIN_EDGES", "0", true),
             ("LARP_MESH_EDGE_FLAGS", "1", true),
             ("LARP_MESH_EDGE_FLAGS", "0", false),
             ("LARP_SHADER_LOOP_LIMIT", "16", larp_shader::emit::sites::counted()),

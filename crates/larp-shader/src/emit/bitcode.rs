@@ -1515,6 +1515,36 @@ impl Module {
         }
     }
 
+    /// Sound upper bound on `|signed(v)|` for an integer SSA value (`<= 32` bits),
+    /// recognizing sign-extension pairs `ashr(shl(x, k), k)` (such as `Snorm` buffer
+    /// decodes) and non-negative unsigned bounds (`< 2^(bits - 1)`).
+    pub(crate) fn known_i32_abs_max(&self, v: V) -> f64 {
+        let bits = match self.types[self.type_of(v).0 as usize] {
+            TypeDef::Int(b) if b > 0 && b <= 32 => b,
+            _ => return f64::from(1u32 << 31),
+        };
+        let type_abs = (1u64 << (bits - 1)) as f64;
+        if let Some((_, k)) = self.int_k(v) {
+            let shift = 64 - bits;
+            let signed = ((k << shift) as i64) >> shift;
+            return (signed.unsigned_abs() as f64).min(type_abs);
+        }
+        if let V::Inst(idx) = v
+            && let Op::Bin(Bin::AShr, V::Inst(shl_id), sh_k) = self.insts[idx as usize].op
+            && let Some(k) = self.int_value(sh_k)
+            && (1..i64::from(bits)).contains(&k)
+            && let Op::Bin(Bin::Shl, _, sh_k2) = self.insts[shl_id as usize].op
+            && self.int_value(sh_k2) == Some(k)
+        {
+            return ((1u64 << (bits - 1 - k as u32)) as f64).min(type_abs);
+        }
+        let umax = self.known_u32_max(v, 4);
+        if umax < (1u32 << (bits - 1)) {
+            return f64::from(umax);
+        }
+        type_abs
+    }
+
     /// Sound finite `f64` lower bound `lo` on `v` (`v >= lo` for all runtime
     /// bit patterns; `v` is provably NEVER `NaN` and NEVER `-Inf`, though `+Inf`
     /// is permitted).
@@ -1544,6 +1574,13 @@ impl Module {
         }
         match &self.insts[idx as usize].op {
             Op::Cast(Cast::UiToFp, _) if is_f32 => Some(0.0),
+            Op::Cast(Cast::SiToFp, x) if is_f32 => {
+                match self.types[self.type_of(*x).0 as usize] {
+                    TypeDef::Int(b) if b <= 32 => Some(-self.known_i32_abs_max(*x)),
+                    TypeDef::Int(b) if b <= 64 => Some(-(u64::MAX as f64)),
+                    _ => None,
+                }
+            }
             Op::Cast(Cast::Bitcast, inner) => {
                 if self.types[self.type_of(*inner).0 as usize] == TypeDef::Float {
                     return self.min_val_f32(*inner, next, visiting);
@@ -1777,6 +1814,47 @@ impl Module {
                         }
                     }
                     None
+                } else if (name == "dx.op.dot2.f32"
+                    && args.len() == 5
+                    && self.int_value(args[0]) == Some(54))
+                    || (name == "dx.op.dot3.f32"
+                        && args.len() == 7
+                        && self.int_value(args[0]) == Some(55))
+                    || (name == "dx.op.dot4.f32"
+                        && args.len() == 9
+                        && self.int_value(args[0]) == Some(56))
+                {
+                    let n = (args.len() - 1) / 2;
+                    let mut sum = 0.0f64;
+                    for k in 0..n {
+                        let a = args[1 + k];
+                        let b = args[1 + n + k];
+                        if a == b {
+                            let mut va = Vec::new();
+                            self.max_abs_f32(a, next, &mut va)?;
+                            continue;
+                        }
+                        let la = self.min_val_f32(a, next, visiting)?;
+                        let lb = self.min_val_f32(b, next, visiting)?;
+                        if la < 0.0 || lb < 0.0 {
+                            return None;
+                        }
+                        let prod_ok = (la >= 1e-30 && lb >= 1e-30) || {
+                            let mut va = Vec::new();
+                            let mut vb = Vec::new();
+                            self.max_abs_f32(a, next, &mut va).is_some()
+                                && self.max_abs_f32(b, next, &mut vb).is_some()
+                        };
+                        if !prod_ok {
+                            return None;
+                        }
+                        let prod = la * lb;
+                        if prod >= 1e-35 {
+                            sum += prod * ROUND_DOWN;
+                        }
+                    }
+                    let lo = if sum < 1e-35 { 0.0 } else { sum * ROUND_DOWN };
+                    lo.is_finite().then_some(lo)
                 } else if is_f32
                     && name.starts_with("dx.op.waveReadLaneFirst.")
                     && args.len() >= 2
@@ -1994,7 +2072,7 @@ impl Module {
             }
             Op::Cast(Cast::SiToFp, x) if is_f32 => {
                 match self.types[self.type_of(*x).0 as usize] {
-                    TypeDef::Int(b) if b <= 32 => Some(f64::from(u32::MAX)),
+                    TypeDef::Int(b) if b <= 32 => Some(self.known_i32_abs_max(*x)),
                     TypeDef::Int(b) if b <= 64 => Some(u64::MAX as f64),
                     _ => None,
                 }
@@ -2403,8 +2481,17 @@ impl Module {
                 let name = self.funcs[*f as usize].name.as_str();
                 if name == "dx.op.unary.f32" && args.len() == 2 {
                     match self.int_value(args[0]) {
-                        Some(6) => true, // FAbs clears sign bit; Saturate (7) may preserve -0.0 on DXC (#6284)
+                        Some(6) => true, // FAbs clears sign bit
+                        // Saturate (7) may preserve -0.0 on DXC (#6284), as do Sqrt/Rsqrt/Round;
+                        // inherit nonneg only when the input is already proven nonneg_zero.
+                        Some(7 | 24 | 25 | 26 | 27 | 28 | 29) => {
+                            self.is_provably_nonneg_f32(args[1], next)
+                        }
                         Some(21) => self.is_provably_finite_f32(args[1], next), // Exp2 of finite >= +0.0
+                        Some(22) => {
+                            self.is_provably_finite_f32(args[1], next)
+                                && self.is_provably_nonneg_f32(args[1], next)
+                        }
                         _ => false,
                     }
                 } else if name == "dx.op.binary.f32" && args.len() == 3 {
@@ -2422,6 +2509,21 @@ impl Module {
                     self.is_provably_nonneg_f32(args[3], next)
                         && self.is_provably_nonneg_f32(args[1], next)
                         && self.is_provably_nonneg_f32(args[2], next)
+                } else if (name == "dx.op.dot2.f32"
+                    && args.len() == 5
+                    && self.int_value(args[0]) == Some(54))
+                    || (name == "dx.op.dot3.f32"
+                        && args.len() == 7
+                        && self.int_value(args[0]) == Some(55))
+                    || (name == "dx.op.dot4.f32"
+                        && args.len() == 9
+                        && self.int_value(args[0]) == Some(56))
+                {
+                    let n = (args.len() - 1) / 2;
+                    (0..n).all(|k| {
+                        self.is_provably_nonneg_f32(args[1 + k], next)
+                            && self.is_provably_nonneg_f32(args[1 + n + k], next)
+                    })
                 } else {
                     is_f32 && self.is_sample_cmp_call(v)
                 }

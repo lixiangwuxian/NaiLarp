@@ -1723,8 +1723,8 @@ struct Lower<'a> {
     /// `(block, descriptor load, first, allow_in_heap)`.
     shifts: HashMap<(usize, Site, u8, bool), (V, u32)>,
     /// Cached [`Self::listed_shift_bounded`] results by
-    /// `(block, index, allow_in_heap)`.
-    listed_shifts: HashMap<(usize, V, bool), (V, u32)>,
+    /// `(block, index, all_tabled, allow_in_heap)`.
+    listed_shifts: HashMap<(usize, V, bool, bool), (V, u32)>,
     /// The handle and first byte of a table's constant view
     /// ([`Self::table_constants`]), by block and descriptor load.
     constants: HashMap<(usize, Site, u8), (V, V)>,
@@ -6658,9 +6658,9 @@ pub(super) fn ps_keep_waterfall_for(default: bool, override_val: Option<&str>) -
     parse_ps_keep_waterfall_override(override_val).unwrap_or(default)
 }
 
-/// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in the
-/// stages of a graphics pipeline (`super::shader::USER_ZERO`); compute programs and other
-/// GPUs read their rows as before.
+/// Whether a program of `stage` adds the host's zero to its user-data rows: on NVIDIA, in
+/// pixel shaders (`super::shader::USER_ZERO`); vertex, mesh, compute programs and other
+/// GPUs read their rows directly as immediate constant-bank indices.
 fn user_zero_wanted(stage: HwStage) -> bool {
     #[cfg(test)]
     if let Some(wanted) = TEST_USER_ZERO.get() {
@@ -6671,7 +6671,7 @@ fn user_zero_wanted(stage: HwStage) -> bool {
 
 /// [`user_zero_wanted`] on a host that is NVIDIA's (`nvidia`) or not.
 fn user_zero_for(nvidia: bool, stage: HwStage) -> bool {
-    nvidia && stage != HwStage::Cs
+    nvidia && stage == HwStage::Ps
 }
 
 /// The host GPU's `WaveLaneCountMax`: 32 lets console wave64 compute programs whose cross-lane
@@ -10812,6 +10812,9 @@ impl<'a> Lower<'a> {
         }
         let lo = self.binary(36, a, b);
         let median = self.median_with_pair_min(a, b, third, lo);
+        if host_float_bits() & 8 != 0 {
+            return median;
+        }
         let least = self.binary(36, lo, third);
         let nan_a = self.is_nan_f32(a);
         let nan_b = self.is_nan_f32(b);
@@ -10953,6 +10956,9 @@ impl<'a> Lower<'a> {
     fn fract(&mut self, a: V, threshold: f32, below_one: f32) -> V {
         let c = self.cur;
         let r = self.unary(22, a);
+        if host_float_bits() & 8 != 0 {
+            return r;
+        }
         let limit = self.s.m.f32(threshold.to_bits());
         let k = self.s.m.f32(below_one.to_bits());
         let over = self.s.m.cmp(c, pred::OGE, r, limit);
@@ -10970,12 +10976,16 @@ impl<'a> Lower<'a> {
     /// different constant than 2π (a last-place difference).
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
         let c = self.cur;
+        let k = self.s.m.f32(TWO_PI.to_bits());
+        if host_float_bits() & 8 != 0 {
+            let angle = self.s.m.bin(c, Bin::Mul, x, k);
+            return self.unary(if cosine { 12 } else { 13 }, angle);
+        }
         let zero = self.s.m.f32(0);
         let whole = self.unary(26, x);
         let part = self.s.m.bin(c, Bin::Sub, x, whole);
         let is_zero = self.s.m.cmp(c, pred::OEQ, x, zero);
         let part = self.s.m.select(c, is_zero, x, part);
-        let k = self.s.m.f32(TWO_PI.to_bits());
         let angle = self.s.m.bin(c, Bin::Mul, part, k);
         let r = self.unary(if cosine { 12 } else { 13 }, angle);
         let at = if cosine { 0.25f32 } else { 0.5 };
@@ -16719,49 +16729,69 @@ impl<'a> Lower<'a> {
         Ok(Some(self.listed_shift_bounded(src, index, allow_in_heap)))
     }
 
-    /// [`Self::view_shift_bounded`] of `index`, the word of `src`: the `t253`
-    /// (`SLOT_SHIFTS`) dword of the word's slot (`shift_at`), or on raw SRVs
-    /// (`allow_in_heap == true`) where its bytes begin in the heap view
-    /// ([`Self::heap_bytes`]) when bit 31 (`BYTES_IN_HEAP`) is set. A tabled
-    /// word is masked with `0xCFFF_FFFF` for its slot: bits `28..29` (the
-    /// shift the layer packed into it) are cleared and bit 31 is kept for
-    /// `in_heap` / `UMin`.
-    ///
-    /// The packed bits are not read. They hold the slot's shift as it was
-    /// when the layer built the table word, while the heap slot and its
-    /// `t253` dword are rewritten in place when the slot takes another view;
-    /// a word built before that rewrite and read after it gives the old
-    /// shift for the new view.
+    /// Decodes the 2-bit raw-view shift (`0, 4, 8, 12`) packed into bits
+    /// `28..29` of a non-`BYTES_IN_HEAP` `SLOT_TABLES` (`t252`) word:
+    /// `(entry >> 26) & 12`.
+    fn packed_shift(&mut self, index: V) -> V {
+        let c = self.cur;
+        let k26 = self.s.m.i32(26);
+        let k12 = self.s.m.i32(12);
+        let shifted = self.s.m.bin(c, Bin::LShr, index, k26);
+        self.s.m.bin(c, Bin::And, shifted, k12)
+    }
+
+    /// [`Self::view_shift_bounded`] of `index`, the word of `src`:
+    /// - When **all** leaves of `src` come from `RootType::Table`
+    ///   (`through_tables(src, true)`), decodes the 2-bit shift branchlessly
+    ///   from `t252` bits `28..29` (`(entry >> 26) & 12`, zero `t253` load).
+    ///   On raw SRVs (`allow_in_heap == true`), selects [`Self::heap_bytes`]
+    ///   when bit 31 (`BYTES_IN_HEAP`) is set; on raw UAVs
+    ///   (`allow_in_heap == false`), returns `packed_shift` directly (`<= 12`).
+    ///   (`larp-gpu` invalidates cached `t252` lists via `HostHeap::set_shift`
+    ///   `shift_epoch` whenever any slot's shift changes.)
+    /// - When `!through_tables(src, true)` (pure `ResourceHeap` bindless or
+    ///   mixed `Table` + `ResourceHeap`), falls back to `t253` (`shift_at`),
+    ///   masking `index & 0xCFFF_FFFF` when any leaf is tabled (clears bits
+    ///   `28..29` while preserving bit 31 for `in_heap` / `UMin`).
     fn listed_shift_bounded(&mut self, src: &Source, index: V, allow_in_heap: bool) -> (V, u32) {
         if !self.through_tables(src, false) {
             return (self.shift_at(index), super::shader::SHIFT_STRUCTURE);
         }
-        let key = (self.cur, index, allow_in_heap);
+        let all_tabled = self.through_tables(src, true);
+        let key = (self.cur, index, all_tabled, allow_in_heap);
         if let Some(&v) = self.listed_shifts.get(&key) {
             return v;
         }
         let c = self.cur;
-        // There is no constant-index case to branch on: reaching here means
-        // `src` goes through a table (the guard above), and a tabled word's
-        // index is the `SLOT_TABLES` load `heap_slot` emits -- a runtime value,
-        // never a translation-time constant. A descriptor phi, select, or
-        // per-lane pick is an instruction too. Every index takes the masked
-        // path below.
-        let mask = self.s.m.i32(0xcfff_ffff);
-        let clean_idx = self.s.m.bin(c, Bin::And, index, mask);
-        let zero = self.s.m.i32(0);
-        let in_heap = self.s.m.cmp(c, pred::SLT, index, zero);
-        // Bit 31 (`BYTES_IN_HEAP` / `CONSTANTS_IN_HEAP`) is not a real view slot;
-        // pass `0` to `shift_at` so we never index `SLOT_STRIDES_COUNT - 1` (8 MiB
-        // into `t253`, which faults smaller test tables and misses L1$ at tail).
-        let shift_idx = self.s.m.select(c, in_heap, zero, clean_idx);
-        let shift = self.shift_at(shift_idx);
-        let res = if !allow_in_heap {
-            (shift, super::shader::SHIFT_STRUCTURE)
+        let res = if all_tabled {
+            if !allow_in_heap {
+                (self.packed_shift(index), 12)
+            } else {
+                let zero = self.s.m.i32(0);
+                let in_heap = self.s.m.cmp(c, pred::SLT, index, zero);
+                let offset = self.heap_bytes(index);
+                let packed = self.packed_shift(index);
+                let v = self.s.m.select(c, in_heap, offset, packed);
+                (v, super::shader::CONSTANTS_REACH as u32)
+            }
         } else {
-            let offset = self.heap_bytes(index);
-            let v = self.s.m.select(c, in_heap, offset, shift);
-            (v, super::shader::CONSTANTS_REACH as u32)
+            // Mixed Table + ResourceHeap descriptor: mask bits 28..29 and read t253.
+            let mask = self.s.m.i32(0xcfff_ffff);
+            let clean_idx = self.s.m.bin(c, Bin::And, index, mask);
+            let zero = self.s.m.i32(0);
+            let in_heap = self.s.m.cmp(c, pred::SLT, index, zero);
+            // Bit 31 (`BYTES_IN_HEAP` / `CONSTANTS_IN_HEAP`) is not a real view slot;
+            // pass `0` to `shift_at` so we never index `SLOT_STRIDES_COUNT - 1` (8 MiB
+            // into `t253`, which faults smaller test tables and misses L1$ at tail).
+            let shift_idx = self.s.m.select(c, in_heap, zero, clean_idx);
+            let shift = self.shift_at(shift_idx);
+            if !allow_in_heap {
+                (shift, super::shader::SHIFT_STRUCTURE)
+            } else {
+                let offset = self.heap_bytes(index);
+                let v = self.s.m.select(c, in_heap, offset, shift);
+                (v, super::shader::CONSTANTS_REACH as u32)
+            }
         };
         self.listed_shifts.insert(key, res);
         res
@@ -17722,20 +17752,28 @@ impl<'a> Lower<'a> {
                         self.s.m.bin(c, Bin::Add, m, acc)
                     }
                     _ => {
-                        let m = self.legacy_mul(inst, a, bb);
-                        self.s.m.bin(c, Bin::Add, m, acc)
+                        if host_float_bits() & 8 != 0 {
+                            self.fmad(a, bb, acc)
+                        } else {
+                            let m = self.legacy_mul(inst, a, bb);
+                            self.s.m.bin(c, Bin::Add, m, acc)
+                        }
                     }
                 };
                 float(self, r)
             }
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
-                let m = if name == "v_mad_legacy_f32" {
-                    self.legacy_mul(inst, a, bb)
+                let r = if name == "v_mad_legacy_f32" && host_float_bits() & 8 != 0 {
+                    self.fmad(a, bb, cc)
                 } else {
-                    self.s.m.bin(c, Bin::Mul, a, bb)
+                    let m = if name == "v_mad_legacy_f32" {
+                        self.legacy_mul(inst, a, bb)
+                    } else {
+                        self.s.m.bin(c, Bin::Mul, a, bb)
+                    };
+                    self.s.m.bin(c, Bin::Add, m, cc)
                 };
-                let r = self.s.m.bin(c, Bin::Add, m, cc);
                 float(self, r)
             }
             "v_med3_f32" if self.float_mode.ieee == IeeeMode::Fixed(true) => {
@@ -19708,9 +19746,9 @@ impl<'a> Lower<'a> {
                 // Fast identity fold for literal all-ones mask (`-1`, Const(193)) in mesh
                 // shaders: eliminates redundant `countbits` + shift/mask chains at mesh
                 // shader entry while preserving exact console lane numbering (0..63).
-                // On an Intel host only; other hosts keep the general lowering.
+                // Enabled on Intel and NVIDIA wave32 hosts; other hosts keep the general lowering.
                 if self.s.mesh.is_some()
-                    && host_is_intel()
+                    && (host_is_intel() || host_nvidia())
                     && matches!(&inst.fields, Fields::Valu(v) if matches!(v.src.first(), Some(&Operand::Const(193))))
                 {
                     let lane = self.console_lane();
@@ -24463,14 +24501,15 @@ pub(in crate::emit) mod int_image_load_tests {
     }
 
     #[test]
-    fn user_zero_is_for_nvidia_graphics_stages_only() {
+    fn user_zero_is_for_nvidia_pixel_stage_only() {
         for (nvidia, stage, wanted) in [
             (true, HwStage::Ps, true),
-            (true, HwStage::Ms, true),
-            (true, HwStage::Vs, true),
+            (true, HwStage::Ms, false),
+            (true, HwStage::Vs, false),
             (true, HwStage::Cs, false),
             (false, HwStage::Ps, false),
             (false, HwStage::Ms, false),
+            (false, HwStage::Vs, false),
             (false, HwStage::Cs, false),
         ] {
             assert_eq!(super::user_zero_for(nvidia, stage), wanted, "nvidia {nvidia}, {stage:?}");

@@ -1590,6 +1590,7 @@ struct BindFast {
     consts_gen: u64,
     live: u64,
     moved: u64,
+    shift_epoch: u64,
     stage_seq: u64,
     shadow_opened: u64,
     bufobj_opened: u64,
@@ -1628,6 +1629,7 @@ impl BindFast {
     #[inline]
     fn external_valid(&self, refresh_key: (u64, u64), texture_writes: u64) -> bool {
         self.moved == crate::descriptor::stage::moved()
+            && self.shift_epoch == crate::descriptor::host::shift_epoch()
             && self.stage_seq == crate::descriptor::stage::seq()
             && self.shadow_opened == crate::shadow::opened()
             && (!self.uses_bufobj || self.bufobj_opened == crate::bufobj::opened())
@@ -1841,11 +1843,12 @@ struct Built {
 }
 
 /// The counts a list's entries were walked under ([`Built`]):
-/// `stage::moved`, and [`Seen`]'s of the bits of buffer views, of texture
-/// views and of buffer objects' views emptied.
+/// `stage::moved`, `descriptor::host::shift_epoch`, and [`Seen`]'s of the bits
+/// of buffer views, of texture views and of buffer objects' views emptied.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Counts {
     moved: u64,
+    shift_epoch: u64,
     buffers: u64,
     textures: u64,
     objects: u64,
@@ -1926,11 +1929,13 @@ impl Built {
     }
 
     /// True when `now` advances only counters that affect zero entries in this
-    /// table (same `moved`, and no `HAS_COUNTS`/`HAS_OPENING` entries impacted).
+    /// table (same `moved` and `shift_epoch`, and no `HAS_COUNTS`/`HAS_OPENING`
+    /// entries impacted).
     #[inline]
     fn counts_unaffected(&self, now: Counts) -> bool {
         self.counts == now
             || (self.counts.moved == now.moved
+                && self.counts.shift_epoch == now.shift_epoch
                 && (!self.has_defer_fill || self.counts.buffers == now.buffers)
                 && ((self.counts.buffers, self.counts.textures) == (now.buffers, now.textures)
                     || self.lasts_present & Self::HAS_COUNTS == 0)
@@ -2157,6 +2162,25 @@ fn pack_table_word(word: u32, host: &crate::descriptor::host::HostHeap) -> u32 {
     }
     let slot = word & PACKED_SLOT_MASK;
     pack_shift_into_word(slot, host.shift_of(slot))
+}
+
+/// Re-packs raw-view shift bits (`28..29`) for every non-`BYTES_IN_HEAP` word
+/// in `words` using `shift_of(slot)`. Returns `true` if any word changed.
+#[inline]
+fn refresh_words_packed_shifts(words: &mut [u32], mut shift_of: impl FnMut(u32) -> u32) -> bool {
+    let mut changed = false;
+    for w in words {
+        if *w & larp_shader::emit::BYTES_IN_HEAP != 0 {
+            continue;
+        }
+        let slot = *w & PACKED_SLOT_MASK;
+        let updated = pack_shift_into_word(slot, shift_of(slot));
+        if updated != *w {
+            *w = updated;
+            changed = true;
+        }
+    }
+    changed
 }
 
 #[inline]
@@ -6770,6 +6794,7 @@ impl State {
         let pre_snap = if fast_ok {
             (
                 crate::descriptor::stage::moved(),
+                crate::descriptor::host::shift_epoch(),
                 crate::descriptor::stage::seq(),
                 crate::shadow::opened(),
                 crate::bufobj::opened(),
@@ -6779,7 +6804,7 @@ impl State {
                 list.texture_writes(),
             )
         } else {
-            (0, 0, 0, 0, 0, 0, (0, 0), 0)
+            (0, 0, 0, 0, 0, 0, 0, (0, 0), 0)
         };
         #[cfg(not(feature = "diagnostics"))]
         let mut fast_const_only_ok = true;
@@ -7263,6 +7288,7 @@ impl State {
             fast.live = self.live.serial();
             (
                 fast.moved,
+                fast.shift_epoch,
                 fast.stage_seq,
                 fast.shadow_opened,
                 fast.bufobj_opened,
@@ -9040,6 +9066,7 @@ impl State {
         let (now, stage_seq, stage_now) = {
             let stage_seq = crate::descriptor::stage::seq();
             let moved = crate::descriptor::stage::moved();
+            let shift_epoch = crate::descriptor::host::shift_epoch();
             let stage_now = crate::descriptor::stage::now();
             self.seen.refreshes_now(list);
             self.seen.textures_now(list);
@@ -9047,6 +9074,7 @@ impl State {
             (
                 Counts {
                     moved,
+                    shift_epoch,
                     buffers: self.seen.buffers_emptied,
                     textures: self.seen.textures_emptied,
                     objects: self.seen.objects_emptied,
@@ -9475,7 +9503,8 @@ impl State {
                 && built.live == self.live.serial()
                 && built.heap == heap_key
                 && built.stage_seq == stage_seq
-                && built.counts.moved == now.moved;
+                && built.counts.moved == now.moved
+                && built.counts.shift_epoch == now.shift_epoch;
             built.made = false;
             std::mem::swap(&mut built.entries, &mut built.before);
             std::mem::swap(&mut built.bytes, &mut built.before_bytes);
@@ -9648,6 +9677,12 @@ impl State {
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
             (built.counts, built.stage_seq, built.count, built.layout, built.made) =
                 (now, stage_seq, count, layout, true);
+            // If building this list (or another thread) changed any slot's shift
+            // while entries were being populated, re-pack and re-upload now so
+            // no earlier word in `built.words` keeps a stale shift.
+            if crate::descriptor::host::shift_epoch() != built.counts.shift_epoch {
+                self.refresh_packed_shifts(list, heap_key, host, built)?;
+            }
             tablefill::add(if is_persistent { N::BuiltPersistent } else { N::BuiltTransient }, 1);
             tablefill::add(N::Entries, built.entries.len() as u64);
             tablefill::add(N::Bytes, built.bytes.len() as u64);
@@ -9717,7 +9752,13 @@ impl State {
                 (built.chunk, built.offset) = (chunk, offset);
             }
             built.counts = now;
+            if crate::descriptor::host::shift_epoch() != built.counts.shift_epoch {
+                self.refresh_packed_shifts(list, heap_key, host, built)?;
+            }
             return Some(());
+        }
+        if built.counts.shift_epoch != now.shift_epoch {
+            self.refresh_packed_shifts(list, heap_key, host, built)?;
         }
         if built.counts != now {
             let emptied = (built.counts.buffers, built.counts.textures) != (now.buffers, now.textures);
@@ -9774,6 +9815,12 @@ impl State {
             }
         }
         built.found.clear();
+        // Post-`worked` re-check: if resolving owed entries (or a concurrent
+        // thread) created a view that changed a slot's shift, refresh the
+        // packed `t252` words immediately before this draw binds them.
+        if crate::descriptor::host::shift_epoch() != built.counts.shift_epoch {
+            self.refresh_packed_shifts(list, heap_key, host, built)?;
+        }
         if !stands {
             // (A list just built: not a bind of a standing list.)
         } else if worked == 0 {
@@ -9782,6 +9829,32 @@ impl State {
             tablefill::add(N::Worked, 1);
             tablefill::add(N::WorkedEntries, worked);
         }
+        Some(())
+    }
+
+    /// Re-packs `t252` raw-view shift bits in `built.words` from `host.shift_of`
+    /// after `descriptor::host::shift_epoch()` advances, re-uploading to scratch
+    /// memory only if at least one word's packed shift actually changed.
+    fn refresh_packed_shifts(
+        &mut self,
+        list: &HostList,
+        heap_key: usize,
+        host: &crate::descriptor::host::HostHeap,
+        built: &mut Built,
+    ) -> Option<()> {
+        // Read `epoch` BEFORE reading `host.shift_of(slot)` so any concurrent
+        // `write_shift` whose epoch bump happens after this Acquire load will
+        // still be caught on the next bind (`epoch < next_epoch`).
+        let epoch = crate::descriptor::host::shift_epoch();
+        if refresh_words_packed_shifts(&mut built.words, |slot| host.shift_of(slot)) {
+            let Some((chunk, offset, shifted)) = self.put_with_shift(list, heap_key, host, &built.words) else {
+                built.made = false;
+                return None;
+            };
+            built.has_packed_shift = shifted;
+            (built.chunk, built.offset) = (chunk, offset);
+        }
+        built.counts.shift_epoch = epoch;
         Some(())
     }
 
@@ -14666,6 +14739,7 @@ mod recording_state_tests {
 
         let mut fast = super::BindFast::default();
         fast.moved = crate::descriptor::stage::moved();
+        fast.shift_epoch = crate::descriptor::host::shift_epoch();
         fast.stage_seq = crate::descriptor::stage::seq();
         fast.shadow_opened = crate::shadow::opened();
         fast.bufobj_opened = crate::bufobj::opened().wrapping_add(99);
@@ -14690,6 +14764,12 @@ mod recording_state_tests {
         assert!(!fast.external_valid((1, 2), 3));
         fast.sampler_writes = crate::descriptor::sampler_writes();
         assert!(fast.external_valid((1, 2), 3));
+
+        // Advancing `shift_epoch` invalidates `BindFast` immediately.
+        fast.shift_epoch = crate::descriptor::host::shift_epoch().wrapping_sub(1);
+        assert!(!fast.external_valid((1, 2), 3));
+        fast.shift_epoch = crate::descriptor::host::shift_epoch();
+        assert!(fast.external_valid((1, 2), 3));
     }
 
     #[test]
@@ -14704,22 +14784,25 @@ mod recording_state_tests {
         list_only.entries = vec![entry(0, Lasts::List), entry(1, Lasts::Once)];
         list_only.lasts_present = Lasts::List.present_bit() | Lasts::Once.present_bit();
         assert_eq!(list_only.lasts_present, 0);
-        let next = Counts { moved: 0, buffers: 5, textures: 3, objects: 9 };
+        let next = Counts { moved: 0, shift_epoch: 0, buffers: 5, textures: 3, objects: 9 };
         assert!(list_only.counts_unaffected(next));
         assert_eq!(list_only.apply_counts(next), (false, false));
         assert_eq!(list_only.owed, 0);
         assert_eq!(list_only.counts, next);
+
+        // Even with `lasts_present == 0`, advancing `shift_epoch` MUST invalidate `counts_unaffected`.
+        assert!(!list_only.counts_unaffected(Counts { moved: 0, shift_epoch: 1, buffers: 5, textures: 3, objects: 9 }));
 
         // Table with ONLY `Lasts::Counts`: `objects` bump does not affect it, `buffers` bump does.
         let mut counts_only = Built::default();
         counts_only.words = vec![0; 8];
         counts_only.entries = vec![entry(2, Lasts::Counts), entry(3, Lasts::List)];
         counts_only.lasts_present = Lasts::Counts.present_bit();
-        assert!(counts_only.counts_unaffected(Counts { moved: 0, buffers: 0, textures: 0, objects: 4 }));
-        assert!(!counts_only.counts_unaffected(Counts { moved: 0, buffers: 1, textures: 0, objects: 0 }));
-        assert_eq!(counts_only.apply_counts(Counts { moved: 0, buffers: 0, textures: 0, objects: 4 }), (false, false));
+        assert!(counts_only.counts_unaffected(Counts { moved: 0, shift_epoch: 0, buffers: 0, textures: 0, objects: 4 }));
+        assert!(!counts_only.counts_unaffected(Counts { moved: 0, shift_epoch: 0, buffers: 1, textures: 0, objects: 0 }));
+        assert_eq!(counts_only.apply_counts(Counts { moved: 0, shift_epoch: 0, buffers: 0, textures: 0, objects: 4 }), (false, false));
         assert_eq!(counts_only.owed, 0);
-        assert_eq!(counts_only.apply_counts(Counts { moved: 0, buffers: 1, textures: 0, objects: 4 }), (true, false));
+        assert_eq!(counts_only.apply_counts(Counts { moved: 0, shift_epoch: 0, buffers: 1, textures: 0, objects: 4 }), (true, false));
         assert_eq!(counts_only.owed, 1);
         assert!(counts_only.owes(2));
         assert!(!counts_only.owes(3));
@@ -14730,14 +14813,46 @@ mod recording_state_tests {
         opening_only.words = vec![0; 8];
         opening_only.entries = vec![entry(4, Lasts::Opening), entry(5, Lasts::List)];
         opening_only.lasts_present = Lasts::Opening.present_bit();
-        assert!(opening_only.counts_unaffected(Counts { moved: 0, buffers: 2, textures: 7, objects: 0 }));
-        assert_eq!(opening_only.apply_counts(Counts { moved: 0, buffers: 2, textures: 7, objects: 0 }), (false, false));
+        assert!(opening_only.counts_unaffected(Counts { moved: 0, shift_epoch: 0, buffers: 2, textures: 7, objects: 0 }));
+        assert_eq!(opening_only.apply_counts(Counts { moved: 0, shift_epoch: 0, buffers: 2, textures: 7, objects: 0 }), (false, false));
         assert_eq!(opening_only.owed, 0);
-        assert!(!opening_only.counts_unaffected(Counts { moved: 0, buffers: 2, textures: 7, objects: 1 }));
-        assert_eq!(opening_only.apply_counts(Counts { moved: 0, buffers: 2, textures: 7, objects: 1 }), (false, true));
+        assert!(!opening_only.counts_unaffected(Counts { moved: 0, shift_epoch: 0, buffers: 2, textures: 7, objects: 1 }));
+        assert_eq!(opening_only.apply_counts(Counts { moved: 0, shift_epoch: 0, buffers: 2, textures: 7, objects: 1 }), (false, true));
         assert_eq!(opening_only.owed, 1);
         assert!(opening_only.owes(4));
         assert!(!opening_only.owes(5));
+    }
+
+    #[test]
+    fn refresh_words_packed_shifts_repacks_changed_slots_and_preserves_heap_words() {
+        use super::{pack_shift_into_word, refresh_words_packed_shifts};
+        let heap_word = larp_shader::emit::BYTES_IN_HEAP | (2 << 28) | 0x1234;
+        let mut words = [
+            pack_shift_into_word(10, 4),
+            pack_shift_into_word(20, 0),
+            heap_word,
+            pack_shift_into_word(30, 12),
+        ];
+
+        // Unchanged shifts: returns `false` and leaves every word untouched.
+        assert!(!refresh_words_packed_shifts(&mut words, |slot| match slot {
+            10 => 4,
+            30 => 12,
+            _ => 0,
+        }));
+        assert_eq!(words[0], pack_shift_into_word(10, 4));
+        assert_eq!(words[2], heap_word);
+
+        // Slot 10 changes shift 4 -> 8, slot 30 changes 12 -> 0: returns `true` and updates both,
+        // while leaving `BYTES_IN_HEAP` word untouched.
+        assert!(refresh_words_packed_shifts(&mut words, |slot| match slot {
+            10 => 8,
+            _ => 0,
+        }));
+        assert_eq!(words[0], pack_shift_into_word(10, 8));
+        assert_eq!(words[1], pack_shift_into_word(20, 0));
+        assert_eq!(words[2], heap_word);
+        assert_eq!(words[3], pack_shift_into_word(30, 0));
     }
 
     #[test]

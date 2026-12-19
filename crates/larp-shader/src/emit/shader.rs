@@ -221,7 +221,7 @@ pub const USER_GROUP_BASE: u32 = 0x104;
 /// (`sites::USER_RTAS` takes 0x105 to 0x108.)
 pub const USER_QUAD_MASK: u32 = 0x109;
 /// `RootType::Other` code of a user-data dword the host sets to 0. On NVIDIA,
-/// every other user-data read of a graphics stage adds it to its row
+/// every other user-data read of a pixel shader adds it to its row
 /// (`lower.rs` `user_at`, `user_zero_wanted`), so the
 /// row is one the driver cannot know when it compiles the program: NVIDIA
 /// drivers (seen on generations 20 to 50, drivers 566 to 621) return stale
@@ -1004,8 +1004,8 @@ impl Shader {
     /// wave, not four: on an RTX 4080 at the marina, -0.8 ms a frame on main
     /// (-0.3 ms with other open performance changes applied).
     pub(crate) fn try_fold_mesh_wave32(&mut self) -> bool {
-        // On an Intel host only; every other host keeps the mesh program's own group.
-        if !super::host_uses_wave32() || !super::host_is_intel() {
+        // On an Intel or NVIDIA host with waves of 32; AMD/other hosts keep the mesh program's own group.
+        if !super::host_uses_wave32() || !(super::host_is_intel() || super::host_nvidia()) {
             return false;
         }
         let Some(mesh) = self.mesh else {
@@ -1047,7 +1047,11 @@ impl Shader {
         // validator compares the flags with what the code uses).
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
-            self.m.optimise_shader(passes, self.mesh.is_some(), super::shader_d2());
+            self.m.optimise_shader(
+                passes,
+                self.mesh.is_some() || self.threads.is_some(),
+                super::shader_d2(),
+            );
         }
         let used = self.m.usage();
         let sig_f16 = self
@@ -1939,11 +1943,20 @@ mod mesh_fold_tests {
             }
         };
 
-        // 0. Waves of 32 on a host other than Intel's (NVIDIA): left as it is.
+        // 0. Waves of 32 on a host other than Intel or NVIDIA: left as it is.
+        let prev_nv = super::super::lower::TEST_HOST_NVIDIA.replace(Some(false));
         super::super::lower::TEST_HOST_INTEL.set(Some(false));
         let mut s_other = make_mesh(1, false, false, false, false);
         assert!(!s_other.try_fold_mesh_wave32());
         assert_eq!(s_other.threads, Some([128, 1, 1]));
+
+        // 0b. Waves of 32 on NVIDIA: folds to one wave of 32 and validates cleanly.
+        super::super::lower::TEST_HOST_NVIDIA.set(Some(true));
+        let mut s_nvidia = make_mesh(1, false, false, false, false);
+        assert!(s_nvidia.try_fold_mesh_wave32());
+        assert_eq!(s_nvidia.threads, Some([32, 1, 1]));
+        validate(s_nvidia.finish(), "nvidia_folded");
+        super::super::lower::TEST_HOST_NVIDIA.set(prev_nv);
         super::super::lower::TEST_HOST_INTEL.set(Some(true));
 
         // 1. Waves of 64 (AMD): left as it is.

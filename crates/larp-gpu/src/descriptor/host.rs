@@ -4861,14 +4861,20 @@ impl Strides {
     }
 
     /// Slot `index`'s dword is `val`: stored unless the copy says it holds that.
+    ///
+    /// Uses a relaxed load before updating `held` instead of an unconditional
+    /// `swap` (`LOCK XCHG` on x86) so unchanged placed buffer views incur zero
+    /// locked RMWs or write-combined flushes (matching [`write_shift`]).
     fn write(&self, index: u32, val: u32) {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
         if index >= larp_shader::emit::SLOT_STRIDES_COUNT {
             return;
         }
-        if let Some(held) = self.held.get(index as usize)
-            && held.swap(val, std::sync::atomic::Ordering::Relaxed) == val
-        {
-            return;
+        if let Some(held) = self.held.get(index as usize) {
+            if held.load(Relaxed) == val {
+                return;
+            }
+            held.store(val, Release);
         }
         // SAFETY: inside the mapping; shaders read it while we write (a
         // dword, either value is one the slot had).
@@ -4926,12 +4932,25 @@ impl<B> Shifts<B> {
     }
 }
 
+/// Monotonic counter bumped whenever any host view heap slot changes its
+/// recorded raw-view shift ([`write_shift`]). `draw.rs` checks this alongside
+/// `stage::moved()` to invalidate cached `t252` table lists whose bits 28..29
+/// carry packed raw-view shifts whenever a heap slot is rewritten in place
+/// with a view of a different shift.
+static SHIFT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Current raw-view shift epoch ([`SHIFT_EPOCH`]).
+#[inline]
+pub(crate) fn shift_epoch() -> u64 {
+    SHIFT_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Host slot `index` of the heap whose table is `shifts` (none: no table)
 /// holds a view that begins `shift` bytes early ([`HostHeap::set_shift`]).
 /// By the slot's one maker at a time: the thread a staging slot is with, a
 /// list's own slot, the title's writer of a slot of its heap.
 pub(super) fn write_shift<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32) {
-    use std::sync::atomic::Ordering::{Relaxed, Release};
+    use std::sync::atomic::Ordering::{AcqRel, Relaxed, Release};
     let Some((shifts, held)) = shifts.and_then(|s| Some((s, s.held.get(index as usize)?))) else {
         return;
     };
@@ -4947,6 +4966,7 @@ pub(super) fn write_shift<B>(shifts: Option<&Shifts<B>>, index: u32, shift: u32)
     // dword, written with the slot's descriptor, which they read at the
     // same time likewise).
     unsafe { shifts.card.add(index as usize).write_volatile(shift) };
+    SHIFT_EPOCH.fetch_add(1, AcqRel);
 }
 
 /// The report's line (diagnostics builds).
@@ -10239,5 +10259,73 @@ mod draw_bind_host_tests {
             "legacy mutex must be released after None probe returns false"
         );
         assert!(typed_store_with(10, false, &fast, &overflow, &legacy, |_| Some(true)));
+    }
+
+    #[test]
+    fn strides_write_skips_unchanged_and_updates_changed_values() {
+        let mut card = [0xDEAD_BEEFu32; 8];
+        let strides = super::Strides {
+            card: card.as_mut_ptr(),
+            held: (0..8).map(|_| std::sync::atomic::AtomicU32::new(0)).collect(),
+        };
+
+        // Initial `held` is 0, so writing 0 takes the lock-free fast path without touching `card`.
+        strides.write(3, 0);
+        assert_eq!(card[3], 0xDEAD_BEEF);
+
+        // Writing a new value updates both `held` and `card`.
+        strides.write(3, 64);
+        assert_eq!(card[3], 64);
+        assert_eq!(strides.held[3].load(std::sync::atomic::Ordering::Relaxed), 64);
+
+        // Manually overwrite `card[3]` with a sentinel; rewriting unchanged 64 must skip the store.
+        card[3] = 0xCAFE_BABE;
+        strides.write(3, 64);
+        assert_eq!(card[3], 0xCAFE_BABE);
+
+        // Writing a different value flushes to `card` again.
+        strides.write(3, 128);
+        assert_eq!(card[3], 128);
+        assert_eq!(strides.held[3].load(std::sync::atomic::Ordering::Relaxed), 128);
+    }
+
+    #[test]
+    fn write_shift_bumps_shift_epoch_only_when_slot_shift_changes() {
+        let mut card = [0xDEAD_BEEFu32; 8];
+        let shifts = super::Shifts {
+            buffer: (),
+            card: card.as_mut_ptr(),
+            held: (0..8).map(|_| std::sync::atomic::AtomicU8::new(0)).collect(),
+        };
+
+        // Unchanged initial shift (0 -> 0): must NOT bump `shift_epoch` or write `card`.
+        let e0 = super::shift_epoch();
+        super::write_shift(Some(&shifts), 2, 0);
+        assert_eq!(super::shift_epoch(), e0);
+        assert_eq!(card[2], 0xDEAD_BEEF);
+
+        // Changing 0 -> 8: MUST bump `shift_epoch` and update both `held` and `card`.
+        super::write_shift(Some(&shifts), 2, 8);
+        let e1 = super::shift_epoch();
+        assert!(e1 > e0, "changing slot shift 0 -> 8 must bump shift_epoch");
+        assert_eq!(card[2], 8);
+        assert_eq!(shifts.held[2].load(std::sync::atomic::Ordering::Acquire), 8);
+
+        // Rewriting unchanged shift (8 -> 8): must NOT bump `shift_epoch` or touch `card`.
+        card[2] = 0xCAFE_BABE;
+        super::write_shift(Some(&shifts), 2, 8);
+        assert_eq!(super::shift_epoch(), e1);
+        assert_eq!(card[2], 0xCAFE_BABE);
+
+        // Changing 8 -> 12 -> 0: each change bumps `shift_epoch`.
+        super::write_shift(Some(&shifts), 2, 12);
+        let e2 = super::shift_epoch();
+        assert!(e2 > e1, "changing slot shift 8 -> 12 must bump shift_epoch");
+        assert_eq!(card[2], 12);
+
+        super::write_shift(Some(&shifts), 2, 0);
+        let e3 = super::shift_epoch();
+        assert!(e3 > e2, "changing slot shift 12 -> 0 must bump shift_epoch");
+        assert_eq!(card[2], 0);
     }
 }
