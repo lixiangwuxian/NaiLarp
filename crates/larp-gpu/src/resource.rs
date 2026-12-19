@@ -500,6 +500,21 @@ impl Twin {
     pub(crate) fn plane_asked(&self) -> bool {
         self.asked[1].load(std::sync::atomic::Ordering::Acquire)
     }
+
+    #[cfg(test)]
+    pub(crate) fn mock_for_test(colour_asked: bool, plane_asked: bool) -> std::sync::Arc<Self> {
+        let twin = Self {
+            colour: HostTexture::mock_for_test(0x8),
+            through: None,
+            through_rows: Box::new([]),
+            plane: Some(HostTexture::mock_for_test(0x8)),
+            asked: [
+                std::sync::atomic::AtomicBool::new(colour_asked),
+                std::sync::atomic::AtomicBool::new(plane_asked),
+            ],
+        };
+        std::sync::Arc::new(twin)
+    }
 }
 
 impl Drop for Twin {
@@ -548,6 +563,50 @@ pub(crate) fn twin_plane_resource<'a>(
         twin.asked[1].store(true, std::sync::atomic::Ordering::Release);
     }
     twin.plane.as_ref().map(|p| &p.texture)
+}
+
+/// Classifies which twin planes a UAV descriptor targets on a depth+stencil
+/// texture (matching `descriptor::host::twin_uav`): returns `(colour_asked, plane_asked)`.
+pub(crate) fn classify_depth_uav_planes(has_plane_twin: bool, desc: Option<&[u32; 10]>) -> (bool, bool) {
+    if !has_plane_twin {
+        return (true, false);
+    }
+    let Some(words) = desc else {
+        // Default null UAV desc targets plane 0 (depth plane on depth+stencil).
+        return (false, true);
+    };
+    let fmt = pc_format(words[0]);
+    // D3D12_UAV_DIMENSION_TEXTURE2D = 4 -> PlaneSlice at word 3
+    // D3D12_UAV_DIMENSION_TEXTURE2DARRAY = 5 -> PlaneSlice at word 5
+    let plane = match words[1] {
+        4 => words[3],
+        5 => words[5],
+        _ => 0,
+    };
+    if plane == 1 || matches!(fmt, 22 | 47) {
+        (true, false)
+    } else {
+        (false, true)
+    }
+}
+
+/// Eagerly records that a UAV was created for depth texture `this` at
+/// `CreateUnorderedAccessView` time (including CPU-only descriptor heaps whose
+/// host view is only materialized later during command-list staging) so
+/// `TwinIn`/`TwinOut`/`UavBarrier` never skip the first UAV pass.
+pub(crate) fn note_uav_created(this: This, desc: Option<&[u32; 10]>) {
+    if !depth_and_unordered(this) {
+        return;
+    }
+    if let Some((_, Some(twin))) = hosted_ref(this, true) {
+        let (colour, plane) = classify_depth_uav_planes(twin.plane.is_some(), desc);
+        if colour {
+            twin.asked[0].store(true, std::sync::atomic::Ordering::Release);
+        }
+        if plane {
+            twin.asked[1].store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
 }
 
 /// The colour twin for a texture described by `desc` whose host copy is
@@ -5304,6 +5363,37 @@ mod layout_tests {
         twin.asked[1].store(true, Ordering::Release);
         assert!(twin.colour_asked());
         assert!(twin.plane_asked());
+    }
+
+    #[test]
+    fn classify_depth_uav_planes_matches_twin_uav_selection() {
+        use super::classify_depth_uav_planes;
+        // Single-plane depth texture always targets colour twin (asked[0]).
+        assert_eq!(classify_depth_uav_planes(false, None), (true, false));
+        // Depth+stencil with null desc targets plane 0 (depth plane twin: asked[1]).
+        assert_eq!(classify_depth_uav_planes(true, None), (false, true));
+        // Depth+stencil Texture2D plane slice 1 -> stencil (colour twin: asked[0]).
+        let mut tex2d_plane1 = [0u32; 10];
+        tex2d_plane1[1] = 4; // D3D12_UAV_DIMENSION_TEXTURE2D
+        tex2d_plane1[3] = 1; // PlaneSlice = 1
+        assert_eq!(classify_depth_uav_planes(true, Some(&tex2d_plane1)), (true, false));
+        // Depth+stencil Texture2DArray plane slice 1 -> stencil (colour twin: asked[0]).
+        let mut tex2d_arr_plane1 = [0u32; 10];
+        tex2d_arr_plane1[1] = 5; // D3D12_UAV_DIMENSION_TEXTURE2DARRAY
+        tex2d_arr_plane1[5] = 1; // PlaneSlice = 1
+        assert_eq!(classify_depth_uav_planes(true, Some(&tex2d_arr_plane1)), (true, false));
+        // Depth+stencil stencil view formats (22, 47) -> stencil (colour twin: asked[0]).
+        for fmt in [22u32, 47u32] {
+            let mut d = [0u32; 10];
+            d[0] = fmt;
+            d[1] = 4;
+            assert_eq!(classify_depth_uav_planes(true, Some(&d)), (true, false));
+        }
+        // Depth+stencil Texture2D plane 0 with depth format (41 = R32_FLOAT) -> depth plane (asked[1]).
+        let mut depth_uav = [0u32; 10];
+        depth_uav[0] = 41;
+        depth_uav[1] = 4;
+        assert_eq!(classify_depth_uav_planes(true, Some(&depth_uav)), (false, true));
     }
 }
 

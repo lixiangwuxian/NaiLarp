@@ -212,6 +212,7 @@ impl OnList {
     }
     /// The list's steps name `answers` (a resolve's): held until its reset.
     pub(crate) fn hold(&self, answers: Arc<Answers>) {
+        self.touched.store(true, Ordering::Relaxed);
         self.state().hold(&answers);
     }
     fn state(&self) -> std::sync::MutexGuard<'_, Queries> {
@@ -604,13 +605,17 @@ pub(crate) fn close(list: &crate::host::HostList) {
 
 /// `list` is reset: its slots are free, the answers it held let go.
 pub(crate) fn reset(list: &crate::host::HostList) {
-    let mut q = list.queries().state();
+    let queries = list.queries();
+    if !queries.touched.load(Ordering::Relaxed) && !queries.open.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut q = queries.state();
     q.used = 0;
     q.segment = None;
     q.open.clear();
     q.held.clear();
-    list.queries().touched.store(false, Ordering::Relaxed);
-    list.queries().open.store(false, Ordering::Relaxed);
+    queries.touched.store(false, Ordering::Relaxed);
+    queries.open.store(false, Ordering::Relaxed);
 }
 
 // The counters (diagnostics builds).
@@ -758,5 +763,30 @@ mod close_tests {
         assert!(open.is_empty());
         assert_eq!(open.as_ptr(), allocation);
         assert_eq!(open.capacity(), capacity);
+    }
+
+    #[test]
+    fn reset_skips_state_lock_when_untouched_and_resets_when_held() {
+        let (list, _log) = crate::host::pix_test_support::mock_host_list();
+        assert!(!list.queries().has_work());
+
+        // Hold `queries.state` mutex on the same thread: an untouched `reset`
+        // MUST fast-return without attempting to lock `queries.state` (which
+        // would deadlock if it tried).
+        let guard = list.queries().state();
+        super::reset(&list);
+        drop(guard);
+
+        // `hold()` sets `touched` so `reset()` acquires the lock and clears `held`.
+        let answers = std::sync::Arc::new(super::Answers {
+            words: vec![[std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)]]
+                .into_boxed_slice(),
+        });
+        list.queries().hold(std::sync::Arc::clone(&answers));
+        assert!(list.queries().has_work());
+        assert_eq!(list.queries().state().held.len(), 1);
+        super::reset(&list);
+        assert!(!list.queries().has_work());
+        assert!(list.queries().state().held.is_empty());
     }
 }

@@ -3700,6 +3700,14 @@ pub struct DetachedSend {
 unsafe impl Send for DetachedSend {}
 
 impl DetachedSend {
+    /// Whether [`Self::materialize`] performs CPU staging copies or waits (used
+    /// by `larp-emit` to decide whether to kick already-staged `pieces + owned_up`
+    /// onto `copy_queue` ahead of `materialize`).
+    #[inline]
+    pub fn needs_materialize(&self) -> bool {
+        self.detached.is_some() || !self.detached_direct.is_empty() || self.wait_large.is_some()
+    }
+
     /// Completes unlocked slab waits, materializes coalesced blocks into
     /// write-combined upload staging memory, waits on any in-flight direct
     /// large copies, recycles scratch buffers into `DRAIN_POOL`, and returns

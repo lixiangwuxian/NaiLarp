@@ -5740,6 +5740,26 @@ pub(crate) fn owned_sends_waiting() -> bool {
     OWNED_WAITING.load(Ordering::Acquire)
 }
 
+/// Detaches waiting uploads in reservation order for submission `number` and
+/// returns any active in-flight staging copy group without blocking, so Phase A
+/// can hand the wait off to `larp-emit` right before copy-queue submission.
+pub(crate) fn detach_owned_sends(
+    number: u64,
+) -> (Vec<OwnedSend>, Option<Arc<crate::heapfeed::InFlight>>) {
+    let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    OWNED_WAITING.store(false, Ordering::Release);
+    let sends = std::mem::take(&mut s.sends);
+    for send in &sends {
+        s.staging.taken(send.arena, number);
+    }
+    let wait = if s.in_flight.as_ref().is_some_and(|g| g.active()) {
+        s.in_flight.replace(Arc::new(crate::heapfeed::InFlight::new()))
+    } else {
+        None
+    };
+    (sends, wait)
+}
+
 /// The uploads waiting, in the order they were made, taken by submission
 /// `number`: the caller copies each ahead of the submission's lists and
 /// retires the upload buffers of their own once they are on the queue. The
@@ -5747,20 +5767,7 @@ pub(crate) fn owned_sends_waiting() -> bool {
 /// finished. Waits unlocked for any in-flight staging copies reserved before
 /// this call to complete before returning.
 pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
-    let (sends, wait) = {
-        let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-        OWNED_WAITING.store(false, Ordering::Release);
-        let sends = std::mem::take(&mut s.sends);
-        for send in &sends {
-            s.staging.taken(send.arena, number);
-        }
-        let wait = if s.in_flight.as_ref().is_some_and(|g| g.active()) {
-            s.in_flight.replace(Arc::new(crate::heapfeed::InFlight::new()))
-        } else {
-            None
-        };
-        (sends, wait)
-    };
+    let (sends, wait) = detach_owned_sends(number);
     if let Some(group) = wait {
         group.wait_zero();
     }
@@ -8611,6 +8618,45 @@ mod carded_tests {
         assert!(s.staging[drained[0].dst_idx].iter().all(|&b| b == 0x11));
         assert!(s.staging[drained[1].dst_idx].iter().all(|&b| b == 0x22));
         assert!(gpu_shadow.iter().all(|&b| b == 0x22));
+    }
+
+    #[test]
+    fn detach_owned_sends_returns_active_in_flight_without_blocking() {
+        use super::{OWNED_SENDS, OWNED_WAITING, detach_owned_sends, owned_sends_waiting};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let started = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let group = {
+            let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+            let grp = Arc::clone(s.in_flight.get_or_insert_with(|| Arc::new(crate::heapfeed::InFlight::new())));
+            OWNED_WAITING.store(true, Ordering::Release);
+            grp
+        };
+        let guard = crate::heapfeed::InFlightGuard::new(Arc::clone(&group));
+
+        // `detach_owned_sends` MUST return immediately with `Some(wait)` while
+        // `guard` is still active, clearing `OWNED_WAITING` and swapping a fresh
+        // in-flight group so subsequent uploads do not block this wait.
+        let (sends, wait) = detach_owned_sends(42);
+        assert!(sends.is_empty());
+        assert!(!owned_sends_waiting());
+        let wait = wait.expect("active in-flight group must be returned for deferred wait");
+        assert!(Arc::ptr_eq(&wait, &group));
+
+        let s_flag = Arc::clone(&started);
+        let r_flag = Arc::clone(&release);
+        let waiter = thread::spawn(move || {
+            s_flag.store(true, Ordering::Release);
+            wait.wait_zero();
+            assert!(r_flag.load(Ordering::Acquire), "wait_zero returned before guard dropped");
+        });
+        while !started.load(Ordering::Acquire) {
+            thread::yield_now();
+        }
+        release.store(true, Ordering::Release);
+        drop(guard);
+        waiter.join().unwrap();
     }
 
     #[test]

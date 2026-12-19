@@ -4787,7 +4787,7 @@ fn record_jobs(
                     .iter()
                     .map(|&(buf, _)| crate::barriers::Buffer::whole(buf, sync, access))
                     .collect();
-                crate::barriers::record_buffers_7(&l.list7, &enh);
+                crate::barriers::record_buffers_on(l, &enh);
                 pre_compute_enh_done = true;
             }
             Some(_) => {}
@@ -5523,7 +5523,7 @@ fn record_jobs(
                         }),
                 );
                 if !rs.enh.is_empty() {
-                    crate::barriers::record_buffers_7(&l.list7, &rs.enh);
+                    crate::barriers::record_buffers_on(l, &rs.enh);
                 }
             }
             Some(_) => {}
@@ -5686,7 +5686,7 @@ fn record_jobs(
                                         rs.enh.extend(targets.into_iter().map(|buf| {
                                             crate::barriers::Buffer::whole(buf, mid_buf_sync, mid_buf_access)
                                         }));
-                                        crate::barriers::record_buffers_7(&l.list7, &rs.enh);
+                                        crate::barriers::record_buffers_on(l, &rs.enh);
                                     }
                                     None => crate::barriers::record_global_7(&l.list7, mid_sync, global_access),
                                 }
@@ -5776,20 +5776,48 @@ fn record_jobs(
                     }
                 }
             }
-            // Enhanced post-build barriers closing the exact same classified union
-            // `copies ∪ scratch_at` back from narrowed compute/RTAS scopes to `SYNC_ALL`
-            // with explicit non-zero access masks (`BUFFER_ACCESS_MASK`).
-            match enh_targets {
-                Some(targets) if !targets.is_empty() => {
-                    rs.enh.clear();
-                    rs.enh.extend(targets.iter().map(|&(buf, kind)| {
-                        let (_, (sync, access)) = rt_enhanced_barrier_scopes(kind);
-                        crate::barriers::Buffer::whole(buf, sync, access)
-                    }));
-                    crate::barriers::record_buffers_7(&l.list7, &rs.enh);
-                }
-                Some(_) => {}
-                None => crate::barriers::record_global_7(&l.list7, enh_after_sync, global_access),
+            // Enhanced post-build barriers closing the classified title shadows
+            // back from narrowed compute/RTAS scopes to `SYNC_ALL` with explicit
+            // non-zero access masks (`BUFFER_ACCESS_MASK`):
+            // - `Legacy`: emit immediately as before.
+            // - `Deferred`: skip `ReadOnly` (VB/IB/instance inputs only read by
+            //   `BuildRTAS` need no post-build drain for read-after-read, and
+            //   `BUFFER_CONTAINMENT` automatically widens any later barrier on
+            //   them) and defer `ScratchOnly`/`ScratchAndRead` (or overflow) onto
+            //   `l.pending_barriers` so `barriers::flush(l)` emits them together
+            //   with `record_rt_after` in one `Barrier()` call.
+            match rt_mode {
+                RtBarrierMode::Legacy => match enh_targets {
+                    Some(targets) if !targets.is_empty() => {
+                        rs.enh.clear();
+                        rs.enh.extend(targets.iter().map(|&(buf, kind)| {
+                            let (_, (sync, access)) = rt_enhanced_barrier_scopes(kind);
+                            crate::barriers::Buffer::whole(buf, sync, access)
+                        }));
+                        crate::barriers::record_buffers_on(l, &rs.enh);
+                    }
+                    Some(_) => {}
+                    None => crate::barriers::record_global_7(&l.list7, enh_after_sync, global_access),
+                },
+                RtBarrierMode::Deferred => match enh_targets {
+                    Some(targets) if !targets.is_empty() => {
+                        rs.enh.clear();
+                        rs.enh.extend(
+                            targets
+                                .iter()
+                                .filter(|&&(_, kind)| kind != RtEnhancedKind::ReadOnly)
+                                .map(|&(buf, kind)| {
+                                    let (_, (sync, access)) = rt_enhanced_barrier_scopes(kind);
+                                    crate::barriers::Buffer::whole(buf, sync, access)
+                                }),
+                        );
+                        if !rs.enh.is_empty() {
+                            crate::barriers::defer_rt_post_buffers(l, &rs.enh, false);
+                        }
+                    }
+                    Some(_) => {}
+                    None => crate::barriers::defer_rt_post_buffers(l, &[], true),
+                },
             }
         }
     });
@@ -6497,18 +6525,6 @@ fn give_sizes(
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>, ID3D12Resource)],
 ) {
     if let Some(post) = post {
-        if RtBarrierMode::for_list(l) == RtBarrierMode::Deferred {
-            crate::barriers::flush(l);
-            // SAFETY: the build writes are ordered on this open list and the
-            // post-build resource is still in unordered access.
-            unsafe {
-                l.list.ResourceBarrier(&[transition(
-                    &post.resource,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                )]);
-            }
-        }
         l.keep(&post.resource);
     }
     let mut pending: Vec<(Arc<crate::shadow::Shadow>, u64, u32)> = Vec::new();
@@ -6555,6 +6571,18 @@ fn give_sizes(
         return;
     }
     let Some(post) = post else { return };
+    if RtBarrierMode::for_list(l) == RtBarrierMode::Deferred {
+        crate::barriers::flush(l);
+        // SAFETY: the build writes are ordered on this open list and the
+        // post-build resource is still in unordered access.
+        unsafe {
+            l.list.ResourceBarrier(&[transition(
+                &post.resource,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+        }
+    }
     // Every `give_sizes` destination is `!c.owned()` (legacy-created shadow):
     // - Naming an implicitly promoted legacy buffer in `D3D12_BUFFER_BARRIER` violates
     //   Enhanced/Legacy interop.
@@ -7210,7 +7238,7 @@ fn record_build_overlap_barrier(l: &HostList) {
             unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
         }
         RtBarrierMode::Deferred => {
-            crate::barriers::rt_before(l);
+            crate::barriers::rt_build_overlap(l);
         }
     }
 }
@@ -11273,23 +11301,23 @@ void main(uint3 id : SV_DispatchThreadID) {
             rt_enhanced_barrier_scopes(RtEnhancedKind::ScratchAndRead);
         let (mid_s, mid_a) = rt_enhanced_mid_scratch_scope();
 
-        crate::barriers::record_buffers_7(
-            &list.list7,
+        crate::barriers::record_buffers_on(
+            &list,
             &[
                 crate::barriers::Buffer::whole(&buf_ro, ro_pre_s, ro_pre_a),
                 crate::barriers::Buffer::whole(&buf_scratch, sc_pre_s, sc_pre_a),
                 crate::barriers::Buffer::whole(&buf_aliased, al_pre_s, al_pre_a),
             ],
         );
-        crate::barriers::record_buffers_7(
-            &list.list7,
+        crate::barriers::record_buffers_on(
+            &list,
             &[
                 crate::barriers::Buffer::whole(&buf_scratch, mid_s, mid_a),
                 crate::barriers::Buffer::whole(&buf_aliased, mid_s, mid_a),
             ],
         );
-        crate::barriers::record_buffers_7(
-            &list.list7,
+        crate::barriers::record_buffers_on(
+            &list,
             &[
                 crate::barriers::Buffer::whole(&buf_ro, ro_post_s, ro_post_a),
                 crate::barriers::Buffer::whole(&buf_scratch, sc_post_s, sc_post_a),
@@ -11300,7 +11328,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         crate::barriers::record_global_7(&list.list7, enh_before_sync, global_access);
         crate::barriers::record_global_7(&list.list7, [rt_sync, rt_sync], global_access);
         crate::barriers::record_global_7(&list.list7, enh_after_sync, global_access);
-        crate::barriers::record_buffers_7(&list.list7, &[crate::barriers::Buffer::resting(&buf_ro)]);
+        crate::barriers::record_buffers_on(&list, &[crate::barriers::Buffer::resting(&buf_ro)]);
         list.keep(&buf_ro);
         list.keep(&buf_scratch);
         list.keep(&buf_aliased);
@@ -11338,6 +11366,37 @@ void main(uint3 id : SV_DispatchThreadID) {
             }
             assert!(errors.is_empty(), "D3D12 Debug Layer reported barrier errors: {errors:#?}");
         }
+    }
+
+    #[test]
+    fn give_sizes_empty_pending_skips_deferred_flush_and_transition() {
+        use super::{PostBuild, give_sizes};
+        use crate::host::pix_test_support::mock_host_list;
+        use std::sync::Arc;
+
+        let (mut list, log) = mock_host_list();
+        list.pending_barriers = crate::barriers::Pending::with_deferred(true);
+        // Activate a deferred RT batch so we can prove `give_sizes` does NOT flush it
+        // when `pending` is empty (the common `regions::owned` staging path).
+        crate::barriers::begin_rt(&list, false, [(0x1000, 0x2000)].into_iter());
+        let ops_before = log.ops.lock().unwrap().len();
+        assert_eq!(ops_before, 1);
+
+        let dummy_tex = crate::resource::HostTexture::mock_for_test(0);
+        let post = Arc::new(PostBuild {
+            resource: dummy_tex.texture.clone(),
+            data: std::ptr::null_mut(),
+        });
+        give_sizes(&list, Some(&post), &[], &[]);
+        // Must keep `post.resource` without flushing `pending_barriers` or transitioning `post`.
+        assert!(list.kept_for_test(&post.resource));
+        assert_eq!(
+            log.ops.lock().unwrap().len(),
+            ops_before,
+            "give_sizes with empty pending must not flush RT batch or emit Transition"
+        );
+        list.close();
+        log.assert_no_failures();
     }
 
     #[test]
@@ -12314,7 +12373,8 @@ mod rt_barrier_mode_tests {
             )
         );
         assert!(matches!(ops[1], MockListPixOp::Global(_)));
-        assert_eq!(ops[2], ops[1]);
+        assert_eq!(ops[2], MockListPixOp::Global(crate::barriers::rt_build_overlap_global()));
+        assert_ne!(ops[2], ops[1]);
         assert!(matches!(ops[3], MockListPixOp::Global(_)));
         assert_ne!(ops[3], ops[1]);
         assert_eq!(ops[4], MockListPixOp::Close);
