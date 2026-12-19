@@ -9172,9 +9172,10 @@ impl State {
                 _ => 0,
             };
             // Fast in-place standing path: when this table's list already stands
-            // with nothing owed and needs no twins/slot-views/shift-stripping,
+            // with nothing owed by the entries this stage reads (either `owed == 0`
+            // or `!reads_owed_plan`) and needs no twins/slot-views/shift-stripping,
             // avoid swapping `Box<Built>` through `self.lent` and avoid a second
-            // `persistent` HashMap lookup.
+            // `persistent` HashMap lookup + `tablefill::writes` atomic load.
             let direct_standing = {
                 let built = self.built_mut(compute, at);
                 if built.made
@@ -9183,8 +9184,10 @@ impl State {
                     && built.live == live_serial
                     && built.heap == heap_key
                     && built.writes == persistent_writes
-                    && built.owed == 0
                     && built.counts_unaffected(now)
+                    && (built.owed == 0
+                        || (crate::perf_flags::opt_draw_bind()
+                            && !built.reads_owed_plan(table_plan, picks)))
                 {
                     let len = built.words.len();
                     let direct = !table_plan.has_halves()
@@ -9193,10 +9196,17 @@ impl State {
                         && reach as usize <= len;
                     if direct {
                         built.counts = now;
-                        built.found.clear();
+                        if !built.found.is_empty() {
+                            built.found.clear();
+                        }
+                        if built.owed != 0 {
+                            tables_fast.cacheable = false;
+                        }
                         tables_fast.uses_bufobj |= built.lasts_present & Built::HAS_OPENING != 0;
                         crate::tablefill::add(crate::tablefill::N::Found, 1);
-                        crate::tablefill::add(crate::tablefill::N::Skipped, 1);
+                        if built.owed == 0 {
+                            crate::tablefill::add(crate::tablefill::N::Skipped, 1);
+                        }
                         Some((len, built.chunk, built.offset))
                     } else {
                         None
@@ -9217,7 +9227,7 @@ impl State {
                     heap,
                     heap_key,
                     staged_here,
-                    (table, first, described),
+                    (table, first, described, persistent_writes),
                     now,
                     stage_seq,
                     stage_now,
@@ -9453,7 +9463,7 @@ impl State {
         heap: &crate::descriptor::Heap,
         heap_key: usize,
         staged_here: bool,
-        (table, first, described): (u64, u32, Described),
+        (table, first, described, writes): (u64, u32, Described, u64),
         now: Counts,
         stage_seq: u64,
         stage_now: u64,
@@ -9461,10 +9471,6 @@ impl State {
         built: &mut Built,
     ) -> Option<()> {
         use crate::tablefill::{self, N};
-        let writes = match described {
-            Described::Persistent(i) => tablefill::writes(i),
-            _ => 0,
-        };
         let stands = built.made
             && built.part == self.part
             && built.list == list.id()

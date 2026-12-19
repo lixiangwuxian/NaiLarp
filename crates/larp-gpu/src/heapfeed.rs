@@ -811,6 +811,8 @@ enum QueueOutcome {
     Done(Option<PendingCopy>),
     /// Small-write scratch flush needs in-flight copies in this slab to finish first.
     NeedWait(Arc<ScratchSlab>),
+    /// Small-write path needs a fresh 16 MiB [`ScratchSlab`] allocated unlocked.
+    NeedSlab,
     /// Upload staging needs a new arena or standalone buffer made unlocked.
     NeedMemory(Want),
 }
@@ -906,8 +908,9 @@ impl PendingCopies {
         }
     }
 
-    fn execute_all(mut self) {
-        for copy in self.inline_small[..self.inline_small_len].iter().copied() {
+    fn execute_all_reuse(&mut self) {
+        let small_len = std::mem::replace(&mut self.inline_small_len, 0);
+        for copy in self.inline_small[..small_len].iter().copied() {
             copy.execute();
         }
         for copy in self.spilled_small.drain(..) {
@@ -919,7 +922,8 @@ impl PendingCopies {
         for flush in self.deferred_flushes.drain(..) {
             flush.execute();
         }
-        for copy in self.inline_large[..self.inline_large_len].iter().copied() {
+        let large_len = std::mem::replace(&mut self.inline_large_len, 0);
+        for copy in self.inline_large[..large_len].iter().copied() {
             copy.execute();
         }
         for copy in self.spilled_large.drain(..) {
@@ -929,6 +933,67 @@ impl PendingCopies {
         // deferred flushes and large copies complete.
         drop(self.large_guard.take());
         self.large_buffers.clear();
+    }
+
+    fn execute_all(mut self) {
+        self.execute_all_reuse();
+    }
+}
+
+/// Maximum retained capacity in each thread's recycled `PendingCopies` buffers.
+const PENDING_COPIES_RETAIN_CAP: usize = 4096;
+
+std::thread_local! {
+    static PENDING_COPIES_POOL: std::cell::RefCell<Option<PendingCopies>> = const { std::cell::RefCell::new(None) };
+}
+
+struct PooledPendingCopies {
+    copies: Option<PendingCopies>,
+}
+
+impl PooledPendingCopies {
+    #[inline]
+    fn take(expected_ranges: usize) -> Self {
+        let mut copies = PENDING_COPIES_POOL
+            .with(|cell| cell.borrow_mut().take())
+            .unwrap_or_else(PendingCopies::new);
+        let spill = expected_ranges.saturating_sub(OUTSIDE_INLINE);
+        if spill > copies.spilled_small.capacity() {
+            copies.spilled_small.reserve(spill - copies.spilled_small.len());
+        }
+        Self { copies: Some(copies) }
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut PendingCopies {
+        self.copies.as_mut().expect("PooledPendingCopies active")
+    }
+}
+
+impl Drop for PooledPendingCopies {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(mut copies) = self.copies.take() {
+            copies.execute_all_reuse();
+            if copies.spilled_small.capacity() > PENDING_COPIES_RETAIN_CAP {
+                copies.spilled_small.shrink_to(PENDING_COPIES_RETAIN_CAP);
+            }
+            if copies.spilled_large.capacity() > 256 {
+                copies.spilled_large.shrink_to(256);
+            }
+            if copies.extra_small_slabs.capacity() > 8 {
+                copies.extra_small_slabs.shrink_to(8);
+            }
+            if copies.deferred_flushes.capacity() > 8 {
+                copies.deferred_flushes.shrink_to(8);
+            }
+            if copies.large_buffers.capacity() > 32 {
+                copies.large_buffers.shrink_to(32);
+            }
+            let _ = PENDING_COPIES_POOL.try_with(|cell| {
+                *cell.borrow_mut() = Some(copies);
+            });
+        }
     }
 }
 
@@ -1601,8 +1666,12 @@ impl Feed {
         Arc::clone(self.in_flight_large.get_or_insert_with(|| Arc::new(InFlight::new())))
     }
 
-    fn ensure_scratch_slab(&mut self) -> &Arc<ScratchSlab> {
-        self.scratch_slab.get_or_insert_with(|| ScratchSlab::new(SCRATCH_CAP))
+    fn acquire_scratch_slab(&mut self, made_slab: &mut Option<Arc<ScratchSlab>>) -> Option<&Arc<ScratchSlab>> {
+        if self.scratch_slab.is_none() {
+            let slab = made_slab.take().or_else(take_recycled_slab)?;
+            self.scratch_slab = Some(slab);
+        }
+        self.scratch_slab.as_ref()
     }
 
     /// Flushes `pending_small` into `self.queued` as coalesced sequential
@@ -1717,7 +1786,7 @@ impl Feed {
             dst_ptrs.push(piece.data);
             self.push_queued(piece.buffer, piece.offset, piece.arena, block.start, block.end - block.start);
         }
-        let detached_slab = std::mem::replace(&mut self.scratch_slab, scratch.slab.take());
+        let detached_slab = std::mem::replace(&mut self.scratch_slab, scratch.slab.take().or_else(take_recycled_slab));
         let detached_scratch_used = std::mem::replace(&mut self.scratch_used, 0);
         self.pending_small = std::mem::take(&mut scratch.writes);
         self.reset_pending_bounds();
@@ -1872,6 +1941,7 @@ impl Feed {
         from: usize,
         to: usize,
         made: &mut Option<Made>,
+        made_slab: &mut Option<Arc<ScratchSlab>>,
         copies: &mut PendingCopies,
     ) -> QueueOutcome {
         let byte_len = to - from;
@@ -1897,7 +1967,9 @@ impl Feed {
                     Err(want) => return QueueOutcome::NeedMemory(want),
                 }
             }
-            let slab_ptr = self.ensure_scratch_slab().ptr;
+            let Some(slab_ptr) = self.acquire_scratch_slab(made_slab).map(|s| s.ptr) else {
+                return QueueOutcome::NeedSlab;
+            };
             let scratch_off = self.scratch_used;
             self.scratch_used = scratch_off + byte_len;
             let at = (from - start) as u64;
@@ -1992,11 +2064,15 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
     let mut made: Option<Made> = None;
+    let mut made_slab: Option<Arc<ScratchSlab>> = None;
     loop {
         let mut feed = feed();
         if feed.heap.is_some() {
             drop(feed);
             drop(made);
+            if let Some(slab) = made_slab.take() {
+                return_recycled_slab(slab);
+            }
             return false;
         }
         #[cfg(feature = "diagnostics")]
@@ -2004,7 +2080,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             feed.model = Some(vec![0; end - start]);
         }
         let mut copies = PendingCopies::new();
-        match feed.queue(start, start, end, &mut made, &mut copies) {
+        match feed.queue(start, start, end, &mut made, &mut made_slab, &mut copies) {
             QueueOutcome::Done(copy) => {
                 if let Some(copy) = copy {
                     copies.push(copy, &mut feed);
@@ -2021,6 +2097,16 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                 slab.in_flight.wait_zero();
                 continue;
             }
+            QueueOutcome::NeedSlab => {
+                #[cfg(feature = "diagnostics")]
+                {
+                    feed.model = None;
+                }
+                drop(feed);
+                copies.execute_all();
+                made_slab = Some(ScratchSlab::new(SCRATCH_CAP));
+                continue;
+            }
             QueueOutcome::NeedMemory(want) => {
                 #[cfg(feature = "diagnostics")]
                 {
@@ -2035,6 +2121,9 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                         continue;
                     }
                     None => {
+                        if let Some(slab) = made_slab.take() {
+                            return_recycled_slab(slab);
+                        }
                         no_upload_memory();
                         return false;
                     }
@@ -2055,6 +2144,9 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         RANGE[1].store(end as u64, Ordering::Release);
         drop(feed);
         drop(made);
+        if let Some(slab) = made_slab.take() {
+            return_recycled_slab(slab);
+        }
         tracing::info!(
             "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
              title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
@@ -2397,8 +2489,12 @@ pub fn try_written_batch(ranges: &[(usize, usize)], event: Event) -> bool {
     let mut idx = 0usize;
     let mut at_override: Option<usize> = None;
     let mut made: Option<Made> = None;
+    let mut made_slab: Option<Arc<ScratchSlab>> = None;
     // Whether the current range `ranges[idx]` is counted among those refused in part.
     let mut refused = false;
+    // Reuse a thread-local `PendingCopies` buffer and pre-reserve `spilled_small`
+    // capacity OUTSIDE `FEED` so batch flushes never `mi_realloc` under the lock.
+    let mut pooled_copies = PooledPendingCopies::take(ranges.len());
     loop {
         let mut feed = feed();
         #[cfg(feature = "diagnostics")]
@@ -2424,6 +2520,9 @@ pub fn try_written_batch(ranges: &[(usize, usize)], event: Event) -> bool {
             }
             drop(feed);
             drop(made);
+            if let Some(slab) = made_slab.take() {
+                return_recycled_slab(slab);
+            }
             if dropped_count > 0 {
                 count(DROPPED, dropped_count);
                 count(DROPPED + 1, dropped_bytes);
@@ -2431,10 +2530,11 @@ pub fn try_written_batch(ranges: &[(usize, usize)], event: Event) -> bool {
             return true;
         };
         let (heap_start, heap_end) = (heap.start, heap.end);
-        // The range that needs upload memory or a scratch-slab wait, and where it begins.
+        // The range that needs upload memory, a new scratch slab, or a slab wait, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         let mut wait_slab: Option<(Arc<ScratchSlab>, usize)> = None;
-        let mut copies = PendingCopies::new();
+        let mut need_slab_at: Option<usize> = None;
+        let copies = pooled_copies.get_mut();
         let mut ev_count = 0u64;
         let mut ev_bytes = 0u64;
         let mut refused_count = 0u64;
@@ -2452,7 +2552,7 @@ pub fn try_written_batch(ranges: &[(usize, usize)], event: Event) -> bool {
             let (from, to) = (at.max(heap_start), end.min(heap_end));
             if from < to {
                 if to <= feed.cards_own_min || from >= feed.cards_own_max {
-                    match feed.queue(heap_start, from, to, &mut made, &mut copies) {
+                    match feed.queue(heap_start, from, to, &mut made, &mut made_slab, copies) {
                         QueueOutcome::Done(opt_copy) => {
                             if let Some(copy) = opt_copy {
                                 copies.push(copy, &mut feed);
@@ -2468,6 +2568,10 @@ pub fn try_written_batch(ranges: &[(usize, usize)], event: Event) -> bool {
                             wait_slab = Some((slab, from));
                             break;
                         }
+                        QueueOutcome::NeedSlab => {
+                            need_slab_at = Some(from);
+                            break;
+                        }
                         QueueOutcome::NeedMemory(want) => {
                             wanted = Some((want, from));
                             break;
@@ -2477,7 +2581,7 @@ pub fn try_written_batch(ranges: &[(usize, usize)], event: Event) -> bool {
                     let pieces = outside(from, to, &feed.cards_own);
                     let mut kept = 0;
                     for (a, b) in pieces {
-                        match feed.queue(heap_start, a, b, &mut made, &mut copies) {
+                        match feed.queue(heap_start, a, b, &mut made, &mut made_slab, copies) {
                             QueueOutcome::Done(opt_copy) => {
                                 if let Some(copy) = opt_copy {
                                     copies.push(copy, &mut feed);
@@ -2495,6 +2599,10 @@ pub fn try_written_batch(ranges: &[(usize, usize)], event: Event) -> bool {
                                 wait_slab = Some((slab, a));
                                 break;
                             }
+                            QueueOutcome::NeedSlab => {
+                                need_slab_at = Some(a);
+                                break;
+                            }
                             QueueOutcome::NeedMemory(want) => {
                                 wanted = Some((want, a));
                                 break;
@@ -2502,7 +2610,12 @@ pub fn try_written_batch(ranges: &[(usize, usize)], event: Event) -> bool {
                         }
                     }
                     // The card's own bytes passed over in this section.
-                    let stop_at = wanted.as_ref().map(|w| w.1).or_else(|| wait_slab.as_ref().map(|w| w.1)).unwrap_or(to);
+                    let stop_at = wanted
+                        .as_ref()
+                        .map(|w| w.1)
+                        .or_else(|| wait_slab.as_ref().map(|w| w.1))
+                        .or(need_slab_at)
+                        .unwrap_or(to);
                     let passed = stop_at - from;
                     if kept < passed {
                         if !refused {
@@ -2511,7 +2624,7 @@ pub fn try_written_batch(ranges: &[(usize, usize)], event: Event) -> bool {
                         }
                         refused_bytes += (passed - kept) as u64;
                     }
-                    if wait_slab.is_some() || wanted.is_some() {
+                    if wait_slab.is_some() || need_slab_at.is_some() || wanted.is_some() {
                         break;
                     }
                 }
@@ -2534,14 +2647,24 @@ pub fn try_written_batch(ranges: &[(usize, usize)], event: Event) -> bool {
         #[cfg(feature = "diagnostics")]
         count(HELD_US, held.elapsed().as_micros() as u64);
         // Execute all reserved copies unlocked before waiting on any slab or
-        // allocating staging memory, so this thread never waits on itself.
-        copies.execute_all();
+        // allocating staging/slab memory, so this thread never waits on itself.
+        copies.execute_all_reuse();
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         if let Some((slab, a)) = wait_slab {
             slab.in_flight.wait_zero();
             at_override = Some(a);
             continue;
+        }
+        if let Some(a) = need_slab_at {
+            if made_slab.is_none() {
+                made_slab = Some(ScratchSlab::new(SCRATCH_CAP));
+            }
+            at_override = Some(a);
+            continue;
+        }
+        if let Some(slab) = made_slab.take() {
+            return_recycled_slab(slab);
         }
         let Some((want, a)) = wanted else {
             try_early(QUEUED_BYTES.load(Ordering::Relaxed), crate::host::heap_early);
@@ -3634,9 +3757,10 @@ struct DrainScratch {
     block_buf: Vec<u8>,
 }
 
-/// Bounded 2-slot recycler for [`DrainScratch`] so Phase A (submit thread) and
-/// Phase B (`larp-emit`) recycle buffers across threads without reallocating.
-const DRAIN_POOL_CAP: usize = 2;
+/// Bounded 4-slot recycler for [`DrainScratch`] so Phase A (submit thread),
+/// Phase B (`larp-emit`), and concurrent DrawPacket flushes recycle 16 MiB
+/// slabs and scratch vectors without page-faulting under `FEED`.
+const DRAIN_POOL_CAP: usize = 4;
 static DRAIN_POOL: Mutex<Vec<DrainScratch>> = Mutex::new(Vec::new());
 
 fn take_drain_scratch() -> DrainScratch {
@@ -3645,6 +3769,32 @@ fn take_drain_scratch() -> DrainScratch {
         .unwrap_or_else(|e| e.into_inner())
         .pop()
         .unwrap_or_default()
+}
+
+fn take_recycled_slab() -> Option<Arc<ScratchSlab>> {
+    let mut pool = DRAIN_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    for entry in pool.iter_mut().rev() {
+        if let Some(slab) = entry.slab.take() {
+            return Some(slab);
+        }
+    }
+    None
+}
+
+fn return_recycled_slab(slab: Arc<ScratchSlab>) {
+    if slab.cap != SCRATCH_CAP {
+        return;
+    }
+    let mut pool = DRAIN_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    for entry in pool.iter_mut() {
+        if entry.slab.is_none() {
+            entry.slab = Some(slab);
+            return;
+        }
+    }
+    if pool.len() < DRAIN_POOL_CAP {
+        pool.push(DrainScratch { slab: Some(slab), ..DrainScratch::default() });
+    }
 }
 
 fn return_drain_scratch(mut scratch: DrainScratch) {
@@ -3656,6 +3806,14 @@ fn return_drain_scratch(mut scratch: DrainScratch) {
     let mut pool = DRAIN_POOL.lock().unwrap_or_else(|e| e.into_inner());
     if pool.len() < DRAIN_POOL_CAP {
         pool.push(scratch);
+    } else if let Some(slab) = scratch.slab.take() {
+        // Never discard a warm 16 MiB slab while a pooled slot lacks one.
+        for entry in pool.iter_mut() {
+            if entry.slab.is_none() {
+                entry.slab = Some(slab);
+                break;
+            }
+        }
     }
 }
 
@@ -4203,7 +4361,7 @@ fn detach_for_send_inner(number: u64, is_early: bool) -> Option<DetachedSend> {
         out_queued = prior_queued;
         wait_large = guard.detach_large_in_flight();
         let (detached_slab, detached_scratch_used) = if has_small {
-            let slab = std::mem::replace(&mut guard.scratch_slab, scratch.slab.take());
+            let slab = std::mem::replace(&mut guard.scratch_slab, scratch.slab.take().or_else(take_recycled_slab));
             let used = std::mem::replace(&mut guard.scratch_used, 0);
             guard.pending_small = std::mem::take(&mut scratch.writes);
             guard.reset_pending_bounds();
@@ -5846,6 +6004,27 @@ mod tests {
             return_drain_scratch(DrainScratch::default());
         }
         assert!(DRAIN_POOL.lock().unwrap().len() <= DRAIN_POOL_CAP);
+
+        // Verify `return_drain_scratch` preserves a warm `SCRATCH_CAP` slab
+        // when the pool is full of slab-less `DrainScratch` entries, and
+        // `take_recycled_slab` retrieves it without reallocating.
+        let warm = ScratchSlab::new(SCRATCH_CAP);
+        let warm_ptr = Arc::as_ptr(&warm);
+        return_drain_scratch(DrainScratch { slab: Some(warm), ..DrainScratch::default() });
+        let popped = take_recycled_slab().expect("warm slab must be preserved in full DRAIN_POOL");
+        assert_eq!(Arc::as_ptr(&popped), warm_ptr);
+        return_recycled_slab(popped);
+        assert!(take_recycled_slab().is_some());
+
+        // Verify `PooledPendingCopies` pre-reserves spill capacity and recycles across scopes.
+        {
+            let mut pooled = PooledPendingCopies::take(OUTSIDE_INLINE + 64);
+            assert!(pooled.get_mut().spilled_small.capacity() >= 64);
+        }
+        {
+            let mut pooled = PooledPendingCopies::take(1);
+            assert!(pooled.get_mut().spilled_small.capacity() >= 64);
+        }
     }
 
     #[test]
