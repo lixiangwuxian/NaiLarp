@@ -439,6 +439,36 @@ fn close_request(message: u32, wparam: WPARAM, close_target: bool) -> Option<&'s
     }
 }
 
+fn handle_presenter_close_with(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    is_target: impl FnOnce(HWND) -> bool,
+    on_close: impl FnOnce(&'static str),
+) -> bool {
+    let close_target = is_close_request(message, wparam) && is_target(hwnd);
+    if let Some(why) = close_request(message, wparam, close_target) {
+        on_close(why);
+        return true;
+    }
+    false
+}
+
+/// Handles user/OS close requests (`WM_CLOSE` or `WM_SYSCOMMAND(SC_CLOSE)`)
+/// delivered to `larp-gpu`'s own fallback presenter window (`class "larp"`).
+/// Returning `true` tells `larp-gpu`'s `window_proc` to return `0` instead of
+/// passing the close to `DefWindowProcW`, which would destroy the window and
+/// cause the next `Present` to immediately spawn a replacement window.
+pub(crate) fn handle_presenter_close(hwnd: HWND, message: u32, wparam: WPARAM) -> bool {
+    handle_presenter_close_with(
+        hwnd,
+        message,
+        wparam,
+        larp_gpu::is_presenter_close_target,
+        |why| end_title(why, Box::new(|| {})),
+    )
+}
+
 /// Suspends the title as the console does when it ends it, runs `then`
 /// (once), then ends the process. Returns at once; later calls do nothing.
 pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
@@ -1260,5 +1290,42 @@ mod title_window_hook_tests {
             assert_ne!(wm::DestroyWindow(presentation), 0);
             assert!(!larp_gpu::is_noted_title_window(presentation));
         }
+    }
+
+    #[test]
+    fn presenter_close_helper_consumes_only_target_close_requests() {
+        let target = 0x1234usize as HWND;
+        let other = 0x5678usize as HWND;
+        let mut reasons = Vec::new();
+
+        assert!(handle_presenter_close_with(
+            target,
+            wm::WM_SYSCOMMAND,
+            wm::SC_CLOSE as usize | 0x000F,
+            |h| h == target,
+            |why| reasons.push(why),
+        ));
+        assert!(handle_presenter_close_with(
+            target,
+            wm::WM_CLOSE,
+            0,
+            |h| h == target,
+            |why| reasons.push(why),
+        ));
+        assert!(!handle_presenter_close_with(
+            target,
+            wm::WM_SYSCOMMAND,
+            wm::SC_KEYMENU as usize,
+            |h| h == target,
+            |why| reasons.push(why),
+        ));
+        assert!(!handle_presenter_close_with(
+            other,
+            wm::WM_CLOSE,
+            0,
+            |h| h == target,
+            |why| reasons.push(why),
+        ));
+        assert_eq!(reasons, vec!["window closed", "window closed (WM_CLOSE)"]);
     }
 }

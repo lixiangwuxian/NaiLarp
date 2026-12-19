@@ -22091,10 +22091,7 @@ impl Host {
             let old_fallback = p.fallback.then_some(p.hwnd);
             *presenter = None;
             if let Some(old) = old_fallback {
-                // SAFETY: asks the retiring fallback window thread to close cleanly.
-                unsafe {
-                    let _ = PostMessageW(Some(old), WM_CLOSE, WPARAM(0), LPARAM(0));
-                }
+                retire_fallback_window(old);
             }
         }
         if presenter.is_none() {
@@ -34767,12 +34764,7 @@ impl Host {
         // (#1325: the title's first window went at frame 3 and another took
         // its place). Presents to a dead window show nothing, so the visible
         // one stayed white: make the swap chain again for the current window.
-        let close_fallback = |old| {
-            // SAFETY: asks the retiring fallback window thread to close cleanly.
-            unsafe {
-                let _ = PostMessageW(Some(old), WM_CLOSE, WPARAM(0), LPARAM(0));
-            }
-        };
+        let close_fallback = retire_fallback_window;
         let mut resize = None;
         // IsWindow alone can succeed for a recycled handle.
         if presenter.as_ref().is_none_or(|p| {
@@ -35433,6 +35425,24 @@ fn forget_fallback_window(hwnd: *mut std::ffi::c_void) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .retain(|&h| h != raw);
+}
+
+fn is_fallback_window(hwnd: *mut std::ffi::c_void) -> bool {
+    let raw = hwnd as usize;
+    raw != 0
+        && FALLBACK_WINDOWS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&raw)
+}
+
+/// Asks a retiring or failed-creation fallback window to destroy itself on its
+/// own Win32 message-loop thread without sending a user-facing `WM_CLOSE`.
+fn retire_fallback_window(hwnd: HWND) {
+    // SAFETY: posts our private retire message to a fallback window owned by larp-gpu.
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_APP_RETIRE_WINDOW, WPARAM(0), LPARAM(0));
+    }
 }
 
 /// Drains pending GPU work, asks Streamline to release buffers, clears `SHOWN_IN`,
@@ -36189,10 +36199,7 @@ fn make_presenter_window<S>(
         Ok(state) => Ok((fallback_hwnd, true, state)),
         Err(err) => {
             if created_new {
-                // SAFETY: closes a newly spawned fallback window when swap-chain creation fails.
-                unsafe {
-                    let _ = PostMessageW(Some(fallback_hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
-                }
+                retire_fallback_window(fallback_hwnd);
             }
             Err(err)
         }
@@ -36829,6 +36836,22 @@ fn clear_if_shown(shown: &std::sync::atomic::AtomicUsize, hwnd: HWND) {
 /// or replacement, use the same visible window the presenter would pick.
 pub fn is_title_window(hwnd: *mut std::ffi::c_void) -> bool {
     matches_title_window(HWND(hwnd), &SHOWN_IN, title_window)
+}
+
+/// Whether a user/OS close request arriving on `larp-gpu`'s presenter window
+/// (`class "larp"`) should end the title. Matches the active presentation
+/// window (`SHOWN_IN`), or a live fallback window before the first swap chain
+/// publishes `SHOWN_IN`.
+pub fn is_presenter_close_target(hwnd: *mut std::ffi::c_void) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    let shown = SHOWN_IN.load(Ordering::Acquire);
+    if shown != 0 {
+        shown == hwnd as usize
+    } else {
+        is_fallback_window(hwnd)
+    }
 }
 
 fn matches_title_window(
@@ -38423,6 +38446,13 @@ extern "system" fn window_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if message == WM_APP_RETIRE_WINDOW {
+        // SAFETY: destroys only this retiring fallback window on its own thread.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        return LRESULT(0);
+    }
     if message == WM_NCDESTROY {
         forget_fallback_window(hwnd.0);
         window_destroyed(hwnd.0);
@@ -38470,6 +38500,9 @@ pub fn on_alt_enter(switched: fn(bool)) {
 }
 /// The window back as it was, if it is borderless ([`set_borderless`]).
 const WM_APP_WINDOWED: u32 = 0x8000 + 0x4D;
+/// Private message posted by `larp-gpu` itself to destroy a retiring or
+/// failed-creation fallback window without treating it as a user close.
+const WM_APP_RETIRE_WINDOW: u32 = 0x8000 + 0x4E;
 
 /// What a window-mode message asks of the shown window, now borderless or
 /// not (`borderless`, asked only for such a message): `Some(true)` to
@@ -39043,6 +39076,72 @@ mod presenter_window_proc_tests {
         RECORDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
         assert!(!dispatch_presenter_message(fake_hwnd, WM_LBUTTONDOWN, 1, 2));
         assert!(RECORDED.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    }
+
+    #[test]
+    fn presenter_close_routes_to_handler_and_internal_retire_destroys_without_handler() {
+        use super::{
+            IsWindow, SC_CLOSE, WM_APP_RETIRE_WINDOW, WM_CLOSE, forget_fallback_window,
+            is_presenter_close_target, note_fallback_window,
+        };
+
+        fn close_consumer(hwnd: *mut c_void, message: u32, wparam: usize, lparam: isize) -> bool {
+            RECORDED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((hwnd as usize, message, wparam, lparam));
+            message == WM_CLOSE || (message == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_CLOSE as usize)
+        }
+
+        let _lock = PRESENTER_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_shown_in = SHOWN_IN.load(Ordering::Acquire);
+        let prev_handler = on_presenter_message(Some(close_consumer));
+        let _restore = RestoreGuard {
+            prev_handler,
+            prev_shown_in,
+        };
+        RECORDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+
+        let win = RealWindow::new(None, WS_OVERLAPPED);
+        note_fallback_window(win.0.0);
+
+        // Before SHOWN_IN is set, the live fallback window is already a close target.
+        SHOWN_IN.store(0, Ordering::Release);
+        assert!(is_presenter_close_target(win.0.0));
+        // Once SHOWN_IN is set to another HWND, only that HWND is the close target.
+        SHOWN_IN.store(0x9999usize, Ordering::Release);
+        assert!(!is_presenter_close_target(win.0.0));
+        SHOWN_IN.store(win.0.0 as usize, Ordering::Release);
+        assert!(is_presenter_close_target(win.0.0));
+
+        // Both SC_CLOSE and WM_CLOSE are consumed by the registered handler and leave
+        // the window alive instead of falling through to DefWindowProcW -> DestroyWindow.
+        assert_eq!(
+            window_proc(win.0, WM_SYSCOMMAND, WPARAM(SC_CLOSE as usize), LPARAM(0)),
+            LRESULT(0)
+        );
+        assert_eq!(
+            window_proc(win.0, WM_CLOSE, WPARAM(0), LPARAM(0)),
+            LRESULT(0)
+        );
+        assert!(unsafe { IsWindow(Some(win.0)) }.as_bool());
+        assert_eq!(
+            *RECORDED.lock().unwrap_or_else(|e| e.into_inner()),
+            vec![
+                (win.0.0 as usize, WM_SYSCOMMAND, SC_CLOSE as usize, 0),
+                (win.0.0 as usize, WM_CLOSE, 0, 0),
+            ]
+        );
+
+        // Internal retirement destroys the window directly without invoking the close handler.
+        RECORDED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        assert_eq!(
+            window_proc(win.0, WM_APP_RETIRE_WINDOW, WPARAM(0), LPARAM(0)),
+            LRESULT(0)
+        );
+        assert!(!unsafe { IsWindow(Some(win.0)) }.as_bool());
+        assert!(RECORDED.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+        forget_fallback_window(win.0.0);
     }
 
     /// A real window of the predefined STATIC class, destroyed on drop.

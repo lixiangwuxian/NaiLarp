@@ -1052,10 +1052,21 @@ pub fn load(path: PathBuf) {
     larp_gpu::on_alt_enter(alt_enter_switched);
     #[cfg(windows)]
     {
-        larp_gpu::on_presenter_message(Some(
-            crate::modules::gameinput::mouse::handle_window_message,
-        ));
+        larp_gpu::on_presenter_message(Some(handle_presenter_window_message));
     }
+}
+
+#[cfg(windows)]
+fn handle_presenter_window_message(
+    hwnd: *mut std::ffi::c_void,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+) -> bool {
+    if crate::modules::lifecycle::handle_presenter_close(hwnd, message, wparam) {
+        return true;
+    }
+    crate::modules::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam)
 }
 
 /// Alt+Enter switched the window, on the window's thread (`larp_gpu::on_alt_enter`).
