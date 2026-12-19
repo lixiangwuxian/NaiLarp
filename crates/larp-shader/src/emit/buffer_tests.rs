@@ -1959,6 +1959,40 @@ pub(super) mod gpu {
             assert_eq!(base_w32, non_nv_w32, "wave32 non-NVIDIA must match baseline DXIL");
             assert_ne!(base_w32, nv_w32, "wave32 NVIDIA with LARP_HOST_FLOAT must emit optimized DXIL");
         }
+
+        #[test]
+        fn host_float_bit3_relaxes_legacy_mul_on_both_wave_sizes_and_validates() {
+            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b1111, true), 15);
+            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b1111, false), 0);
+            assert_eq!(crate::emit::lower::resolve_host_float_bits(0b1000, true), 8);
+
+            // `v_mul_legacy_f32 v0, v1, v2` on unknown float inputs vs plain `v_mul_f32 v0, v1, v2`.
+            let legacy_body = [vop2(0x07, 0, 2, vgpr(1))];
+            let plain_body = [vop2(0x08, 0, 2, vgpr(1))];
+            let mut validator = crate::emit::validator::Validator::load(
+                crate::emit::validator::Validator::default_path().as_deref(),
+            );
+            for wave32 in [true, false] {
+                let prev_wave = crate::emit::lower::TEST_HOST_WAVE32.replace(Some(wave32));
+                let dxil_7 = with_float_bits(7, || build_valu_cs(&legacy_body).dxil);
+                let mut dxil_15 = with_float_bits(15, || build_valu_cs(&legacy_body).dxil);
+                let dxil_plain = with_float_bits(7, || build_valu_cs(&plain_body).dxil);
+                crate::emit::lower::TEST_HOST_WAVE32.set(prev_wave);
+
+                assert_ne!(
+                    dxil_7, dxil_plain,
+                    "wave32={wave32}: default LARP_HOST_FLOAT=7 must keep legacy_mul zero guard"
+                );
+                assert_eq!(
+                    dxil_15, dxil_plain,
+                    "wave32={wave32}: opt-in LARP_HOST_FLOAT=15 (bit 3) must emit plain fmul matching v_mul_f32"
+                );
+                if let Ok(v) = &mut validator {
+                    v.validate(&mut dxil_15)
+                        .unwrap_or_else(|e| panic!("wave32={wave32} LARP_HOST_FLOAT=15 validation failed: {e:?}"));
+                }
+            }
+        }
     }
 
     const VCC_LO: u32 = 106;

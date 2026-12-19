@@ -6516,16 +6516,18 @@ pub(crate) fn set_test_host_float_bits(bits: Option<u32>) -> Option<u32> {
 }
 
 pub(crate) fn resolve_host_float_bits(raw_bits: u32, is_nvidia: bool) -> u32 {
-    if is_nvidia { raw_bits & 0b111 } else { 0 }
+    if is_nvidia { raw_bits & 0b1111 } else { 0 }
 }
 
-/// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin, bit 1: legacy_mul,
-/// bit 2: med3 clamp). Defaults to `7` (`0b111`) on NVIDIA (and `0` on non-NVIDIA
-/// via [`resolve_host_float_bits`]); override with `LARP_HOST_FLOAT=0` (off) or `1..7`.
+/// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin, bit 1: legacy_mul
+/// single-nonzero guard, bit 2: med3 clamp, bit 3 (`0x8`): opt-in plain `fmul`
+/// lowering for `v_mul_legacy_f32` / `v_mad_legacy_f32` / `v_mac_legacy_f32`).
+/// Defaults to `7` (`0b111`) on NVIDIA (and `0` on non-NVIDIA via
+/// [`resolve_host_float_bits`]); override with `LARP_HOST_FLOAT=0` (off) or `1..15`.
 pub fn host_float_bits() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
-        return bits & 0b111;
+        return bits & 0b1111;
     }
     static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let bits = *ASKED.get_or_init(|| {
@@ -6536,7 +6538,7 @@ pub fn host_float_bits() -> u32 {
             } else if s == "1" || s.eq_ignore_ascii_case("on") {
                 Some(0b111)
             } else {
-                s.parse::<u32>().ok().map(|b| b & 0b111)
+                s.parse::<u32>().ok().map(|b| b & 0b1111)
             }
         }).unwrap_or(0b111)
     });
@@ -11016,6 +11018,12 @@ impl<'a> Lower<'a> {
             return self.s.m.f32(0);
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
+        // Opt-in fast-float tier (`LARP_HOST_FLOAT` bit 3 = `0x8`, default OFF):
+        // emit plain `fmul` directly (dropping the `0 * NaN/Inf -> +0.0` compare+select
+        // guard) so NVIDIA's backend can fuse `fmul + fadd -> FFMA`.
+        if host_float_bits() & 8 != 0 {
+            return m;
+        }
         let nonneg_a = self.s.m.is_provably_nonneg_f32(a, 8);
         let nonneg_b = self.s.m.is_provably_nonneg_f32(b, 8);
         // Both provably finite and non-negative: neither can be Inf/NaN/-0.0, so
