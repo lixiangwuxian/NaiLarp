@@ -1120,12 +1120,17 @@ struct ListBufferState {
 
 struct BufferContainmentTracker {
     shards: [std::sync::Mutex<Vec<ListBufferState>>; BUFFER_CONTAINMENT_SHARDS],
+    /// Per-shard 64-bit bloom mask of active `list_raw` pointers so
+    /// `clear_list_buffers` fast-returns without acquiring any mutex for lists
+    /// that never recorded a `D3D12_BUFFER_BARRIER`.
+    bloom: [std::sync::atomic::AtomicU64; BUFFER_CONTAINMENT_SHARDS],
 }
 
 impl BufferContainmentTracker {
     const fn new() -> Self {
         Self {
             shards: [const { std::sync::Mutex::new(Vec::new()) }; BUFFER_CONTAINMENT_SHARDS],
+            bloom: [const { std::sync::atomic::AtomicU64::new(0) }; BUFFER_CONTAINMENT_SHARDS],
         }
     }
 
@@ -1135,9 +1140,16 @@ impl BufferContainmentTracker {
             & (BUFFER_CONTAINMENT_SHARDS - 1)
     }
 
+    #[inline]
+    fn bloom_bit(list_raw: usize) -> u64 {
+        let h = (list_raw >> 6).wrapping_mul(0x517C_C1B7_2722_0A95usize);
+        1u64 << ((h >> (usize::BITS - 6)) & 63)
+    }
+
     fn contain_and_update(&self, list_raw: usize, mut b: Buffer) -> Buffer {
         let raw = b.resource as usize;
-        let mut shard = self.shards[Self::shard_idx(list_raw)]
+        let idx = Self::shard_idx(list_raw);
+        let mut shard = self.shards[idx]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let state = if let Some(pos) = shard.iter().position(|e| e.list_raw == list_raw) {
@@ -1147,6 +1159,7 @@ impl BufferContainmentTracker {
                 shard.remove(0);
             }
             shard.push(ListBufferState { list_raw, buffers: Vec::new() });
+            self.bloom[idx].fetch_or(Self::bloom_bit(list_raw), std::sync::atomic::Ordering::Release);
             shard.last_mut().unwrap()
         };
         if let Some(entry) = state.buffers.iter_mut().find(|e| e.0 == raw) {
@@ -1171,17 +1184,36 @@ impl BufferContainmentTracker {
         b
     }
 
+    #[inline]
+    fn maybe_has_list(&self, list_raw: usize) -> bool {
+        let idx = Self::shard_idx(list_raw);
+        (self.bloom[idx].load(std::sync::atomic::Ordering::Acquire) & Self::bloom_bit(list_raw)) != 0
+    }
+
     fn clear_list(&self, list_raw: usize) {
-        let mut shard = self.shards[Self::shard_idx(list_raw)]
+        let idx = Self::shard_idx(list_raw);
+        if (self.bloom[idx].load(std::sync::atomic::Ordering::Acquire) & Self::bloom_bit(list_raw)) == 0 {
+            return;
+        }
+        let mut shard = self.shards[idx]
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = shard.iter().position(|e| e.list_raw == list_raw) {
             shard.swap_remove(pos);
+            let mask = shard.iter().fold(0u64, |m, e| m | Self::bloom_bit(e.list_raw));
+            self.bloom[idx].store(mask, std::sync::atomic::Ordering::Release);
         }
     }
 }
 
 static BUFFER_CONTAINMENT: BufferContainmentTracker = BufferContainmentTracker::new();
+
+/// Lock-free conservative check for whether `list7` has any entry in
+/// [`BUFFER_CONTAINMENT`].
+#[inline]
+pub(crate) fn has_list_buffers(list7: &ID3D12GraphicsCommandList7) -> bool {
+    BUFFER_CONTAINMENT.maybe_has_list(list7.as_raw() as usize)
+}
 
 /// Clears per-list buffer containment tracking for `list7` once it closes or
 /// resets so a reused command list begins with a clean state.
@@ -1215,6 +1247,16 @@ fn with_contained_buffers<R>(
             .collect();
         f(&contained)
     }
+}
+
+/// One `Barrier` call of the buffer barriers `barriers` into `list`'s `list7`,
+/// marking `list` so `clear_list_buffers` runs on close/reset.
+pub(crate) fn record_buffers_on(list: &HostList, barriers: &[Buffer]) {
+    if barriers.is_empty() {
+        return;
+    }
+    list.note_buffer_barriers();
+    record_buffers_7(&list.list7, barriers);
 }
 
 /// One `Barrier` call of the buffer barriers `barriers` into `list7` (nothing
@@ -1841,6 +1883,8 @@ impl Read {
         let copy_arc_ptr = std::ptr::from_ref(copy);
         let copy_ptr = std::sync::Arc::as_ptr(copy);
         if let Some(twin) = twin {
+            let colour_asked = twin.colour_asked();
+            let plane_asked = twin.plane.is_some() && twin.plane_asked();
             let action = classify_twin_barrier(r.layout[0], r.layout[1], r.sync);
             adjust_depth_twin_sides(
                 action,
@@ -1854,19 +1898,37 @@ impl Read {
                 TwinAction::TwinIn => {
                     // Depth+stencil twins have a separate `twin.plane` texture
                     // that `twin_in`'s `own_use(&twin.colour, ...)` does not
-                    // synchronize; emit a targeted UAV barrier before use.
-                    if twin.plane.is_some()
+                    // synchronize; emit a targeted UAV barrier only when the
+                    // plane was actually bound as a UAV.
+                    if plane_asked
                         && !self.twin_uavs.iter().any(|t| std::sync::Arc::ptr_eq(t, twin))
                     {
                         self.twin_uavs.push(twin.clone());
                     }
-                    self.twins.push((true, copy_arc_ptr, twin.clone(), r.sub, after.2));
+                    // Gate `TwinIn` on `twin.colour_asked()` (matching `twin_out`
+                    // and `resource.rs`): if `twin.colour` was never handed out
+                    // as a UAV, skip the depth->twin copy (we still step down
+                    // `SyncAfter` when needed for Sequential Barriers containment).
+                    if colour_asked {
+                        self.twins.push((true, copy_arc_ptr, twin.clone(), r.sub, after.2));
+                    } else if after.2 != SYNC_NONE && after.2 != SYNC_COPY {
+                        // Step `depth.texture`'s `SyncAfter` down to `SYNC_COPY`
+                        // so subsequent `TwinOut`/`UavBarrier` exits always satisfy
+                        // Sequential Barriers containment even without a copy.
+                        after.0 = LAYOUT_COMMON;
+                        after.1 = ACCESS_COMMON;
+                        after.2 = SYNC_COPY;
+                    }
                 }
                 TwinAction::TwinOut => {
-                    self.twins.push((false, copy_arc_ptr, twin.clone(), r.sub, 0));
+                    if colour_asked || plane_asked {
+                        self.twins.push((false, copy_arc_ptr, twin.clone(), r.sub, 0));
+                    }
                 }
                 TwinAction::UavBarrier => {
-                    if !self.twin_uavs.iter().any(|t| std::sync::Arc::ptr_eq(t, twin)) {
+                    if (colour_asked || plane_asked)
+                        && !self.twin_uavs.iter().any(|t| std::sync::Arc::ptr_eq(t, twin))
+                    {
                         self.twin_uavs.push(twin.clone());
                     }
                 }
@@ -2221,8 +2283,9 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
 const RT_STAGES: u32 = SYNC_BUILD_RTAS | SYNC_COPY_RTAS | SYNC_COMPUTE_SHADING;
 const RT_WRITES: u32 = ACCESS_RTAS_WRITE | ACCESS_UNORDERED_ACCESS;
 
-/// Bound the linear hazard scans between RT barriers to 1 KiB of address pairs.
-pub(crate) const MAX_RT_RANGES: usize = 64;
+/// Bound the linear hazard scans between RT barriers to 4 KiB of address pairs
+/// (256 ranges = 128 disjoint BLAS builds per batch).
+pub(crate) const MAX_RT_RANGES: usize = 256;
 
 fn rt_post_global(is_compute_list: bool) -> Global {
     let shading = if is_compute_list { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
@@ -2248,6 +2311,14 @@ pub(crate) struct Pending {
 struct RtBatch {
     ranges: Vec<(u64, u64)>,
     top: bool,
+    /// Deferred post-build Enhanced `D3D12_BUFFER_BARRIER`s for `ScratchOnly`
+    /// and `ScratchAndRead` title shadows, emitted together with `record_rt_after`
+    /// in a single `Barrier()` call while preserving explicit non-zero
+    /// `BUFFER_ACCESS_MASK` for NVIDIA Blackwell 610.74.
+    enh_buffers: Vec<Buffer>,
+    /// True when the enhanced target list overflowed `MAX_TARGETED_UAV_BARRIERS`
+    /// so `record_rt_after` widens its global barrier to `[RT_STAGES, SYNC_ALL]`.
+    enh_overflow: bool,
 }
 
 /// PCI vendor ID for NVIDIA adapters (`DXGI_ADAPTER_DESC1::VendorId`).
@@ -2312,6 +2383,8 @@ impl Pending {
             let mut batch = self.lock();
             self.active.store(false, std::sync::atomic::Ordering::Relaxed);
             batch.ranges.clear();
+            batch.enh_buffers.clear();
+            batch.enh_overflow = false;
         }
     }
 }
@@ -2350,7 +2423,54 @@ pub(crate) fn begin_rt(list: &HostList, top: bool, ranges: impl Iterator<Item = 
     pending.active.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Also used between overlapping scratch or destination writes in a build run.
+/// Records deferred post-build Enhanced `D3D12_BUFFER_BARRIER`s (`ScratchOnly` /
+/// `ScratchAndRead` title shadows) or an overflow flag onto the active deferred
+/// RT batch so [`flush`] emits them together with [`record_rt_after`] in one
+/// `Barrier()` call (preserving explicit non-zero `BUFFER_ACCESS_MASK`).
+pub(crate) fn defer_rt_post_buffers(list: &HostList, buffers: &[Buffer], overflow: bool) {
+    let pending = &list.pending_barriers;
+    if !pending.enabled {
+        return;
+    }
+    if !overflow && buffers.is_empty() {
+        return;
+    }
+    let mut batch = pending.lock();
+    if overflow {
+        batch.enh_overflow = true;
+        batch.enh_buffers.clear();
+    } else if !batch.enh_overflow {
+        for &b in buffers {
+            merge_buffer_barrier(&mut batch.enh_buffers, b);
+        }
+    }
+    pending.active.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Narrow mid-batch global barrier between two `BuildRaytracingAccelerationStructure`
+/// calls in the same batch (overlapping scratch/dest or BLAS -> TLAS): orders
+/// RTAS/scratch writes against subsequent RTAS builds without stalling graphics,
+/// pixel, compute, or copy stages.
+#[inline]
+pub(crate) fn rt_build_overlap_global() -> Global {
+    Global {
+        sync: [SYNC_BUILD_RTAS, SYNC_BUILD_RTAS],
+        access: [RT_WRITES, RT_WRITES | ACCESS_RTAS_READ],
+    }
+}
+
+/// Records [`rt_build_overlap_global`] between two `BuildRTAS` calls in a
+/// deferred RT batch.
+pub(crate) fn rt_build_overlap(list: &HostList) {
+    list.ensure_open();
+    list.noted_barrier();
+    record(&list.list7, &[rt_build_overlap_global()], &[], &[]);
+    #[cfg(feature = "diagnostics")]
+    recorded(list, stats::SITE_RT_BEFORE);
+}
+
+/// Also used before an RT build batch when prior shaders/copies may have written
+/// inputs or read reused positions.
 pub(crate) fn rt_before(list: &HostList) {
     let shading = if list.compute_list { SYNC_COMPUTE_SHADING } else { SYNC_ALL_SHADING };
     let g = Global {
@@ -2392,22 +2512,38 @@ pub(crate) fn flush(list: &HostList) {
 
 fn emit_pending_rt(list: &HostList) {
     let pending = &list.pending_barriers;
-    {
+    let (enh_buffers, enh_overflow) = {
         let mut batch = pending.lock();
         if !pending.active.swap(false, std::sync::atomic::Ordering::Relaxed) {
             return;
         }
         batch.ranges.clear();
-    }
-    record_rt_after(list);
+        let overflow = std::mem::replace(&mut batch.enh_overflow, false);
+        let buffers = std::mem::take(&mut batch.enh_buffers);
+        (buffers, overflow)
+    };
+    record_rt_after(list, &enh_buffers, enh_overflow);
 }
 
-fn record_rt_after(list: &HostList) {
+fn record_rt_after(list: &HostList, enh_buffers: &[Buffer], enh_overflow: bool) {
     list.ensure_open();
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     recorded(list, stats::SITE_RT_AFTER);
-    record(&list.list7, &[rt_post_global(list.compute_list)], &[], &[]);
+    if enh_overflow {
+        // Overflow fallback subsumes both `rt_post_global` and every enhanced
+        // title scratch shadow's post-build transition to `SYNC_ALL`.
+        let g = Global {
+            sync: [RT_STAGES, SYNC_ALL],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+        };
+        record(&list.list7, &[g], &[], &[]);
+    } else {
+        if !enh_buffers.is_empty() {
+            list.note_buffer_barriers();
+        }
+        record(&list.list7, &[rt_post_global(list.compute_list)], enh_buffers, &[]);
+    }
 }
 
 /// A wait of the layer's own: what follows it, and why.
@@ -2697,6 +2833,12 @@ impl BarrierBatch {
         if g == FULL {
             self.globals.clear();
             self.globals.push(FULL);
+            // A full global barrier (`SYNC_ALL/COMMON -> SYNC_ALL/COMMON`)
+            // completely subsumes every buffer barrier in the same batch while
+            // staying a `D3D12_GLOBAL_BARRIER` (preserving Blackwell 610.74's
+            // non-zero access mask invariant on `D3D12_BUFFER_BARRIER`).
+            self.buffers.clear();
+            self.buf_bloom = 0;
             return;
         }
         if self.globals.iter().any(|prev| prev.subsumes(g)) {
@@ -2707,6 +2849,9 @@ impl BarrierBatch {
     }
 
     fn push_buffer(&mut self, b: Buffer) {
+        if self.globals.first() == Some(&FULL) {
+            return;
+        }
         let mask = resource_bloom_bits(b.resource);
         if (self.buf_bloom & mask) == mask {
             merge_buffer_barrier(&mut self.buffers, b);
@@ -2718,6 +2863,10 @@ impl BarrierBatch {
 }
 
 impl CoalescedBarriers {
+    pub(crate) const fn new() -> Self {
+        Self { batches: Vec::new() }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.batches.is_empty()
     }
@@ -2813,6 +2962,55 @@ impl CoalescedBarriers {
         for batch in other.batches {
             if !batch.is_empty() {
                 self.push_group(&batch.globals, &batch.buffers, &batch.textures);
+            }
+        }
+    }
+
+    /// Whether any deferred batch in `self` carries a buffer barrier.
+    pub(crate) fn has_buffers(&self) -> bool {
+        self.batches.iter().any(|b| !b.buffers.is_empty())
+    }
+
+    /// Whether any deferred batch in `self` carries a texture layout/sync barrier.
+    pub(crate) fn has_textures(&self) -> bool {
+        self.batches.iter().any(|b| !b.textures.is_empty())
+    }
+
+    /// Whether the final recorded batch of `self` carries a `FULL` global barrier
+    /// (`SYNC_ALL/ACCESS_COMMON -> SYNC_ALL/ACCESS_COMMON`).
+    pub(crate) fn ends_with_full_global(&self) -> bool {
+        self.batches.last().is_some_and(|b| b.globals.first() == Some(&FULL))
+    }
+
+    /// Clones one `ID3D12Resource` COM reference for every unique non-null buffer
+    /// or texture resource named by `self`, keeping them alive when carried
+    /// across submissions.
+    ///
+    /// # Safety
+    /// Every non-null `resource` pointer in `self` must currently point to a live
+    /// `ID3D12Resource` COM object.
+    pub(crate) unsafe fn clone_referenced_resources(&self, out: &mut Vec<ID3D12Resource>) {
+        let mut seen: Vec<usize> = Vec::new();
+        let mut push_raw = |raw: *mut core::ffi::c_void| {
+            if raw.is_null() {
+                return;
+            }
+            let key = raw as usize;
+            if seen.contains(&key) {
+                return;
+            }
+            seen.push(key);
+            // SAFETY: caller guarantees `raw` is a live `ID3D12Resource*`.
+            if let Some(res) = unsafe { ID3D12Resource::from_raw_borrowed(&raw) } {
+                out.push(res.clone());
+            }
+        };
+        for batch in &self.batches {
+            for b in &batch.buffers {
+                push_raw(b.resource);
+            }
+            for t in &batch.textures {
+                push_raw(t.resource);
             }
         }
     }
@@ -2983,7 +3181,7 @@ pub(crate) fn wait_buffers(list: &HostList, wait: Wait, buffers: &[Buffer]) {
     }
     #[cfg(feature = "diagnostics")]
     crate::passes::by(wait.site());
-    record_buffers_7(&list.list7, buffers);
+    record_buffers_on(list, buffers);
 }
 
 /// One `Barrier` call of the global barriers `globals`, buffer barriers
@@ -3034,6 +3232,13 @@ pub(crate) fn record(
         // resources they borrow are held by the caller.
         unsafe { list7.Barrier(&groups[..count]) };
     });
+    // A global barrier that leaves all resources at `(SYNC_ALL, ACCESS_COMMON)`
+    // (e.g. `FULL`) resets every buffer's last `SyncAfter`/`AccessAfter` to
+    // full scope, so clear per-list buffer containment so any later buffer
+    // barrier on `list7` widens its before-side to `(SYNC_ALL, BUFFER_ACCESS_MASK)`.
+    if globals.iter().any(|g| g.sync[1] == SYNC_ALL && g.access[1] == ACCESS_COMMON) {
+        clear_list_buffers(list7);
+    }
 }
 
 /// Whether the host command list ends [`title_groups`] immediately after a
@@ -3125,10 +3330,20 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             if has_twins || has_zeros || !empty {
                 list.ensure_open();
             }
-            for &(_, copy_arc_ptr, ref twin, sub, _) in read.twins.iter().filter(|t| !t.0) {
-                // SAFETY: `copy_arc_ptr` points to the live `Arc<HostTexture>` inside
-                // the title resource for the duration of this call.
-                list.twin_out(unsafe { &*copy_arc_ptr }, twin, sub);
+            {
+                let mut outs: Vec<(&std::sync::Arc<crate::resource::HostTexture>, &std::sync::Arc<crate::resource::Twin>, [u32; 6])> =
+                    Vec::new();
+                for &(_, copy_arc_ptr, ref twin, sub, _) in read.twins.iter().filter(|t| !t.0) {
+                    // SAFETY: `copy_arc_ptr` points to the live `Arc<HostTexture>` inside
+                    // the title resource for the duration of this call.
+                    outs.push((unsafe { &*copy_arc_ptr }, twin, sub));
+                }
+                if outs.len() == 1 {
+                    let (depth, twin, sub) = outs[0];
+                    list.twin_out(depth, twin, sub);
+                } else if outs.len() > 1 {
+                    list.twin_out_many(&outs);
+                }
             }
             if !read.twin_uavs.is_empty() {
                 let mut stack = [const {
@@ -3157,16 +3372,27 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                     }
                 };
                 for twin in &read.twin_uavs {
+                    let colour_asked = twin.colour_asked();
+                    let plane_asked = twin.plane.is_some() && twin.plane_asked();
+                    if !colour_asked && !plane_asked {
+                        continue;
+                    }
                     list.holds_twin(twin);
-                    push(uav_barrier_for(&twin.colour.texture));
-                    if let Some(plane) = &twin.plane {
+                    if colour_asked {
+                        push(uav_barrier_for(&twin.colour.texture));
+                    }
+                    if plane_asked
+                        && let Some(plane) = &twin.plane
+                    {
                         push(uav_barrier_for(&plane.texture));
                     }
                 }
                 let uavs = if spilled.is_empty() { &stack[..n] } else { spilled.as_slice() };
-                list.noted_barrier();
-                // SAFETY: an open list; twins are held on `list` above and rest in legacy UAV state.
-                unsafe { list.list.ResourceBarrier(uavs) };
+                if !uavs.is_empty() {
+                    list.noted_barrier();
+                    // SAFETY: an open list; twins are held on `list` above and rest in legacy UAV state.
+                    unsafe { list.list.ResourceBarrier(uavs) };
+                }
             }
             if !empty {
                 if !read.kept.is_empty() || !read.buffers.is_empty() {
@@ -3175,6 +3401,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 #[cfg(feature = "diagnostics")]
                 crate::passes::by(stats::SITE_TITLE);
                 if !has_zeros {
+                    if !read.buffers.is_empty() {
+                        list.note_buffer_barriers();
+                    }
                     record(&list.list7, &read.kept, &read.buffers, &read.textures);
                 } else {
                     zero_textures(list, read);
@@ -3182,18 +3411,29 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
                 #[cfg(feature = "diagnostics")]
                 recorded(list, stats::SITE_TITLE);
             }
-            for &(_, copy_arc_ptr, ref twin, sub, entry_sync_after) in read.twins.iter().filter(|t| t.0) {
-                // SAFETY: `copy_arc_ptr` points to the live `Arc<HostTexture>` inside
-                // the title resource for the duration of this call.
-                let depth = unsafe { &*copy_arc_ptr };
-                let _ = list.twin_in(depth, twin, sub);
-                // Close `depth.texture`'s `SYNC_COPY` read from `twin_in` while
-                // preserving `entry_sync_after` on `SyncBefore` (Sequential
-                // Barriers containment with the entry barrier) and stepping
-                // `SyncAfter` down to `SYNC_COPY` (contained by every exit
-                // `TwinOut` / `UavBarrier`).
-                let close = depth_twin_in_close(depth.texture.as_raw(), sub, entry_sync_after);
-                record(&list.list7, &[], &[], &[close]);
+            {
+                let mut ins: Vec<(&std::sync::Arc<crate::resource::HostTexture>, &std::sync::Arc<crate::resource::Twin>, [u32; 6], u32)> =
+                    Vec::new();
+                for &(_, copy_arc_ptr, ref twin, sub, entry_sync_after) in read.twins.iter().filter(|t| t.0) {
+                    // SAFETY: `copy_arc_ptr` points to the live `Arc<HostTexture>` inside
+                    // the title resource for the duration of this call.
+                    ins.push((unsafe { &*copy_arc_ptr }, twin, sub, entry_sync_after));
+                }
+                if ins.len() == 1 {
+                    let (depth, twin, sub, entry_sync_after) = ins[0];
+                    let _ = list.twin_in(depth, twin, sub);
+                    let close = depth_twin_in_close(depth.texture.as_raw(), sub, entry_sync_after);
+                    record(&list.list7, &[], &[], &[close]);
+                } else if ins.len() > 1 {
+                    list.twin_in_many(&ins);
+                    let closes: Vec<Texture> = ins
+                        .iter()
+                        .map(|&(depth, _, sub, entry_sync_after)| {
+                            depth_twin_in_close(depth.texture.as_raw(), sub, entry_sync_after)
+                        })
+                        .collect();
+                    record(&list.list7, &[], &[], &closes);
+                }
             }
         }
         let full = after_full_state(
@@ -3699,6 +3939,9 @@ fn zero_textures(list: &HostList, read: &mut Read) {
         // cleared, nothing restored): `read.textures` is recorded as it is,
         // no clone. A planned one records the scratch's rewritten entries.
         let first: &[Texture] = if planned.is_some() { &scratch.first } else { &read.textures };
+        if !read.buffers.is_empty() {
+            list.note_buffer_barriers();
+        }
         record(&list.list7, &read.kept, &read.buffers, first);
         for &i in &scratch.cleared {
             let t = &read.textures[i];
@@ -7109,11 +7352,9 @@ mod tests {
         };
         cb.push_group(&[g1], &[b1], &[t1]);
 
-        // Batch 2: tex_a SRV -> COPY_SOURCE (t1's SYNC_ALL/ACCESS_COMMON covers t2's
-        // SYNC_PIXEL_SHADING/ACCESS_SHADER_RESOURCE and intermediate SRV is read-only ->
-        // peephole-folds to RT -> COPY_SOURCE!),
+        // Batch 2 (non-FULL global): tex_a SRV -> COPY_SOURCE (peephole folds with Batch 1),
         // tex_b UNDEFINED -> UAV (disjoint resource -> joins same batch),
-        // buf_a COPY -> UAV (unions into 1 buffer barrier), FULL global subsumes g1.
+        // buf_a COPY -> UAV (unions into 1 buffer barrier).
         let t2 = Texture {
             sync: [SYNC_PIXEL_SHADING, SYNC_COPY],
             access: [ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE],
@@ -7137,10 +7378,10 @@ mod tests {
             offset: 0,
             size: u64::MAX,
         };
-        cb.push_group(&[FULL], &[b2], &[t2, t_other]);
+        cb.push_group(&[], &[b2], &[t2, t_other]);
 
         assert_eq!(cb.batches.len(), 1);
-        assert_eq!(cb.batches[0].globals, vec![FULL]);
+        assert_eq!(cb.batches[0].globals.len(), 1);
         assert_eq!(cb.batches[0].buffers.len(), 1);
         assert_eq!(
             cb.batches[0].buffers[0].sync,
@@ -7154,6 +7395,13 @@ mod tests {
         assert_eq!(cb.batches[0].textures[0].layout, [LAYOUT_RENDER_TARGET, LAYOUT_COPY_SOURCE]);
         assert_eq!(cb.batches[0].textures[0].sync, [SYNC_ALL, SYNC_COPY]);
         assert_eq!(cb.batches[0].textures[0].access, [ACCESS_COMMON, ACCESS_COPY_SOURCE]);
+
+        // Pushing FULL into the same batch subsumes both globals and buffers while preserving textures.
+        cb.push_group(&[FULL], &[], &[]);
+        assert_eq!(cb.batches.len(), 1);
+        assert_eq!(cb.batches[0].globals, vec![FULL]);
+        assert!(cb.batches[0].buffers.is_empty());
+        assert_eq!(cb.batches[0].textures.len(), 2);
 
         // Batch 3: tex_a with a different subresource range -> MUST split into a second batch!
         let t3_sub = Texture {
@@ -8132,5 +8380,93 @@ mod tests {
         assert_eq!(order.sync, [SYNC_COMPUTE_SHADING, SYNC_ALL]);
         assert_eq!(order.access, [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON]);
         assert!(Wait::after_compute("577248728544d74b").is_none());
+    }
+
+    #[test]
+    fn barrier_batch_full_global_subsumes_buffer_barriers() {
+        let buf_a = Buffer {
+            sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+            access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE],
+            resource: 0x1000usize as *mut core::ffi::c_void,
+            offset: 0,
+            size: u64::MAX,
+        };
+        let buf_b = Buffer {
+            sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
+            access: [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS],
+            resource: 0x2000usize as *mut core::ffi::c_void,
+            offset: 0,
+            size: u64::MAX,
+        };
+        // Case 1: buffers pushed before FULL are cleared once FULL arrives.
+        let mut coalesced = CoalescedBarriers::default();
+        coalesced.push_group(&[], &[buf_a], &[]);
+        assert_eq!(coalesced.batches.len(), 1);
+        assert_eq!(coalesced.batches[0].buffers.len(), 1);
+        assert!(coalesced.has_buffers());
+        assert!(!coalesced.has_textures());
+        assert!(!coalesced.ends_with_full_global());
+        coalesced.push_group(&[FULL], &[], &[]);
+        assert_eq!(coalesced.batches.len(), 1);
+        assert_eq!(coalesced.batches[0].globals, vec![FULL]);
+        assert!(coalesced.batches[0].buffers.is_empty());
+        assert!(!coalesced.has_buffers());
+        assert!(coalesced.ends_with_full_global());
+
+        // Case 2: buffers pushed after FULL in the same batch are dropped.
+        coalesced.push_group(&[], &[buf_b], &[]);
+        assert_eq!(coalesced.batches.len(), 1);
+        assert_eq!(coalesced.batches[0].globals, vec![FULL]);
+        assert!(coalesced.batches[0].buffers.is_empty());
+    }
+
+    #[test]
+    fn deferred_rt_post_buffers_merge_into_flush_and_overlap_is_narrow() {
+        use crate::host::pix_test_support::MockListPixOp;
+        let (list, log) = mock_deferred_host_list!();
+
+        // Narrow mid-batch overlap barrier stays strictly within SYNC_BUILD_RTAS.
+        let overlap = rt_build_overlap_global();
+        assert_eq!(overlap.sync, [SYNC_BUILD_RTAS, SYNC_BUILD_RTAS]);
+        assert_eq!(overlap.access, [RT_WRITES, RT_WRITES | ACCESS_RTAS_READ]);
+
+        begin_rt(&list, false, [(100, 200)].into_iter());
+        let after_begin = log.ops.lock().unwrap().len();
+        assert_eq!(after_begin, 1);
+
+        // Defer a ScratchOnly post-build Enhanced buffer barrier with non-zero access masks.
+        let scratch_buf = Buffer {
+            sync: [SYNC_COMPUTE_SHADING | SYNC_BUILD_RTAS, SYNC_ALL],
+            access: [ACCESS_UNORDERED_ACCESS, BUFFER_ACCESS_MASK],
+            resource: 0x3000usize as *mut core::ffi::c_void,
+            offset: 0,
+            size: u64::MAX,
+        };
+        defer_rt_post_buffers(&list, &[scratch_buf], false);
+        // Nothing emitted yet: deferred until flush/close.
+        assert_eq!(log.ops.lock().unwrap().len(), after_begin);
+
+        // Flush emits rt_post_global + deferred buffer barrier together in one Barrier call
+        // (mock logs one Global op and one Barrier(1) op for the two barrier groups).
+        flush(&list);
+        {
+            let ops = log.ops.lock().unwrap();
+            assert_eq!(ops.len(), after_begin + 2);
+            assert_eq!(ops[after_begin], MockListPixOp::Global(rt_post_global(false)));
+            assert_eq!(ops[after_begin + 1], MockListPixOp::Barrier(1));
+        }
+
+        // Mid-batch overlap emits the narrow SYNC_BUILD_RTAS -> SYNC_BUILD_RTAS global barrier.
+        rt_build_overlap(&list);
+        {
+            let ops = log.ops.lock().unwrap();
+            assert_eq!(*ops.last().unwrap(), MockListPixOp::Global(overlap));
+        }
+
+        // MAX_RT_RANGES raised to 256 so 128 disjoint BLAS builds share one batch.
+        assert_eq!(MAX_RT_RANGES, 256);
+
+        list.close();
+        log.assert_no_failures();
     }
 }

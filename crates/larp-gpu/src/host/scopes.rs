@@ -18,6 +18,34 @@ impl Scopes {
         self.rr_guides = false;
     }
 
+    /// Checks whether `named` conflicts with the current `ExecuteCommandLists`
+    /// scope (Debug Layer ID 1417: `SYNC_NONE` on a resource already touched in
+    /// the same ECL, or any touch after a prior `SYNC_NONE` exit in the same ECL).
+    ///
+    /// If there is NO conflict, merges `named` into `self.named` and returns
+    /// `false` so the caller can append barriers onto `pre.list` or coalesce
+    /// into the active barrier batch without cutting.
+    /// If there IS a conflict, leaves `self` untouched and returns `true` so the
+    /// caller can flush prior buffered barriers and start a new ECL scope via
+    /// [`Scopes::title_with_rr`].
+    pub(super) fn check_and_merge_no_cut(
+        &mut self,
+        named: impl IntoIterator<Item = (usize, [bool; 2]), IntoIter: Clone>,
+    ) -> bool {
+        let iter = named.into_iter();
+        for (copy, [before_none, _]) in iter.clone() {
+            if let Some(&prev_after_none) = self.named.get(&copy)
+                && (prev_after_none || before_none)
+            {
+                return true;
+            }
+        }
+        for (copy, [_, after_none]) in iter {
+            *self.named.entry(copy).or_insert(false) |= after_none;
+        }
+        false
+    }
+
     #[cfg(test)]
     pub(super) fn title(
         &mut self,
@@ -329,5 +357,21 @@ mod tests {
                 41,
             )
         );
+    }
+
+    #[test]
+    fn check_and_merge_no_cut_tracks_barrier_only_sync_none_for_id_1417() {
+        let mut scopes = Scopes::default();
+        // Initial list touches texture 7 normally (no SYNC_NONE).
+        scopes.title(0, [(7, [false, false])]);
+        // Non-conflicting barrier-only list touching texture 8 (no SYNC_NONE)
+        // and texture 9 (leaving SYNC_NONE): merges without cutting.
+        assert!(!scopes.check_and_merge_no_cut([(8, [false, false]), (9, [false, true])]));
+        // Subsequent barrier-only list discarding texture 7 (`before_none = true`)
+        // conflicts with texture 7 already in this ECL -> must cut!
+        assert!(scopes.check_and_merge_no_cut([(7, [true, false])]));
+        // Subsequent barrier-only list touching texture 9 conflicts with texture 9's
+        // prior `after_none = true` -> must cut!
+        assert!(scopes.check_and_merge_no_cut([(9, [false, false])]));
     }
 }
