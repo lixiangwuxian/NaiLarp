@@ -3291,14 +3291,13 @@ pub(super) mod gpu {
     }
 
     /// A 128-lane console mesh program goes through `emit` into the fold on waves of 32 (Intel
-    /// and NVIDIA), for console waves of 32 and of 64 (both arms of the `v_mbcnt` shortcut),
-    /// and stays as it is on waves of 64 or non-Intel/non-NVIDIA; a group of one host wave has
-    /// nothing to fold.
+    /// only), for console waves of 32 and of 64 (both arms of the `v_mbcnt` shortcut), and stays
+    /// as it is on NVIDIA, waves of 64, or non-Intel; a group of one host wave has nothing to fold.
     #[test]
     fn a_console_mesh_program_of_128_lanes_folds_through_emit_on_waves_of_32() {
         for wave64 in [false, true] {
             assert!(mesh_export_folds_for(128, wave64, true, true, false), "wave64 {wave64}, intel wave32");
-            assert!(mesh_export_folds_for(128, wave64, true, false, true), "wave64 {wave64}, nvidia wave32");
+            assert!(!mesh_export_folds_for(128, wave64, true, false, true), "wave64 {wave64}, nvidia wave32");
             assert!(!mesh_export_folds_for(128, wave64, true, false, false), "wave64 {wave64}, other wave32");
             assert!(!mesh_export_folds_for(128, wave64, false, true, false), "wave64 {wave64}, intel wave64");
             assert!(!mesh_export_folds_for(128, wave64, false, false, true), "wave64 {wave64}, nvidia wave64");

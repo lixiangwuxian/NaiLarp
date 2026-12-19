@@ -59,16 +59,13 @@ struct Job {
 
 // Rotating the first maximum preserves ties and the order of every job
 // left behind. A null task ends the wave even in a wrapped ring.
-fn promote_with_bonus(jobs: &mut [Job], min_us: u32, early_bonus_us: u32) -> bool {
+fn promote(jobs: &mut [Job], min_us: u32) -> bool {
     let Some((best, _)) = jobs
         .iter()
         .enumerate()
         .take_while(|(_, j)| j.task != 0)
         .filter(|(_, j)| j.ready && j.us >= min_us)
-        .max_by_key(|(i, j)| {
-            let bonus = early_bonus_us.saturating_sub((*i as u32).saturating_mul(128));
-            (j.us.saturating_add(bonus), std::cmp::Reverse(*i))
-        })
+        .max_by_key(|(i, j)| (j.us, std::cmp::Reverse(*i)))
     else {
         return false;
     };
@@ -76,38 +73,17 @@ fn promote_with_bonus(jobs: &mut [Job], min_us: u32, early_bonus_us: u32) -> boo
     true
 }
 
-fn promote(jobs: &mut [Job], min_us: u32) -> bool {
-    promote_with_bonus(jobs, min_us, 0)
-}
-
-// Always keep at least 3 workers draining early FIFO phases so the render
-// thread submits command lists continuously instead of hitting an ECL drought.
-const FIFO_RESERVE: usize = 3;
-
-fn max_wave_hoist(workers: usize) -> usize {
-    workers.saturating_sub(FIFO_RESERVE).min(workers / 2)
-}
-
-fn max_promoted(workers: usize) -> usize {
-    workers.saturating_sub(FIFO_RESERVE)
-}
-
-fn prioritize(jobs: &mut [Job], workers: usize) -> usize {
+fn prioritize(jobs: &mut [Job], workers: usize) {
     const HEAVY_US: u32 = 1_200;
-    const EARLY_BONUS_US: u32 = 1_000;
-    let limit = max_wave_hoist(workers).min(jobs.len().saturating_sub(1));
-    let mut hoisted = 0;
-    for start in 0..limit {
-        if !promote_with_bonus(&mut jobs[start..], HEAVY_US, EARLY_BONUS_US) {
+    for start in 0..workers.saturating_sub(2).min(jobs.len()) {
+        if !promote(&mut jobs[start..], HEAVY_US) {
             break;
         }
-        hoisted += 1;
     }
-    hoisted
 }
 
 fn pick(jobs: &mut [Job]) -> bool {
-    const LATE_US: u32 = 1_400;
+    const LATE_US: u32 = 3_000;
     let Some(head) = jobs.first() else {
         return false;
     };
@@ -335,7 +311,6 @@ struct State {
     timings: [u32; BUCKETS + 6],
     pops: usize,
     promoted: usize,
-    wave_hoisted: usize,
 }
 
 // Lock order is title queue, then STATE. No call into the title holds STATE.
@@ -347,7 +322,6 @@ impl Default for State {
             timings: [0; BUCKETS + 6],
             pops: 0,
             promoted: 0,
-            wave_hoisted: 0,
         }
     }
 }
@@ -424,21 +398,13 @@ impl State {
         if batch {
             self.pops = 0;
             self.promoted = 0;
-            self.wave_hoisted = 0;
         }
         if !ring.valid() || !(2..=120).contains(&ring.count) {
             return false;
         }
         if !batch {
             self.pops += 1;
-            if self.pops <= workers {
-                if self.pops <= self.wave_hoisted && ring.entries[ring.slot(0)] != 0 {
-                    self.promoted += 1;
-                    return true;
-                }
-                return false;
-            }
-            if self.promoted >= max_promoted(workers) {
+            if self.pops <= workers || self.promoted >= workers.saturating_sub(2) {
                 return false;
             }
         }
@@ -454,7 +420,7 @@ impl State {
         }
         let jobs = &mut jobs[..len];
         if batch {
-            self.wave_hoisted = prioritize(jobs, workers);
+            prioritize(jobs, workers);
         } else if pick(jobs) {
             self.promoted += 1;
         } else {

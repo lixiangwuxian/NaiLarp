@@ -1004,8 +1004,9 @@ impl Shader {
     /// wave, not four: on an RTX 4080 at the marina, -0.8 ms a frame on main
     /// (-0.3 ms with other open performance changes applied).
     pub(crate) fn try_fold_mesh_wave32(&mut self) -> bool {
-        // On an Intel or NVIDIA host with waves of 32; AMD/other hosts keep the mesh program's own group.
-        if !super::host_uses_wave32() || !(super::host_is_intel() || super::host_nvidia()) {
+        // On an Intel host only; NVIDIA Blackwell regressed +0.5 ms on G-buffer
+        // opaque when 128-lane mesh groups were serialized into 1 looping wave32.
+        if !super::host_uses_wave32() || !super::host_is_intel() {
             return false;
         }
         let Some(mesh) = self.mesh else {
@@ -1943,19 +1944,17 @@ mod mesh_fold_tests {
             }
         };
 
-        // 0. Waves of 32 on a host other than Intel or NVIDIA: left as it is.
+        // 0. Waves of 32 on a host other than Intel's (including NVIDIA): left as it is.
         let prev_nv = super::super::lower::TEST_HOST_NVIDIA.replace(Some(false));
         super::super::lower::TEST_HOST_INTEL.set(Some(false));
         let mut s_other = make_mesh(1, false, false, false, false);
         assert!(!s_other.try_fold_mesh_wave32());
         assert_eq!(s_other.threads, Some([128, 1, 1]));
 
-        // 0b. Waves of 32 on NVIDIA: folds to one wave of 32 and validates cleanly.
         super::super::lower::TEST_HOST_NVIDIA.set(Some(true));
         let mut s_nvidia = make_mesh(1, false, false, false, false);
-        assert!(s_nvidia.try_fold_mesh_wave32());
-        assert_eq!(s_nvidia.threads, Some([32, 1, 1]));
-        validate(s_nvidia.finish(), "nvidia_folded");
+        assert!(!s_nvidia.try_fold_mesh_wave32());
+        assert_eq!(s_nvidia.threads, Some([128, 1, 1]));
         super::super::lower::TEST_HOST_NVIDIA.set(prev_nv);
         super::super::lower::TEST_HOST_INTEL.set(Some(true));
 
